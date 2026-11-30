@@ -597,6 +597,10 @@ pub struct RepairControl {
     /// every control there was before TODO 332 and every CLI control
     /// still.
     defer: Option<Arc<DeferGate>>,
+    /// The caller already KNOWS this set is damaged - see
+    /// [`RepairControl::with_known_damage`]. `false` on every control
+    /// that has not said so, which is every CLI control.
+    known_damage: bool,
 }
 
 impl std::fmt::Debug for RepairControl {
@@ -620,6 +624,7 @@ impl RepairControl {
             meters: any.then(|| Arc::new(std::array::from_fn(|_| Meter::default()))),
             only: None,
             defer: None,
+            known_damage: false,
         }
     }
 
@@ -636,6 +641,33 @@ impl RepairControl {
     pub fn with_defer(mut self, defer: Option<Arc<DeferGate>>) -> RepairControl {
         self.defer = defer;
         self
+    }
+
+    /// This control with the caller's word that the set is DAMAGED - it
+    /// already measured missing blocks before calling (the daemon's live
+    /// verifier, say), so the repair is going to fold.
+    ///
+    /// What it buys: the fast-check verify tier retains the blocks it
+    /// proves, so the fold reads them from memory instead of from disk a
+    /// second time. Without it the fast tier retains nothing, because
+    /// fast check is the default and most repairs it runs under are on
+    /// sets that turn out clean - `parfast r` over a healthy set paid a
+    /// retained corpus up to the budget (70 MB -> 1.86 GB peak on a clean
+    /// 1.75 GB set, and 21% slower) for a fold that never ran. The chain
+    /// tier's own retention is untouched by this flag.
+    ///
+    /// Orthogonal to the attended pair, like [`with_defer`](Self::with_defer):
+    /// it does not make a control active.
+    #[must_use]
+    pub fn with_known_damage(mut self, known_damage: bool) -> RepairControl {
+        self.known_damage = known_damage;
+        self
+    }
+
+    /// Did the caller say the set is damaged? See
+    /// [`with_known_damage`](Self::with_known_damage).
+    pub(crate) fn known_damage(&self) -> bool {
+        self.known_damage
     }
 
     /// Does the caller want to stand back from THIS repair? Asked once
@@ -747,6 +779,7 @@ impl RepairControl {
             // view exists for a worker inside a phase, which is long
             // past the last moment a repair could be stood back from.
             defer: None,
+            known_damage: self.known_damage,
         }
     }
 
