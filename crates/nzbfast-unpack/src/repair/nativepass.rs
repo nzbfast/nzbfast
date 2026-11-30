@@ -65,6 +65,7 @@ fn record_declared_name_mismatches(
 /// A `Mutex` and not a `&mut`, because the caller binds this as a
 /// closure it hands on as `&dyn Fn`; the whole argument is at that
 /// binding.
+#[expect(clippy::too_many_arguments)]
 pub(super) fn native_repair_pass(
     out_dir: &Path,
     set: &nzbkit::par2::Par2Set,
@@ -87,6 +88,13 @@ pub(super) fn native_repair_pass(
     // an INERT control, which is the call this function made before
     // 12 Sep 2026, branch for branch.
     cancel: Option<&crate::repair::SideCancel>,
+    // Did the live verifier prove blocks MISSING before this call
+    // (`fetch_and_repair`'s `needed > 0`)? Then the repair is going to
+    // fold, and the fast verify tier may keep the blocks it proves so
+    // the fold does not read the set twice - see
+    // `RepairControl::with_known_damage`. False keeps the fast tier
+    // retaining nothing, which is what a set that turns out clean wants.
+    known_damage: bool,
 ) -> NativeVerdict {
     if std::env::var_os("NZBFAST_NO_NATIVE_REPAIR").is_some() {
         return NativeVerdict::Backstop;
@@ -119,7 +127,10 @@ pub(super) fn native_repair_pass(
     // same `repairing` activity word, and a row that went on showing
     // the last phase through them would be the static-word failure this
     // whole change is about, wearing a percentage.
-    let control = cancel.map(|c| c.repair_control()).unwrap_or_default();
+    let control = cancel
+        .map(|c| c.repair_control())
+        .unwrap_or_default()
+        .with_known_damage(known_damage);
     // TODO 332: THE LONG-REPAIR VETO, and this is the ONE site in the
     // tree that arms it. `SideCancel::repair_control` deliberately does
     // not carry it, so the late-set round, the nested ladder, the no-set

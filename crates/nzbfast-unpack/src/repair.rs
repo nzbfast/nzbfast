@@ -2191,8 +2191,21 @@ pub async fn fetch_and_repair(
     // closure so the three call sites below
     // (two direct, one through [`adoption_narrowed_need`]) read exactly as
     // they did when the body lived here.
+    // What the live verifier proved missing ON ENTRY, read once: `needed`
+    // is narrowed below by adoption, and a set that came in damaged is
+    // still the one the fold is about to run over.
+    let known_damage = needed > 0;
     let native_repair = |probe: bool| {
-        native_repair_pass(out_dir, set, donor_dirs, probe, &spent, &mismatches, cancel)
+        native_repair_pass(
+            out_dir,
+            set,
+            donor_dirs,
+            probe,
+            &spent,
+            &mismatches,
+            cancel,
+            known_damage,
+        )
     };
 
     let mut fetched_files: Vec<usize> = Vec::new();

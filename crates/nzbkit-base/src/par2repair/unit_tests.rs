@@ -315,7 +315,7 @@ fn the_verify_pass_retains_the_blocks_it_proves() {
         .expect("the default budget holds a block");
     let out = {
         let mut sink = corpus.sink();
-        verify_pass1_retaining(&path, &meta, BS, 1, 3, Some(&mut sink), false).unwrap()
+        verify_pass1_retaining(&path, &meta, BS, 1, 3, Some(&mut sink), false, false).unwrap()
     };
     assert_eq!(out.present.as_deref(), Some(&[true, false, true, true][..]));
     let (batches, held) = corpus.take();
@@ -383,12 +383,12 @@ fn fast_pass1_retains_identical_slices_to_chain_pass() {
         let c_chain = retain::admit(10, BS).corpus.unwrap();
         let out_chain = {
             let mut s = c_chain.sink();
-            verify_pass1_retaining(&path, &meta, BS, 1, 3, Some(&mut s), false).unwrap()
+            verify_pass1_retaining(&path, &meta, BS, 1, 3, Some(&mut s), false, false).unwrap()
         };
         let c_fast = retain::admit(10, BS).corpus.unwrap();
         let out_fast = {
             let mut s = c_fast.sink();
-            verify_pass1_retaining(&path, &meta, BS, 1, 3, Some(&mut s), true).unwrap()
+            verify_pass1_retaining(&path, &meta, BS, 1, 3, Some(&mut s), true, true).unwrap()
         };
         assert_eq!(out_fast.present, out_chain.present);
         assert_eq!(collect_sorted(c_fast), collect_sorted(c_chain));
@@ -412,12 +412,12 @@ fn fast_pass1_retains_identical_slices_to_chain_pass() {
         let c_chain = retain::admit(20, PAR_BS).corpus.unwrap();
         let out_chain = {
             let mut s = c_chain.sink();
-            verify_pass1_retaining(&path, &meta, PAR_BS, 4, 5, Some(&mut s), false).unwrap()
+            verify_pass1_retaining(&path, &meta, PAR_BS, 4, 5, Some(&mut s), false, false).unwrap()
         };
         let c_fast = retain::admit(20, PAR_BS).corpus.unwrap();
         let out_fast = {
             let mut s = c_fast.sink();
-            verify_pass1_retaining(&path, &meta, PAR_BS, 4, 5, Some(&mut s), true).unwrap()
+            verify_pass1_retaining(&path, &meta, PAR_BS, 4, 5, Some(&mut s), true, true).unwrap()
         };
         assert_eq!(out_fast.present, out_chain.present);
         let (fast_slices, fast_held) = collect_sorted(c_fast);
@@ -443,12 +443,12 @@ fn fast_pass1_retains_identical_slices_to_chain_pass() {
         let c_chain = retain::admit(6, BIG_BS).corpus.unwrap();
         let out_chain = {
             let mut s = c_chain.sink();
-            verify_pass1_retaining(&path, &meta, BIG_BS, 2, 1, Some(&mut s), false).unwrap()
+            verify_pass1_retaining(&path, &meta, BIG_BS, 2, 1, Some(&mut s), false, false).unwrap()
         };
         let c_fast = retain::admit(6, BIG_BS).corpus.unwrap();
         let out_fast = {
             let mut s = c_fast.sink();
-            verify_pass1_retaining(&path, &meta, BIG_BS, 2, 1, Some(&mut s), true).unwrap()
+            verify_pass1_retaining(&path, &meta, BIG_BS, 2, 1, Some(&mut s), true, true).unwrap()
         };
         assert_eq!(out_fast.present, out_chain.present);
         assert_eq!(collect_sorted(c_fast), collect_sorted(c_chain));
@@ -477,7 +477,7 @@ fn fast_pass1_declines_without_duplicate_retention() {
         let corpus = retain::admit(8, BS).corpus.unwrap();
         let out = {
             let mut s = corpus.sink();
-            verify_pass1_retaining(&path, &meta, BS, 2, 0, Some(&mut s), true).unwrap()
+            verify_pass1_retaining(&path, &meta, BS, 2, 0, Some(&mut s), true, true).unwrap()
         };
         assert!(out.clean && !out.intact);
         let (batches, held) = corpus.take();
@@ -498,7 +498,7 @@ fn fast_pass1_declines_without_duplicate_retention() {
         let corpus = retain::admit(8, BS).corpus.unwrap();
         let out = {
             let mut s = corpus.sink();
-            verify_pass1_retaining(&path, &meta, BS, 2, 0, Some(&mut s), true).unwrap()
+            verify_pass1_retaining(&path, &meta, BS, 2, 0, Some(&mut s), true, true).unwrap()
         };
         assert!(out.clean && out.intact);
         let (batches, held) = corpus.take();
@@ -510,10 +510,49 @@ fn fast_pass1_declines_without_duplicate_retention() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// End-to-end `repair_dir` with `fast_check` enabled must retain verified
-/// blocks during pass 1 and consume them in the fold instead of re-reading.
+/// End-to-end with `fast_check` on: the fast tier retains the blocks it
+/// proves ONLY when the caller says the set is damaged
+/// ([`RepairControl::with_known_damage`]), and the fold then consumes them
+/// instead of re-reading; a caller that says nothing (`repair_dir`, and so
+/// `parfast r` over a set that may well be clean) retains nothing.
+///
+/// IN ITS OWN PROCESS. Both arms flip the process-wide fast-check tier
+/// (`par2::set_fast_check`), and `cargo test -p nzbkit-base --lib` runs
+/// every test in this crate in ONE process, so flipping it here would
+/// change which verify tier any test running alongside it gets. This test
+/// re-executes the test binary for [`fast_retain_e2e_child`] alone and
+/// checks it passed; the child refuses to run unless this parent spawned
+/// it, so an `--ignored` sweep cannot run it in a shared process either.
 #[test]
-fn repair_dir_with_fast_check_retains_and_consumes_blocks() {
+fn repair_with_fast_check_retains_only_on_known_damage() {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "par2repair::unit_tests::fast_retain_e2e_child",
+            "--exact",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .env(FAST_RETAIN_CHILD_ENV, "1")
+        .output()
+        .expect("spawn the isolated child");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "isolated child failed:\n--- stdout\n{stdout}\n--- stderr\n{stderr}"
+    );
+}
+
+const FAST_RETAIN_CHILD_ENV: &str = "NZBKIT_FAST_RETAIN_E2E_CHILD";
+
+#[test]
+#[ignore = "child of repair_with_fast_check_retains_only_on_known_damage; runs in its own process"]
+fn fast_retain_e2e_child() {
+    assert!(
+        std::env::var_os(FAST_RETAIN_CHILD_ENV).is_some(),
+        "flips the process-wide fast-check tier: run it through \
+         repair_with_fast_check_retains_only_on_known_damage, never in a shared process"
+    );
     struct FastCheckGuard;
     impl Drop for FastCheckGuard {
         fn drop(&mut self) {
@@ -526,42 +565,68 @@ fn repair_dir_with_fast_check_retains_and_consumes_blocks() {
     crate::par2::set_fast_check(true);
     let _fast_guard = FastCheckGuard;
 
-    let dir = tmpdir("repair-fast-retain-e2e");
     const E2E_BS: usize = 8192;
     let a = payload(10 * E2E_BS + 513, 31); // 11 slices
     let b = payload(9 * E2E_BS, 37); // 9 slices
     let files: &[(&str, &[u8])] = &[("a.bin", &a), ("b.bin", &b)];
-    let mut a_damaged = a.clone();
-    for x in &mut a_damaged[2 * E2E_BS..3 * E2E_BS] {
-        *x ^= 0x5a;
-    }
-    let mut b_damaged = b.clone();
-    for x in &mut b_damaged[5 * E2E_BS..6 * E2E_BS] {
-        *x ^= 0xa5;
-    }
-    std::fs::write(dir.join("a.bin"), &a_damaged).unwrap();
-    std::fs::write(dir.join("b.bin"), &b_damaged).unwrap();
-    std::fs::write(dir.join("set.par2"), par2_index(SET, E2E_BS, files)).unwrap();
-    std::fs::write(
-        dir.join("set.vol0+3.par2"),
-        par2_volume(SET, E2E_BS, files, &[0, 1, 2]),
+    let stage = |name: &str| {
+        let dir = tmpdir(name);
+        let mut a_damaged = a.clone();
+        for x in &mut a_damaged[2 * E2E_BS..3 * E2E_BS] {
+            *x ^= 0x5a;
+        }
+        let mut b_damaged = b.clone();
+        for x in &mut b_damaged[5 * E2E_BS..6 * E2E_BS] {
+            *x ^= 0xa5;
+        }
+        std::fs::write(dir.join("a.bin"), &a_damaged).unwrap();
+        std::fs::write(dir.join("b.bin"), &b_damaged).unwrap();
+        std::fs::write(dir.join("set.par2"), par2_index(SET, E2E_BS, files)).unwrap();
+        std::fs::write(
+            dir.join("set.vol0+3.par2"),
+            par2_volume(SET, E2E_BS, files, &[0, 1, 2]),
+        )
+        .unwrap();
+        dir
+    };
+    let check = |dir: &Path, status: RepairStatus| -> (u64, u64) {
+        match status {
+            RepairStatus::Repaired(r) => assert_eq!(r.blocks_rebuilt, 2),
+            other => panic!("expected Repaired, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), a);
+        assert_eq!(std::fs::read(dir.join("b.bin")).unwrap(), b);
+        let disp = census.of_kind("disposition");
+        let last = disp.last().expect("disposition event emitted");
+        (
+            last["retained_blocks"].as_u64().unwrap_or(0),
+            last["consumed_blocks"].as_u64().unwrap_or(0),
+        )
+    };
+
+    // The caller knows: retain under the fast tier, and the fold eats it.
+    let dir = stage("repair-fast-retain-known");
+    let control = super::RepairControl::default().with_known_damage(true);
+    let status = repair_dir_set_with_donors_controlled_as(
+        &dir,
+        &SET,
+        &[],
+        RetentionCaller::new(CallerSite::Test),
+        control,
     )
-    .unwrap();
+    .expect("known-damage repair succeeds");
+    let (retained, consumed) = check(&dir, status);
+    assert_eq!(retained, 18, "20 total slices minus 2 damaged");
+    assert_eq!(consumed, 18, "fold must consume all retained blocks");
+    let _ = std::fs::remove_dir_all(&dir);
 
-    let status = repair_dir(&dir).expect("repair_dir succeeds");
-    match status {
-        RepairStatus::Repaired(r) => assert_eq!(r.blocks_rebuilt, 2),
-        other => panic!("expected Repaired, got {other:?}"),
-    }
-    assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), a);
-    assert_eq!(std::fs::read(dir.join("b.bin")).unwrap(), b);
-
-    let disp = census.of_kind("disposition");
-    let last_disp = disp.last().expect("disposition event emitted");
-    let retained_blocks = last_disp["retained_blocks"].as_u64().unwrap_or(0);
-    let consumed_blocks = last_disp["consumed_blocks"].as_u64().unwrap_or(0);
-    assert_eq!(retained_blocks, 18, "20 total slices minus 2 damaged");
-    assert_eq!(consumed_blocks, 18, "fold must consume all retained blocks");
+    // The caller says nothing: the fast tier keeps nothing, and the
+    // repair is still byte-exact (the fold re-reads from disk).
+    let dir = stage("repair-fast-retain-unknown");
+    let status = repair_dir(&dir).expect("unlabelled repair succeeds");
+    let (retained, consumed) = check(&dir, status);
+    assert_eq!(retained, 0, "no known damage: the fast tier retains nothing");
+    assert_eq!(consumed, 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -4338,6 +4403,16 @@ fn bench_fast_pass1_retain_repair() {
     )
     .expect("par2gen creates benchmark set");
 
+    let set_id = {
+        let index = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| p.extension().is_some_and(|x| x == "par2"))
+            .expect("par2gen wrote an index");
+        par2::Par2Set::parse(&[&std::fs::read(index).unwrap()])
+            .expect("benchmark set parses")
+            .recovery_set_id
+    };
     let corrupt_buf = vec![0xA5u8; BLOCK_SIZE];
     let damage_all = || {
         for m in &members {
@@ -4362,7 +4437,18 @@ fn bench_fast_pass1_retain_repair() {
             damage_all();
             let (u0, s0) = cpu_time_us();
             let t0 = Instant::now();
-            let status = repair_dir(&dir).expect("repair_dir succeeds");
+            // The ON arm is the known-damage caller (the daemon's native
+            // disk repair after its live verifier counted holes); the OFF
+            // arm is the same call with a zero budget.
+            let control = super::RepairControl::default().with_known_damage(true);
+            let status = repair_dir_set_with_donors_controlled_as(
+                &dir,
+                &set_id,
+                &[],
+                RetentionCaller::new(CallerSite::Test),
+                control,
+            )
+            .expect("repair succeeds");
             let elapsed = t0.elapsed();
             let (u1, s1) = cpu_time_us();
             match status {

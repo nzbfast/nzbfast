@@ -509,7 +509,7 @@ pub fn verify_pass1_tiered(
     threads: usize,
     fast: bool,
 ) -> Result<Pass1Out, RepairError> {
-    verify_pass1_retaining(path, file, bs, threads, 0, None, fast)
+    verify_pass1_retaining(path, file, bs, threads, 0, None, fast, false)
 }
 
 struct SliceRetainLane<'a, 'b> {
@@ -702,6 +702,14 @@ pub fn blocks_match_fast(path: &Path, file: &Par2File, bs: usize) -> Result<bool
 /// its first byte, appended as the chunks go by, and sealed or dropped
 /// when its CRC is decided. `first_slice` is the member's first global
 /// block index. The pool branch for truncated members retains nothing.
+///
+/// `fast_retain` lets the FAST tier hand its proven blocks to `sink`
+/// too; it is the caller's
+/// [`RepairControl::with_known_damage`](super::RepairControl::with_known_damage). Off, the fast tier
+/// retains nothing and an answered fast pass leaves `sink` empty, which
+/// is the shape retention already has when its budget is spent - the
+/// fold re-reads the blocks it needs from the file.
+#[expect(clippy::too_many_arguments)]
 pub(super) fn verify_pass1_retaining(
     path: &Path,
     file: &Par2File,
@@ -710,15 +718,24 @@ pub(super) fn verify_pass1_retaining(
     first_slice: usize,
     mut sink: Option<&mut retain::RetainSink<'_>>,
     fast: bool,
+    fast_retain: bool,
 ) -> Result<Pass1Out, RepairError> {
     // The fast-check tier (`verify_pass1_tiered`) sits under the
     // retaining entry too, because the repair's scan comes in here with
     // a sink and its chain up to the first hole was 5.7 s of an 11.4 s
-    // single-member repair. Proven blocks are retained into `sink` as
-    // each block passes its IFSC proof so the repair fold does not
-    // re-read them from disk.
+    // single-member repair. When the caller KNOWS the set is damaged
+    // (`fast_retain`), proven blocks are retained into `sink` as each
+    // passes its IFSC proof so the repair fold does not re-read them.
+    // Otherwise it retains nothing: fast check is the default, so most
+    // passes here are on sets that turn out clean, and retention pays
+    // its memory before it knows there is anything to fix.
     if fast {
-        match fast_pass1(path, file, bs, threads, first_slice, sink.as_deref_mut())? {
+        let fast_sink = if fast_retain {
+            sink.as_deref_mut()
+        } else {
+            None
+        };
+        match fast_pass1(path, file, bs, threads, first_slice, fast_sink)? {
             FastPass1::Answered(out) => return Ok(out),
             FastPass1::Declined => {}
             FastPass1::DeclinedRetained => sink = None,
@@ -1066,6 +1083,9 @@ pub(super) fn verify_all_targets(
     // The fast-check tier, read ONCE for the whole scan so every member
     // of one set answers under one rule (see `verify_pass1_tiered`).
     let fast_check = crate::par2::fast_check_enabled();
+    // The fast tier retains only on the caller's word that the set is
+    // damaged - see `RepairControl::with_known_damage`.
+    let fast_retain = control.known_damage();
     if targets.is_empty() {
         return Ok(());
     }
@@ -1148,6 +1168,7 @@ pub(super) fn verify_all_targets(
                                 t.first_slice,
                                 sink.as_mut(),
                                 fast_check,
+                                fast_retain,
                             )?,
                         ));
                         control.step(control::RepairPhase::Verify, t.file.length);
