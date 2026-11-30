@@ -170,7 +170,8 @@ struct PostingView: View {
                 }
             case .count:
                 Row(label: S.postingVolumesCountLabel) {
-                    NumberField(value: $model.volumeCount, range: 1...9999)
+                    // 2 at least: the core refuses a count of one ("choose no split").
+                    NumberField(value: $model.volumeCount, range: PostingModel.volumeCountRange)
                 }
             }
 
@@ -264,7 +265,10 @@ struct PostingView: View {
                 }
             case .count:
                 Row(label: S.createRecoveryCount) {
-                    NumberField(value: $model.recoveryCount, range: 0...65535)
+                    // The engine's recovery ceiling (`par2gen::check_recovery_count`,
+                    // which is `MAX_INPUT_SLICES`); the core refuses a count past it
+                    // before it touches an existing set either way.
+                    NumberField(value: $model.recoveryCount, range: 0...MockPlanner.maxSourceBlocks)
                 }
             case .size:
                 Row(label: S.createRecoverySize) {

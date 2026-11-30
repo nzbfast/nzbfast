@@ -357,15 +357,7 @@ pub fn walk(
             Ok(rows) => rows,
             Err(FetchErr::End) => return Ok(()),
             Err(FetchErr::Refused { code, retry_after }) => {
-                // Honour Retry-After, but never let it SHORTEN the
-                // back-off: 6 h is our own manners floor and the header
-                // is the source asking for MORE than that, not less.
-                let cool = cool_secs(retry_after);
-                sink.kv_set("predb_seed_cooling", &(unix_now() + cool).to_string());
-                return Err(format!(
-                    "the source answered {code} - cooling off for {} min",
-                    cool / 60
-                ));
+                return Err(refused(sink, code, retry_after));
             }
             Err(FetchErr::Transient(e)) => {
                 // One retry, gently, then give up on the run. The
@@ -373,9 +365,9 @@ pub fn walk(
                 // re-covers cheaply.
                 std::thread::sleep(Duration::from_secs(10));
                 *requests += 1;
-                match fetch_page(agent, &url) {
-                    Ok(rows) => rows,
-                    Err(_) => return Err(format!("{e} (and the retry failed)")),
+                match settle_retry(sink, &e, fetch_page(agent, &url))? {
+                    Some(rows) => rows,
+                    None => return Ok(()),
                 }
             }
         };
@@ -396,6 +388,42 @@ pub fn walk(
         }
     }
     Ok(())
+}
+
+/// A source refusal (403/429): stamp the cooling window and say why the
+/// run stopped.
+///
+/// Honour Retry-After, but never let it SHORTEN the back-off: 6 h is our
+/// own manners floor and the header is the source asking for MORE than
+/// that, not less.
+fn refused(sink: &dyn SeedSink, code: u16, retry_after: Option<i64>) -> String {
+    let cool = cool_secs(retry_after);
+    sink.kv_set("predb_seed_cooling", &(unix_now() + cool).to_string());
+    format!(
+        "the source answered {code} - cooling off for {} min",
+        cool / 60
+    )
+}
+
+/// The answer to the ONE retry a transient failure earns, read the same
+/// way the first attempt is: rows go on (`Some`), the end of the paging
+/// depth ends the walk cleanly (`None`), and a refusal still stamps the
+/// cooling window. Bug sweep 20 Nov 2026, daemon-edge-5: the retry used
+/// to match `Err(_)` and report every error as "the retry failed", so a
+/// 429 answered to the retry - the likeliest answer from a source that
+/// was overloaded a moment ago - was swallowed with no cooling stamp and
+/// its Retry-After ignored, and the next import went straight back.
+fn settle_retry(
+    sink: &dyn SeedSink,
+    first: &str,
+    retry: Result<Vec<SeedRow>, FetchErr>,
+) -> Result<Option<Vec<SeedRow>>, String> {
+    match retry {
+        Ok(rows) => Ok(Some(rows)),
+        Err(FetchErr::End) => Ok(None),
+        Err(FetchErr::Refused { code, retry_after }) => Err(refused(sink, code, retry_after)),
+        Err(FetchErr::Transient(_)) => Err(format!("{first} (and the retry failed)")),
+    }
 }
 
 pub fn flush(
@@ -727,6 +755,78 @@ mod tests {
             "a short header must not win"
         );
         assert_eq!(cool_secs(Some(COOL_SECS + 60)), COOL_SECS + 60);
+    }
+
+    /// Bug sweep 20 Nov 2026, daemon-edge-5: the retry's answer is read
+    /// like the first attempt's. A refusal to the retry stamps the
+    /// cooling window (with its Retry-After honoured), the end of the
+    /// paging depth ends the walk cleanly, and only a second transient
+    /// failure is "the retry failed".
+    #[test]
+    fn a_refusal_answered_to_the_retry_still_stamps_the_cooling_window() {
+        struct KvSink(std::sync::Mutex<Vec<(String, String)>>);
+        impl SeedSink for KvSink {
+            fn kv_get(&self, _k: &str) -> Option<String> {
+                None
+            }
+            fn kv_set(&self, k: &str, v: &str) {
+                self.0.lock().unwrap().push((k.to_string(), v.to_string()));
+            }
+            fn store(&self, lines: &[nzbkit::predb::PreLine], _now: i64) -> Option<usize> {
+                Some(lines.len())
+            }
+            fn rows(&self) -> u64 {
+                0
+            }
+            fn cap(&self) -> u64 {
+                PREDB_MAX_ROWS_DEFAULT
+            }
+            fn say(&self, _what: &str) {}
+        }
+        let sink = KvSink(std::sync::Mutex::new(Vec::new()));
+        let asked = COOL_SECS + 3_600;
+        let before = unix_now();
+        let Err(e) = settle_retry(
+            &sink,
+            "HTTP 503",
+            Err(FetchErr::Refused {
+                code: 429,
+                retry_after: Some(asked),
+            }),
+        ) else {
+            panic!("a refusal stops the run");
+        };
+        assert!(e.contains("429"), "{e}");
+        let kv = sink.0.lock().unwrap().clone();
+        let until: i64 = kv
+            .iter()
+            .find(|(k, _)| k == "predb_seed_cooling")
+            .map(|(_, v)| v.parse().unwrap())
+            .unwrap_or_else(|| {
+                panic!("the refusal to the retry stamped no cooling window: {kv:?}")
+            });
+        assert!(until >= before + asked, "Retry-After must be honoured");
+
+        let sink = KvSink(std::sync::Mutex::new(Vec::new()));
+        assert!(
+            matches!(
+                settle_retry(&sink, "HTTP 503", Err(FetchErr::End)),
+                Ok(None)
+            ),
+            "the end of the paging depth is the end of the walk, not a failed run"
+        );
+        let Err(e) = settle_retry(
+            &sink,
+            "HTTP 503",
+            Err(FetchErr::Transient("HTTP 502".into())),
+        ) else {
+            panic!("a second transient failure ends the run");
+        };
+        assert_eq!(e, "HTTP 503 (and the retry failed)");
+        assert!(
+            sink.0.lock().unwrap().is_empty(),
+            "only a refusal cools the source"
+        );
     }
 
     /// The fixed 10k lookahead exceeded the whole usable budget at small

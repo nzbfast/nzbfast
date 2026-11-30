@@ -246,7 +246,7 @@
                             </Grid.ColumnDefinitions>
                             <TextBlock x:Name="FirstBlockLabel" Grid.Column="0" Style="{StaticResource FieldLabel}"
                                        Margin="0" VerticalAlignment="Center" />
-                            <NumberBox x:Name="FirstBlockBox" Grid.Column="1" Minimum="0" Maximum="65535"
+                            <NumberBox x:Name="FirstBlockBox" Grid.Column="1" Minimum="0" Maximum="32768"
                                        SpinButtonPlacementMode="Compact" ValueChanged="OnFirstBlockChanged" />
                             <TextBlock x:Name="FirstBlockTip" Grid.Column="2" Style="{StaticResource MutedCaption}"
                                        VerticalAlignment="Center" />

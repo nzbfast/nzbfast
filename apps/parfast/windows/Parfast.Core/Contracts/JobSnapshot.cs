@@ -92,6 +92,13 @@ public sealed record ChecksumResult
     /// </remarks>
     [JsonPropertyName("entries")] public IReadOnlyList<ChecksumEntry> Entries { get; init; } = [];
 
+    /// <summary>
+    /// How many rows are NOT in <see cref="Entries"/>: a verify keeps at most 10,000, every
+    /// non-OK row ahead of any OK one (API.md, 18 Nov 2026). Omitted, so 0, when none
+    /// were. The three counts are always over the whole manifest.
+    /// </summary>
+    [JsonPropertyName("entries_omitted")] public int EntriesOmitted { get; init; }
+
     public int Total => Ok + Mismatch + Missing;
 }
 
@@ -147,6 +154,13 @@ public sealed record SurveyFile
     [JsonPropertyName("blocks_total")] public int BlocksTotal { get; init; }
     [JsonPropertyName("found_as")] public string? FoundAs { get; init; }
     [JsonPropertyName("progress")] public double Progress { get; init; }
+
+    /// <summary>
+    /// The member's 0-based position in the set, and the row's identity: two
+    /// members may share a FileDesc name. Null on a mock row or a row saved before
+    /// the core sent it (Gemini 4 sweep PF-14).
+    /// </summary>
+    [JsonPropertyName("slot")] public int? Slot { get; init; }
 
     public bool NeedsAttention =>
         Status is FileStatus.Damaged or FileStatus.Missing or FileStatus.Misnamed or FileStatus.Extra;

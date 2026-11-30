@@ -2305,7 +2305,17 @@ fn m_index_get(
                         // stops the moment the job leaves the
                         // queue and this outlives it.
                         d.touch_opened_release(id);
-                        json!({"status": true, "nzo_ids": [nzo]})
+                        {
+                            // `held` as addfile answers it, so a grab the
+                            // dupe check parked reads as held, not queued
+                            // (20 Nov 2026 sweep, front-misc-3).
+                            let held = if d.held_as_duplicate(&nzo) {
+                                vec![nzo.clone()]
+                            } else {
+                                vec![]
+                            };
+                            json!({"status": true, "nzo_ids": [nzo], "held": held})
+                        }
                     }
                     Err(e) => json!({"status": false, "error": e.to_string()}),
                 }

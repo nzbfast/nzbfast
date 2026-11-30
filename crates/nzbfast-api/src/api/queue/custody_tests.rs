@@ -489,3 +489,64 @@ fn a_relocation_keeps_the_label_half_it_does_not_change() {
     drop(g);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// DT-04 (Gemini 4 sweep, 10 Nov 2026): a queued job's recategorize
+/// places it exactly where a fresh add of the new category would go -
+/// the category's `cat_meta.dir` rename honoured, the destination used
+/// when the category writes through, the record's `write_through` flag
+/// following the directory both ways - and never into a folder holding
+/// files no record names.
+#[test]
+fn a_recategorize_places_the_job_where_a_fresh_add_would() {
+    let dir = tmp("recatplace");
+    let d = test_daemon(&dir);
+    let root = crate::naming::out_dir(&d);
+    let nas = dir.join("nas");
+    std::fs::create_dir_all(&nas).expect("destination");
+    *d.move_completed_cats.write_ok() = vec![("movies".to_string(), nas.clone())];
+    *d.write_through_cats.lock_ok() = vec!["movies".to_string()];
+    d.cat_meta.lock_ok().insert(
+        "tv".into(),
+        serde_json::from_value(serde_json::json!({"dir": "anime"})).expect("cat meta"),
+    );
+    // Somebody's own folder, named by no record, at the plain `tv` spot.
+    let foreign = root.join("anime").join("Placed.Release");
+    std::fs::create_dir_all(&foreign).expect("foreign dir");
+    std::fs::write(foreign.join("keep.me"), b"not ours").expect("foreign file");
+
+    let job = Arc::new(Mutex::new(
+        job_from_json(&serde_json::json!({
+            "nzo_id": "nzo-recat-place",
+            "name": "Placed.Release",
+            "nzb_path": "/tmp/x.nzb",
+            "out_dir": root.join("Placed.Release").to_string_lossy(),
+            "state": "Queued",
+        }))
+        .expect("job"),
+    ));
+    d.queue.lock_ok().push_back(job.clone());
+
+    drop(requeue_category(&d, &job, Refile::Cat("movies")).expect("into write-through"));
+    {
+        let g = job.lock_ok();
+        assert_eq!(g.out_dir, nas.join("Placed.Release"), "write-through base");
+        assert!(g.write_through, "the flag must follow the directory in");
+    }
+
+    drop(requeue_category(&d, &job, Refile::Cat("tv")).expect("out of write-through"));
+    {
+        let g = job.lock_ok();
+        assert!(
+            g.out_dir.starts_with(root.join("anime")),
+            "the cat_meta dir rename was ignored: {}",
+            g.out_dir.display()
+        );
+        assert_ne!(
+            g.out_dir, foreign,
+            "the job was placed into a folder no record names"
+        );
+        assert!(!g.write_through, "the flag must follow the directory out");
+    }
+    assert!(foreign.join("keep.me").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

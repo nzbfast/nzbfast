@@ -138,6 +138,24 @@ pub(super) fn mark_tls_full_host(host: &str) {
     tls_full_hosts().lock_ok().insert(host.to_string());
 }
 
+/// Whether a failed handshake on the pinned offer was the SERVER
+/// refusing what we offered - the one case worth remembering per host
+/// (B018). A plain I/O error (reset, EOF, broken pipe), a certificate or
+/// a name error says nothing about the cipher list and must not unpin
+/// the suite for the life of the process.
+pub(super) fn is_suite_refusal(e: &std::io::Error) -> bool {
+    use rustls::AlertDescription as A;
+    let Some(inner) = e.get_ref().and_then(|i| i.downcast_ref::<rustls::Error>()) else {
+        return false;
+    };
+    matches!(
+        inner,
+        rustls::Error::AlertReceived(
+            A::HandshakeFailure | A::InsufficientSecurity | A::IllegalParameter
+        ) | rustls::Error::PeerIncompatible(_)
+    )
+}
+
 /// The PEM file the extra trust anchors are read from, or `None`:
 /// [`set_extra_ca`] first, then `NZBFAST_EXTRA_CA`. Both name a PATH -
 /// neither turns verification off, and no third spelling does either.
@@ -339,6 +357,32 @@ pub async fn probe_tls(host: &str, port: u16) -> Result<(String, String), NntpEr
         .negotiated_cipher_suite()
         .map_or_else(|| "?".to_string(), |s| format!("{:?}", s.suite()));
     Ok((proto, suite))
+}
+
+/// B018: only a refusal of the offer is remembered per host. The plain
+/// I/O kinds a transient fault produces are the negative controls the
+/// old any-error rule failed.
+#[cfg(test)]
+#[test]
+fn only_a_suite_refusal_unpins_the_host() {
+    use std::io::{Error, ErrorKind};
+    for k in [
+        ErrorKind::ConnectionReset,
+        ErrorKind::UnexpectedEof,
+        ErrorKind::BrokenPipe,
+    ] {
+        assert!(!is_suite_refusal(&Error::new(k, "blip")), "{k:?}");
+    }
+    let wrap = |e: rustls::Error| Error::new(ErrorKind::InvalidData, e);
+    assert!(is_suite_refusal(&wrap(rustls::Error::AlertReceived(
+        rustls::AlertDescription::HandshakeFailure
+    ))));
+    assert!(is_suite_refusal(&wrap(rustls::Error::PeerIncompatible(
+        rustls::PeerIncompatible::NoCipherSuitesInCommon
+    ))));
+    assert!(!is_suite_refusal(&wrap(rustls::Error::InvalidCertificate(
+        rustls::CertificateError::Expired
+    ))));
 }
 
 #[cfg(test)]

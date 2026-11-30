@@ -200,7 +200,7 @@ pub(super) use shape::{
 };
 
 impl Index {
-    /// RELEASE a seed savepoint, cleaning up when the RELEASE itself fails.
+    /// RELEASE a savepoint, cleaning up when the RELEASE itself fails.
     ///
     /// A failed outermost RELEASE can leave its savepoint live (I/O/full/
     /// busy), and this connection is the daemon's long-lived writer: the
@@ -208,8 +208,13 @@ impl Index {
     /// leaves every later write inside a never-committed transaction.
     /// Clean up only when the connection still owns a transaction, since
     /// some failures (a commit-hook refusal) have already rolled it back.
-    /// This mirrors the guard `nzb_seed_store_prepared_guarded` carries.
-    fn release_seed_savepoint(&self, name: &str) -> rusqlite::Result<()> {
+    /// This mirrors the guard `nzb_seed_store_prepared_guarded` carries,
+    /// and is shared by every savepoint site on `Index`, not only the seed
+    /// ones: `apply_proven_name`, `corr_consider` and `promote_spot`
+    /// carried the same bare `RELEASE ..?` until 19 Nov 2026 (sweep
+    /// N-IDX-05). Nested calls are safe: a failed inner RELEASE unwinds
+    /// only that savepoint and leaves the outer one to its own owner.
+    pub(super) fn release_savepoint(&self, name: &str) -> rusqlite::Result<()> {
         match self.db.execute_batch(&format!("RELEASE {name}")) {
             Ok(()) => Ok(()),
             Err(error) => {
@@ -411,11 +416,24 @@ impl Index {
                       AND source LIKE 'external-nzb:%'",
                     [],
                 )?;
-                self.db.execute(
-                    "UPDATE releases SET pre_title='',pre_source=''
-                      WHERE pre_source LIKE 'proven:msgid-set:external-nzb:%'",
-                    [],
-                )?;
+                // Through `revoke_pre_name`, never a bare blanking
+                // UPDATE: the name set kind, res, title_key, junk and the
+                // codec columns, and clearing `pre_title` alone left all
+                // of them describing a name the row no longer carries -
+                // and `revoke_pre_name` skips a row whose `pre_title` is
+                // already '', so nothing could put them right afterwards
+                // (Gemini4 AIU-11).
+                let named: Vec<i64> = self
+                    .db
+                    .prepare(
+                        "SELECT id FROM releases
+                          WHERE pre_source LIKE 'proven:msgid-set:external-nzb:%'",
+                    )?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                for rid in named {
+                    self.revoke_pre_name(rid)?;
+                }
                 self.db.execute("DELETE FROM nzb_seed_matches", [])?;
                 self.db.execute(
                     "UPDATE nzb_seed_sets SET state='pending',last_reconciled=0",
@@ -425,7 +443,7 @@ impl Index {
             Ok(())
         })();
         match install {
-            Ok(()) => self.release_seed_savepoint("nzb_seed_schema")?,
+            Ok(()) => self.release_savepoint("nzb_seed_schema")?,
             Err(error) => {
                 let _ = self
                     .db
@@ -553,7 +571,7 @@ impl Index {
             Ok(())
         })();
         match repair {
-            Ok(()) => self.release_seed_savepoint("nzb_seed_rekey")?,
+            Ok(()) => self.release_savepoint("nzb_seed_rekey")?,
             Err(error) => {
                 let _ = self
                     .db
@@ -655,7 +673,7 @@ impl Index {
             Ok(())
         })();
         match purge {
-            Ok(()) => self.release_seed_savepoint("nzb_seed_purge")?,
+            Ok(()) => self.release_savepoint("nzb_seed_purge")?,
             Err(error) => {
                 let _ = self
                     .db
@@ -782,7 +800,7 @@ impl Index {
                 PRIMARY KEY(set_id,file_ord)) WITHOUT ROWID;",
         );
         match install {
-            Ok(()) => self.release_seed_savepoint("nzb_seed_file_keys_schema")?,
+            Ok(()) => self.release_savepoint("nzb_seed_file_keys_schema")?,
             Err(error) => {
                 let _ = self.db.execute_batch(
                     "ROLLBACK TO nzb_seed_file_keys_schema;
@@ -861,7 +879,7 @@ impl Index {
             Ok(())
         })();
         match install {
-            Ok(()) => self.release_seed_savepoint("nzb_seed_capacity_schema")?,
+            Ok(()) => self.release_savepoint("nzb_seed_capacity_schema")?,
             Err(error) => {
                 let _ = self.db.execute_batch(
                     "ROLLBACK TO nzb_seed_capacity_schema;
@@ -2012,7 +2030,9 @@ impl Index {
         })();
         match out {
             Ok(()) => {
-                self.db.execute_batch("RELEASE nzb_seed_quarantine")?;
+                // The outermost RELEASE is the COMMIT; a failed one
+                // strands the savepoint (B055, bug sweep 18 Nov 2026).
+                self.release_savepoint("nzb_seed_quarantine")?;
                 Ok(())
             }
             Err(e) => {
@@ -2035,13 +2055,18 @@ impl Index {
         let out = self.reconcile_one_nzb_seed_locked(set_id, now, stats, keep_going);
         match out {
             Ok(true) => {
-                self.db.execute_batch("RELEASE nzb_seed_reconcile_one")?;
+                // The outermost RELEASE is the COMMIT, so it goes through
+                // the guard every other outermost site uses: a failed one
+                // leaves the savepoint live and this long-lived writer
+                // inside a transaction nothing will ever commit (B055,
+                // bug sweep 18 Nov 2026).
+                self.release_savepoint("nzb_seed_reconcile_one")?;
                 Ok(true)
             }
             Ok(false) => {
-                self.db.execute_batch(
-                    "ROLLBACK TO nzb_seed_reconcile_one; RELEASE nzb_seed_reconcile_one",
-                )?;
+                self.db
+                    .execute_batch("ROLLBACK TO nzb_seed_reconcile_one")?;
+                self.release_savepoint("nzb_seed_reconcile_one")?;
                 Ok(false)
             }
             Err(e) => {

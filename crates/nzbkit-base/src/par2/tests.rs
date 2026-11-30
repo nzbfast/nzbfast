@@ -21,6 +21,11 @@ use super::verify::VERIFY_CHUNK;
 // the file is.
 mod trust_tests;
 
+// The 18 Nov 2026 Mythos sweep's parser items (M07, M27, M24, M03's
+// reader half, M25): what a walk retains, and `Par2Set::parse_for`'s
+// named-set rule. A child for the same reason as `trust_tests`.
+mod named_set;
+
 /// A crafted `.par2` of overlapping magics with EOF-reaching lengths used
 /// to make `scan_packets` quadratic: every 16-byte cell paid an MD5 over
 /// the rest of the file and then advanced ONE byte. `.par2` files come off
@@ -318,6 +323,71 @@ fn a_damaged_recovery_length_cannot_hide_the_packet_behind_it_from_a_deferred_pa
         found.contains_key(&1) && found.contains_key(&2),
         "{found:?}"
     );
+}
+
+/// Gemini 4 sweep PF-01: a damaged recovery length that swallows a
+/// CRITICAL packet. The Main survives in front of it, so the deferred
+/// parse succeeds - over a set whose only member has no FileDesc, which
+/// parfast reads as exit 6. The deferred walk never hashes the span that
+/// hid it, so the short parse is its signal to settle eagerly, as the
+/// hashing walk does, and that walk's resync finds the FileDesc.
+#[test]
+fn a_damaged_recovery_length_cannot_hide_a_critical_packet_from_a_deferred_parse() {
+    let set = [0x81u8; 16];
+    let fid = [0x46u8; 16];
+    let mut vol = pkt(set, TYPE_MAIN, &main_ids(64, &[fid]));
+    let first = vol.len();
+    vol.extend(pkt(set, TYPE_RECVSLIC, &slice_body(0, 1)));
+    let desc = pkt(set, TYPE_FILEDESC, &desc_body(fid, 0xDD, 0, "f.bin"));
+    vol.extend(&desc);
+    vol.extend(pkt(set, TYPE_RECVSLIC, &slice_body(1, 2)));
+    let packet_len = pkt(set, TYPE_RECVSLIC, &slice_body(0, 0)).len() as u64;
+    // The first recovery packet now runs over the FileDesc behind it.
+    vol[first + 8..first + 16].copy_from_slice(&(packet_len + desc.len() as u64).to_le_bytes());
+
+    let hashing = Par2Set::parse(&[&vol]).expect("the hashing walk resyncs");
+    assert!(
+        hashing.describes_every_member(),
+        "{:?}",
+        hashing.undescribed
+    );
+    let (deferred, _, _) = Par2Set::parse_deferred(&[&vol]);
+    let deferred = deferred.expect("the deferred parse settles a set");
+    assert!(
+        deferred.describes_every_member(),
+        "the swallowed FileDesc stayed hidden: {:?}",
+        deferred.undescribed
+    );
+    assert_eq!(deferred.files.len(), 1);
+    assert_eq!(deferred.files[0].name, "f.bin");
+}
+
+/// Gemini 4 sweep PF-02: a seeking walk that stops with 1..=63 bytes left
+/// declines rather than framing. That is where a damaged length whose
+/// false end lands just short of EOF leaves the walk, and the packets it
+/// swallowed are then not whole inside its span.
+#[test]
+fn the_seeking_walk_declines_a_short_tail() {
+    let set = [0x82u8; 16];
+    let fid = [0x47u8; 16];
+    let mut vol = pkt(set, TYPE_MAIN, &main_ids(64, &[fid]));
+    vol.extend(pkt(set, TYPE_FILEDESC, &desc_body(fid, 0xDD, 0, "g.bin")));
+    vol.extend(pkt(set, TYPE_RECVSLIC, &slice_body(0, 1)));
+    let dir = std::env::temp_dir().join(format!("par2-short-tail-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("set.vol00+1.par2");
+    std::fs::write(&path, &vol).unwrap();
+    let whole = std::fs::File::open(&path).unwrap();
+    assert!(
+        sparse_frame(&whole, vol.len() as u64).is_some(),
+        "the control frames"
+    );
+    vol.extend([0u8; 40]);
+    std::fs::write(&path, &vol).unwrap();
+    let tailed = std::fs::File::open(&path).unwrap();
+    let framed = sparse_frame(&tailed, vol.len() as u64);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(framed.is_none(), "a 40-byte tail framed");
 }
 
 /// The ON-DISK twin of the test above: the seeking walk (`sparse_frame`,
@@ -2451,6 +2521,9 @@ fn the_ifsc_only_tier_diverges_only_on_the_h7_shape() {
 
 #[test]
 fn the_fast_check_surfaces_resolve_to_one_value() {
+    let _serial = crate::par2::FAST_CHECK_TEST_SERIAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     // The global starts unset, so the answer is the environment's -
     // and the suite runs with the variable unset, so it is off. This
     // is also the KEEP RULE: with nothing set, behaviour is today's.

@@ -583,8 +583,13 @@ fn collect_sets(dir: &std::path::Path, scan: SplitScan) -> Result<Vec<SplitSet>>
         {
             continue;
         }
-        // (6) never an overwrite.
-        if dir.join(&base).exists() {
+        // (6) never an overwrite. `symlink_metadata`, not `exists()`: a
+        // dangling link at the base is still an occupied name, and the
+        // publish below agrees (`lift_scratch_into` asks the same
+        // question), so it would land the join under a disambiguated
+        // name while this collector looked for it under `base`, missed
+        // it, and the parts were deleted all the same (EE-18).
+        if dir.join(&base).symlink_metadata().is_ok() {
             continue;
         }
         out.push(SplitSet {
@@ -667,7 +672,14 @@ pub(crate) fn rescue_split_of_container(
     arrived: &[SplitSet],
     password: Option<&str>,
     depth: usize,
+    staging: Option<&std::path::Path>,
 ) -> Result<Option<NestOutcome>> {
+    let zip_jobs: Vec<Vec<PathBuf>> = nzbkit::zip::scan(dir)
+        .into_iter()
+        .map(|f| f.parts)
+        .collect();
+    let same_parts =
+        |a: &[PathBuf], b: &[PathBuf]| a.len() == b.len() && a.iter().all(|p| b.contains(p));
     let sets: Vec<SplitSet> = collect_container_split_sets(dir)?
         .into_iter()
         .filter(|s| arrived.contains(s))
@@ -692,6 +704,23 @@ pub(crate) fn rescue_split_of_container(
         // brings the rescue here at all - it would join a spent set and
         // then DELETE its parts. See `obfuscated_sevenz_split`.
         .filter(|s| !obfuscated_sevenz_split(s))
+        // And not a set the ZIP arm reads in place either: a bare-numeric
+        // split whose part 1 carries zip magic (`movie.001`, `movie.002`)
+        // is one of `nzbkit::zip::scan`'s numeric jobs, so the same
+        // reasoning holds - a join is pure cost, and on the succeeding
+        // ending (a sibling failed) it joined a spent set, deleted its
+        // parts and unpacked the payload a second time as `nested-1-`
+        // copies (sweep 18 Nov 2026 B112). Asked of the arm's own scan, so
+        // this cannot drift from what that arm claims. EXTENSIONLESS bases
+        // only: a join of one of those is the same bytes the arm just read,
+        // while a base with a name of its own (`mod.pk3.001`, zip bytes as
+        // a game asset) joins into the file the poster named, which no arm
+        // extracts and which is the rescue's whole point - pinned by
+        // `a_joined_file_no_arm_opens_survives_a_sibling_sets_success`.
+        .filter(|s| {
+            !(std::path::Path::new(&s.base).extension().is_none()
+                && zip_jobs.iter().any(|job| same_parts(job, &s.parts)))
+        })
         .collect();
     if sets.is_empty() {
         return Ok(None);
@@ -732,8 +761,25 @@ pub(crate) fn rescue_split_of_container(
     // it (a tar refusal, an obfuscated stray) claims `Produced` without
     // having opened it, so the cleanup below must not count it spent.
     let mut refused: Vec<PathBuf> = Vec::new();
-    let inner = extract_one_level_at(&sub, password, depth, false, &mut refused, &mut None)?;
-    if inner == Some(NestOutcome::Produced) {
+    // `depth >= 1` for `spend`: the scratch dir holds the container this
+    // join built, and the obfuscated arm's spend gate stays what it was.
+    //
+    // NOT `?` here (sweep 18 Nov 2026 B115): the parts are already gone,
+    // so the joined container in `sub` is the only copy, and an error
+    // returning before the lift below stranded it in a hidden
+    // `.nzbfast-nest`. With no verdict to trust nothing is cleaned up;
+    // the lift runs, then the error propagates.
+    let inner = extract_one_level_at(
+        &sub,
+        password,
+        depth,
+        depth >= 1,
+        staging,
+        false,
+        &mut refused,
+        &mut None,
+    );
+    if matches!(inner, Ok(Some(NestOutcome::Produced))) {
         // The container we built is spent - its bytes now sit beside it as
         // the extracted payload, and we made the file seconds ago, so there
         // is nothing here a user could want back. `None` (nothing claimed
@@ -786,7 +832,7 @@ pub(crate) fn rescue_split_of_container(
             sub.display()
         );
     }
-    Ok(Some(rescue_verdict(joined_all, moved_all, inner, lifted)))
+    Ok(Some(rescue_verdict(joined_all, moved_all, inner?, lifted)))
 }
 
 /// Move each joined container into `sub`, the scratch dir the retry
@@ -857,15 +903,53 @@ fn rescue_verdict(
 /// unpack that would have produced it is the thing that just failed), so
 /// the scan taken now IS the arrival scan step 8 compares against. Returns
 /// true only when the join happened AND what it produced was extracted.
+///
+/// A RAR volume here that is NOT one of the split parts is a set of its
+/// own, and the ladder these callers ran answers `Err` only when EVERY
+/// group failed - so that set failed too, and joining the split beside
+/// it must not turn the job green over it (EE-13). Nothing is rescued
+/// then: the parts stay exactly as they arrived and the caller's own
+/// failure stands.
 pub fn rescue_split_after_failed_unpack(dir: &std::path::Path, password: Option<&str>) -> bool {
     let arrived = match collect_container_split_sets(dir) {
         Ok(a) if !a.is_empty() => a,
         _ => return false,
     };
+    if rar_volume_outside(dir, &arrived) {
+        warn!(
+            target: "extract",
+            "a RAR set beside the split container failed too - not rescuing the split"
+        );
+        return false;
+    }
     matches!(
-        rescue_split_of_container(dir, &arrived, password, 0),
+        rescue_split_of_container(dir, &arrived, password, 0, None),
         Ok(Some(o)) if o.produced()
     )
+}
+
+/// Does `dir` hold a RAR volume - by name, or by magic under a name the
+/// sniff may open - that none of `sets` owns as a part? The question the
+/// split rescue has to ask before its verdict may stand for the RAR
+/// arms' (EE-13): their verdict covers every RAR set in the directory,
+/// and the rescue only ever fixes the one it joined.
+pub(crate) fn rar_volume_outside(dir: &std::path::Path, sets: &[SplitSet]) -> bool {
+    let parts: std::collections::HashSet<&std::path::Path> = sets
+        .iter()
+        .flat_map(|s| s.parts.iter().map(PathBuf::as_path))
+        .collect();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    rd.flatten().any(|e| {
+        let p = e.path();
+        e.file_type().is_ok_and(|t| t.is_file())
+            && !parts.contains(p.as_path())
+            && (looks_like_named_rar(&p)
+                || (nzbkit::extract::archive_sniff_eligible(&p)
+                    && rar_magic(&p)
+                    && !rar_recovery_volume_magic(&p)))
+    })
 }
 
 /// Concatenate one set into `dir`, returning the joined size.

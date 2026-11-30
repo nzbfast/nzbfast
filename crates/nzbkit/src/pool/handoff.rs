@@ -75,26 +75,39 @@ use tokio::sync::Notify;
 /// One guard for both so no exit path can release one and keep the
 /// other - a leaked `prio` charge would stop every spilled lane taking
 /// a permit for the daemon's life, and the lease outlives every run.
+///
+/// The LAST priority waiter to leave wakes the lease's waiters (B014,
+/// 18 Nov 2026 sweep): a Spill acquirer that yielded to it re-parked on
+/// `woken`, and nothing else notifies when a priority waiter is
+/// satisfied or cancelled, so a free permit could sit unclaimed until
+/// some unrelated release on the account.
 struct WaiterGuard<'a> {
     all: &'a AtomicUsize,
     prio: Option<&'a AtomicUsize>,
+    woken: &'a tokio::sync::Notify,
 }
 
 impl<'a> WaiterGuard<'a> {
-    fn new(all: &'a AtomicUsize, prio: Option<&'a AtomicUsize>) -> Self {
+    fn new(
+        all: &'a AtomicUsize,
+        prio: Option<&'a AtomicUsize>,
+        woken: &'a tokio::sync::Notify,
+    ) -> Self {
         all.fetch_add(1, Ordering::AcqRel);
         if let Some(p) = prio {
             p.fetch_add(1, Ordering::AcqRel);
         }
-        Self { all, prio }
+        Self { all, prio, woken }
     }
 }
 
 impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
         self.all.fetch_sub(1, Ordering::AcqRel);
-        if let Some(p) = self.prio {
-            p.fetch_sub(1, Ordering::AcqRel);
+        if let Some(p) = self.prio
+            && p.fetch_sub(1, Ordering::AcqRel) == 1
+        {
+            self.woken.notify_waiters();
         }
     }
 }
@@ -555,24 +568,32 @@ impl HostLease {
     /// what it can see; `Shared::handoff_wanted` subtracts the workers
     /// that are its own before concluding anything.
     pub async fn acquire_as(self: &Arc<Self>, class: LeaseClass) -> Permit {
+        if let Some(p) = self.try_take(class) {
+            return p;
+        }
+        // Registered by RAII, not by a plain decrement after the
+        // await: `runlife` races this future against `run_over` in
+        // a `tokio::select!`, so a run that drains or finishes
+        // while a worker is parked here DROPS the future mid-await.
+        // A plain `fetch_sub` below the await never runs on that
+        // path, and the lease outlives the run (one per account for
+        // the daemon's life), so the ghost made `want_handoff` true
+        // forever and every later run shed its idle connections
+        // down to one per server with no successor waiting.
+        //
+        // Held across EVERY retry, and dropped only after the
+        // successful `try_take` has raised `held` (B014): a priority
+        // guard dropped at the end of each wait iteration, before the
+        // retry took its slot, let its last-waiter wake fire while
+        // the slot was still free - and a woken Spill could win the
+        // permit the priority class was waiting for.
+        let _w = WaiterGuard::new(
+            &self.waiters,
+            matches!(class, LeaseClass::Reclaim | LeaseClass::PostProcess)
+                .then_some(&self.prio_waiters),
+            &self.woken,
+        );
         loop {
-            if let Some(p) = self.try_take(class) {
-                return p;
-            }
-            // Registered by RAII, not by a plain decrement after the
-            // await: `runlife` races this future against `run_over` in
-            // a `tokio::select!`, so a run that drains or finishes
-            // while a worker is parked here DROPS the future mid-await.
-            // A plain `fetch_sub` below the await never runs on that
-            // path, and the lease outlives the run (one per account for
-            // the daemon's life), so the ghost made `want_handoff` true
-            // forever and every later run shed its idle connections
-            // down to one per server with no successor waiting.
-            let _w = WaiterGuard::new(
-                &self.waiters,
-                matches!(class, LeaseClass::Reclaim | LeaseClass::PostProcess)
-                    .then_some(&self.prio_waiters),
-            );
             // Register with the Notify BEFORE re-reading `held`/`cap`,
             // and only await after a failed re-check. Notify's memory
             // for UNREGISTERED waiters is ONE stored permit, so with
@@ -960,6 +981,22 @@ impl super::Shared {
             .map_or(0, |s| s.parked.load(Ordering::Acquire))
     }
 
+    /// Bodies parked on the account lease across EVERY row: the
+    /// line-cap governor's correction to [`Shared::workers_dialling`]
+    /// (B010, 18 Nov 2026 sweep). The governor treats a rung as up once
+    /// `connected >= dialling`, and a row whose surplus worker the
+    /// post-process reserve holds in `acquire_as` for the whole run is
+    /// counted in `workers_dialling` yet never holds a session - so on
+    /// any daemon fleet with a row at its lease cap the test could never
+    /// pass and every judgement fell to the 10 s max-dwell fallback.
+    /// [`Self::lease_parked_on`]'s argument for why a worker is never
+    /// in both park classes holds here too.
+    pub(super) fn lease_parked_total(&self) -> usize {
+        (0..self.leases.len())
+            .map(|i| self.lease_parked_on(i))
+            .sum()
+    }
+
     /// Is there room for ONE more worker to leave this server - i.e.
     /// would someone still be here afterwards? A peek; [`Self::claim_handoff`]
     /// is the version that may be acted on.
@@ -986,6 +1023,7 @@ impl super::Shared {
         let keep = self.handoff_floor(idx);
         self.workers_dialling_on(idx).is_some_and(|d| {
             d.saturating_sub(self.lease_parked_on(idx))
+                .saturating_sub(self.auth[idx].yielded.load(Ordering::Acquire))
                 > self.handoff_out[idx].load(Ordering::Acquire) + keep
         })
     }
@@ -1140,12 +1178,17 @@ impl super::Shared {
     /// [`Self::lease_parked_on`], not against `alive`, for
     /// [`Self::handoff_room`]'s reason: a parked body is not "kept for
     /// requeues", and since the post-processing reserve there are two
-    /// ways to be parked. `handoff_out` still serializes concurrent claims
-    /// in the window between the two steps below, and the cost of it
-    /// staying charged is that a large idle fleet hands over about half
-    /// of itself per round rather than all but one; the alternative is
-    /// a window in which a server goes dark mid-run, which is
-    /// unrecoverable.
+    /// ways to be parked. `handoff_out` serializes concurrent claims in
+    /// the window between the two steps below, and ONLY there: it is
+    /// given back once the claim either fails or lands (B013, 18 Nov
+    /// 2026 sweep). It used to stay charged for the run after a granted
+    /// claim, which counted every departure twice - once as the smaller
+    /// `alive` the reservation below already took, once as a larger
+    /// `handoff_out` - so a 20-socket fleet handed over 10 and kept the
+    /// other ten picking duplicates for the whole tail. There was never
+    /// a "round" to reset it. The no-dark-server guarantee does not rest
+    /// on it: the `alive` CAS refuses the last socket-capable body on its
+    /// own, atomically with the departure.
     ///
     /// A granted claim also takes the leaver OUT OF `alive` on the
     /// spot, through a CAS that refuses to take the last socket-capable
@@ -1169,7 +1212,11 @@ impl super::Shared {
         if self.handoff_out[idx]
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |h| {
                 self.workers_dialling_on(idx)
-                    .is_some_and(|d| d.saturating_sub(self.lease_parked_on(idx)) > h + keep)
+                    .is_some_and(|d| {
+                        d.saturating_sub(self.lease_parked_on(idx))
+                            .saturating_sub(self.auth[idx].yielded.load(Ordering::SeqCst))
+                            > h + keep
+                    })
                     .then_some(h + 1)
             })
             .is_err()
@@ -1183,12 +1230,18 @@ impl super::Shared {
         // account lease holds no permit either.
         let reserved = self.alive[idx]
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |a| {
-                let parked = self.parked[idx].load(Ordering::SeqCst) + self.lease_parked_on(idx);
+                // ...and the capacity-yield parkers (review of B013): they
+                // hold `alive` with no socket too, and once `handoff_out`
+                // stopped standing in for a margin, a fleet of 15 connected
+                // plus 5 yield-parked could hand all 15 away.
+                let parked = self.parked[idx].load(Ordering::SeqCst)
+                    + self.lease_parked_on(idx)
+                    + self.auth[idx].yielded.load(Ordering::SeqCst);
                 (a > parked + keep).then(|| a - 1)
             })
             .is_ok();
+        self.handoff_out[idx].fetch_sub(1, Ordering::SeqCst);
         if !reserved {
-            self.handoff_out[idx].fetch_sub(1, Ordering::SeqCst);
             return false;
         }
         self.handoff_retired[idx].fetch_add(1, Ordering::SeqCst);
@@ -1196,11 +1249,14 @@ impl super::Shared {
     }
 
     /// A primary worker found itself idle after queue-dry: latch the
-    /// run's hand-over signal. Fill servers (level > 0) idle for their
-    /// own reasons and say nothing about the fleet.
+    /// run's hand-over signal. Fill servers (above the run's primary
+    /// level) idle for their own reasons and say nothing about the fleet.
     pub(super) fn note_idle_after_dry(&self, idx: usize) {
         if let Some(h) = &self.handoff
-            && self.levels.get(idx).is_some_and(|l| *l == 0)
+            && self
+                .levels
+                .get(idx)
+                .is_some_and(|l| self.is_primary_level(*l))
             && self.tail_started.lock_ok().is_some()
             && h.latch()
             && let Some(l) = &self.live
@@ -1491,6 +1547,72 @@ mod tests {
         assert_eq!(l.snapshot(), (1, 1));
     }
 
+    /// B014 (18 Nov 2026 sweep): a Spill acquirer that yielded to a
+    /// priority waiter is woken when the LAST priority waiter leaves. Two
+    /// releases land while a Reclaim is parked; both Spill waiters see the
+    /// priority waiter, yield and re-park, the Reclaim takes one permit,
+    /// and the other permit used to sit free with both Spill waiters
+    /// asleep until some unrelated release. Both registration orders.
+    #[tokio::test]
+    async fn the_last_priority_waiter_leaving_wakes_a_yielded_spill() {
+        for reclaim_first in [true, false] {
+            let b = ConnBudget::new();
+            let l = b.lease("h", 8);
+            assert_eq!(l.download_cap(), 7);
+            let mut held = Vec::new();
+            for _ in 0..3 {
+                held.push(l.acquire().await);
+            }
+            let mut lane = Vec::new();
+            for _ in 0..4 {
+                lane.push(l.acquire_as(LeaseClass::Spill).await);
+            }
+            let spawn = |class| {
+                let l = l.clone();
+                tokio::spawn(async move { l.acquire_as(class).await })
+            };
+            let settle = || tokio::time::sleep(std::time::Duration::from_millis(30));
+            let (reclaim, s1, s2);
+            if reclaim_first {
+                reclaim = spawn(LeaseClass::Reclaim);
+                settle().await;
+                s1 = spawn(LeaseClass::Spill);
+                s2 = spawn(LeaseClass::Spill);
+            } else {
+                s1 = spawn(LeaseClass::Spill);
+                s2 = spawn(LeaseClass::Spill);
+                settle().await;
+                reclaim = spawn(LeaseClass::Reclaim);
+            }
+            settle().await;
+            assert_eq!((l.waiters(), l.prio_waiters()), (3, 1));
+            // Two releases in one statement: both notifies land before
+            // any woken task runs (a current-thread runtime).
+            drop((lane.pop(), lane.pop()));
+            let got = tokio::time::timeout(std::time::Duration::from_secs(5), reclaim)
+                .await
+                .expect("the reclaim is served first")
+                .unwrap();
+            settle().await;
+            let done = usize::from(s1.is_finished()) + usize::from(s2.is_finished());
+            assert_eq!(
+                done, 1,
+                "reclaim_first={reclaim_first}: the free permit went unclaimed"
+            );
+            assert_eq!(l.snapshot(), (7, 8));
+            drop(got);
+            for h in [s1, s2] {
+                if h.is_finished() {
+                    drop(h.await.unwrap());
+                } else {
+                    h.abort();
+                }
+            }
+            drop(held);
+            drop(lane);
+        }
+    }
+
     /// The last worker on a server may not hand its socket away, and
     /// TWO idle workers may not both conclude they are not the last.
     ///
@@ -1692,11 +1814,87 @@ mod tests {
              picking duplicates instead of idling on a door that is shut"
         );
 
-        // A third worker joining re-opens exactly one more seat.
+        // Three bodies (the leaver above already out of `alive`): two
+        // more may go and the third is the one kept. Before B013 a granted
+        // claim stayed charged in `handoff_out` for the run, so this
+        // allowed only ONE and a 20-socket fleet stopped at half.
         shared.alive[0].store(3, Ordering::Relaxed);
         assert!(shared.claim_handoff(0));
+        assert!(shared.claim_handoff(0));
         assert!(!shared.claim_handoff(0));
+        assert_eq!(shared.handoff_out[0].load(Ordering::Relaxed), 0);
 
+        drop(held);
+        drop(waiter.await.unwrap());
+    }
+
+    /// B010 (18 Nov 2026 sweep): the line-cap governor's "is the rung
+    /// up" divisor is the fleet less the bodies parked on a lease, summed
+    /// over every row. A reserve-parked worker is in `workers_dialling`
+    /// but can never hold a session, so `connected >= dialling` never held
+    /// and every rung waited out the 10 s max dwell. Control: no lease park,
+    /// no correction.
+    #[tokio::test]
+    async fn the_line_cap_divisor_discounts_lease_parked_bodies() {
+        let budget = ConnBudget::new();
+        let mut servers = one_server();
+        servers.push(one_server().remove(0));
+        servers[1].0.host = "t".into();
+        servers[0].1.lease = Some(budget.lease("a", 4));
+        servers[1].1.lease = Some(budget.lease("b", 4));
+        let (shared, _) = Shared::new(vec![ArticleReq::fresh("<a0>")], &servers);
+        shared.workers_live.store(10, Ordering::Relaxed);
+        assert_eq!(shared.lease_parked_total(), 0, "control: nothing parked");
+        let seat = |i: usize| &shared.leases[i].as_ref().expect("a lease row").parked;
+        seat(0).store(1, Ordering::Relaxed);
+        seat(1).store(2, Ordering::Relaxed);
+        assert_eq!(shared.lease_parked_total(), 3, "summed over every row");
+        assert_eq!(
+            shared
+                .workers_dialling()
+                .saturating_sub(shared.lease_parked_total()),
+            7,
+            "nine sessions up of ten admitted is NOT settled; seven of seven is"
+        );
+    }
+
+    /// B013 (18 Nov 2026 sweep): a whole idle fleet hands over all but
+    /// the one it keeps, not half. A granted claim used to stay charged in
+    /// `handoff_out` for the run on top of the `alive` it had already
+    /// taken, so each departure was counted twice and a 20-socket fleet
+    /// stopped at 10 for the whole tail.
+    #[tokio::test]
+    async fn an_idle_fleet_hands_over_all_but_the_one_it_keeps() {
+        let budget = ConnBudget::new();
+        let lease = budget.lease("s", 1);
+        let mut servers = one_server();
+        servers[0].1.lease = Some(lease.clone());
+        let reqs: Vec<ArticleReq> = vec![ArticleReq::fresh("<a0>")];
+        let (shared, _) = Shared::new(reqs, &servers);
+        refused_everywhere(&shared).await;
+        let held = lease.acquire().await;
+        let l2 = lease.clone();
+        let waiter = tokio::spawn(async move { l2.acquire().await });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(lease.waiters(), 1);
+        *shared.tail_started.lock_ok() = Some(Instant::now());
+        shared.alive[0].store(20, Ordering::Relaxed);
+        let mut granted = 0;
+        while shared.claim_handoff(0) {
+            granted += 1;
+        }
+        assert_eq!(granted, 19, "all but the one kept for requeues");
+        assert_eq!(shared.alive[0].load(Ordering::Relaxed), 1);
+        assert_eq!(shared.handoff_out[0].load(Ordering::Relaxed), 0);
+        // A capacity-yield parker holds `alive` with no socket: 15 up and
+        // 5 yield-parked hand over 14, keeping one that can take a requeue.
+        shared.alive[0].store(20, Ordering::Relaxed);
+        shared.auth[0].yielded.store(5, Ordering::Relaxed);
+        let mut granted = 0;
+        while shared.claim_handoff(0) {
+            granted += 1;
+        }
+        assert_eq!(granted, 14, "a yield-parked body is not a leftover");
         drop(held);
         drop(waiter.await.unwrap());
     }

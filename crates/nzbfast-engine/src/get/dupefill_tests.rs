@@ -1140,6 +1140,53 @@ fn absorb_sums_the_per_set_passes_and_proves_each_file_once() {
     assert_eq!(a.whole_files_proved(&[]), 0);
 }
 
+/// B085: the decode/write errors on a slot the fill proved whole off disk
+/// come off `derrs`, deduped by slot, with NO short-slot filter - a slot
+/// whose hole was a CRC failure was never short, which is the very case
+/// `whole_files_proved` leaves out. A slot the fill did NOT prove keeps
+/// its error, and a par2 slot never counts.
+/// NEGATIVE CONTROL, run: `errors_proved` answering 0 (the pre-B085
+/// settle, which passed `derrs` through the fill untouched) fails this.
+#[test]
+fn errors_on_files_the_fill_proved_whole_are_cleared_once_and_only_theirs() {
+    fn slot(errors: usize, par2: bool) -> Arc<crate::unpack::FileSlot> {
+        use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
+        Arc::new(crate::unpack::FileSlot {
+            hint: String::new(),
+            hint_is_posted_name: false,
+            yenc_votes: Default::default(),
+            name_choice: AtomicU8::new(crate::unpack::NAME_UNDECIDED),
+            is_par2_main: par2,
+            sample_skipped: false,
+            par2_name_demoted: Default::default(),
+            par2_sniffed: AtomicBool::new(false),
+            total_segments: 4,
+            posted_bytes: 0,
+            remaining: AtomicUsize::new(0),
+            missing: AtomicUsize::new(0),
+            errors: AtomicUsize::new(errors),
+            deferred: AtomicUsize::new(0),
+            abandoned: AtomicUsize::new(0),
+            capture: std::sync::Mutex::new(None),
+        })
+    }
+    let slots = [slot(1, false), slot(2, false), slot(5, true)];
+    let r = FillReport {
+        proven: vec![0, 0, 2],
+        ..Default::default()
+    };
+    assert_eq!(
+        r.errors_proved(&slots),
+        1,
+        "slot 0's one error is cleared once; slot 1 was not proved; the par2 never counts"
+    );
+    assert_eq!(
+        r.whole_files_proved(&slots),
+        0,
+        "and the corrupt-not-short slot is still not subtracted from `incomplete`"
+    );
+}
+
 // ---- the disk-first source: §293's donor directories ----
 
 #[tokio::test]
@@ -1701,6 +1748,68 @@ async fn a_cancel_during_the_donor_index_probe_stops_the_pass() {
         took < std::time::Duration::from_secs(10),
         "the pass ran {took:?} past the cancel - the deadline is 90s, and \
          waiting it out is the defect"
+    );
+}
+
+/// Gemini 4 sweep EE-25: cancellation is observed while a donor BODY is
+/// stalled mid-read, not only between asks. The donor's index answers,
+/// so the pass reaches `fetch_and_offer`; every payload article then
+/// sends its status line and never its body.
+#[tokio::test]
+async fn a_cancel_during_a_stalled_donor_body_stops_the_pass() {
+    let holes = [2usize];
+    let payload = pseudo(64 * 1024, 4242);
+    let mut arts = HashMap::new();
+    let donor_xml = posting(NAME, &payload, BS, ART, "dupe", [2u8; 16], &mut arts);
+    let stall: std::collections::HashSet<String> = arts
+        .keys()
+        .filter(|k| !k.contains("dupep2"))
+        .cloned()
+        .collect();
+    assert!(!stall.is_empty(), "the premise: payload articles exist");
+    let dir = TmpDir::new("cancel-midbody");
+    let out = dir.path().join(NAME);
+    let mut disk = payload.clone();
+    disk[2 * BS..3 * BS].fill(0);
+    std::fs::write(&out, &disk).unwrap();
+    let donor_nzb = dir.path().join("donor.nzb");
+    std::fs::write(&donor_nzb, donor_xml).unwrap();
+    let server = nzbkit::mock::MockServer::start(
+        arts,
+        nzbkit::mock::Chaos {
+            stall,
+            ..Default::default()
+        },
+    )
+    .await;
+    let set = target_set(BS, &[(NAME, &payload)]);
+    let wanted = vec![Wanted {
+        sidx: 0,
+        file: 0,
+        path: out.clone(),
+        bad: holes.to_vec(),
+    }];
+    let cancel = std::sync::Arc::new(crate::repair::SideCancel::new());
+    let arm = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        arm.cancel();
+    });
+    let began = std::time::Instant::now();
+    let _ = fill_wanted(
+        &[server.server_config()],
+        &set,
+        &wanted,
+        std::slice::from_ref(&donor_nzb),
+        &[],
+        Some(&cancel),
+        &mut FillPass::new(),
+    )
+    .await;
+    let took = began.elapsed();
+    assert!(
+        took < std::time::Duration::from_secs(8),
+        "the pass ran {took:?} past the cancel - a stalled body held it"
     );
 }
 

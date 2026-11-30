@@ -68,7 +68,12 @@ fn scrub(s: &str, home: Option<&str>) -> String {
     while let Some(i) = out[cursor..].find("://") {
         let start = cursor + i + 3;
         let rest = &out[start..];
-        let stop = rest.find(['/', '?', ' ', '"', '\'']).unwrap_or(rest.len());
+        // A line break or tab ends the URL too (AIU-03): without them an
+        // `@` on a LATER line of the report was taken as this URL's
+        // userinfo end and every line in between was redacted.
+        let stop = rest
+            .find(['/', '?', ' ', '"', '\'', '\n', '\r', '\t'])
+            .unwrap_or(rest.len());
         // The LAST `@` before the path: the host cannot contain one, and
         // a password with a raw `@` in it is common enough that taking
         // the first left its tail beside the host (bug sweep 9 Nov 2026).
@@ -327,6 +332,24 @@ fn render_report(d: &Daemon, nzo_id: &str, job: &Arc<Mutex<Job>>) -> String {
         (p.eating(), n, b)
     });
     let eat_mode = d.unpack_eat_volumes.lock_ok().clone();
+    // AIU-03: the log slice and the persisted failure block go out
+    // through the same exit scrub `mode=log` uses - the install's own
+    // keys, provider hosts and credentials, notification tokens - and
+    // not only through `scrub` below, which knows URL userinfo and the
+    // home directory and nothing else. Built here, before the record is
+    // locked: it reads the config and several of the daemon's own
+    // containers, which is the lock order this tree deadlocks in.
+    let exit_scrub = crate::logscrub::LogScrub::new(d);
+    // The provider and NZB sections are built here too, and for the same
+    // reason plus one: `report_nzb` reads and parses the job's whole spool
+    // file (tens of MB for a large post) and `report_servers` loads the
+    // config. Held under the record's mutex, the 1 Hz queue poll blocked on
+    // this job while holding the queue lock, stalling every queue reader
+    // for the length of the parse (18 Nov 2026 sweep B106). The path is
+    // cloned under a brief hold, like `saved` above.
+    let nzb_path = job.lock_ok().nzb_path.clone();
+    let servers_section = report_servers(d);
+    let nzb_section = report_nzb(&nzb_path);
     let j = job.lock_ok();
 
     o.push_str("nzbfast download report\n");
@@ -456,8 +479,8 @@ fn render_report(d: &Daemon, nzo_id: &str, job: &Arc<Mutex<Job>>) -> String {
         line(&mut o, "left split", &j.move_split);
     }
 
-    o.push_str(&report_servers(d));
-    o.push_str(&report_nzb(&j.nzb_path));
+    o.push_str(&servers_section);
+    o.push_str(&nzb_section);
 
     // Last, because it is the longest and a reader scrolls past the
     // facts to reach it, not the other way round.
@@ -485,12 +508,12 @@ fn render_report(d: &Daemon, nzo_id: &str, job: &Arc<Mutex<Job>>) -> String {
         )
     };
     if !span.is_empty() {
-        o.push_str(&span.join("\n"));
+        o.push_str(&exit_scrub.tail(span).join("\n"));
         o.push('\n');
     } else if !j.fail_detail.is_empty() {
         // The failure snapshot IS persisted, so it outlives the ring
         // and a restart. For a failed job it is the same block.
-        o.push_str(&j.fail_detail);
+        o.push_str(&exit_scrub.line(&j.fail_detail));
         o.push('\n');
     } else {
         o.push_str(
@@ -702,6 +725,14 @@ fn report_servers(d: &Daemon) -> String {
     o
 }
 
+#[cfg(test)]
+thread_local! {
+    /// B106's seam: run at the top of [`report_nzb`], so a test can
+    /// observe what is held while the spool file is read and parsed.
+    static NZB_READ_HOOK: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// What the NZB itself says, which is a different question from what
 /// the download did - and the one that answers "is this post the
 /// ordinary shape?".
@@ -712,6 +743,12 @@ fn report_servers(d: &Daemon) -> String {
 /// indexers it is a real archive password and on others it is an
 /// account-scoped token, and this file cannot tell which.
 fn report_nzb(path: &std::path::Path) -> String {
+    #[cfg(test)]
+    NZB_READ_HOOK.with(|h| {
+        if let Some(f) = h.borrow().as_ref() {
+            f();
+        }
+    });
     let mut o = String::from("\n== the NZB ==\n");
     let Ok(xml) = std::fs::read(path) else {
         o.push_str("the spooled .nzb is no longer on disk\n");
@@ -791,6 +828,44 @@ fn report_nzb(path: &std::path::Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B106 (18 Nov 2026 sweep): the NZB section reads and parses the
+    /// job's whole spool file, which for a large post is tens of MB, and it
+    /// used to run under the job's mutex - so the 1 Hz queue poll, waiting
+    /// on that record while holding the queue lock, stalled every queue
+    /// reader for the length of the parse. The record must be free while
+    /// the spool is read.
+    #[test]
+    fn the_nzb_section_is_built_without_holding_the_job() {
+        let dir = std::env::temp_dir().join(format!("nzbfast-b106-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = crate::testutil::test_daemon(&dir);
+        let id = "test-b106";
+        let job = crate::testutil::jv(
+            id,
+            "payload",
+            serde_json::json!({"nzb_path": dir.join("x.nzb")}),
+        );
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None::<bool>));
+        {
+            let (job, seen) = (job.clone(), seen.clone());
+            NZB_READ_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    *seen.lock().unwrap() = Some(job.try_lock().is_ok());
+                }));
+            });
+        }
+        let report = render_report(&d, id, &job);
+        NZB_READ_HOOK.with(|h| *h.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(report.contains("== the NZB =="), "the section still rides");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            Some(true),
+            "the job's mutex was held while the NZB was read"
+        );
+    }
 
     /// The report is assembled to be pasted somewhere public, so the two
     /// things that travel with paths and log lines have to go.
@@ -1153,5 +1228,51 @@ mod tests {
             flipped.contains("== the archive parts =="),
             "a live eat outranks a setting changed under it: {flipped}"
         );
+    }
+
+    /// AIU-03 (2): a line break ends a URL. An `@` on a later line of the
+    /// report is not this URL's userinfo, and the lines between must
+    /// survive.
+    #[test]
+    fn the_scrub_stops_a_url_at_a_line_break() {
+        let s = "fetch http://host.example\nposted by someone@example.org";
+        assert_eq!(scrub(s, None), s);
+        assert_eq!(
+            scrub("a http://h\tb@c", None),
+            "a http://h\tb@c",
+            "a tab ends it too"
+        );
+        // A real userinfo on the same line is still redacted.
+        assert_eq!(
+            scrub("x http://u:p@h/\ny", None),
+            "x http://[redacted]@h/\ny"
+        );
+    }
+
+    /// AIU-03 (1): the persisted failure block goes out through the exit
+    /// scrub `mode=log` uses, so the install's own key - which no URL
+    /// shape gives away - does not reach a report meant for pasting.
+    #[test]
+    fn the_failure_block_is_scrubbed_of_the_installs_own_secrets() {
+        let dir = std::env::temp_dir().join(format!("nzbfast-rep-scrub-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let d = super::super::testutil::test_daemon(&dir);
+        let key = "f00dfeedcafe0123456789abcdef0123";
+        *d.apikey.lock_ok() = Some(key.into());
+        let job = Arc::new(Mutex::new(
+            crate::job_from_json(&serde_json::json!({
+                "nzo_id": "SABnzbd_nzo_nzbfast9",
+                "name": "Some.Release-GRP",
+                "nzb_path": dir.join("j.nzb"),
+                "out_dir": &dir,
+                "state": "Failed",
+            }))
+            .expect("job_from_json"),
+        ));
+        job.lock_ok().fail_detail = format!("post-process script said: key {key} refused");
+        let out = render_report(&d, "SABnzbd_nzo_nzbfast9", &job);
+        assert!(out.contains("post-process script said"), "{out}");
+        assert!(!out.contains(key), "the key leaked: {out}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

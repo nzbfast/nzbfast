@@ -248,19 +248,35 @@ impl Index {
                 groups.entry((poster, grp)).or_default().push(m);
             }
         }
-        // The population query is one indivisible unit; so is each
-        // merge below, whose commit is the dear half.
-        pace.unit_end(unit);
+        // The population query is a READ: it teaches the pacer its cost
+        // but must not spend the slice's guaranteed first merge, or a
+        // read dearer than half the budget folds nothing for ever
+        // (N-IDX-01). Each merge below is a unit of work.
+        pace.scan_end(unit);
         let (mut sessions, mut folded) = (0usize, 0usize);
         // Deterministic order under replay: by lowest member id.
         let mut cands: Vec<Vec<SessMember>> = groups
             .into_values()
             .filter(|v| (MIN_FILES..=MEMBER_CAP).contains(&v.len()))
             .collect();
-        cands.sort_by_key(|v| v.iter().map(|m| m.id).min().unwrap_or(0));
+        let first_id = |v: &[SessMember]| v.iter().map(|m| m.id).min().unwrap_or(0);
+        cands.sort_by_key(|v| first_id(v));
+        // Where a slice parked on THIS window left off, so a gate-refused
+        // prefix is not re-walked by every slice (N-IDX-01).
+        let resume: Option<i64> = self
+            .fold_resume_get(SESSION_RESUME, lo)
+            .and_then(|v| v.parse().ok());
+        let mut last_done: Option<i64> = None;
         for members in cands {
+            let first = first_id(&members);
+            if resume.is_some_and(|r| first <= r) {
+                continue;
+            }
             let fp_min = members.iter().map(|m| m.first_posted).min().unwrap_or(0);
             let fp_max = members.iter().map(|m| m.first_posted).max().unwrap_or(0);
+            let szmax = members.iter().map(|m| m.total_bytes).max().unwrap_or(0);
+            let szmin = members.iter().map(|m| m.total_bytes).min().unwrap_or(0);
+            let need = members[0].need_parts;
             // A session STARTING inside the window's final MAX_SPAN
             // strip may extend past `hi`, and folding the visible half
             // now would split it for good. Defer it: the next window
@@ -269,32 +285,28 @@ impl Index {
             // cursor overlap in the caller, is what makes "every
             // session is folded exactly once, whole" an invariant
             // rather than a hope.
-            if fp_min >= hi - MAX_SPAN {
-                continue;
+            let eligible = fp_min < hi - MAX_SPAN
+                && fp_max - fp_min <= MAX_SPAN
+                && !(szmin <= 0 || (szmax - szmin) * 100 > szmax * SIZE_TOL_PCT)
+                && !members.iter().any(|m| m.need_parts != need);
+            if eligible {
+                if !pace.room() {
+                    if let Some(done) = last_done {
+                        self.fold_resume_set(SESSION_RESUME, lo, &done.to_string())?;
+                    }
+                    return Ok((sessions, folded, seen, false));
+                }
+                let unit = pace.unit_start();
+                let n = self.session_fold_members(&members, need, now)?;
+                pace.unit_end(unit);
+                if n > 0 {
+                    sessions += 1;
+                    folded += n;
+                }
             }
-            if fp_max - fp_min > MAX_SPAN {
-                continue;
-            }
-            let szmax = members.iter().map(|m| m.total_bytes).max().unwrap_or(0);
-            let szmin = members.iter().map(|m| m.total_bytes).min().unwrap_or(0);
-            if szmin <= 0 || (szmax - szmin) * 100 > szmax * SIZE_TOL_PCT {
-                continue;
-            }
-            let need = members[0].need_parts;
-            if members.iter().any(|m| m.need_parts != need) {
-                continue;
-            }
-            if !pace.room() {
-                return Ok((sessions, folded, seen, false));
-            }
-            let unit = pace.unit_start();
-            let n = self.session_fold_members(&members, need, now)?;
-            pace.unit_end(unit);
-            if n > 0 {
-                sessions += 1;
-                folded += n;
-            }
+            last_done = Some(first);
         }
+        self.fold_resume_clear(SESSION_RESUME)?;
         Ok((sessions, folded, seen, true))
     }
 
@@ -472,3 +484,8 @@ impl Index {
         Ok(n - 1)
     }
 }
+
+/// `session_fold`'s resume point inside a parked window: the lowest
+/// member id of the last candidate it fully handled. See `foldpace`'s
+/// `fold_resume_get`.
+const SESSION_RESUME: &str = "session_fold_resume";

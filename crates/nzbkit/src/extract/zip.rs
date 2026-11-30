@@ -128,6 +128,49 @@ impl io::Read for BlockingRangeReader<'_> {
 }
 
 impl Extractor {
+    /// The zip twin of [`Self::sevenz_awaits_size`] (TODO 118.2 (b), and
+    /// the 18 Nov 2026 sweep's B047): would [`Self::try_attach_zip`] act
+    /// on this head if only the slot's size were trusted? The zip chase
+    /// sizes its frontier from the slot's size and clips every span past
+    /// it in silence, so a false-low `size=` from the random-size poster
+    /// dropped every byte past the claim and the materialized `.zip` came
+    /// out short. True for a head the attach's own gates admit (a declared
+    /// split part, part 1 carrying the zip magic; or a single container
+    /// with an eligible name and the magic) whose size is a bare claim
+    /// ([`Slot::size_agreed`] is 0: an agreed claim suffices, as for 7z).
+    /// The caller parks the head until the ladder closes
+    /// ([`Extractor::resniff_parked_head`]). A slot with NO claim is not
+    /// parked: the attach refuses it and nothing would release it.
+    pub(super) fn zip_awaits_size(&self, inner: &Inner, slot: usize, data: &[u8]) -> bool {
+        let s = &inner.slots[slot];
+        if (self.depth == 0 && !inner.top_zip_on)
+            || !inner.nested_on
+            || !inner.nested_zip_on
+            || inner.protect_sources
+            || s.size == 0
+            || s.size_agreed() != 0
+            || inner.self_weak.upgrade().is_none()
+        {
+            return false;
+        }
+        if let Some((base, idx)) = crate::zip::split_part_name(&s.name)
+            .or_else(|| crate::zip::numeric_split_part_name(&s.name))
+        {
+            // Only a part the attach would JOIN: a declared set, inside
+            // its declared count, and part 1 only when it is a zip (a
+            // part 1 without the magic forfeits the set at the attach,
+            // which must still happen now rather than once trusted).
+            let Some(&decl) = inner.zip_split_decl.get(&base) else {
+                return false;
+            };
+            if matches!(decl, Some(n) if idx > n) {
+                return false;
+            }
+            return idx != 1 || data.starts_with(b"PK\x03\x04");
+        }
+        s.size >= 22 && crate::zip::chase_eligible_name(&s.name) && data.starts_with(b"PK\x03\x04")
+    }
+
     /// One-pass zip (phase 2): attach a POSTED single-file zip to the
     /// container chase. The central directory is the last thing in a
     /// zip (behind at most a 64 KiB comment), so the slot joins a
@@ -170,12 +213,12 @@ impl Extractor {
             || !inner.nested_on
             || !inner.nested_zip_on
             || inner.protect_sources
-            || inner.slots[slot].size == 0
+            || inner.slots[slot].trusted_size() == 0
             || inner.self_weak.upgrade().is_none()
         {
             return Ok(false);
         }
-        let size = inner.slots[slot].size;
+        let size = inner.slots[slot].trusted_size();
         // A byte-split part (`name.zip.001`, or bare-numeric
         // `movie.001`): the cut is arbitrary, so only part 1 has a
         // signature to sniff and the CALLER's declaration is what
@@ -701,6 +744,119 @@ mod tests {
         }
     }
 
+    /// 18 Nov 2026 sweep, B047: the random-`size=` poster on a posted
+    /// `.zip`. The zip chase sizes its frontier from the slot's size and
+    /// clips every span past it, so attaching on the head's bare claim -
+    /// 3,000 bytes here, far short of the archive - dropped the rest of
+    /// the container unrecorded; the tail read found no EOCD, the set
+    /// demoted, and the `.zip` materialized from the frontier's record
+    /// short. The head now parks until the size is trusted, as the 7z
+    /// head does (`sevenz_top_level_with_random_false_sizes_...`), and the
+    /// exact witness riding the last segment releases it. Three orders,
+    /// the natural one (head first on a lie, trust only at the very end)
+    /// being the case that lost bytes.
+    #[test]
+    fn zip_top_level_with_random_false_sizes_chases_one_pass_once_corroborated() {
+        let a = noisy(150_000, 136);
+        let b = payload(60_000, 137);
+        let arch = crate::zip::fixtures::zip_of(&[
+            crate::zip::fixtures::Spec::stored("a.bin", &a),
+            crate::zip::fixtures::Spec::deflated("b.bin", &b),
+        ]);
+        let art = 7000usize;
+        let n_arts = arch.len().div_ceil(art);
+        assert!(n_arts >= 10, "want many articles, got {n_arts}");
+        let mut shuffled: Vec<usize> = (0..n_arts).collect();
+        let mut state = 136u64;
+        for i in (1..shuffled.len()).rev() {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            shuffled.swap(i, (state >> 33) as usize % (i + 1));
+        }
+        let orders: Vec<Vec<usize>> = vec![
+            (0..n_arts).collect(),       // tail last
+            (0..n_arts).rev().collect(), // tail first
+            shuffled,
+        ];
+        for (t, order) in orders.iter().enumerate() {
+            let dir = tmpdir(&format!("zip-top-random-size{t}"));
+            let ex = Arc::new(Extractor::new(&dir, 1, true));
+            ex.anchor();
+            for &i in order {
+                let s = i * art;
+                let e = (s + art).min(arch.len());
+                // A different false claim on every article, none the
+                // truth: the head's is 3,000, short of the container.
+                let lie = 3_000 + ((i * 7_919) % 200_000) as u64;
+                assert_ne!(lie, arch.len() as u64);
+                if i + 1 == n_arts {
+                    ex.corroborate_size(0, arch.len() as u64).unwrap();
+                }
+                ex.write(0, "release.zip", lie, s as u64, &arch[s..e])
+                    .unwrap();
+            }
+            let rep = finish_within(&ex, 60).unwrap();
+            assert!(
+                rep.fallbacks.is_empty(),
+                "order {t}: a false size= claim bounded the zip chase: {:?}",
+                rep.fallbacks
+            );
+            assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), a, "order {t}");
+            assert_eq!(std::fs::read(dir.join("b.bin")).unwrap(), b, "order {t}");
+            assert_eq!(
+                dir_files(&dir),
+                vec!["a.bin".to_string(), "b.bin".to_string()],
+                "order {t}"
+            );
+            assert_eq!(shape_of(&ex), ["zip", "one-pass"], "order {t}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// B047's honest twin: every article carries the TRUE size, the head
+    /// first. The park costs one article - the second agreeing claim
+    /// releases it - and the set still streams one-pass with no exact
+    /// witness at all, so the guard takes nothing from a good post.
+    #[test]
+    fn zip_top_level_honest_size_still_attaches_on_the_second_article() {
+        let a = noisy(120_000, 138);
+        let arch = crate::zip::fixtures::zip_of(&[crate::zip::fixtures::Spec::stored("a.bin", &a)]);
+        let dir = tmpdir("zip-top-honest-size");
+        let ex = Arc::new(Extractor::new(&dir, 1, true));
+        ex.anchor();
+        let art = 7000usize;
+        let len = arch.len() as u64;
+        ex.write(0, "release.zip", len, 0, &arch[..art]).unwrap();
+        // One claim is not trust: the head is parked, not chased.
+        {
+            let g = ex.inner.lock().unwrap();
+            assert!(g.slots[0].head_awaits_size, "the head should park");
+            assert!(matches!(g.slots[0].mode, SlotMode::Unknown));
+        }
+        ex.write(0, "release.zip", len, art as u64, &arch[art..2 * art])
+            .unwrap();
+        {
+            let g = ex.inner.lock().unwrap();
+            assert!(!g.slots[0].head_awaits_size);
+            assert!(
+                matches!(g.slots[0].mode, SlotMode::SevenZ),
+                "the second agreeing claim should attach the chase"
+            );
+        }
+        let mut s = 2 * art;
+        while s < arch.len() {
+            let e = (s + art).min(arch.len());
+            ex.write(0, "release.zip", len, s as u64, &arch[s..e])
+                .unwrap();
+            s = e;
+        }
+        let rep = finish_within(&ex, 60).unwrap();
+        assert!(rep.fallbacks.is_empty(), "{:?}", rep.fallbacks);
+        assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), a);
+        assert_eq!(dir_files(&dir), vec!["a.bin".to_string()]);
+        assert_eq!(shape_of(&ex), ["zip", "one-pass"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The root half of the zip tail-prefetch wiring: the posted `.zip`
     /// reaches the installed hook by its own name with the directory
     /// window, so the daemon front-loads the articles holding the EOCD
@@ -1088,6 +1244,13 @@ mod tests {
     /// settle-time composition gate is what refuses it, in the shared
     /// wording every stored member uses (see
     /// `extract::zip_map::tests::a_corrupt_member_fails_the_composed_crc`).
+    ///
+    /// BOTH carry the zip marker. The direct-map commit (cd90cb6f75)
+    /// pinned the stored arm UNMARKED, which was the defect rather than a
+    /// rule: unmarked, the caller's RAR ladder took the materialized zip
+    /// and ran unrar over a directory with no RAR in it (18 Nov 2026
+    /// sweep B050; before that commit this test required the marker on
+    /// every demote, which is the contract restored here).
     #[test]
     fn zip_top_level_bad_crc_demotes() {
         let data = payload(50_000, 137);
@@ -1102,7 +1265,7 @@ mod tests {
             crc_override: Some(0xDEAD_BEEF),
             ..crate::zip::fixtures::Spec::stored("a.bin", &data)
         }]);
-        for (tag, arch, marked) in [("deflate", worker, true), ("stored", mapped, false)] {
+        for (tag, arch, marked) in [("deflate", worker, true), ("stored", mapped, true)] {
             let dir = tmpdir(&format!("zip-top-crc-{tag}"));
             let ex = Arc::new(Extractor::new(&dir, 1, true));
             ex.anchor();

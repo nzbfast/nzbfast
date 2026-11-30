@@ -58,6 +58,18 @@ pub(super) fn ctx_for(servers: &[(ServerConfig, PoolConfig)], si: usize) -> Serv
     }
 }
 
+/// High bit of a `scan_futile` stamp: the futile scan stepped past work
+/// it was not allowed to take (held-bytes backpressure, or promoted work
+/// left for a faster server), so that scan's own rule - no tail latch,
+/// no duplicate fan-out - holds for the whole throttle window too
+/// (19 Nov 2026 sweep N-ENG-04). The window itself is kept armed: left
+/// unstamped through a multi-second `FilePark` hold, every idle worker
+/// would rescan the whole queue under its mutex every idle tick, the
+/// lock starvation the throttle exists to prevent. `u64::MAX` (never)
+/// is told apart before the bit is read. Run times never come near
+/// 2^63 ms.
+pub(super) const SCAN_PARKED: u64 = 1 << 63;
+
 /// Next unit of work for this server: queued articles it hasn't 430'd
 /// first (rotating skipped items), then - tail phase - a duplicate of an
 /// article in flight on a slower/stalled server.
@@ -81,7 +93,11 @@ pub(super) async fn next_work(
     // articles first - their owners are sitting in pre-byte silence
     // RIGHT NOW, and the whole point is to answer inside the budget they
     // have left. One atomic load when dark, quiet, or busy.
-    if let Some(w) = shared.pick_suspect_dup(ctx.bit, ctx.group_bits, ctx.level, pipe.used) {
+    // A cross-job hand-over outranks it as it outranks every duplicate
+    // (N-ENG-04 sibling; the hedge is dark in the shipped config).
+    if !shared.want_handoff(ctx.idx)
+        && let Some(w) = shared.pick_suspect_dup(ctx.bit, ctx.group_bits, ctx.level, pipe.used)
+    {
         return Some(w);
     }
     let endgame = shared.pending.load(Ordering::Acquire) <= ENDGAME_MAX;
@@ -103,8 +119,19 @@ pub(super) async fn next_work(
     // and re-shuffled the whole queue for the privilege. Sit out a tick
     // instead of burning the shared queue lock - at scale that burn
     // starves the servers that DO have work (see `scan_futile`).
+    //
+    // The window answers exactly as the scan that armed it did (19 Nov
+    // 2026 sweep N-ENG-04): a cross-job hand-over outranks a duplicate
+    // here as it does at the foot of this function, and a scan that only
+    // found parked work hands out no duplicate. Before, the shortcut went
+    // straight to `pick_dup`, so for 100 ms after the first worker shed
+    // its socket to a waiting successor every sibling draining its
+    // pipeline dispatched a speculative copy instead of following it.
     let futile_at = shared.scan_futile[ctx.idx].load(Ordering::Relaxed);
-    if futile_at != u64::MAX && now_ms.saturating_sub(futile_at) < SCAN_RETRY_MS {
+    if futile_at != u64::MAX && now_ms.saturating_sub(futile_at & !SCAN_PARKED) < SCAN_RETRY_MS {
+        if futile_at & SCAN_PARKED != 0 || shared.want_handoff(ctx.idx) {
+            return None;
+        }
         return shared.pick_dup(ctx.idx, ctx.bit, ctx.group_bits, required, pipe, ctx.level);
     }
     // An article every LIVE server has 430'd is terminal even if servers
@@ -216,7 +243,7 @@ pub(super) async fn next_work(
             if w.tried_430 & ctx.bit != 0
                 || gated
                 || (w.tried_fail & ctx.bit != 0 && shared.other_can_take(&w, ctx.idx))
-                || (endgame && pipe.payload > 0 && w.tried_430 != 0)
+                || (endgame && pipe.payload > 0 && shared.refused_430(w.tried_430, w.age_days) != 0)
             {
                 q.push_back(w);
             } else if shared.park.defers(&w, pool_idle) {
@@ -242,8 +269,9 @@ pub(super) async fn next_work(
                 // article carrying refusal evidence is walking toward a
                 // verdict, and this hop is a probe. One that has never
                 // been refused is payload, however long it has been
-                // queued.
-                w.ladder = w.tried_430 != 0 || w.soft_430 != 0;
+                // queued. A retention seed is not a refusal (B003, see
+                // `Shared::refused_430`).
+                w.ladder = shared.refused_430(w.tried_430, w.age_days) != 0 || w.soft_430 != 0;
                 // Held-bytes backpressure: counted HERE, under the
                 // queue lock, not at registration a socket write later
                 // - every idle worker passed the one-in-flight floor
@@ -254,7 +282,11 @@ pub(super) async fn next_work(
                 break;
             }
         }
-        let parked_past = !parked_kept.is_empty();
+        // NP-05: untried promoted work stepped past for a faster server
+        // is still WORK in the queue, exactly like a parked article - a
+        // slower primary finding only that must not latch the tail (and
+        // the cross-job hand-over hanging off it) while it sits there.
+        let parked_past = !parked_kept.is_empty() || !left_for_faster.is_empty();
         for w in parked_kept.into_iter().rev() {
             q.push_front(w);
         }
@@ -264,7 +296,8 @@ pub(super) async fn next_work(
         parked_past
     };
     if picked.is_none() {
-        shared.scan_futile[ctx.idx].store(now_ms, Ordering::Relaxed);
+        let parked = if parked_past { SCAN_PARKED } else { 0 };
+        shared.scan_futile[ctx.idx].store(now_ms | parked, Ordering::Relaxed);
     }
     for (id, ord, tried_430) in unservable {
         if shared.claim_done(&id, ord) {
@@ -277,7 +310,7 @@ pub(super) async fn next_work(
     if picked.is_some() || parked_past {
         return picked;
     }
-    if ctx.level == 0 && shared.pending.load(Ordering::Acquire) > 0 {
+    if shared.is_primary_level(ctx.level) && shared.pending.load(Ordering::Acquire) > 0 {
         // Only primaries mark the tail - an idle fill server waiting on
         // its gate isn't evidence the queue ran dry.
         let latched_now = {

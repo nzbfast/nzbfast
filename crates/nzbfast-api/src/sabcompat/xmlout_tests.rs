@@ -404,3 +404,15 @@ fn keyword_table_matches_sabs_report_calls() {
         assert_eq!(sab_xml_keyword(mode), kw, "mode={mode}");
     }
 }
+
+/// AIU-05: a control character in a value (job names come from NZB
+/// subjects verbatim) is dropped, not emitted - one such byte made the
+/// whole document not well-formed. Tab, LF and CR are legal and stay.
+#[test]
+fn illegal_xml_characters_are_dropped_from_values() {
+    let out = sab_xml_body("version", &json!({"version": "4.5\u{1}.0\u{FFFF}\t"}));
+    assert_eq!(
+        out,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n<version>4.5.0\t</version>\n\n"
+    );
+}

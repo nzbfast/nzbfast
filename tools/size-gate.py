@@ -134,6 +134,22 @@ BASELINE_FILES = {
     # time pressure. It is the ratchet that made the entry temporary:
     # a listed target that falls under its ceiling REDS until the entry is
     # deleted, so the split and the delete land together or not at all.
+    #
+    # par2repair.rs crossed by one line on 20 Nov 2026: the sweep's par2-3
+    # corrected a false "swept by its infix" comment about repair temps
+    # into one that says what a safe sweep needs. The seam is the one the
+    # repair_dir_set_inner entry below names; splitting that fn into
+    # sibling stage fns in a module of their own pays both entries.
+    "crates/nzbkit-base/src/par2repair.rs": 4001,
+    # workers.rs crossed by 17 lines on 30 Nov 2026 when public PR 139
+    # (PendingR partitioned by slot, a BTreeMap late index and FlushPass)
+    # was ported: the contributor's bytes are kept exact so the public
+    # snapshot does not revert them, and private main had already grown
+    # the file 132 lines past the public copy. The seam is the PendingR
+    # block itself: `PendingR`, `flush_pending_r` and `FlushPass` (about
+    # 400 lines) move to workers/pending_r.rs beside pending_r_tests.rs,
+    # which pays this entry with room to spare.
+    "crates/nzbfast-engine/src/get/workers.rs": 4017,
 }
 
 BASELINE_FNS = {
@@ -181,7 +197,16 @@ BASELINE_FNS = {
     # this file whole on 10 Sep for the file ceiling. The seam is those
     # stages as sibling fns over one attempt-state struct, harvests first
     # (they read the catalog and return slices, and write nothing).
-    "crates/nzbkit-base/src/par2repair.rs::repair_dir_set_inner": 1428,
+    # Re-measured 20 Nov 2026 at 1,491 (from 1,428 + slack): the sweep's
+    # par2-2 made a vanished donor volume a shortfall instead of an I/O
+    # abort, and both arms carry their reasoning at the site.
+    "crates/nzbkit-base/src/par2repair.rs::repair_dir_set_inner": 1491,
+    # take_census reached 581 on 20 Nov 2026 when engine-1 (a mapped slot
+    # whose NZB listing skips a part is incomplete) and engine-4 (a CRC
+    # failure in out-of-set furniture is spared, not a size lie) landed
+    # inside it. The seam is per-slot verdicts: the listing-gap and the
+    # sparse branches as sibling fns that each return a slot verdict.
+    "crates/nzbfast-engine/src/get/census.rs::take_census": 581,
     # compress is the Windows x86_64 MD5 block function, and nearly every
     # one of its lines is one string operand of a single `asm!` - the 64
     # steps, four rounds, written out. It cannot be cut into sibling fns

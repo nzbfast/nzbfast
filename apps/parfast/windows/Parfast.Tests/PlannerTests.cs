@@ -48,14 +48,46 @@ public class PlannerTests
         Assert.True(plan.EfficiencyPct is > 49 and < 51, $"efficiency was {plan.EfficiencyPct}");
     }
 
+    /// <summary>
+    /// A block size that is not a positive multiple of 4 is REFUSED, as the engine
+    /// refuses it since the 18 Nov 2026 Mythos sweep (<c>bad_block_size</c>). It was
+    /// rounded up here and in the engine's preview, and the run, which re-parses the
+    /// raw <c>-s</c>, then failed: the CLI refuses it at exit 3, as par2cmdline does.
+    /// </summary>
     [Fact]
-    public void BlockSizeIsRoundedUpToAMultipleOfFourAndSaysSo()
+    public void ABlockSizeThatIsNotAMultipleOfFourIsRefused()
     {
-        var plan = MockPlanner.Plan(
-            Spec(BlockSpec.BySize(1023), RecoverySpec.ByPercent(10)),
-            Sources(Mib));
-        Assert.Equal(1024, plan.BlockSize);
-        Assert.Contains(plan.Warnings, w => w.Contains("multiple of 4", StringComparison.Ordinal));
+        foreach (var size in new long[] { 1023, 0, -4 })
+        {
+            var plan = MockPlanner.Plan(Spec(BlockSpec.BySize(size), RecoverySpec.ByPercent(10)), Sources(Mib));
+            Assert.Equal("bad_block_size", plan.Refused?.Code);
+            Assert.Contains("multiple of 4", plan.Refused!.Message, StringComparison.Ordinal);
+            Assert.Empty(plan.Files);
+        }
+
+        Assert.Null(MockPlanner.Plan(Spec(BlockSpec.BySize(1024), RecoverySpec.ByPercent(10)), Sources(Mib)).Refused);
+    }
+
+    /// <summary>
+    /// An explicit block count below the non-empty member count is refused
+    /// (<c>block_count_below_files</c>); the default 2000 never is, being a goal.
+    /// </summary>
+    [Fact]
+    public void AnExplicitBlockCountBelowTheFilesIsRefusedAndTheDefaultIsNot()
+    {
+        var refused = MockPlanner.Plan(Spec(BlockSpec.ByCount(2), RecoverySpec.ByCount(1)), Sources(Mib, Mib, Mib));
+        Assert.Equal("block_count_below_files", refused.Refused?.Code);
+        Assert.Contains("fewer than the 3 files", refused.Refused!.Message, StringComparison.Ordinal);
+
+        Assert.Null(MockPlanner.Plan(Spec(BlockSpec.ByCount(3), RecoverySpec.ByCount(1)), Sources(Mib, Mib, Mib)).Refused);
+
+        // An empty member costs no slice, so it does not count.
+        Assert.Null(MockPlanner.Plan(Spec(BlockSpec.ByCount(2), RecoverySpec.ByCount(1)), Sources(Mib, Mib, 0)).Refused);
+
+        var many = Enumerable.Repeat(4096L, 2_001).ToArray();
+        var byDefault = MockPlanner.Plan(Spec(BlockSpec.ByCount(2000), RecoverySpec.ByCount(1)), Sources(many));
+        Assert.Null(byDefault.Refused);
+        Assert.Equal(2_001, byDefault.BlockCount);
     }
 
     [Fact]
@@ -65,7 +97,9 @@ public class PlannerTests
         // resolved size must not produce MORE blocks than asked for, because
         // 32,768 is a hard ceiling in other tools and overshooting it silently
         // is how a set becomes unreadable elsewhere.
-        foreach (var wanted in new[] { 10, 97, 1000, 2000, 32768 })
+        // Not 2000: that count is the DEFAULT, a goal and not a ceiling (see
+        // TheDefaultBlockCountIsAGoalAndNotASearch).
+        foreach (var wanted in new[] { 10, 97, 1000, 1999, 32768 })
         {
             var plan = MockPlanner.Plan(
                 Spec(BlockSpec.ByCount(wanted), RecoverySpec.ByPercent(10)),
@@ -89,31 +123,74 @@ public class PlannerTests
         Assert.Equal(10.0, byCount.RecoveryPercent, 3);
         Assert.Equal((double)byCount.RecoveryBlocks / byCount.BlockCount * 100, byCount.RecoveryPercent, 9);
 
+        // A SIZE is the reference's accounting, not a division: one recovery file (scheme
+        // None) repeats 1,000 source blocks' critical packets, 21 bytes each, and every block
+        // costs its 70-byte packet, so 100 MiB buys 99 blocks and not 100.
         var bySize = MockPlanner.Plan(Spec(BlockSpec.BySize(Mib), RecoverySpec.BySize(100 * Mib)), sources);
-        Assert.Equal(100, bySize.RecoveryBlocks);
+        Assert.Equal(99, bySize.RecoveryBlocks);
     }
 
     /// <summary>
-    /// recovery_blocks: a recovery SIZE is a CEILING over the block size, not a floor.
+    /// The default block count, 2000, sizes the set as the reference's default does:
+    /// the payload over 2000, rounded up to 4, with NO search and no <c>-b</c> on the
+    /// line (<c>parfast::create::default_block_size</c>).
+    /// </summary>
+    [Fact]
+    public void TheDefaultBlockCountIsAGoalAndNotASearch()
+    {
+        var plan = MockPlanner.Plan(
+            Spec(BlockSpec.ByCount(2000), RecoverySpec.ByCount(3)), Sources(3 * Mib, 2 * Mib, Mib));
+        Assert.Equal(3148, plan.BlockSize);
+        Assert.Equal(2001, plan.BlockCount);
+        Assert.DoesNotContain("-b", plan.Command, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A byte target over uniform files it cannot fill: each file repeats the critical
+    /// packets out of the same size, so 31 files over 10 MiB is lowered to the count the
+    /// size buys, and said (the engine's <c>settle_target_files</c>).
+    /// </summary>
+    [Fact]
+    public void AByteTargetLowersAUniformCountToWhatItBuys()
+    {
+        var plan = MockPlanner.Plan(
+            Spec(BlockSpec.BySize(Mib), RecoverySpec.BySize(10 * Mib), VolumeSpec.UniformFiles(31)),
+            Sources(1000 * Mib));
+        Assert.Equal(9, plan.RecoveryBlocks);
+        Assert.Equal(9, plan.Files.Count - 1);
+        Assert.Contains("-n9", plan.Command, StringComparison.Ordinal);
+        Assert.Contains(plan.Warnings, w => w.Contains("31 recovery files were asked for", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// recovery_blocks: a recovery SIZE is priced by the reference's accounting.
     /// </summary>
     /// <remarks>
-    /// <c>parfast::create::recovery_blocks</c> is <c>bytes.div_ceil(block)</c>, so a
-    /// target the block size does not divide buys the slice that covers it. This planner
-    /// floor-divided until 12 September 2026: measured through pf_plan_preview, 100 MiB
-    /// plus one byte at a 1 MiB block is 101 slices, and this drew 100 - a set that does
-    /// not reach the size the user asked to protect.
+    /// <c>parfast::create::target_bytes_blocks</c> charges each recovery file the
+    /// critical packets it repeats and each block its 70-byte packet, rounding DOWN. It
+    /// was <c>bytes.div_ceil(block)</c> (101 here) until the 18 Nov 2026 Mythos sweep,
+    /// and a floor (100) before 12 September 2026; neither was the reference, which the
+    /// engine now matches (100 MiB at -s1048576 -rm10 is 9 blocks in 4 files, as
+    /// par2cmdline 1.3.0 writes). The negative control is the old CeilDiv: 101.
     /// </remarks>
     [Fact]
-    public void ARecoverySizeRoundsUpToTheSliceThatCoversIt()
+    public void ARecoverySizeIsPricedAsTheReferencePricesIt()
     {
         var plan = MockPlanner.Plan(
             Spec(BlockSpec.BySize(Mib), RecoverySpec.BySize((100 * Mib) + 1)),
             Sources(1000 * Mib));
 
-        Assert.Equal(101, plan.RecoveryBlocks);
-        Assert.Equal(101 * Mib, plan.RecoveryBytes);
+        Assert.Equal(99, plan.RecoveryBlocks);
+        Assert.Equal(99 * Mib, plan.RecoveryBytes);
         // No k/m/g unit divides 100 MiB + 1, so the line spells the resolved count.
-        Assert.Contains("-c101", plan.Command, StringComparison.Ordinal);
+        Assert.Contains("-c99", plan.Command, StringComparison.Ordinal);
+
+        // par2cmdline 1.3.0's own figure, under the default scheme: 9 blocks in 4 files.
+        var reference = MockPlanner.Plan(
+            Spec(BlockSpec.BySize(Mib), RecoverySpec.BySize(10 * Mib), VolumeSpec.Pow2()),
+            Sources(1000 * Mib));
+        Assert.Equal(9, reference.RecoveryBlocks);
+        Assert.Equal(4, reference.Files.Count - 1);
         // One that does is spelled in the scaled form the reference takes.
         var exact = MockPlanner.Plan(
             Spec(BlockSpec.BySize(Mib), RecoverySpec.BySize(100 * Mib)), Sources(1000 * Mib));
@@ -358,14 +435,19 @@ public class PlannerTests
     }
 
     /// <summary>
-    /// files: the pow2 ceilings FLOOR-divide. A ceiling that rounds up is not a ceiling.
+    /// files: <c>-l</c> is the REFERENCE's layout, and a byte ceiling floor-divides.
     /// </summary>
     /// <remarks>
-    /// The largest member here is twenty and a HALF blocks, so no volume may carry more
-    /// than twenty; this planner took the ceiling of that division and allowed 21 until
-    /// 12 September 2026. A byte ceiling divides by block + 68 for the same reason a
-    /// uniform volume size does, and the engine says which block count the bytes became.
-    /// Both measured through pf_plan_preview.
+    /// The largest member here is twenty and a HALF blocks. Until the 18 Nov 2026
+    /// Mythos sweep (M40) this pinned the exponential split capped at a FLOORED 20
+    /// (1 2 4 8 16 20 20 20 9), which was the engine's rule then and was never
+    /// par2cmdline's: the reference rounds the largest member UP (21), puts
+    /// <c>n / per - 1</c> whole volumes of 21 at the TOP and splits the rest
+    /// exponentially below, and names the first field as wide as the last volume's
+    /// first exponent (<c>vol79+21</c> here, two digits, not <c>vol079</c>). A byte
+    /// ceiling divides by block + 68 for the same reason a uniform volume size does,
+    /// and the engine says which block count the bytes became. Both measured through
+    /// pf_plan_preview (PlannerParityTests holds them to it).
     /// </remarks>
     [Fact]
     public void Pow2CeilingsFloorDivideAndABytesCeilingSaysWhatItBecame()
@@ -375,9 +457,11 @@ public class PlannerTests
             Sources((20 * Mib) + (Mib / 2), 8 * Mib));
 
         var blocks = largest.Files.Skip(1).Select(f => f.Blocks).ToList();
-        Assert.Equal([1, 2, 4, 8, 16, 20, 20, 20, 9], blocks);
+        Assert.Equal([1, 2, 4, 8, 16, 6, 21, 21, 21], blocks);
         Assert.Equal(100, blocks.Sum());
         Assert.Contains(" -l", largest.Command, StringComparison.Ordinal);
+        Assert.Equal("set.vol00+01.par2", largest.Files[1].Name);
+        Assert.Equal("set.vol79+21.par2", largest.Files[^1].Name);
 
         var bySize = MockPlanner.Plan(
             Spec(BlockSpec.BySize(Mib), RecoverySpec.ByCount(100), VolumeSpec.Pow2LimitSize(10 * Mib)),
@@ -556,9 +640,13 @@ public class PlannerTests
         Assert.StartsWith("parfast c ", plan.Command, StringComparison.Ordinal);
         Assert.Contains("-s768000", plan.Command, StringComparison.Ordinal);
         Assert.Contains("-r15", plan.Command, StringComparison.Ordinal);
-        // Seven volumes were asked for and the set has only four slices, so the engine
-        // still spells the ask and `recovery_file_count` caps the layout at the far end.
-        Assert.Contains("-n7", plan.Command, StringComparison.Ordinal);
+        // Seven volumes were asked for and the set has only four slices. The create
+        // REFUSES more files than blocks ("Too many recovery files specified"), so the
+        // engine's planner spells the count it can have, -n4, with a note (its
+        // apply_scheme, 9 Nov 2026 sweep A38); this test pinned the ask until the parity
+        // test's clamped case showed the engine had moved.
+        Assert.Contains("-n4", plan.Command, StringComparison.Ordinal);
+        Assert.DoesNotContain("-n7", plan.Command, StringComparison.Ordinal);
         Assert.Equal(4, plan.Files.Skip(1).Count());
         Assert.Contains(@"-BC:\set", plan.Command, StringComparison.Ordinal);
         Assert.Contains("-t3", plan.Command, StringComparison.Ordinal);
@@ -597,10 +685,11 @@ public class PlannerTests
     [Fact]
     public void ABlockCountRequestCopiesAsDashBAndNotDashS()
     {
+        // Not 2000, which is the default and is left off the line.
         var plan = MockPlanner.Plan(
-            Spec(BlockSpec.ByCount(2000), RecoverySpec.ByCount(50)),
+            Spec(BlockSpec.ByCount(1000), RecoverySpec.ByCount(50)),
             Sources(100 * Mib));
-        Assert.Contains("-b2000", plan.Command, StringComparison.Ordinal);
+        Assert.Contains("-b1000", plan.Command, StringComparison.Ordinal);
         Assert.DoesNotContain("-s", plan.Command, StringComparison.Ordinal);
         Assert.Contains("-c50", plan.Command, StringComparison.Ordinal);
     }

@@ -147,7 +147,9 @@ pub fn spawn_scheduler(
                     // schedule implies for the minutes that were actually
                     // missed, WITHOUT replaying the one-shots in them -
                     // otherwise an overnight sleep leaves the queue paused
-                    // through the whole next day (F3).
+                    // through the whole next day (F3). A local clock jump
+                    // forward (DST spring forward) lands here too, with
+                    // its one-shots as separate `Fire`s (Q3).
                     SchedEffect::Reconcile {
                         span,
                         paused,
@@ -179,10 +181,11 @@ pub fn spawn_scheduler(
             }
             // The two DST steps say so once each, for the same reason.
             match tick {
-                Tick::Jump { span } => info!(
+                Tick::Jump { span, skipped } => info!(
                     target: "schedule",
-                    "local clock jumped forward: skipped minutes fire nothing, \
-                     the last {span} minute(s) were walked"
+                    "local clock jumped forward {skipped} minute(s) past the \
+                     {span} that elapsed: rules in the skipped minutes count as \
+                     due at the landing (see `sched::Tick::Jump`)"
                 ),
                 Tick::Hold if !held => info!(
                     target: "schedule",
@@ -441,7 +444,11 @@ pub fn spawn_auto_speed(daemon: &Arc<Daemon>, config: &std::path::Path) {
         let mut window: VecDeque<(Instant, u64)> = VecDeque::new();
         let mut smoothed: f64 = 0.0;
         loop {
-            if !d.auto_speed.load(Ordering::Relaxed) {
+            // Offline means no provider traffic at all, and this probe
+            // is a socket held open with a DATE every second - it kept
+            // talking to the provider straight through an Offline
+            // (Gemini 4 sweep 10 Nov 2026, DT-24).
+            if !d.auto_speed.load(Ordering::Relaxed) || d.offline.load(Ordering::Relaxed) {
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                 continue;
             }
@@ -464,7 +471,7 @@ pub fn spawn_auto_speed(daemon: &Arc<Daemon>, config: &std::path::Path) {
                 continue;
             };
             loop {
-                if !d.auto_speed.load(Ordering::Relaxed) {
+                if !d.auto_speed.load(Ordering::Relaxed) || d.offline.load(Ordering::Relaxed) {
                     conn.quit().await;
                     break;
                 }
@@ -1049,6 +1056,57 @@ pub fn spawn_index_scan(
     });
 }
 
+/// What the RSS poller does with one item whose grab the indexer
+/// refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RefusalStep {
+    /// Final for this guid: never fetched again.
+    mark_seen: bool,
+    /// Stop judging this feed's items until the next poll.
+    end_pass: bool,
+}
+
+/// The poller's answer to one refused grab (bug sweep 20 Nov 2026,
+/// indexer-1). An ACCOUNT refusal ends the pass with the item unmarked,
+/// as B132 made every refusal do. An ITEM refusal (`300 No such item`)
+/// marks the item seen and goes on, which is what the poller did for it
+/// before B132.
+///
+/// An UNKNOWN refusal - an HTML page above all - is never marked seen,
+/// because a maintenance or login page is the site and marking it would
+/// lose the release for good, which is the B132 loss. But nor does the
+/// first one end the pass, because a single dead link that answers with
+/// a "not found" page would then strand every item listed below it on
+/// every poll. So the first unknown refusal in a pass steps over the item
+/// (unmarked, retried next poll) and the SECOND ends the pass: two in a
+/// row is the site answering, and it costs the account at most two
+/// refused fetches per pass rather than one per item. The residual is
+/// two dead HTML links on one feed, which end the pass at the second.
+fn rss_refusal_step(
+    scope: crate::newznab::RefusalScope,
+    unknown_already: &mut bool,
+) -> RefusalStep {
+    use crate::newznab::RefusalScope;
+    match scope {
+        RefusalScope::Account => RefusalStep {
+            mark_seen: false,
+            end_pass: true,
+        },
+        RefusalScope::Item => RefusalStep {
+            mark_seen: true,
+            end_pass: false,
+        },
+        RefusalScope::Unknown => {
+            let end_pass = *unknown_already;
+            *unknown_already = true;
+            RefusalStep {
+                mark_seen: false,
+                end_pass,
+            }
+        }
+    }
+}
+
 /// M14k RSS poller. Feeds are a LIVE setting: initial list comes from
 /// --feeds (file) with a UI-saved settings.json "feeds" key winning
 /// over it; the single poller task re-reads daemon.feeds each pass,
@@ -1292,6 +1350,10 @@ pub fn spawn_rss_poller(
                     continue;
                 }
                 let scope = feed.scope_key();
+                // Has an item this pass already drawn a refusal that
+                // could be the account OR the item? See
+                // `rss_refusal_step`.
+                let mut unknown_refused = false;
                 for it in items {
                     if seen.lock_ok().contains(&scope, &it.guid) {
                         continue;
@@ -1300,8 +1362,16 @@ pub fn spawn_rss_poller(
                     let mark_seen = |guid: &str| seen.lock_ok().insert(&scope, guid);
                     let judged = crate::rss::rules_judge(&feed.rules, &it);
                     if !judged.accept {
-                        // A rules reject is final for this guid.
-                        mark_seen(&it.guid);
+                        // A rules reject is final for this guid - unless
+                        // the item's age decided it and will undo it
+                        // (`Require: age>2h` on an item first met an hour
+                        // old): that one is judged again next poll, or
+                        // the rule grabs nothing (B133, bug sweep 18 Nov
+                        // 2026). Unmarked costs nothing but the re-judge;
+                        // the item falls off the feed on its own.
+                        if !judged.defer {
+                            mark_seen(&it.guid);
+                        }
                         continue;
                     }
                     // §129 2d: the deciding Accept rule's own filing
@@ -1382,16 +1452,57 @@ pub fn spawn_rss_poller(
                                 // unmarked so the next poll retries -
                                 // the same trade the fetch-failure arm
                                 // below already makes.
+                                //
+                                // Nor is an INDEXER REFUSAL: a grab over
+                                // the site's download limit, a bad key or
+                                // a maintenance page comes back HTTP 200
+                                // with an `<error/>` document or HTML,
+                                // fails the NZB parse like a bad NZB, and
+                                // was marked seen - every release that
+                                // arrived while the account was over
+                                // quota was lost (B132, bug sweep 18 Nov
+                                // 2026).
+                                //
+                                // But not every refusal is the account:
+                                // `300 No such item` is one removed NZB,
+                                // and ending the pass on it (as B132 did)
+                                // left it unmarked and every item listed
+                                // below it unjudged on every poll for as
+                                // long as it stayed on the feed (bug sweep
+                                // 20 Nov 2026, indexer-1).
+                                // `rss_refusal_step` decides.
                                 Err(e) => {
-                                    let transient = e.chain().any(|c| c.is::<std::io::Error>());
+                                    let refusal =
+                                        crate::newznab::classify_grab_refusal(&fetched.bytes);
+                                    let step = refusal
+                                        .as_ref()
+                                        .map(|r| rss_refusal_step(r.scope, &mut unknown_refused));
+                                    let transient = match step {
+                                        Some(s) => !s.mark_seen,
+                                        None => e.chain().any(|c| c.is::<std::io::Error>()),
+                                    };
+                                    let shown = match &refusal {
+                                        Some(r) => format!("indexer refused the grab: {}", r.what),
+                                        None => e.to_string(),
+                                    };
                                     warn!(
                                         target: "rss",
-                                        "enqueue {}: {e}{}",
+                                        "enqueue {}: {shown}{}",
                                         it.title,
                                         if transient { " (will retry next poll)" } else { "" }
                                     );
                                     if !transient {
                                         mark_seen(&it.guid);
+                                    }
+                                    // The account or the site is refusing,
+                                    // not this release: every further item
+                                    // this pass would be refused the same
+                                    // way, and fetching each one again on
+                                    // every poll would hammer an account
+                                    // already over its limit. The rest wait
+                                    // for the next poll, unmarked.
+                                    if step.is_some_and(|s| s.end_pass) {
+                                        break;
                                     }
                                 }
                                 Ok(_) => mark_seen(&it.guid),
@@ -1896,7 +2007,11 @@ pub fn spawn_scheduled_bench(daemon: &Arc<Daemon>, config: &std::path::Path) {
                     JobState::Downloading | JobState::Finishing
                 )
             });
-            if busy {
+            // ...nor the prefetch sidecar's download, which is a Queued
+            // row the scan above reads as idle; and never while Offline,
+            // which promises no provider traffic at all - this run dials
+            // up to 200 sockets (Gemini 4 sweep 10 Nov 2026, DT-24).
+            if busy || !crate::postprobe::download_idle(&d) || d.offline.load(Ordering::Relaxed) {
                 continue; // never disturb a download; re-check in a minute
             }
             // Last look before a minute of network and disk work on a

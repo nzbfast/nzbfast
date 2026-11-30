@@ -735,13 +735,15 @@ verificată în fundal, iar descărcarea reală pornește când îl deschizi pri
 </ul>
 <div class="note"><b>Notă despre player</b>VLC, IINA, mpv și Infuse deschid toate
 URL-urile <code>/stream</code>. Pentru a verifica de pe altă mașină, folosește adresa LAN a mașinii tale în
-locul lui <code>localhost</code>.</div>
+locul lui <code>localhost</code>.
+Cu o autentificare în panou setată, o adresă simplă tastată de mână nu se deschide: dă-i playerului playlistul sau fișierul indicator pe care îl oferă aplicația, care poartă tokenul jobului.</div>
 <div class="note"><b>Notă despre autentificare</b>Cu o cheie API setată, deschiderea unei intrări de bibliotecă
 parcate prin <code>/stream/&lt;id&gt;</code> necesită un token per job
 (<code>?t=…</code>) - playerele nu pot trimite chei API, așa că predarea <code>/m3u</code>
 și pointerul <code>.strm</code> îl încorporează pentru tine; generarea lui (<code>/m3u</code>)
 necesită cheia. Servirea simplă de octeți a unei descărcări deja active rămâne deschisă, iar
-instalările fără cheie se comportă ca înainte.</div>
+instalările fără cheie se comportă ca înainte.
+Cu o autentificare în panou setată nu rămâne deschis: fiecare cerere <code>/stream</code> necesită cheia, tokenul jobului sau un browser autentificat. Predările de mai sus poartă deja tokenul, inclusiv playlistul pentru ce se descarcă acum, așa că playerele funcționează în continuare.</div>
 
 <p><b>Verificarea unui dosar mult mai târziu.</b> Fiecare descărcare dovedește o
 sumă de control pentru fiecare fișier adus, iar fișierele <code>.par2</code> care
@@ -772,7 +774,7 @@ sau excluderea oricărui server din pool. Fiecare server are:</p>
 <div class="tblwrap"><table>
 <tr><th>Câmp</th><th>Note</th></tr>
 <tr><td>Host / port</td><td>Folosește portul SSL <b>563</b>. TLS nu costă nimic măsurabil - nzbfast criptează întotdeauna.</td></tr>
-<tr><td>Nume de utilizator / parolă</td><td>Stocate local în <code>config.local.json</code>, nearătate niciodată înapoi browserului. Lăsând parola goală la editare, se păstrează cea stocată. Parolele sunt <a href="#passwords">ofuscate pe disc, nu criptate</a>.</td></tr>
+<tr><td>Nume de utilizator / parolă</td><td>Stocate local în <code>config.local.json</code>, nearătate niciodată înapoi browserului. Lăsând parola goală la editare, se păstrează cea stocată, dacă nu schimbi gazda sau portul: atunci nu se păstrează, și o introduci din nou. Parolele sunt <a href="#passwords">ofuscate pe disc, nu criptate</a>.</td></tr>
 <tr><td>Conexiuni</td><td>Conexiuni simultane per server. Folosește <b>Reglarea conexiunilor</b> (<a href="#performance">§14</a>) pentru a găsi punctul optim al fiecărui provider în loc să ghicești mare.</td></tr>
 <tr><td>Nivel (treaptă)</td><td>0 = primar; nivelurile mai mari sunt servere de umplere, întrebate doar pentru articolele pe care le-a ratat fiecare nivel inferior. Pune conturile nelimitate la 0, conturile cu bloc la 1+.</td></tr>
 <tr><td>Dimensiunea blocului (GB)</td><td>Pentru conturile cu bloc (plată-per-GB): nzbfast urmărește utilizarea pe toată durata față de aceasta și nu mai folosește serverul când e consumat (avertisment la 85%).</td></tr>
@@ -1020,7 +1022,7 @@ perete să le poată întreba și pe ele. Ce face funcția, și cum cauți cu ea
 <tr><th>Câmp</th><th>Ce face</th></tr>
 <tr><td>Nume</td><td>O etichetă la alegerea ta, și identitatea sub care sunt ținute contoarele și limitele zilei. Redenumirea unui rând începe o intrare nouă, deci reintrodu cheia.</td></tr>
 <tr><td>Adresă API</td><td>Adresa de API a site-ului. Adresa lui web obișnuită e de ajuns; o intrare Prowlarr sau NZBHydra2 arată așa: <code>http://host:9696/1/api</code>.</td></tr>
-<tr><td>Cheie API</td><td>Din pagina ta de cont de pe acel site. Rămâne pe mașina asta, se trimite doar site-ului căruia îi aparține, nu mai este arătată și nu se scrie niciodată în jurnal. Gol păstrează cheia salvată.</td></tr>
+<tr><td>Cheie API</td><td>Din pagina ta de cont de pe acel site. Rămâne pe mașina asta, se trimite doar site-ului căruia îi aparține, nu mai este arătată și nu se scrie niciodată în jurnal. Gol păstrează cheia salvată cât timp adresa rămâne pe același site; mut-o pe alt site și introdu din nou cheia.</td></tr>
 <tr><td>Căutări pe zi</td><td>Câte căutări poate cheltui contul acesta pe zi. 0 = nelimitat, și valoarea implicită.</td></tr>
 <tr><td>Descărcări pe zi</td><td>Câte preluări poate cheltui pe zi. 0 = nelimitat. Ambele contoare o iau de la capăt la miezul nopții UTC.</td></tr>
 <tr><td>pornit, Testează</td><td><b>pornit</b> este ce face un rând căutabil; scoate bifa ca să păstrezi un cont fără să-l folosești. <b>Testează</b> întreabă site-ul ce acceptă și arată răspunsul, sau eroarea, pe loc.</td></tr>

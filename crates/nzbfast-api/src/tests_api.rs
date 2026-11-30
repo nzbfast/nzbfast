@@ -394,6 +394,222 @@ fn stalled_holders_cannot_ratchet_the_pool_upward() {
     );
 }
 
+/// 18 Nov 2026 sweep, B102: one stalled uncredentialed upload holding the
+/// whole pool parked EVERY later body read behind it - `/login`, a 2-byte
+/// JSON save, an NZBGet `/jsonrpc` poll, a credentialed *arr upload -
+/// because only the oldest holder may pass the cap and an uncredentialed
+/// client can make that holder trickle for an hour. A body's first chunk
+/// now never waits, and uncredentialed bytes are charged to credentialed
+/// callers for at most half the pool. The memory bound must survive
+/// both: a second large uncredentialed body still waits past its first
+/// chunk, and a credentialed one still waits once its class's half is
+/// spent.
+#[test]
+fn a_stalled_uncredentialed_upload_parks_neither_small_nor_credentialed_bodies() {
+    const MIB: u64 = 1 << 20;
+    let b: &'static BodyBudget = Box::leak(Box::new(BodyBudget::with_wait(
+        4 * MIB,
+        std::time::Duration::from_millis(10),
+    )));
+    // Does `grow` return within `ms`? Generous where it MUST return (a
+    // loaded box is slow to schedule a thread, and a pass costs nothing),
+    // short where it must NOT. The hold comes back either way (a parked
+    // one once the pool drains), so nothing leaks.
+    let try_grow = |mut h: Hold, more: u64, ms: u64| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            b.grow(&mut h, more);
+            // The receiver may be gone: a parked grow reports late.
+            let _ = tx.send(());
+            h
+        });
+        let done = rx
+            .recv_timeout(std::time::Duration::from_millis(ms))
+            .is_ok();
+        (done, t)
+    };
+    const MUST: u64 = 5_000;
+    const MUST_NOT: u64 = 200;
+    // The attacker: a key-in-body 256 MiB addfile, sole reader, which
+    // takes the whole pool and then trickles (never releases here).
+    let mut a = Hold::for_body(false);
+    for _ in 0..4 {
+        b.grow(&mut a, MIB);
+    }
+
+    // The bound: a second large uncredentialed body gets its first chunk
+    // and then waits.
+    let (done, t) = try_grow(Hold::for_body(false), MIB, MUST);
+    assert!(done, "a body's first chunk parked");
+    let (done, parked_b) = try_grow(t.join().unwrap(), MIB, MUST_NOT);
+    assert!(
+        !done,
+        "a second uncredentialed upload grew past a full pool"
+    );
+
+    // A `/login` form and a credentialed JSON save never wait.
+    let (done, t) = try_grow(Hold::for_body(false), 4096, MUST);
+    assert!(done, "/login parked behind a stalled uncredentialed upload");
+    b.release(t.join().unwrap());
+    let (done, t) = try_grow(Hold::for_body(true), MIB, MUST);
+    assert!(done, "a small credentialed body parked behind the upload");
+    b.release(t.join().unwrap());
+
+    // A credentialed large upload has its class's half of the pool...
+    let mut c = Hold::for_body(true);
+    let (done, t) = try_grow(c, MIB, MUST);
+    assert!(done, "a credentialed upload's first chunk parked");
+    c = t.join().unwrap();
+    let (done, t) = try_grow(c, MIB, MUST);
+    assert!(
+        done,
+        "a credentialed upload parked behind an uncredentialed one"
+    );
+    c = t.join().unwrap();
+    // ...and no more: past its half it waits like anyone else.
+    let (done, parked_c) = try_grow(c, MIB, MUST_NOT);
+    assert!(!done, "a credentialed body got past its half of the pool");
+
+    // With both classes now full and parked, an NZBGet `/jsonrpc` poll -
+    // a 256 MiB cap over a hundred-byte body - still answers.
+    let (done, t) = try_grow(Hold::for_body(true), MIB, MUST);
+    assert!(done, "a /jsonrpc poll parked behind a stalled upload");
+    b.release(t.join().unwrap());
+
+    // The attacker finishes; everything parked drains, oldest first (B
+    // is the finisher now, and C waits for it).
+    b.release(a);
+    b.release(parked_b.join().unwrap());
+    b.release(parked_c.join().unwrap());
+    let cur = b.cur.lock().unwrap();
+    assert_eq!(
+        (cur.bytes, cur.preauth_bytes),
+        (0, 0),
+        "every hold released"
+    );
+}
+
+/// The one door B102 opened past the old arithmetic: with uncredentialed
+/// bytes ABOVE half the pool (an uncredentialed finisher that grew as the
+/// sole reader), a credentialed body is charged for only half of them, so
+/// the total may pass the cap - by exactly the finisher's growth past
+/// half, and no further. Every grow here is on the calling thread except
+/// the one that must block.
+#[test]
+fn credentialed_bodies_get_exactly_the_other_half_past_an_uncredentialed_finisher() {
+    let b: &'static BodyBudget = Box::leak(Box::new(BodyBudget::with_wait(
+        8,
+        std::time::Duration::from_millis(5),
+    )));
+    let mut p = Hold::default();
+    p.preauth = true;
+    b.grow(&mut p, 6); // sole reader: over half, under the cap
+    let mut c = Hold::default();
+    b.grow(&mut c, 2);
+    b.grow(&mut c, 2); // credentialed 4 + min(preauth 6, half 4) = 8
+    {
+        let cur = b.cur.lock().unwrap();
+        assert_eq!((cur.bytes, cur.preauth_bytes), (10, 6));
+        // cap + the finisher's growth past half, which is the bound.
+        assert!(cur.bytes <= 8 + (p.bytes - 4));
+    }
+    // One more credentialed unit is past its class's half: it waits.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let t = std::thread::spawn(move || {
+        b.grow(&mut c, 1);
+        let _ = tx.send(());
+        c
+    });
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_millis(200))
+            .is_err(),
+        "a credentialed body grew past the other half"
+    );
+    // And so does a second uncredentialed body: the total is over the cap.
+    let mut p2 = Hold::default();
+    p2.preauth = true;
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    let t2 = std::thread::spawn(move || {
+        b.grow(&mut p2, 1);
+        let _ = tx2.send(());
+        p2
+    });
+    assert!(
+        rx2.recv_timeout(std::time::Duration::from_millis(200))
+            .is_err(),
+        "an uncredentialed body grew past a pool over its cap"
+    );
+    b.release(p);
+    b.release(t.join().unwrap());
+    b.release(t2.join().unwrap());
+    let cur = b.cur.lock().unwrap();
+    assert_eq!((cur.bytes, cur.preauth_bytes), (0, 0));
+}
+
+/// B102 (a): a read reserves at most what it can still take, so a 4 KiB
+/// `/login` holds 4 KiB of the pool, not a whole MiB chunk - and a body
+/// that exactly fills its cap does not reserve one more chunk on its way
+/// out.
+#[test]
+fn a_capped_read_reserves_no_more_than_its_cap() {
+    let b: &'static BodyBudget = Box::leak(Box::new(BodyBudget::new(64 << 20)));
+    let (raw, hold) = read_body_capped_hold_in(b, &b"user=x&pass=y"[..], 4096, false);
+    assert_eq!(raw, b"user=x&pass=y");
+    assert_eq!(hold.reserved(), 4096);
+    drop(hold);
+    let body = vec![b'x'; 3 << 20];
+    let (raw, hold) = read_body_capped_hold_in(b, &body[..], 3 << 20, true);
+    assert_eq!(raw.len(), 3 << 20);
+    assert_eq!(hold.reserved(), 3 << 20);
+    drop(hold);
+    assert_eq!(b.cur.lock().unwrap().bytes, 0);
+}
+
+/// `stalled_holders_cannot_ratchet_the_pool_upward` with the fleet split
+/// between the two classes B102 introduced: half uncredentialed, half
+/// credentialed. The bound is the same - one body past the cap - so the
+/// class split must not open a second over-runner.
+#[test]
+fn stalled_mixed_class_holders_cannot_ratchet_the_pool_upward() {
+    const HOLDERS: u64 = 8;
+    const SHARE: u64 = 4;
+    const EXTRA: u64 = 16;
+    let cap = HOLDERS * SHARE;
+    let b = std::sync::Arc::new(BodyBudget::with_wait(
+        cap,
+        std::time::Duration::from_millis(5),
+    ));
+    let gate = std::sync::Arc::new(std::sync::Barrier::new(HOLDERS as usize));
+    let peak = std::sync::Arc::new(AtomicU64::new(0));
+    let hands: Vec<_> = (0..HOLDERS)
+        .map(|i| {
+            let (b, gate, peak) = (b.clone(), gate.clone(), peak.clone());
+            std::thread::spawn(move || {
+                // The class arithmetic alone: no free first chunk, so
+                // every grow below goes through the class rules.
+                let mut h = Hold::default();
+                h.preauth = i % 2 == 0;
+                b.grow(&mut h, SHARE);
+                gate.wait();
+                for _ in 0..EXTRA {
+                    b.grow(&mut h, 1);
+                    peak.fetch_max(b.cur.lock().unwrap().bytes, Ordering::Relaxed);
+                }
+                b.release(h);
+            })
+        })
+        .collect();
+    for h in hands {
+        h.join().unwrap();
+    }
+    let peak = peak.load(Ordering::Relaxed);
+    assert!(
+        peak <= cap + EXTRA,
+        "the mixed pool peaked at {peak} against a cap of {cap}"
+    );
+    assert_eq!(b.cur.lock().unwrap().bytes, 0);
+}
+
 /// The shape that leaked a blocking-pool worker per completed job: a
 /// script that backgrounds something and exits happily. The
 /// descendant inherits stdout/stderr, so the pipes stay open long

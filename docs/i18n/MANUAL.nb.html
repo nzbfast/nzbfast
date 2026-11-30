@@ -724,13 +724,15 @@ verifiseres i bakgrunnen, og den ekte nedlastingen starter når du åpner den f�
 </ul>
 <div class="note"><b>Spillermerknad</b>VLC, IINA, mpv og Infuse åpner alle
 <code>/stream</code>-URL-er. For å kontrollere fra en annen maskin, bruk maskinens LAN-adresse i stedet for
-<code>localhost</code>.</div>
+<code>localhost</code>.
+Med en dashbord-innlogging satt åpner ikke en bar adresse skrevet inn for hånd: gi spilleren spillelisten eller pekerfilen appen deler ut, som har jobbens token.</div>
 <div class="note"><b>Autentiseringsmerknad</b>Med en API-nøkkel satt krever det å åpne en
 parkert biblioteksoppføring over <code>/stream/&lt;id&gt;</code> et per-jobb-token
 (<code>?t=…</code>) - spillere kan ikke sende API-nøkler, så <code>/m3u</code>-overleveringen
 og <code>.strm</code>-pekeren bygger det inn for deg; å lage det (<code>/m3u</code>) krever
 nøkkelen. Ren byte-servering av en allerede aktiv nedlasting forblir åpen, og nøkkelfrie
-installasjoner oppfører seg som før.</div>
+installasjoner oppfører seg som før.
+Med en dashbord-innlogging satt er den ikke åpen: hver <code>/stream</code>-forespørsel krever nøkkelen, jobbens token eller en innlogget nettleser. Overleveringene over har allerede tokenet, også spillelisten for det som lastes ned nå, så spillere virker fortsatt.</div>
 
 <p><b>Å sjekke en mappe lenge etterpå.</b> Hver nedlasting beviser en sjekksum for
 hver fil den henter, og <code>.par2</code>-filene som bar de sjekksummene ryddes
@@ -760,7 +762,7 @@ hvilken som helst server inn i eller ut av poolen. Hver server har:</p>
 <div class="tblwrap"><table>
 <tr><th>Felt</th><th>Merknader</th></tr>
 <tr><td>Host / port</td><td>Bruk SSL-port <b>563</b>. TLS koster ingenting målbart - nzbfast krypterer alltid.</td></tr>
-<tr><td>Brukernavn / passord</td><td>Lagres lokalt i <code>config.local.json</code>, vises aldri tilbake til nettleseren. Lar du passord stå tomt ved redigering, beholdes det lagrede. Passord er <a href="#passwords">tilslørt på disken, ikke kryptert</a>.</td></tr>
+<tr><td>Brukernavn / passord</td><td>Lagres lokalt i <code>config.local.json</code>, vises aldri tilbake til nettleseren. Lar du passord stå tomt ved redigering, beholdes det lagrede, med mindre du endrer vert eller port: da beholdes det ikke, og du skriver det inn på nytt. Passord er <a href="#passwords">tilslørt på disken, ikke kryptert</a>.</td></tr>
 <tr><td>Tilkoblinger</td><td>Samtidige tilkoblinger per server. Bruk <b>Tilkoblingsjustering</b> (<a href="#performance">§14</a>) for å finne hver leverandørs optimale punkt i stedet for å gjette høyt.</td></tr>
 <tr><td>Nivå (trinn)</td><td>0 = primær; høyere nivåer er fyllservere, som bare spørres om artikler hvert lavere nivå bommet på. Sett kontoer uten grense på 0, blokk-kontoer på 1+.</td></tr>
 <tr><td>Blokkstørrelse (GB)</td><td>For blokk-kontoer (betal-per-GB): nzbfast sporer forbruk over levetiden mot dette og slutter å bruke serveren når den er brukt opp (advarsel ved 85 %).</td></tr>
@@ -997,7 +999,7 @@ spørre dem også. Hva funksjonen gjør, og hvordan du søker med den, står i
 <tr><th>Felt</th><th>Hva det gjør</th></tr>
 <tr><td>Navn</td><td>En merkelapp du velger selv, og identiteten dagens tellere og grenser føres under. Å gi en linje nytt navn begynner en ny linje, så skriv inn nøkkelen på nytt.</td></tr>
 <tr><td>API-adresse</td><td>API-adressen til nettstedet. Den vanlige nettadressen holder; en Prowlarr- eller NZBHydra2-linje ser ut som <code>http://host:9696/1/api</code>.</td></tr>
-<tr><td>API-nøkkel</td><td>Fra kontosiden din på det nettstedet. Blir på denne maskinen, sendes bare til nettstedet den hører til, vises aldri igjen og skrives aldri i loggen. Tom beholder den lagrede.</td></tr>
+<tr><td>API-nøkkel</td><td>Fra kontosiden din på det nettstedet. Blir på denne maskinen, sendes bare til nettstedet den hører til, vises aldri igjen og skrives aldri i loggen. Tom beholder den lagrede så lenge adressen blir på samme nettsted; flytt den til et annet nettsted, og skriv inn nøkkelen på nytt.</td></tr>
 <tr><td>Søk per dag</td><td>Hvor mange søk denne kontoen får bruke per dag. 0 = ubegrenset, og standard.</td></tr>
 <tr><td>Nedlastinger per dag</td><td>Hvor mange hentinger den får bruke per dag. 0 = ubegrenset. Begge tellerne begynner på nytt ved midnatt UTC.</td></tr>
 <tr><td>på, Test</td><td><b>på</b> er det som gjør en linje søkbar; ta bort haken for å beholde en konto uten å bruke den. <b>Test</b> spør nettstedet hva det støtter og viser svaret, eller feilen, på stedet.</td></tr>

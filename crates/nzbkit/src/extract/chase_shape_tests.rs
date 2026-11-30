@@ -126,6 +126,32 @@ fn chase_compressed_rar4_inner_one_pass() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// N-UNP-13 (19 Nov 2026 Neon sweep): a compressed single-volume RAR4
+/// posted under a name that gives no index - dotless, or an obfuscated
+/// non-RAR extension. RAR4 headers carry no volume number, so the index
+/// came from the name and came back `usize::MAX`: the frontier sat at
+/// `vols[usize::MAX]` while the worker waited for volume 0, holding the
+/// archive until finish found the set empty and demoted it. An unsplit
+/// entry is volume 0.
+/// NEGATIVE CONTROL, run: without the mapping both names demote.
+#[test]
+fn a_compressed_rar4_with_an_unindexed_name_chases_as_volume_zero() {
+    let f = payload(300_000, 199);
+    let arch = rar4_compressed_archive(&[("F.bin", &f)]);
+    assert_not_store(&arch);
+    for name in ["a8f3b2c1d9e0", "a8f3b2c1d9e0.bin"] {
+        let dir = tmpdir("chase-v4-unindexed");
+        let ex = Arc::new(Extractor::new(&dir, 1, true));
+        ex.anchor();
+        feed(&ex, 0, name, &arch, 7000, 13);
+        let rep = finish_within(&ex, 60).unwrap();
+        assert!(rep.fallbacks.is_empty(), "{name}: {:?}", rep.fallbacks);
+        assert_eq!(std::fs::read(dir.join("F.bin")).unwrap(), f, "{name}");
+        assert_eq!(dir_files(&dir), vec!["F.bin".to_string()], "{name}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 /// A compressed RAR4 member split across volumes, both naming
 /// schemes: `.partNN.rar` (1-based, shifts down) and old-style
 /// `.rar`/`.r00`/`.r01` (already 0-based) - the volume index comes

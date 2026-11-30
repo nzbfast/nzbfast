@@ -92,8 +92,23 @@ pub(super) fn build_rig(
             "lean - article CRCs skipped once PAR2 covers a file (single-CRC32 in-stream; end-of-job verification unchanged)"
         );
     }
+    // B077 (18 Nov 2026 sweep): count only the par2-main slots that can
+    // still DRAIN. The counter is decremented solely on a slot's
+    // `remaining` 1 -> 0 transition, so a par2-main slot that starts with
+    // nothing to fetch - a second listing of the index whose every id is
+    // a cross-file repeat, or a `<file>` whose only segment the parser
+    // dropped - never paid its completion, and the set never activated
+    // for ANY slot: no in-stream verify, an inert tail give-up, and settle
+    // fetching every recovery volume for a disk pass on a clean post.
+    //
+    // ONLY the counter moves. `n_par2_slots` below still counts every
+    // par2-main slot, because the bootstrap election and the no-parity
+    // hook read it as "the NZB named an index", and an all-dead index
+    // must not let the drop-behind DROP volumes a set-less disk pass may
+    // still want (with every main dead the counter is 0 and nothing ever
+    // decrements it, exactly as before).
     let n_par2_slots = slots.iter().filter(|s| s.is_par2_main).count();
-    let par2_outstanding = Arc::new(AtomicUsize::new(n_par2_slots));
+    let par2_outstanding = Arc::new(AtomicUsize::new(drainable_par2_mains(slots)));
     // NOTE: no `verifier.set_off()` when n_par2_slots == 0 any more. A
     // fully obfuscated post (issue #14) names no par2 anywhere, yet its
     // recovery volumes identify themselves by packet magic in the first
@@ -668,9 +683,65 @@ pub(crate) fn verify_gate_waits_value(v: Option<&str>) -> bool {
     v != Some("0")
 }
 
+/// The par2-main slots that still owe the activation counter a completion
+/// (B077): those with articles left to fetch. A par2-main slot that starts
+/// at `remaining == 0` has nothing that can ever drain it. With every
+/// main dead this is 0 and the set never activates in-stream, as before
+/// (settle's set-less arm takes it); the duplicate-listing case, where a
+/// live index sits beside a dead copy, is what this repairs.
+pub(super) fn drainable_par2_mains(slots: &[Arc<FileSlot>]) -> usize {
+    slots
+        .iter()
+        .filter(|s| s.is_par2_main && s.remaining.load(Ordering::Relaxed) > 0)
+        .count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn par2_slot(is_main: bool, remaining: usize) -> Arc<FileSlot> {
+        Arc::new(FileSlot {
+            hint: String::new(),
+            hint_is_posted_name: false,
+            yenc_votes: Default::default(),
+            name_choice: std::sync::atomic::AtomicU8::new(crate::unpack::NAME_UNDECIDED),
+            is_par2_main: is_main,
+            sample_skipped: false,
+            par2_name_demoted: Default::default(),
+            par2_sniffed: std::sync::atomic::AtomicBool::new(false),
+            total_segments: 1,
+            posted_bytes: 0,
+            remaining: AtomicUsize::new(remaining),
+            missing: AtomicUsize::new(usize::from(remaining == 0)),
+            errors: AtomicUsize::new(0),
+            deferred: AtomicUsize::new(0),
+            abandoned: AtomicUsize::new(0),
+            capture: std::sync::Mutex::new(None),
+        })
+    }
+
+    /// B077: a par2-main slot with nothing to fetch (a duplicate listing
+    /// of the index, or an index whose only segment the parser dropped)
+    /// owes the activation counter nothing. Counted, it held the counter
+    /// above zero forever and no set ever activated.
+    /// NEGATIVE CONTROL, run: counting every `is_par2_main` slot again
+    /// makes this read 2 and 1.
+    #[test]
+    fn the_activation_counter_counts_only_par2_mains_that_can_drain() {
+        let slots = vec![par2_slot(true, 3), par2_slot(true, 0), par2_slot(false, 5)];
+        assert_eq!(
+            drainable_par2_mains(&slots),
+            1,
+            "the dead duplicate index owes nothing"
+        );
+        let dead = vec![par2_slot(true, 0), par2_slot(false, 5)];
+        assert_eq!(
+            drainable_par2_mains(&dead),
+            0,
+            "an all-dead index owes nothing either"
+        );
+    }
 
     // §94 B went default-ON on 23 Aug 2026; the switch that matters is
     // the one that turns it OFF, and only the exact `0` is that switch.

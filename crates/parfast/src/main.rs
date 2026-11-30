@@ -38,6 +38,15 @@ fn main() -> ExitCode {
         }
     };
     fix_mmap_threshold_when_bounded(&argv0, &args);
+    // The open-file soft limit, raised toward the hard one as `nzbfast`
+    // does at startup. A repair's patch pass opens EVERY damaged member's
+    // destination before it writes any of them, and a create's volume
+    // writer holds a descriptor per volume, so a release of a few hundred
+    // volumes needs a few hundred at once - past macOS's 256 soft default
+    // (a Terminal's and launchd's) a fully recoverable set failed "Too
+    // many open files" and repaired nothing (18 Nov 2026 Mythos sweep
+    // B030; prior sweep A28 for the create side).
+    nzbkit::disk::raise_fd_limit();
     ExitCode::from(parfast::run(&argv0, &args))
 }
 

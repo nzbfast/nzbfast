@@ -323,10 +323,17 @@ fuzz_target!(|data: &[u8]| {
             !serial.clean && !serial.intact,
             "md5_unfinished may only withhold a positive verdict"
         );
-        assert!(
-            serial.resume.is_some(),
-            "md5_unfinished without a snapshot to finish the digest from"
-        );
+        // A snapshot is guaranteed on the CHAIN pass only: the fast tier
+        // never computes a whole-file digest and raises the flag with no
+        // `resume` (N-PAR-03 / F12, 19 Nov 2026). `verify_pass1` picks
+        // the tier from the process setting, so the claim is made only
+        // when that setting is off.
+        if !nzbkit::par2::fast_check_enabled() {
+            assert!(
+                serial.resume.is_some(),
+                "md5_unfinished without a snapshot to finish the digest from"
+            );
+        }
         // Only ever raised over a block the IFSC actually denied: a
         // digest stopped anywhere else would be dropping the FileDesc
         // proof for nothing.

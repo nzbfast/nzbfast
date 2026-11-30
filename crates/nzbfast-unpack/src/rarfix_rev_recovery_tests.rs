@@ -603,3 +603,83 @@ fn revscan_one_repair() {
     let _ = std::fs::remove_dir_all(&work);
     println!("TOTAL {:.3}", elapsed.as_secs_f64() * 1000.0);
 }
+
+/// N-UNP-02 (19 Nov 2026 sweep): EVERY data volume damaged. No volume
+/// matched a slot, so no neighbour name could be derived from and the
+/// rebuilds were published as `rebuilt.part01.rar`... beside the damaged
+/// originals - which the scoped retry after the rebuild never looked at,
+/// and which a later judge weighed as a failed peer set. The damaged
+/// files' own names, tied to this group by the `.rev` stem, name the
+/// rebuilds, so they replace the damage in place.
+#[test]
+fn rev_reconstruct_names_rebuilds_after_the_damaged_volumes_when_none_match() {
+    let dir = temp_dir("all-damaged");
+    let data = build_named_set(&dir, "movie", &[600, 512], 2, false);
+    for n in 1..=2 {
+        let p = dir.join(format!("movie.part{n:02}.rar"));
+        let mut b = std::fs::read(&p).unwrap();
+        b[5..40].fill(0x5a);
+        std::fs::write(&p, b).unwrap();
+    }
+
+    assert!(try_rev_reconstruct(&dir));
+    assert_eq!(
+        std::fs::read(dir.join("movie.part01.rar")).unwrap(),
+        data[0]
+    );
+    assert_eq!(
+        std::fs::read(dir.join("movie.part02.rar")).unwrap(),
+        data[1]
+    );
+    assert!(
+        !snapshot(&dir).keys().any(|n| n.starts_with("rebuilt")),
+        "{:?}",
+        snapshot(&dir).keys().collect::<Vec<_>>()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// ...and with every data volume MISSING, the `.rev` files' own stem and
+/// `.partNN` width name the set.
+#[test]
+fn rev_reconstruct_names_rebuilds_after_the_rev_stem_when_every_volume_is_gone() {
+    let dir = temp_dir("all-missing");
+    let data = build_named_set(&dir, "movie", &[600, 512], 2, false);
+    std::fs::remove_file(dir.join("movie.part01.rar")).unwrap();
+    std::fs::remove_file(dir.join("movie.part02.rar")).unwrap();
+
+    assert!(try_rev_reconstruct(&dir));
+    assert_eq!(
+        std::fs::read(dir.join("movie.part01.rar")).unwrap(),
+        data[0]
+    );
+    assert_eq!(
+        std::fs::read(dir.join("movie.part02.rar")).unwrap(),
+        data[1]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The damaged-name rule is scoped to THIS group's `.rev` stem: another
+/// set's damaged volume sitting at a matching ordinal must never be
+/// overwritten by this set's rebuild.
+#[test]
+fn rev_reconstruct_never_names_a_rebuild_after_another_sets_volume() {
+    let dir = temp_dir("all-missing-foreign");
+    let data = build_named_set(&dir, "movie", &[600, 512], 2, false);
+    std::fs::remove_file(dir.join("movie.part01.rar")).unwrap();
+    std::fs::remove_file(dir.join("movie.part02.rar")).unwrap();
+    let foreign = b"not this set's volume".to_vec();
+    std::fs::write(dir.join("other.part01.rar"), &foreign).unwrap();
+
+    assert!(try_rev_reconstruct(&dir));
+    assert_eq!(
+        std::fs::read(dir.join("other.part01.rar")).unwrap(),
+        foreign
+    );
+    assert_eq!(
+        std::fs::read(dir.join("movie.part01.rar")).unwrap(),
+        data[0]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

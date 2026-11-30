@@ -30,8 +30,11 @@ pub fn disk_stat(path: &std::path::Path) -> Option<(u64, u64)> {
     // only on the Linux `check` job - which is what held main red.
     (unsafe { libc::statvfs(c.as_ptr(), &mut s) } == 0).then(|| {
         (
-            s.f_bavail as u64 * s.f_frsize as u64,
-            s.f_blocks as u64 * s.f_frsize as u64,
+            // Saturating (NP-15): a FUSE or rclone mount that reports
+            // "unlimited" as a huge block count wrapped `2^52 * 4096` to
+            // ZERO free bytes in release, and panicked in debug.
+            (s.f_bavail as u64).saturating_mul(s.f_frsize as u64),
+            (s.f_blocks as u64).saturating_mul(s.f_frsize as u64),
         )
     })
 }
@@ -57,7 +60,13 @@ pub fn disk_stat(path: &std::path::Path) -> Option<(u64, u64)> {
     // exclusively borrowed struct of exactly the type statfs(2) writes.
     // The fields are only read on the `== 0` success path.
     (unsafe { libc::statfs(c.as_ptr(), &mut s) } == 0)
-        .then(|| (s.f_bavail * s.f_bsize as u64, s.f_blocks * s.f_bsize as u64))
+        // Saturating for the same reason as the statvfs arm (NP-15).
+        .then(|| {
+            (
+                s.f_bavail.saturating_mul(s.f_bsize as u64),
+                s.f_blocks.saturating_mul(s.f_bsize as u64),
+            )
+        })
 }
 /// Windows has no statvfs. GetDiskFreeSpaceExW takes a directory (a
 /// file path fails, which the ancestor walk in `free_bytes` absorbs by
@@ -275,6 +284,21 @@ fn schedule_step(steps: &[u64]) -> u64 {
     free
 }
 
+/// May [`disk_stat_walk`] step up from `p` after measuring it failed?
+/// Only when `p` is not there yet (the walk's whole reason) or is a
+/// regular FILE (Windows measures directories only). A directory that
+/// EXISTS and cannot be measured - a stale NFS handle, a mount we may
+/// not search - is an errored filesystem, and stepping up reported the
+/// ROOT filesystem's free space for it as if it were the download
+/// disk's (NP-15). Likewise a path whose own lookup fails for any
+/// reason but absence.
+fn walk_past(p: &std::path::Path) -> bool {
+    match std::fs::metadata(p) {
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        Ok(m) => !m.is_dir(),
+    }
+}
+
 /// (free, total) of the filesystem that holds - or will hold - `path`,
 /// via the same nearest-existing-ancestor walk. The dashboard and the
 /// NZBGet-compat status report went through bare `disk_stat` instead
@@ -286,6 +310,9 @@ pub fn disk_stat_walk(path: &std::path::Path) -> Option<(u64, u64)> {
         if let Some(stat) = disk_stat(p) {
             return Some(stat);
         }
+        if !walk_past(p) {
+            return None;
+        }
         p = match p.parent() {
             // A relative path runs out of ancestors at ""; the cwd is the
             // filesystem it resolves against.
@@ -296,5 +323,25 @@ pub fn disk_stat_walk(path: &std::path::Path) -> Option<(u64, u64)> {
         if p == std::path::Path::new(".") {
             return disk_stat(p);
         }
+    }
+}
+
+#[cfg(test)]
+mod walk_tests {
+    use super::walk_past;
+
+    /// NP-15: the ancestor walk steps up past a path that is not there
+    /// yet, or is a file - never past a directory that exists and could
+    /// not be measured, which is an errored mount and not "the root".
+    #[test]
+    fn the_walk_steps_past_absence_and_files_only() {
+        let dir = std::env::temp_dir().join(format!("nzbfast-np15-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("f");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(walk_past(&dir.join("not-yet")));
+        assert!(walk_past(&file));
+        assert!(!walk_past(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

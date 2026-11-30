@@ -176,7 +176,8 @@ Needs nightly + `cargo install cargo-fuzz`.
   archive with nothing upstream having vetted them.
 - `url_authority_diff` - `nzbkit::urlauth` (`url_host`/`url_netloc`, the
   M12 origin-bound fetch comparison) differentially against the `url`
-  crate - the parser ureq dials with. Seed the corpus with real URLs
+  crate - the parser ureq 2 dialled with; ureq 3 parses with `http::Uri`,
+  see the target's header. Seed the corpus with real URLs
   first: "http://" is a 7-byte magic that coverage feedback alone is
   slow to discover.
 

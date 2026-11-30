@@ -530,6 +530,13 @@ fn sevenz_pass(
         .filter(|f| !f.is_directory)
         .map(|f| f.name.clone())
         .collect();
+    if members.is_empty() {
+        // "Unpacked successfully" having produced nothing is the silent
+        // success the zip and tar arms already refuse: a 0-file or
+        // directory-only container would otherwise read as Produced and
+        // be swept as spent (EE-21).
+        anyhow::bail!("the 7z archive contains no files");
+    }
     let resume = crate::resumeout::plan_pass(publish, &members);
     // Which of them this pass actually opened. Handed to the ledger
     // below: kept on success, removed on failure, because an appended-to
@@ -746,6 +753,28 @@ mod sevenz_extract_tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// EE-21: a container with no file members - empty, or directories
+    /// only - must not report success. The zip and tar arms refuse the
+    /// same shape; without this the archive read as Produced and the
+    /// caller swept it as spent, leaving nothing behind.
+    #[test]
+    fn a_7z_with_no_file_members_is_not_a_success() {
+        use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
+        let dir = tmp("no-files");
+        let bytes = {
+            let mut w = ArchiveWriter::new(std::io::Cursor::new(Vec::new())).unwrap();
+            w.push_archive_entry::<&[u8]>(ArchiveEntry::new_directory("only-a-dir"), None)
+                .unwrap();
+            w.finish().unwrap().into_inner()
+        };
+        std::fs::write(dir.join("hollow.7z"), &bytes).unwrap();
+        let jobs = super::collect_sevenz_archives(&dir).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert!(!super::extract_sevenz(&dir, &jobs, None));
+        assert!(dir.join("hollow.7z").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The disk half of TODO 156 item 5's extract gate: a container

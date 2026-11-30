@@ -3,7 +3,8 @@ use alloc::vec::Vec;
 use crate::{
     ByteReader, DICT_SIZE_MAX, Read,
     decoder::LzmaDecoder,
-    error_eof, error_invalid_data, error_invalid_input, error_out_of_memory, error_unsupported,
+    error_eof, error_invalid_data, error_invalid_input, error_other, error_out_of_memory,
+    error_unsupported,
     filter::{FilterConfig, StreamFilter},
     lz::LzDecoder,
     range_dec::{RangeCoderState, RangeDecoder, SliceRangeReader},
@@ -66,7 +67,7 @@ fn get_dict_size(dict_size: u32) -> crate::Result<u32> {
 /// ```
 pub struct LzmaReader<R> {
     lz: LzDecoder,
-    rc: RangeDecoder<R>,
+    rc: RangeDecoder<ErrLatch<R>>,
     lzma: LzmaDecoder,
     end_reached: bool,
     relaxed_end_cond: bool,
@@ -76,17 +77,77 @@ pub struct LzmaReader<R> {
 impl<R> LzmaReader<R> {
     /// Unwraps the reader, returning the underlying reader.
     pub fn into_inner(self) -> R {
-        self.rc.into_inner()
+        self.rc.into_inner().inner
     }
 
     /// Returns a reference to the inner reader.
     pub fn inner(&self) -> &R {
-        self.rc.inner()
+        &self.rc.inner().inner
     }
 
     /// Returns a mutable reference to the inner reader.
     pub fn inner_mut(&mut self) -> &mut R {
-        self.rc.inner_mut()
+        &mut self.rc.inner_mut().inner
+    }
+}
+
+/// nzbfast (README-nzbfast.md item 15): the byte source under an
+/// [`LzmaReader`], holding on to the first error it returned.
+///
+/// The range decoder's per-byte read is infallible on purpose - a failed
+/// read becomes the byte `1`, which keeps the hot loop free of a branch
+/// (upstream measured 10%). For a slice that is sound: `1` past the end
+/// trips a distance check soon enough. For a `Read` it meant the inner
+/// reader's error was never seen at all: a short pack stream, an `EIO`
+/// or the 7z chase refusing bytes it no longer holds all turned into a
+/// decode of synthetic bytes that ran on until a distance check happened
+/// to trip ("dist overflow", which a caller files as corruption or a bad
+/// password) or the declared size was reached, so a CRC-less member was
+/// returned as a full-length success. The latch keeps the byte path as it
+/// was and lets [`LzmaReader::read`] look once per decode call instead.
+///
+/// Only `read_exact` latches, because that is the only method the range
+/// decoder's byte path calls; `read` forwards untouched, so a caller's own
+/// `Interrupted` retry loop over it is not disturbed. And only once ARMED,
+/// after construction: the constructor's init reads are fallible and hand
+/// their error straight back, and a caller classifies that error by its
+/// payload (nzbkit's 7z probe tells an unreachable header from a corrupt
+/// one that way), so it must arrive as itself and not as the stand-in. An honest stream
+/// never reads past its own end - the encoder's five flush bytes are
+/// exactly what the decoder's last normalize consumes - so the latch
+/// cannot fail a well-formed member.
+pub(crate) struct ErrLatch<R> {
+    inner: R,
+    err: Option<crate::Error>,
+    armed: bool,
+}
+
+impl<R> ErrLatch<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            err: None,
+            armed: false,
+        }
+    }
+}
+
+impl<R: Read> Read for ErrLatch<R> {
+    fn read(&mut self, buf: &mut [u8]) -> crate::Result<usize> {
+        self.inner.read(buf)
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> crate::Result<()> {
+        match self.inner.read_exact(buf) {
+            Ok(()) => Ok(()),
+            Err(error) if !self.armed => Err(error),
+            Err(error) => {
+                if self.err.is_none() {
+                    self.err = Some(error);
+                }
+                Err(error_other("LZMA input failed"))
+            }
+        }
     }
 }
 
@@ -142,13 +203,14 @@ impl<R: Read> LzmaReader<R> {
             dict_size = get_dict_size(min_history_size as u32)?;
         }
 
-        let rc = RangeDecoder::new_stream(reader);
-        let rc = match rc {
+        let rc = RangeDecoder::new_stream(ErrLatch::new(reader));
+        let mut rc = match rc {
             Ok(r) => r,
             Err(e) => {
                 return Err(e);
             }
         };
+        rc.inner_mut().armed = true;
         let lz = LzDecoder::new(get_dict_size(dict_size)? as _, preset_dict);
         let lzma = LzmaDecoder::new(lc, lp, pb);
         Ok(Self {
@@ -239,7 +301,15 @@ impl<R: Read> LzmaReader<R> {
             }
             self.lz.set_limit(copy_size_max as usize);
 
-            match self.lzma.decode(&mut self.lz, &mut self.rc) {
+            let decoded = self.lzma.decode(&mut self.lz, &mut self.rc);
+            // nzbfast: an input failure under this decode wins over whatever
+            // the decode made of the synthetic bytes it was fed - see
+            // `ErrLatch`. Checked before the error arm, so the caller sees
+            // the I/O error and not the "dist overflow" it caused.
+            if let Some(error) = self.rc.inner_mut().err.take() {
+                return Err(error);
+            }
+            match decoded {
                 Ok(_) => {}
                 Err(error) => {
                     if self.remaining_size != u64::MAX || !self.lzma.end_marker_detected() {
@@ -247,6 +317,10 @@ impl<R: Read> LzmaReader<R> {
                     }
                     self.end_reached = true;
                     self.rc.normalize();
+                    // The end-marker path reads one more byte.
+                    if let Some(error) = self.rc.inner_mut().err.take() {
+                        return Err(error);
+                    }
                 }
             }
 
@@ -1381,4 +1455,121 @@ mod tests {
         assert_eq!(lz.flush_partial(&mut out), 13);
         assert_eq!(&out, b"Hello, world!");
     }
+    /// nzbfast item 15: raw LZMA1 of `len` compressible bytes, no end
+    /// marker, the way a 7z LZMA folder carries it.
+    #[cfg(all(feature = "std", feature = "encoder"))]
+    fn raw_lzma1(len: usize) -> (Vec<u8>, Vec<u8>, u8, u32) {
+        use crate::{LzmaOptions, LzmaWriter, Write};
+        let mut plain = Vec::with_capacity(len);
+        let mut x: u32 = 0x9e37_79b9;
+        while plain.len() < len {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            if x >> 30 == 0 {
+                plain.extend_from_slice(&x.to_le_bytes());
+            } else {
+                plain.extend_from_slice(b"one-pass lzma1 member text ");
+            }
+        }
+        plain.truncate(len);
+        let mut options = LzmaOptions::with_preset(6);
+        options.dict_size = 1 << 20;
+        let mut packed = Vec::new();
+        let mut w = LzmaWriter::new_no_header(&mut packed, &options, false).unwrap();
+        let props = w.props();
+        w.write_all(&plain).unwrap();
+        w.finish().unwrap();
+        (packed, plain, props, options.dict_size)
+    }
+
+    /// Hands out `ok` bytes, then fails every read with `kind` (or ends,
+    /// when `kind` is `None`).
+    #[cfg(feature = "std")]
+    struct FailAfter<'a> {
+        data: &'a [u8],
+        ok: usize,
+        kind: Option<std::io::ErrorKind>,
+    }
+
+    #[cfg(feature = "std")]
+    impl std::io::Read for FailAfter<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.ok == 0 {
+                return match self.kind {
+                    Some(kind) => Err(std::io::Error::new(kind, "injected")),
+                    None => Ok(0),
+                };
+            }
+            let n = buf.len().min(self.ok).min(self.data.len());
+            buf[..n].copy_from_slice(&self.data[..n]);
+            self.data = &self.data[n..];
+            self.ok -= n;
+            Ok(n)
+        }
+    }
+
+    #[cfg(all(feature = "std", feature = "encoder"))]
+    fn decode_failing(kind: Option<std::io::ErrorKind>) -> (std::io::Result<()>, usize, usize) {
+        use std::io::Read as _;
+        let (packed, plain, props, dict) = raw_lzma1(1 << 20);
+        let src = FailAfter {
+            data: &packed,
+            ok: packed.len() / 2,
+            kind,
+        };
+        let mut reader =
+            LzmaReader::new_with_props(src, plain.len() as u64, props, dict, None).unwrap();
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; 64 << 10];
+        let result = loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break Ok(()),
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(e) => break Err(e),
+            }
+        };
+        (result, out.len(), plain.len())
+    }
+
+    /// nzbfast item 15 (B177): the inner reader's error reaches the caller.
+    /// Before the latch it became the byte `1` and the decode ran on.
+    #[test]
+    #[cfg(all(feature = "std", feature = "encoder"))]
+    fn an_inner_read_error_surfaces_as_itself() {
+        let (result, got, want) = decode_failing(Some(std::io::ErrorKind::ConnectionAborted));
+        let error = result.expect_err("a failing source decoded to success");
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionAborted, "{error}");
+        assert!(got < want, "decoded {got} of {want} bytes off half a stream");
+    }
+
+    /// The same for a source that simply ends early.
+    #[test]
+    #[cfg(all(feature = "std", feature = "encoder"))]
+    fn an_early_end_of_input_surfaces_as_unexpected_eof() {
+        let (result, got, want) = decode_failing(None);
+        let error = result.expect_err("a truncated source decoded to success");
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof, "{error}");
+        assert!(got < want);
+    }
+
+    /// Control: the whole stream through the same harness decodes exactly,
+    /// so the latch does not fire on an honest stream's last normalize.
+    #[test]
+    #[cfg(all(feature = "std", feature = "encoder"))]
+    fn an_honest_stream_through_the_latch_decodes_exactly() {
+        use std::io::Read as _;
+        for len in [1usize, 13, 4096, 1 << 20] {
+            let (packed, plain, props, dict) = raw_lzma1(len);
+            let src = FailAfter {
+                data: &packed,
+                ok: packed.len(),
+                kind: Some(std::io::ErrorKind::ConnectionAborted),
+            };
+            let mut reader =
+                LzmaReader::new_with_props(src, plain.len() as u64, props, dict, None).unwrap();
+            let mut out = Vec::new();
+            reader.read_to_end(&mut out).unwrap_or_else(|e| panic!("len {len}: {e}"));
+            assert!(out == plain, "len {len}: {} bytes, expected {}", out.len(), plain.len());
+        }
+    }
+
 }

@@ -493,14 +493,19 @@ fn tally(answers: &[ServerAnswer]) -> Option<Tally> {
     // probe, rather than a latched green that unasked articles ride
     // along on. A definite miss elsewhere still buckets below - misses
     // are real evidence however short the probe fell.
-    let unanswered = (0..sampled)
-        .filter(|&i| {
-            voting
-                .iter()
-                .all(|a| !matches!(a.cells.get(i), Some(&Avail::Have) | Some(&Avail::Missing)))
-        })
+    //
+    // PRESENT is what its doc says: some voting server answered Have.
+    // It used to be `sampled - absent`, which counted a cell one server
+    // called Missing and every other left Unknown as present although no
+    // server reported having it - a false Green ("all N sampled ... are
+    // on at least one server") that also skipped the §294 escalation
+    // which would have corrected it (18 Nov 2026 sweep B129). Every cell
+    // that is neither present nor absent is therefore unanswered: no
+    // server had it and not every server ruled it out.
+    let present = (0..sampled)
+        .filter(|&i| voting.iter().any(|a| a.cells.get(i) == Some(&Avail::Have)))
         .count() as u32;
-    let present = sampled as u32 - absent;
+    let unanswered = sampled as u32 - present - absent;
     let answered = voting.len() as u32;
     let sampled = sampled as u32;
     if absent == 0 && unanswered > 0 {
@@ -908,8 +913,15 @@ pub fn score_completable(
     // packet-overhead haircut. An unprobed recovery set is taken at
     // face value; `WithRecovery` then rests on the declaration, which
     // is what the pre-§294 reader assumed implicitly anyway.
+    //
+    // `sampled - absent`, NOT `present`: since B129 `present` counts only
+    // cells some server answered Have, and an Unknown cell must never be
+    // read as lost recovery here either - that would manufacture a miss
+    // one function down from the rule that forbids it.
     let rec_frac = match rec {
-        Some(r) if r.sampled > 0 => f64::from(r.present) / f64::from(r.sampled),
+        Some(r) if r.sampled > 0 => {
+            f64::from(r.sampled.saturating_sub(r.absent)) / f64::from(r.sampled)
+        }
         _ => 1.0,
     };
     // ~68 bytes of packet framing per slice plus the duplicated
@@ -1163,9 +1175,46 @@ mod tests {
             1,
         )
         .unwrap();
-        // Article 0 is missing on both; 1 and 2 each have an Unknown.
-        assert_eq!((s.absent, s.present), (1, 2));
+        // Article 0 is missing on both; 1 and 2 each have an Unknown, so
+        // neither is PRESENT - no server said it has them (B129).
+        assert_eq!((s.absent, s.present), (1, 0));
         assert_eq!(s.bucket, Bucket::Red);
+    }
+
+    /// B129 (18 Nov 2026 sweep): a cell one server called Missing and the
+    /// other never answered is not present anywhere. Counted present, it
+    /// made a Green verdict out of articles no server reported having.
+    #[test]
+    fn a_miss_beside_a_silence_is_not_present() {
+        let s = score(
+            &[answer("a", &[M, M, M, M]), answer("b", &[H, H, U, U])],
+            30,
+            0,
+            1,
+        );
+        assert!(
+            s.as_ref().is_none_or(|s| s.bucket != Bucket::Green),
+            "two articles nobody has scored Green: {s:?}"
+        );
+        // Control: the same pair with b answering Have everywhere is a
+        // real Green, every article present.
+        let g = score(
+            &[answer("a", &[M, M, M, M]), answer("b", &[H, H, H, H])],
+            30,
+            0,
+            1,
+        )
+        .unwrap();
+        assert_eq!((g.bucket, g.present, g.absent), (Bucket::Green, 4, 0));
+        // And a definite miss is still evidence beside the silence.
+        let r = score(
+            &[answer("a", &[M, M, M, M]), answer("b", &[H, H, M, U])],
+            30,
+            0,
+            1,
+        )
+        .unwrap();
+        assert_eq!((r.bucket, r.present, r.absent), (Bucket::Red, 2, 1));
     }
 
     #[test]
@@ -1692,6 +1741,43 @@ mod tests {
             score_completable(&ph(4, 64), Some(&dead_rec), 50 * gb, 5 * gb),
             Completable::No,
             "declared recovery scaled by a dead recovery sample funds nothing"
+        );
+    }
+
+    /// B129's second reader: an Unknown cell in the RECOVERY sample is
+    /// not lost recovery. A cut-short server must fund exactly what the
+    /// same sample with every cell answered would, never less.
+    #[test]
+    fn an_unanswered_recovery_cell_is_not_lost_recovery() {
+        let gb = 1_000_000_000u64;
+        let cut = score_recovery(
+            &[
+                answer("a", &[M, M, M, M, M, M]),
+                answer("b", &[M, H, U, U, U, U]),
+            ],
+            30,
+            5,
+            None,
+        )
+        .expect("a definite miss is a verdict");
+        let whole = score_recovery(
+            &[
+                answer("a", &[M, M, M, M, M, M]),
+                answer("b", &[M, H, H, H, H, H]),
+            ],
+            30,
+            5,
+            None,
+        )
+        .unwrap();
+        assert_eq!((cut.absent, cut.present), (1, 1));
+        assert_eq!((whole.absent, whole.present), (1, 5));
+        let verdict = |r: &RecoveryHealth| score_completable(&ph(1, 64), Some(r), 50 * gb, 10 * gb);
+        assert_eq!(verdict(&whole), Completable::WithRecovery);
+        assert_eq!(
+            verdict(&cut),
+            verdict(&whole),
+            "four unanswered recovery cells were scored as lost recovery"
         );
     }
 

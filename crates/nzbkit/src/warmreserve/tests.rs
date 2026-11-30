@@ -585,3 +585,44 @@ async fn answers_that_land_after_a_trim_park_only_up_to_the_spares() {
     );
     assert_eq!(reserve.counts(), (1, 0), "the other two said goodbye");
 }
+
+/// NP-03: two config rows that are ONE account (same host, port and
+/// user), the first asking for a reserve and the second asking for
+/// nothing (here: disabled). Each row used to set the lease's spares in
+/// turn, so the second zeroed what the first had just queued dials for:
+/// every tick dialled two sessions and QUIT both on arrival, while the
+/// status said the floor was held. The account's ask is the largest of
+/// its rows, set once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_row_for_the_same_account_does_not_zero_the_first() {
+    let mock = provider().await;
+    let first = cfg(&mock, 8, 2);
+    let second = ServerConfig {
+        enabled: false,
+        warm_reserve: None,
+        ..first.clone()
+    };
+    let warm = pool();
+    let budget = ConnBudget::new();
+    let reserve = WarmReserve::new(warm.clone(), budget.clone());
+    reserve.set_servers(&[first.clone(), second.clone()]);
+
+    reserve.tick().await;
+
+    assert_eq!(
+        warm.parked_for(&first).await,
+        2,
+        "the reserve parks its floor instead of quitting what it dialled"
+    );
+    assert_eq!(reserve.counts(), (2, 0));
+    // `parked` is read before the dials, so this tick says 0 of it.
+    let st = reserve.status_for(&first).expect("a status row");
+    assert_eq!(st.effective, 2);
+    // The other order is the same account and the same answer.
+    reserve.set_servers(&[second, first.clone()]);
+    reserve.tick().await;
+    assert_eq!(warm.parked_for(&first).await, 2);
+    assert_eq!(reserve.counts(), (2, 0), "nothing more to dial");
+    let st = reserve.status_for(&first).expect("a status row");
+    assert_eq!((st.effective, st.parked), (2, 2));
+}

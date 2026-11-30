@@ -62,6 +62,12 @@ pub enum Error {
     /// which is this crate's own ceiling on a whole-grid reconstruct: this
     /// one is answered by giving the repair a wider budget.
     RepairTooLarge,
+    /// A group of the protected prefix has no usable recovery record, so
+    /// whether it is damaged cannot be checked, and nothing else needed
+    /// repair (nzbfast-local, sweep 18 Nov 2026 B168). Never "intact":
+    /// the record did not say so. Worded so a caller that sorts "this
+    /// volume has no recovery record" by its text sorts it there.
+    UnverifiableGroup,
 }
 
 impl std::fmt::Display for Error {
@@ -85,6 +91,9 @@ impl std::fmt::Display for Error {
             Self::RepairTooLarge => {
                 f.write_str("RAR 5 recovery needs more working memory than the budget allows")
             }
+            Self::UnverifiableGroup => f.write_str(
+                "RAR 5 volume does not contain a usable recovery record for every group of its data",
+            ),
         }
     }
 }
@@ -190,7 +199,7 @@ pub fn recovery_groups(plan: InlineRecoveryPlan) -> Result<Vec<RecoveryGroup>> {
 /// turned a ~90-byte crafted `{RB}` record into an arbitrarily large
 /// allocation (`group_count = 2^50` asks for a 275 GB vector, which is an
 /// abort wherever the allocator refuses rather than overcommits).
-fn recovery_group_count(plan: InlineRecoveryPlan) -> Result<u64> {
+pub(crate) fn recovery_group_count(plan: InlineRecoveryPlan) -> Result<u64> {
     if plan.group_count == 0 {
         return Err(Error::BadRecoveryChunk);
     }
@@ -253,15 +262,26 @@ pub fn assign_recovery_groups(
 ) -> Result<Vec<Option<usize>>> {
     let groups = recovery_groups(plan)?;
     let span = shard_record_span(plan)?;
-    let mut boundaries = Vec::with_capacity(groups.len());
-    let mut cursor = 0u64;
-    for group in &groups {
-        boundaries.push(cursor);
-        cursor = cursor
-            .checked_add(plan.header_size)
-            .and_then(|value| value.checked_add(group.len))
-            .ok_or(Error::PlanOverflow)?;
-    }
+    // Record boundaries within a shard are EVENLY spaced: every group but
+    // the last is a full `RAR5_RECOVERY_PARITY_PER_RECORD_MAX`, so the
+    // boundary of group `i` is `i` strides, and the last group's start is
+    // one too. Computed rather than searched: a linear `position` over the
+    // boundary table, once per record and again once per candidate shift,
+    // was O(records x groups^2), and a hostile volume of tiny records
+    // behind a wide gap made that hours (review of sweep 18 Nov 2026
+    // B166; nzbfast-local, see vendor/rars/VENDORING.md).
+    let stride = plan
+        .header_size
+        .checked_add(RAR5_RECOVERY_PARITY_PER_RECORD_MAX)
+        .ok_or(Error::PlanOverflow)?;
+    let group_count = groups.len() as u64;
+    let boundary_index = |within: u64| -> Option<usize> {
+        if stride == 0 || within % stride != 0 {
+            return None;
+        }
+        let index = within / stride;
+        (index < group_count).then_some(index as usize)
+    };
 
     // The recovery area starts where shard 0's group 0 record does. Every
     // record knows its own shard_index, so each implies a base; the smallest
@@ -282,7 +302,7 @@ pub fn assign_recovery_groups(
                     .checked_mul(span)
                     .and_then(|value| anchor.checked_add(value))?;
                 let within = offset.checked_sub(shard_base)?;
-                let index = boundaries.iter().position(|&value| value == within)?;
+                let index = boundary_index(within)?;
                 (groups[index].len == parity_len).then_some(index)
             })
             .collect()
@@ -310,8 +330,9 @@ pub fn assign_recovery_groups(
     let explained = |assignment: &[Option<usize>]| assignment.iter().filter(|g| g.is_some()).count();
     let here = explained(&assigned);
     if here > 0 {
-        for shift in boundaries.iter().skip(1) {
-            let Some(alternative) = base.checked_sub(*shift) else {
+        for k in 1..group_count {
+            let Some(alternative) = k.checked_mul(stride).and_then(|shift| base.checked_sub(shift))
+            else {
                 break;
             };
             if alternative < area_floor {

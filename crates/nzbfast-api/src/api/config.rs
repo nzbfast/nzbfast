@@ -9,28 +9,125 @@ fn m_backup_export(
     _api_body: &mut Option<Vec<u8>>,
 ) -> Option<Value> {
     Some({
-        let read_json = |p: &std::path::Path| {
-            std::fs::read(p)
-                .ok()
-                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                .unwrap_or_else(|| json!({}))
+        // AIU-04: the config member must be the config, or the export
+        // must say it is not. A SABnzbd `.ini` (a supported runtime
+        // config) or a JSON file that no longer parses used to come back
+        // as `{}` under a 200 - a backup with no servers in it, and one
+        // that a later import writes OVER the destination's servers. A
+        // config file that does not exist at all is still `{}`: that is
+        // what the source install had.
+        if is_ini_path(ctx.cfg_path) {
+            return Some(json!({
+                "status": false,
+                "error": format!(
+                    "{} is a SABnzbd ini, which a settings backup cannot carry - \
+                     copy that file alongside the backup, or point --config at a \
+                     JSON config",
+                    ctx.cfg_path.display()
+                ),
+            }));
+        }
+        let config = match std::fs::read(ctx.cfg_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+            Err(e) => {
+                return Some(json!({
+                    "status": false,
+                    "error": format!("could not read {}: {e}", ctx.cfg_path.display()),
+                }));
+            }
+            Ok(b) => match serde_json::from_slice::<Value>(&b) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Some(json!({
+                        "status": false,
+                        "error": format!(
+                            "{} is not valid JSON ({e}) - nothing was exported",
+                            ctx.cfg_path.display()
+                        ),
+                    }));
+                }
+            },
         };
-        let apikey_file = std::fs::read_to_string(ctx.cfg_path.with_file_name("apikey"))
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        // The two sibling members get the same three-way split as the
+        // config above (bug sweep 18 Nov 2026, F11). They used to share
+        // one `.ok()` reader, so a settings.json that no longer parsed
+        // exported as `{}` and a restore wrote that `{}` over a healthy
+        // destination's settings; an apikey file that could not be READ
+        // exported as `null`, which import reads as "the source was
+        // keyless" and answers by deleting the destination's key. Only a
+        // file that does not exist is a fact about the source install -
+        // a read error or unparsable contents make the backup
+        // incomplete, and an incomplete backup is refused here rather
+        // than handed out to become a destructive restore later.
+        let settings_path = ctx.cfg_path.with_file_name("settings.json");
+        let settings = match std::fs::read(&settings_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+            Err(e) => {
+                return Some(json!({
+                    "status": false,
+                    "error": format!(
+                        "could not read {}: {e} - nothing was exported",
+                        settings_path.display()
+                    ),
+                }));
+            }
+            // Not an object is the same refusal: settings.json is a map,
+            // and import skips a non-object member, so exporting one
+            // would be a backup that silently restores nothing.
+            Ok(b) => match serde_json::from_slice::<Value>(&b) {
+                Ok(v) if v.is_object() => v,
+                Ok(_) => {
+                    return Some(json!({
+                        "status": false,
+                        "error": format!(
+                            "{} is not a JSON object - nothing was exported",
+                            settings_path.display()
+                        ),
+                    }));
+                }
+                Err(e) => {
+                    return Some(json!({
+                        "status": false,
+                        "error": format!(
+                            "{} is not valid JSON ({e}) - nothing was exported",
+                            settings_path.display()
+                        ),
+                    }));
+                }
+            },
+        };
+        let keyfile = ctx.cfg_path.with_file_name("apikey");
+        let apikey_file = match std::fs::read_to_string(&keyfile) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Some(json!({
+                    "status": false,
+                    "error": format!(
+                        "could not read {}: {e} - nothing was exported",
+                        keyfile.display()
+                    ),
+                }));
+            }
+            Ok(s) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+        };
         info!(target: "config", "settings backup exported to an authenticated caller");
         json!({
             "status": true,
             "backup": {
                 "nzbfast_backup": 1,
                 "version": env!("CARGO_PKG_VERSION"),
-                "config": read_json(ctx.cfg_path),
-                "settings": read_json(&ctx.cfg_path.with_file_name("settings.json")),
+                "config": config,
+                "settings": settings,
                 "apikey_file": apikey_file,
             }
         })
     })
+}
+
+/// A `.ini` config is SABnzbd's format - the same predicate
+/// `Config::load` picks its parser by.
+fn is_ini_path(p: &std::path::Path) -> bool {
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ini"))
 }
 
 fn m_backup_import(
@@ -68,7 +165,33 @@ fn m_backup_import(
                     "status": false,
                     "error": "not an nzbfast backup file",
                 }),
+                // AIU-04: a `.ini` config is SABnzbd's, read by nzbfast
+                // and never written (`setup::write_servers` refuses the
+                // same thing). Writing the bundle's JSON over it broke
+                // the next start (`Config::load` picks the ini parser
+                // from the extension and finds no servers) and the
+                // user's SABnzbd install with it. Refused before
+                // anything is written, so the answer stays all-old.
+                Some(b)
+                    if is_ini_path(ctx.cfg_path)
+                        && b.get("config").is_some_and(Value::is_object) =>
+                {
+                    json!({
+                        "status": false,
+                        "error": format!(
+                            "{} is a SABnzbd ini, which nzbfast reads but cannot \
+                             write - nothing was imported; point --config at a JSON \
+                             config to restore this backup",
+                            ctx.cfg_path.display()
+                        ),
+                    })
+                }
                 Some(b) => {
+                    // The same lock every server edit holds across its
+                    // read and write (AIU-04): an import racing a server
+                    // save must not have its config member renamed over
+                    // by an array that save read before it.
+                    let _cfg = crate::setup::config_write_lock();
                     // Per-file atomicity is not bundle atomicity (review
                     // C18): a later member's refusal must not leave a
                     // hybrid of old and imported startup state. Hold the
@@ -663,7 +786,7 @@ fn m_config(
             // credential mutation in the sense that matters here (it can
             // lock the owner's own tab out), so it takes the same
             // same-site gate as the pair below.
-            (Some("web_logout_all"), _) => match same_site_only(req) {
+            (Some("web_logout_all"), _) => match credential_write_allowed(d, req) {
                 Ok(()) => {
                     d.sessions.drop_all();
                     info!(target: "config", "every dashboard session signed out");
@@ -679,7 +802,7 @@ fn m_config(
             // and worse here because the login form is the thing the
             // owner would then be facing.
             (Some(name @ ("apikey" | "nzbkey" | "web_username" | "web_password")), Some(v)) => {
-                match same_site_only(req) {
+                match credential_write_allowed(d, req) {
                     Ok(()) => match apply_and_save(d, name, v) {
                         Ok((live, saved)) => {
                             info!(
@@ -1223,8 +1346,9 @@ pub(crate) fn dispatch(
 ///
 /// - **POST.** Kills the drive-by NAVIGATION - an `<img>`, an iframe, a
 ///   redirect, a typed link. A cross-site FORM can still POST, hence:
-/// - **Same-site.** `Sec-Fetch-Site` (every browser since 2023 sends it
-///   on every request) must say the request did not come from another
+/// - **Same-site.** `Sec-Fetch-Site` (every current browser sends it on
+///   a request for an https or loopback URL - NOT for plain http to a LAN
+///   address, see `credential_write_allowed`) must say the request did not come from another
 ///   site, and an `Origin`, when present, must match the `Host` we were
 ///   asked on. Both are checked only WHEN PRESENT: curl, the *arr
 ///   clients and every script send neither, and those callers have to
@@ -1233,6 +1357,43 @@ pub(crate) fn dispatch(
 fn credential_mutation_allowed(req: &tiny_http::Request) -> Result<(), String> {
     if req.method() != &tiny_http::Method::Post {
         return Err("POST required to create a key".into());
+    }
+    same_site_only(req)
+}
+
+/// The gate `mode=config`'s credential arms take: [`same_site_only`],
+/// plus the POST half for one narrow case it cannot see (18 Nov 2026
+/// sweep B105).
+///
+/// A browser attaches `Sec-Fetch-Site` only to a request for a
+/// potentially trustworthy URL - https, `localhost`, `127.0.0.1` - so a
+/// daemon reached as `http://192.168.1.50:6789` or `http://nas:6789`
+/// gets none, and a no-cors `<img>` GET carries no `Origin` either. On
+/// such an install with NO key configured the request is authorised by
+/// nothing, so that `<img>` on any page the owner visits passed
+/// `same_site_only` and set a key or login only the attacker knew. A
+/// keyed install is not exposed (the page cannot supply the key, and a
+/// session needs its CSRF header), and a loopback URL is trustworthy so
+/// the browser labels it. So the refusal is exactly: GET, keyless, and
+/// a peer that is not loopback. The dashboard writes credentials by
+/// POST, and a script on another machine can do the same.
+fn credential_write_allowed(d: &Daemon, req: &tiny_http::Request) -> Result<(), String> {
+    let keyless = d.apikey.lock_ok().is_none() && d.nzbkey.lock_ok().is_none();
+    // A same-host reverse proxy (nginx on the NAS forwarding to
+    // 127.0.0.1) makes every remote browser's peer loopback while the
+    // browser still sends no `Sec-Fetch-*` for its plain-http URL. A
+    // forwarding header is the one sign of that a request carries, and a
+    // page cannot strip what the proxy adds, so its PRESENCE is read as
+    // "not a local caller" - never its value, which is not a credential.
+    let forwarded = req.headers().iter().any(|h| {
+        h.field.equiv("Forwarded") || h.field.equiv("X-Forwarded-For") || h.field.equiv("X-Real-IP")
+    });
+    let loopback = !forwarded
+        && req
+            .remote_addr()
+            .is_some_and(|a| a.ip().to_canonical().is_loopback());
+    if req.method() != &tiny_http::Method::Post && keyless && !loopback {
+        return Err("POST required to change a credential from another machine".into());
     }
     same_site_only(req)
 }
@@ -1251,9 +1412,12 @@ fn credential_mutation_allowed(req: &tiny_http::Request) -> Result<(), String> {
 /// always used GET (curl, scripts, the first-run flows the
 /// `firstrun_key` suite pins). Dropping the POST half costs nothing
 /// here: the attack is a browser being used as a confused deputy, and
-/// every browser since 2023 labels such a request `Sec-Fetch-Site:
+/// every current browser labels such a request `Sec-Fetch-Site:
 /// cross-site` whether it came from an `<img>`, an iframe, a redirect or
-/// a cross-site form, GET or POST. A caller that sends no
+/// a cross-site form, GET or POST - for a potentially trustworthy URL
+/// only. Plain http to a LAN address carries no `Sec-Fetch-*` at all,
+/// which `credential_write_allowed` covers for the keyless install
+/// that case exposes. A caller that sends no
 /// `Sec-Fetch-*`/`Origin` at all is not a browser and keeps working,
 /// exactly as the mint gate already allows.
 pub fn same_site_only(req: &tiny_http::Request) -> Result<(), String> {
@@ -1371,6 +1535,81 @@ mod tests {
         assert!(w.contains("categories"), "{v}");
     }
 
+    /// B105 (18 Nov 2026 sweep): a browser sends no `Sec-Fetch-*` to a
+    /// plain-http LAN address, so on a KEYLESS install an `<img>` GET of
+    /// `mode=config&name=web_password&value=..` from another machine
+    /// carried nothing `same_site_only` could refuse, and set a login
+    /// only the attacker knew. That GET is refused now; loopback, POST
+    /// and a keyed install are unchanged.
+    #[test]
+    fn a_keyless_credential_get_from_another_machine_is_refused() {
+        let scratch = std::env::temp_dir().join(format!("nzbfast-b105-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let d = test_daemon(&scratch);
+        let cfg_path = scratch.join("nzbfast.toml");
+        let ctx = ApiCtx {
+            cfg_path: &cfg_path,
+            host_hdr: "",
+            base: "",
+            ua_hdr: "",
+            bootstrap_apikey: false,
+            via_add_only: false,
+        };
+        let lan: std::net::SocketAddr = "192.168.1.9:50000".parse().unwrap();
+        let call = |method: tiny_http::Method, peer: Option<std::net::SocketAddr>, name: &str| {
+            let mut t = tiny_http::TestRequest::new().with_method(method);
+            if let Some(p) = peer {
+                t = t.with_remote_addr(p);
+            }
+            let mut req: tiny_http::Request = t.into();
+            let mut params = std::collections::HashMap::new();
+            params.insert("name".to_string(), name.to_string());
+            params.insert("value".to_string(), "x".to_string());
+            m_config(&d, &mut req, &params, &ctx, &mut None).unwrap()
+        };
+        *d.apikey.lock().unwrap() = None;
+        *d.nzbkey.lock().unwrap() = None;
+        for name in [
+            "apikey",
+            "nzbkey",
+            "web_username",
+            "web_password",
+            "web_logout_all",
+        ] {
+            let v = call(tiny_http::Method::Get, Some(lan), name);
+            assert_eq!(v["status"], false, "keyless LAN GET {name}: {v}");
+            // Put the install back to keyless for the next name (a refused
+            // write changed nothing, but be explicit).
+            assert!(d.apikey.lock().unwrap().is_none() && d.nzbkey.lock().unwrap().is_none());
+        }
+        // Controls: loopback GET (the browser labels a loopback URL, and
+        // the first-run flows use it) and a LAN POST both still work.
+        let v = call(tiny_http::Method::Get, None, "web_logout_all");
+        assert_eq!(v["status"], true, "loopback GET: {v}");
+        // ...unless a same-host reverse proxy forwarded it: the peer is
+        // loopback but the browser was not.
+        {
+            use std::str::FromStr;
+            let mut req: tiny_http::Request = tiny_http::TestRequest::new()
+                .with_header(tiny_http::Header::from_str("X-Forwarded-For: 203.0.113.7").unwrap())
+                .into();
+            let mut params = std::collections::HashMap::new();
+            params.insert("name".to_string(), "web_password".to_string());
+            params.insert("value".to_string(), "x".to_string());
+            let v = m_config(&d, &mut req, &params, &ctx, &mut None).unwrap();
+            assert_eq!(v["status"], false, "proxied loopback GET: {v}");
+        }
+        let v = call(tiny_http::Method::Post, Some(lan), "web_logout_all");
+        assert_eq!(v["status"], true, "LAN POST: {v}");
+        // A keyed install is not exposed - the page cannot supply the
+        // key - so its GET contract is untouched.
+        *d.apikey.lock().unwrap() = Some("k".to_string());
+        let v = call(tiny_http::Method::Get, Some(lan), "web_logout_all");
+        assert_eq!(v["status"], true, "keyed LAN GET: {v}");
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
     /// A19 (bug sweep 9 Nov 2026): behind a reverse proxy that rewrites
     /// `Host`, a sign-in from the daemon's own page carried an Origin
     /// that no longer matched and was refused with a 403. The browser's
@@ -1467,5 +1706,168 @@ mod tests {
         let _ = std::fs::remove_dir_all(&scratch);
         assert_eq!(v["status"], true, "{v}");
         assert_eq!(written, "attackerkey", "a scripted restore still works");
+    }
+
+    /// AIU-04: a SABnzbd `.ini` config is neither exported as `{}` under
+    /// a 200 (a backup with no servers in it) nor overwritten with JSON
+    /// by an import (which breaks the next start and the user's SABnzbd).
+    #[test]
+    fn a_backup_never_pretends_an_ini_config_is_json() {
+        let scratch = std::env::temp_dir().join(format!("nzbfast-bkini-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let d = test_daemon(&scratch);
+        let ini = scratch.join("sabnzbd.ini");
+        let ini_bytes = "[servers]\n[[news.example]]\nhost = news.example\n";
+        std::fs::write(&ini, ini_bytes).unwrap();
+        let ctx = ApiCtx {
+            cfg_path: &ini,
+            host_hdr: "",
+            base: "",
+            ua_hdr: "",
+            bootstrap_apikey: false,
+            via_add_only: false,
+        };
+        let mut req: tiny_http::Request = tiny_http::TestRequest::new().into();
+        let v = m_backup_export(&d, &mut req, &Default::default(), &ctx, &mut None).unwrap();
+        assert_eq!(v["status"], false, "an ini export must refuse: {v}");
+
+        let body = br#"{"nzbfast_backup":1,"config":{"servers":[]},"settings":{"x":1}}"#.to_vec();
+        let mut req: tiny_http::Request = tiny_http::TestRequest::new()
+            .with_method(tiny_http::Method::Post)
+            .into();
+        let v = m_backup_import(&d, &mut req, &Default::default(), &ctx, &mut Some(body)).unwrap();
+        let after = std::fs::read_to_string(&ini).unwrap_or_default();
+        let settings_written = scratch.join("settings.json").exists()
+            && std::fs::read_to_string(scratch.join("settings.json"))
+                .unwrap_or_default()
+                .contains("\"x\"");
+        let _ = std::fs::remove_dir_all(&scratch);
+        assert_eq!(v["status"], false, "{v}");
+        assert_eq!(after, ini_bytes, "the ini was overwritten");
+        assert!(!settings_written, "a refused import wrote a member");
+    }
+
+    /// AIU-04: a JSON config that no longer parses is refused rather than
+    /// exported as `{}`.
+    #[test]
+    fn a_backup_export_of_an_unreadable_config_refuses() {
+        let scratch = std::env::temp_dir().join(format!("nzbfast-bkbad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let d = test_daemon(&scratch);
+        let cfg = scratch.join("config.json");
+        std::fs::write(&cfg, "{\"servers\":[").unwrap();
+        let ctx = ApiCtx {
+            cfg_path: &cfg,
+            host_hdr: "",
+            base: "",
+            ua_hdr: "",
+            bootstrap_apikey: false,
+            via_add_only: false,
+        };
+        let mut req: tiny_http::Request = tiny_http::TestRequest::new().into();
+        let v = m_backup_export(&d, &mut req, &Default::default(), &ctx, &mut None).unwrap();
+        // ...while the seeded, valid config next to it still exports.
+        let good = scratch.join("nzbfast.toml");
+        let ctx_good = ApiCtx {
+            cfg_path: &good,
+            ..ctx
+        };
+        let ok = m_backup_export(&d, &mut req, &Default::default(), &ctx_good, &mut None).unwrap();
+        let _ = std::fs::remove_dir_all(&scratch);
+        assert_eq!(v["status"], false, "{v}");
+        assert_eq!(ok["status"], true, "{ok}");
+        assert!(ok["backup"]["config"]["servers"].is_array(), "{ok}");
+    }
+
+    /// F11 (bug sweep 18 Nov 2026): a settings.json that no longer
+    /// parses is refused, never exported as `{}` - restoring that `{}`
+    /// used to wipe a healthy destination's settings. Control arms: a
+    /// MISSING settings.json still exports (as `{}`, which is what the
+    /// source had), and a valid one round-trips intact.
+    #[test]
+    fn a_backup_export_refuses_a_malformed_settings_file() {
+        let scratch = std::env::temp_dir().join(format!("nzbfast-bkset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let d = test_daemon(&scratch);
+        let cfg = scratch.join("nzbfast.toml");
+        let ctx = ApiCtx {
+            cfg_path: &cfg,
+            host_hdr: "",
+            base: "",
+            ua_hdr: "",
+            bootstrap_apikey: false,
+            via_add_only: false,
+        };
+        let settings = scratch.join("settings.json");
+        let mut req: tiny_http::Request = tiny_http::TestRequest::new().into();
+        let _ = std::fs::remove_file(&settings);
+        let missing = m_backup_export(&d, &mut req, &Default::default(), &ctx, &mut None).unwrap();
+        std::fs::write(&settings, "{\"language\":\"de\",").unwrap();
+        let broken = m_backup_export(&d, &mut req, &Default::default(), &ctx, &mut None).unwrap();
+        std::fs::write(&settings, "[1,2]").unwrap();
+        let not_obj = m_backup_export(&d, &mut req, &Default::default(), &ctx, &mut None).unwrap();
+        std::fs::write(&settings, "{\"language\":\"de\",\"history_limit\":7}").unwrap();
+        let good = m_backup_export(&d, &mut req, &Default::default(), &ctx, &mut None).unwrap();
+        let _ = std::fs::remove_dir_all(&scratch);
+        assert_eq!(
+            broken["status"], false,
+            "malformed settings exported: {broken}"
+        );
+        assert!(broken.get("backup").is_none(), "{broken}");
+        assert_eq!(
+            not_obj["status"], false,
+            "non-object settings exported: {not_obj}"
+        );
+        assert_eq!(missing["status"], true, "{missing}");
+        assert_eq!(missing["backup"]["settings"], json!({}), "{missing}");
+        assert_eq!(good["status"], true, "{good}");
+        assert_eq!(good["backup"]["settings"]["language"], "de", "{good}");
+        assert_eq!(good["backup"]["settings"]["history_limit"], 7, "{good}");
+    }
+
+    /// F11, the key-file half: an apikey file that exists but cannot be
+    /// READ is refused. Exported as `null` it told import "the source
+    /// was keyless", and import answers that by deleting the
+    /// destination's key. Control: a missing key file still exports as
+    /// `null`, and a readable one exports its key.
+    #[test]
+    fn a_backup_export_refuses_an_unreadable_key_file() {
+        let scratch = std::env::temp_dir().join(format!("nzbfast-bkkey-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let d = test_daemon(&scratch);
+        let cfg = scratch.join("nzbfast.toml");
+        let ctx = ApiCtx {
+            cfg_path: &cfg,
+            host_hdr: "",
+            base: "",
+            ua_hdr: "",
+            bootstrap_apikey: false,
+            via_add_only: false,
+        };
+        let keyfile = scratch.join("apikey");
+        let mut req: tiny_http::Request = tiny_http::TestRequest::new().into();
+        let _ = std::fs::remove_file(&keyfile);
+        let missing = m_backup_export(&d, &mut req, &Default::default(), &ctx, &mut None).unwrap();
+        std::fs::write(&keyfile, "sourcekey\n").unwrap();
+        let readable = m_backup_export(&d, &mut req, &Default::default(), &ctx, &mut None).unwrap();
+        // A directory in the key file's place is a read error on every
+        // platform, and for root too (where a mode-0 file still reads).
+        std::fs::remove_file(&keyfile).unwrap();
+        std::fs::create_dir(&keyfile).unwrap();
+        let unreadable =
+            m_backup_export(&d, &mut req, &Default::default(), &ctx, &mut None).unwrap();
+        let _ = std::fs::remove_dir_all(&scratch);
+        assert_eq!(
+            unreadable["status"], false,
+            "unreadable key exported: {unreadable}"
+        );
+        assert!(unreadable.get("backup").is_none(), "{unreadable}");
+        assert_eq!(missing["status"], true, "{missing}");
+        assert!(missing["backup"]["apikey_file"].is_null(), "{missing}");
+        assert_eq!(readable["backup"]["apikey_file"], "sourcekey", "{readable}");
     }
 }

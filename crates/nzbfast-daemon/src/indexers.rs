@@ -638,6 +638,32 @@ pub fn save_indexer_usage(d: &Daemon) {
     }
 }
 
+/// May the NZBLNK ladder spend a grab on `indexer`, whose search answered
+/// a moment ago? The note's sentence when not.
+///
+/// The search snapshotted the ENABLED indexers and then awaited the
+/// network, so by now the user may have disabled or deleted the account.
+/// This read `.is_none_or(...)` and never looked at `enabled`, so a
+/// MISSING config passed it and a disabled one was asked only about its
+/// budget - the stale answer then fetched its enclosure with the removed
+/// credentials and spent a metered grab (Gemini 4 sweep 10 Nov 2026,
+/// DT-10). The watchlist's grab took the same fix on 12 Aug (F6c).
+fn nzblnk_grab_admit(d: &Daemon, indexer: &str) -> Result<(), &'static str> {
+    let mut rt = d.indexer_rt.lock_ok();
+    rt.usage.roll(unix_now());
+    let cfg = d
+        .indexers
+        .lock_ok()
+        .iter()
+        .find(|i| i.name == indexer)
+        .cloned();
+    match cfg.filter(|c| c.enabled) {
+        None => Err("indexer is no longer configured or is disabled"),
+        Some(c) if !rt.usage.grab_allowed(&c) => Err("daily grab budget reached"),
+        Some(_) => Ok(()),
+    }
+}
+
 /// Turn one parsed NZBLNK into a queued job, or say why not.
 ///
 /// The ladder is our own index first (free, offline, and it can emit the
@@ -895,17 +921,8 @@ pub fn resolve_nzblnk(
         ..
     }) = best
     {
-        let allowed = {
-            let mut rt = d.indexer_rt.lock_ok();
-            rt.usage.roll(unix_now());
-            d.indexers
-                .lock_ok()
-                .iter()
-                .find(|i| i.name == indexer)
-                .is_none_or(|c| rt.usage.grab_allowed(c))
-        };
-        if !allowed {
-            notes.push(json!({"indexer": indexer, "skipped": "daily grab budget reached"}));
+        if let Err(why) = nzblnk_grab_admit(d, &indexer) {
+            notes.push(json!({"indexer": indexer, "skipped": why}));
         } else {
             let name = if l.title.is_empty() {
                 item.title.clone()
@@ -916,8 +933,15 @@ pub fn resolve_nzblnk(
             // `<enclosure url>` this indexer's search response chose, so
             // it may not reach a private address other than the
             // indexer's own socket (M12).
+            // B099: the grab is counted when the enclosure fetch succeeds,
+            // because that is when the indexer's allowance is spent - a
+            // refused enqueue below spent it all the same.
             match fetch_url_from(&item.link, &origin)
                 .map_err(|e| e.to_string())
+                .inspect(|_| {
+                    d.indexer_rt.lock_ok().usage.count_grab(&indexer);
+                    save_indexer_usage(d);
+                })
                 .and_then(|f| {
                     d.enqueue_fetched(
                         &f,
@@ -933,8 +957,6 @@ pub fn resolve_nzblnk(
                     .map_err(|e| e.to_string())
                 }) {
                 Ok(Enqueued { nzo_id: nzo, .. }) => {
-                    d.indexer_rt.lock_ok().usage.count_grab(&indexer);
-                    save_indexer_usage(d);
                     return json!({"status": true, "nzo_ids": [nzo], "name": name,
                                   "via": indexer, "partial": false, "notes": notes});
                 }
@@ -1045,6 +1067,47 @@ mod nzblnk_gate_tests {
                 "arrival {i} of {n} should have been admitted"
             );
         }
+    }
+
+    /// DT-10 (Gemini 4 sweep, 10 Nov 2026): the ladder's grab is refused
+    /// for an indexer the user disabled or deleted while its search was
+    /// on the network, not only for one out of budget.
+    #[test]
+    fn a_disabled_or_removed_indexer_is_never_grabbed_from() {
+        let dir = std::env::temp_dir().join(format!("nzbfast-nzblnk-admit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = crate::testutil::test_daemon(&dir);
+        let cfg = |name: &str, enabled: bool, grabs: u32| crate::newznab::IndexerConfig {
+            kind: Default::default(),
+            nzbindex: Default::default(),
+            name: name.into(),
+            url: "http://127.0.0.1:9/".into(),
+            apikey: "k".into(),
+            enabled,
+            priority: 0,
+            hits_per_day: 0,
+            grabs_per_day: grabs,
+        };
+        *d.indexers.lock_ok() = vec![
+            cfg("live", true, 0),
+            cfg("off", false, 0),
+            cfg("spent", true, 1),
+        ];
+        {
+            let mut rt = d.indexer_rt.lock_ok();
+            rt.usage.roll(unix_now());
+            rt.usage.count_grab("spent");
+        }
+        assert_eq!(nzblnk_grab_admit(&d, "live"), Ok(()));
+        assert!(nzblnk_grab_admit(&d, "off").is_err(), "a disabled indexer");
+        assert!(nzblnk_grab_admit(&d, "gone").is_err(), "a removed indexer");
+        assert_eq!(
+            nzblnk_grab_admit(&d, "spent"),
+            Err("daily grab budget reached")
+        );
+        drop(d);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The point of keying per peer: with one shared window, whoever

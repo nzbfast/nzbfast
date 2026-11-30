@@ -289,6 +289,9 @@ public sealed partial class CreatePage : UserControl
             Cost.Refresh();
             WarningBar.IsOpen = Vm.Warnings.Count > 0;
             WarningBar.Message = string.Join("  ", Vm.Warnings);
+            // A plan the core refused is an error, not a note (M46: bad_block_size,
+            // block_count_below_files); its message is the bar's first line.
+            WarningBar.Severity = Vm.PlanRefused ? InfoBarSeverity.Error : InfoBarSeverity.Warning;
 
             CreateButton.IsEnabled = Vm.CreateCommand.CanExecute(null);
             QueueButton.IsEnabled = Vm.AddToQueueCommand.CanExecute(null);
@@ -492,7 +495,7 @@ public sealed partial class CreatePage : UserControl
 
     private void OnUniformSizeCommitted(object sender, RoutedEventArgs e)
     {
-        if (!_syncing && Fmt.ParseSize(UniformSizeBox.Text) is { } size and > 0)
+        if (!_syncing && Fmt.ParseSizeEdit(UniformSizeBox.Text, Vm.UniformFileSize) is { } size and > 0)
         {
             Vm.UniformFileSize = size;
         }
@@ -520,7 +523,7 @@ public sealed partial class CreatePage : UserControl
 
     private void OnPow2SizeCommitted(object sender, RoutedEventArgs e)
     {
-        if (!_syncing && Fmt.ParseSize(Pow2SizeBox.Text) is { } size and > 0)
+        if (!_syncing && Fmt.ParseSizeEdit(Pow2SizeBox.Text, Vm.Pow2LimitSize) is { } size and > 0)
         {
             Vm.Pow2LimitSize = size;
         }

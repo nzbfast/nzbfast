@@ -261,15 +261,33 @@ pub enum Tick {
     /// Ordinary catch-up: walk every minute in `(last, now]` and fire
     /// each entry that matches, one-shots included.
     Advance,
-    /// The local clock ran AHEAD of real time - a DST spring forward, or
-    /// a timezone moved east. The minutes it skipped never happened, so
-    /// their rules do not fire; the last `span` local minutes ending at
-    /// `now` DID elapse, and are walked exactly as [`Tick::Advance`]
-    /// walks, one-shots included. This is what fires the 03:00 resume on
-    /// the night 02:00 becomes 03:00: the loop ticks every 30 s, so the
-    /// jump arrives with one real minute boundary in it, and the landing
-    /// minute is that minute.
-    Jump { span: u32 },
+    /// The local clock ran AHEAD of real time - a DST spring forward, a
+    /// timezone moved east, or a local clock set forward by hand. `span`
+    /// is the real minute boundaries that elapsed (the loop ticks every
+    /// 30 s, so a DST jump arrives with one, and the landing minute is
+    /// it) and `skipped` the local minutes the clock jumped over on top
+    /// of those.
+    ///
+    /// Ruling of 30 Nov 2026 (sweep question Q3): a skipped minute is
+    /// treated as the first instant after the gap, not as time that never
+    /// happened. Until then the skipped hour fired nothing, so a `resume`
+    /// at 02:30 on the night 02:00 becomes 03:00 never ran and the queue
+    /// stayed paused all day. Now:
+    ///
+    /// * the STANDING state (pause/resume, speed limit) is reconciled
+    ///   over the whole window the local clock passed, skipped and real
+    ///   minutes together, as ONE [`SchedEffect::Reconcile`] - so a 02:30
+    ///   pause followed by a 03:00 resume lands resumed, without pausing
+    ///   (and winding down) the active job for an instant in between;
+    /// * the one-shots (`quota_reset`, server toggles) in that window
+    ///   fire once each, in order, as an ordinary walk fires them -
+    ///   unless the skipped stretch is longer than [`MAX_REPLAY_MINUTES`]
+    ///   (a big manual step), where only the real minutes' one-shots fire,
+    ///   for the reason a suspend does not replay them either.
+    ///
+    /// Each skipped minute is visited once and the cursor lands on `now`,
+    /// so nothing in the window can fire a second time.
+    Jump { span: u32, skipped: u32 },
     /// The local clock went BACK while real time went forward - a DST
     /// fall back, or a timezone moved west. Every local minute between
     /// `now` and the cursor has already been walked once, so the cursor
@@ -316,7 +334,8 @@ pub enum Tick {
 ///   real time went forward - a DST fall back, which shows up as a
 ///   `forward` of nearly a whole week (`Hold`);
 /// * local time ran further forward than real time did - a DST spring
-///   forward, +1h in one tick (`Jump`).
+///   forward, +1h in one tick (`Jump`), whose skipped minutes are owed
+///   at the landing.
 pub fn classify_tick(last: u32, now: u32, last_utc: u64, now_utc: u64) -> Tick {
     let elapsed = (now_utc / 60).saturating_sub(last_utc / 60);
     let forward = u64::from((now + WEEK_MINUTES - last) % WEEK_MINUTES);
@@ -330,13 +349,23 @@ pub fn classify_tick(last: u32, now: u32, last_utc: u64, now_utc: u64) -> Tick {
         };
     }
     if forward > elapsed + TICK_SLACK_MINUTES {
-        if backward <= u64::from(MAX_REPLAY_MINUTES) {
+        // Local time went BACK - the shorter way round the week is
+        // backwards. A DST fall back is the hour-sized case; a timezone
+        // moved more than eight hours west is the same event, larger,
+        // and read as a `Jump` of one real minute it rewound the cursor
+        // to `now` and re-fired every rule of the repeated stretch as
+        // local time passed through it again - a `quota_reset` twice in
+        // one evening (Gemini 4 sweep 10 Nov 2026, DT-13). A local clock
+        // moves at most 26 hours on a timezone change, so the hold is
+        // bounded by that.
+        if backward <= u64::from(MAX_REPLAY_MINUTES) || backward < forward {
             return Tick::Hold;
         }
         // `elapsed` is under `forward` here, so the walk stays inside
         // the minutes the local clock actually passed through.
         return Tick::Jump {
             span: elapsed as u32,
+            skipped: (forward - elapsed) as u32,
         };
     }
     Tick::Advance
@@ -371,7 +400,36 @@ pub fn sched_step(
     let mut out = Vec::new();
     let mut cursor = match tick {
         Tick::Advance => last,
-        Tick::Jump { span } => (now + WEEK_MINUTES - span) % WEEK_MINUTES,
+        Tick::Jump { span, skipped } => {
+            // Standing state over everything the local clock passed,
+            // skipped minutes included, applied once (see `Tick::Jump`).
+            let window = span + skipped;
+            let (paused, limit) = catch_up_state(entries, now, window);
+            out.push(SchedEffect::Reconcile {
+                span: window,
+                paused,
+                limit,
+            });
+            // Then the one-shots, in order, each once.
+            let walk = if skipped <= MAX_REPLAY_MINUTES {
+                window
+            } else {
+                span
+            };
+            let mut cursor = (now + WEEK_MINUTES - walk) % WEEK_MINUTES;
+            while cursor != now {
+                cursor = (cursor + 1) % WEEK_MINUTES;
+                for e in entries.iter().filter(|e| e.fires_at(cursor)) {
+                    if matches!(
+                        e.action,
+                        SchedAction::ServerEnable { .. } | SchedAction::QuotaReset
+                    ) {
+                        out.push(SchedEffect::Fire(e.action.clone()));
+                    }
+                }
+            }
+            return (now, tick, out);
+        }
         Tick::Hold => return (last, tick, out),
         Tick::Reconcile { span } => {
             let (paused, limit) = catch_up_state(entries, now, span);
@@ -433,16 +491,26 @@ pub fn apply_action(d: &Arc<Daemon>, a: SchedAction) {
             // 22:30, inside a 22:00 scheduled off window.
             let pause = a == SchedAction::Pause;
             if pause {
+                // Claim it, so the header can say who decided and until
+                // when instead of showing the same word a deliberate
+                // pause gets - BEFORE the flag moves, because the flag's
+                // writer announces the edge and `queue.paused` reads the
+                // source on the way out. And only on a PAUSE: a resume
+                // claiming it left a later pause by a path that sets no
+                // source reading "schedule" (Gemini 4 sweep 10 Nov 2026,
+                // DT-14).
+                *d.pause_source.lock_ok() = "schedule";
                 // Takes the pause from offline too: an off window that
                 // starts while offline must still hold once the
                 // connection comes back.
                 take_pause_cancel_timer(d);
             } else {
                 set_paused_cancel_timer(d, false);
+                // Back to the neutral default once the queue runs, as the
+                // storage release does, so a later pause by a path that
+                // claims nothing is not mistaken for the schedule's.
+                *d.pause_source.lock_ok() = "user";
             }
-            // Claim it, so the header can say who decided and until when
-            // instead of showing the same word a deliberate pause gets.
-            *d.pause_source.lock_ok() = "schedule";
             if pause {
                 d.suspend_active(true); // scheduled pause winds down gracefully
             }

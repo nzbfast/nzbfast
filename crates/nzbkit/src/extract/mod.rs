@@ -133,8 +133,8 @@ pub use crate::names::{
 pub use park::{ParkHook, WireGauge};
 use reasons::*;
 pub use reasons::{
-    SEVENZ_DISK_FALLBACK_PREFIX, SFX_DISK_FALLBACK_PREFIX, TAR_DISK_FALLBACK_PREFIX,
-    ZIP_DISK_FALLBACK_PREFIX,
+    LINK_ENTRY_REASON, SEVENZ_DISK_FALLBACK_PREFIX, SFX_DISK_FALLBACK_PREFIX,
+    TAR_DISK_FALLBACK_PREFIX, ZIP_DISK_FALLBACK_PREFIX,
 };
 mod resume;
 pub use resume::ResumeOutput;
@@ -463,7 +463,8 @@ struct Slot {
     /// How far the mapper's volume bound may be closed. See
     /// [`SizeTrust`].
     size_trust: SizeTrust,
-    /// TODO 118.2 (b): the offset-0 sniff found a 7z container but the
+    /// TODO 118.2 (b): the offset-0 sniff found a 7z container (or, since
+    /// the 18 Nov 2026 sweep's B047, a zip: `zip_awaits_size`) but the
     /// slot's size is not trusted yet, so the head was parked in `holds`
     /// instead of attaching a chase on a claim the poster may have
     /// randomized. The next write that finds the size trusted re-runs the
@@ -472,6 +473,15 @@ struct Slot {
     /// pre-sniff spill, the finish settle) drains the head as an ordinary
     /// hold and the flag is dead.
     head_awaits_size: bool,
+    /// N-UNP-09 (19 Nov 2026 Neon sweep): the first range two ARTICLE
+    /// deliveries (never a repair) disagreed about while this slot was
+    /// chased, in the slot's own offsets. Sticky, and on the slot rather
+    /// than the chase so it survives the forfeit it causes. A chased
+    /// slot's bytes live in a frontier buffer, not a file, so the
+    /// writer-side answers `slot_had_rewrite` and
+    /// `slot_had_conflicting_rewrite` read were never told - this is
+    /// what they read instead.
+    article_conflict: Option<(u64, u64)>,
     /// `vol_sort_key(&name)`, computed once - `reresolve` runs per volume
     /// arrival over EVERY group slot, and recomputing the key allocated
     /// 2-3 Strings per slot per call (quadratic on many-volume sets).
@@ -591,6 +601,20 @@ struct Group {
     arith_ever: bool,
     fallback: bool,
     fallback_reason: Option<String>,
+    /// The container format of a group the one-pass DIRECT map installed
+    /// (a stored 7z, zip or tar whose parts were flipped to `Rar` mode by
+    /// `direct_install`); `None` for a real RAR group. A top-level demote
+    /// of such a group leaves the container materialized for its own disk
+    /// pass, so `fallback_group` marks the reason with that format's
+    /// prefix exactly as the group-less chase arm does.
+    direct_fmt: Option<ChaseFormat>,
+    /// The slots `direct_install` put in this group. A group can ALSO
+    /// hold real RAR volumes (a 7z container and a RAR set sharing an
+    /// inner file land in one group by design), and the container marker
+    /// must never reach those - it would take the RAR volumes out of the
+    /// unrar ladder - so `fallback_group` marks only a group whose every
+    /// member is listed here.
+    direct_slots: Vec<usize>,
     /// sanitized inner-file name → actual output filename. Output files
     /// are OWNED by their group: another archive in the same NZB reusing
     /// an inner name gets its own (disambiguated) file, and a fallback
@@ -634,6 +658,8 @@ impl Group {
             arith_ever: false,
             fallback: false,
             fallback_reason: None,
+            direct_fmt: None,
+            direct_slots: Vec::new(),
             out_names: HashMap::new(),
             routed: HashMap::new(),
             routed_plain: HashMap::new(),
@@ -1012,6 +1038,11 @@ pub struct Extractor {
     /// mark, from a thread that must never take the routing lock, to
     /// decide whether to wake the pager for a park re-evaluation.
     park_live: AtomicBool,
+    /// Test-only: runs once in `write_impl_scratched` after the routing
+    /// lock drops and before the queued jobs write - the window a
+    /// concurrent group demote lands in (Mythos B040).
+    #[cfg(test)]
+    pub(super) after_unlock: Mutex<Option<Box<dyn FnOnce(&Extractor) + Send>>>,
     /// Bytes a drop-behind trim spilled through the OFF-LOCK route
     /// ([`Self::spill_trimmed`]) and then committed. The lock-placement
     /// oracle for the trim, on the route-counter principle of
@@ -1700,6 +1731,8 @@ impl Extractor {
             pager_armed: AtomicBool::new(false),
             pager_active: AtomicBool::new(false),
             park_live: AtomicBool::new(false),
+            #[cfg(test)]
+            after_unlock: Mutex::new(None),
             trim_spilled_off_lock: AtomicU64::new(0),
             spill_settled: Condvar::new(),
             inner: Mutex::new(Inner {
@@ -1894,6 +1927,7 @@ impl Extractor {
             exact_size: 0,
             size_trust: SizeTrust::Unclaimed,
             head_awaits_size: false,
+            article_conflict: None,
             sort_key: None,
             holds: Vec::new(),
             pre_bytes: 0,
@@ -2276,9 +2310,27 @@ impl Extractor {
             .and_then(|k| inner.groups.get(k))
             .and_then(|g| g.chase.as_ref())
         {
-            ctl.cv.notify_all();
+            Self::notify_chase(ctl);
         }
         Ok(())
+    }
+
+    /// Wakes a chase's waiters after a change to what they wait FOR.
+    ///
+    /// `chase_wait_volume` reads its predicate (a volume's total) under
+    /// `ctl.shared` and then waits on `ctl.cv`; a close changes that
+    /// predicate under the BUFFER's own lock. Notifying without taking
+    /// `shared` could fall between the waiter's check and its wait, and
+    /// the wakeup was lost: the worker slept on a closed bound until some
+    /// unrelated event (for the last or only volume, the finish), holding
+    /// the whole volume in RAM meanwhile (Mythos B045). Taking and
+    /// dropping `shared` first means the waiter has either not checked
+    /// yet - and will see the close - or is already parked in `wait`. The
+    /// order (extractor lock, then `shared`) is the one registration in
+    /// `try_attach_chase` already takes.
+    fn notify_chase(ctl: &ChaseCtl) {
+        drop(ctl.shared.lock_ok());
+        ctl.cv.notify_all();
     }
 
     /// TODO 118.2 (b): the ONE mid-stream close an agreed claim still
@@ -2306,7 +2358,7 @@ impl Extractor {
         };
         if size != 0 && ch.buf.is_open() {
             ch.buf.close_total(size);
-            ctl.cv.notify_all();
+            Self::notify_chase(ctl);
         }
         Ok(())
     }
@@ -2603,9 +2655,10 @@ impl Extractor {
                         // shared off-lock flush, and the next write for
                         // a still-Unknown slot lands right back here -
                         // the probe would sit queued until the sniff it
-                        // exists to fetch. Flush it now, off the lock.
-                        drop(g);
-                        self.flush_pending_promote();
+                        // exists to fetch. Flush it now, off the lock -
+                        // and the trim spills the chase relief above
+                        // may have queued with it (N-UNP-08).
+                        self.flush_after_early_exit(g)?;
                         // Whole span parked pre-classification: the
                         // caller keeps the article's identity and joins
                         // it with drain_late_placements once the sniff
@@ -2629,11 +2682,13 @@ impl Extractor {
                         match sniffed {
                             Sniffed::Routed { rar } => routed_rar |= rar,
                             Sniffed::Parked => {
-                                drop(g);
-                                self.flush_pending_promote();
+                                self.flush_after_early_exit(g)?;
                                 return Ok(Persist::Held(Vec::new()));
                             }
-                            Sniffed::Discarded => return Ok(Persist::No),
+                            Sniffed::Discarded => {
+                                self.flush_after_early_exit(g)?;
+                                return Ok(Persist::No);
+                            }
                         }
                         self.drain_holds(inner, slot)?;
                     }
@@ -2674,9 +2729,12 @@ impl Extractor {
                 // buffer (RAM, budget-charged) - not on disk, so never
                 // journalable.
                 SlotMode::RarChase | SlotMode::SevenZ => {
-                    self.chase_span(inner, slot, offset, data)?
+                    self.chase_span(inner, slot, offset, data, repair)?
                 }
-                SlotMode::Discard => return Ok(Persist::No),
+                SlotMode::Discard => {
+                    self.flush_after_early_exit(g)?;
+                    return Ok(Persist::No);
+                }
             }
             // Held-bytes backpressure: one load against the water marks
             // per article at the root (see `extract::park`).
@@ -2698,12 +2756,38 @@ impl Extractor {
         // among the fallible steps, so an error further down can never
         // strand a queued spill - `spills_in_flight` counts it until
         // it runs, and a stranded count would defer every later breach.
-        self.flush_pending_spills()?;
+        //
         // Candidate-password probe for parked encrypted slots (Increment
         // A) - KDF work, so off the lock; cadence-gated to a no-op lock
         // peek on the hot path.
-        self.flush_pw_probe(false)?;
+        //
+        // Either failing still delivers the `pending` forwards taken out
+        // above: they are OTHER articles' held bytes, and dropping them
+        // here lost them for good (Mythos B040).
+        if let Err(e) = self
+            .flush_pending_spills()
+            .and_then(|()| self.flush_pw_probe(false))
+        {
+            if !pending.is_empty() {
+                let _ = self.deliver_fwd(pending);
+            }
+            return Err(e);
+        }
+        #[cfg(test)]
+        if let Some(hook) = self.after_unlock.lock_ok().take() {
+            hook(self);
+        }
         let mut in_place = in_place;
+        // Mythos B040: a job write that fails must not skip what follows.
+        // A group demote that lands after the lock dropped abandons the
+        // inner writers these jobs aim at, so their pwrites fail
+        // (NotConnected) - and a `?` here returned before the taken
+        // `pending` forwards were delivered (those owned bytes were
+        // simply dropped) and before the RarFallback re-route below, the
+        // one step that puts this span into the materialized volume. So
+        // the first error is kept, every step still runs, and it is
+        // returned only if the re-route did not make it moot.
+        let mut job_err: Option<io::Error> = None;
         for j in jobs.iter() {
             let part = &data[j.src_start..j.src_start + j.len];
             // §94 A in-place replay: the piece's DERIVED destination is
@@ -2719,22 +2803,33 @@ impl Extractor {
                 && !j.repair
                 && ip.matches(&self.out_dir, j)
             {
-                j.writer.note_covered(j.file_off, j.len as u64)?;
-                ip.covered += j.len as u64;
+                // Into `job_err` like a pwrite's failure, never `?`: a
+                // demote abandoning this writer must not skip the
+                // `pending` forwards and the RarFallback re-route below
+                // (N-UNP-10, the B040 sibling).
+                match j.writer.note_covered(j.file_off, j.len as u64) {
+                    Ok(()) => ip.covered += j.len as u64,
+                    Err(e) => {
+                        job_err.get_or_insert(e);
+                    }
+                }
                 continue;
             }
-            match &j.crypto {
+            let wrote = match &j.crypto {
                 // The AES runs here, outside the routing lock, under the
                 // file's own crypto mutex.
-                Some(cs) if j.repair => cs.patch(&j.writer, j.file_off, part)?,
-                Some(cs) => cs.ingest(&j.writer, j.file_off, part)?,
+                Some(cs) if j.repair => cs.patch(&j.writer, j.file_off, part),
+                Some(cs) => cs.ingest(&j.writer, j.file_off, part),
                 // A REPAIR rewrite's bytes differ from the damaged ones
                 // it replaces by design, so it keeps the plain door.
-                None if j.repair => j.writer.write_at(j.file_off, part)?,
+                None if j.repair => j.writer.write_at(j.file_off, part),
                 // The article-delivery door: two articles that claim one
                 // range and disagree about it latch a conflict for settle
                 // to fail on (`FileWriter::write_article_at`).
-                None => j.writer.write_article_at(j.file_off, part)?,
+                None => j.writer.write_article_at(j.file_off, part),
+            };
+            if let Err(e) = wrote {
+                job_err.get_or_insert(e);
             }
         }
         // This span breached the cap while another thread's spill was
@@ -2747,11 +2842,17 @@ impl Extractor {
         // (drain_holds / reresolve) deliver now, then this span's own
         // forwards. Each child call runs lock-free here and returns the
         // child's Persist for the frag composition below.
-        if !pending.is_empty() {
-            self.deliver_fwd(pending)?;
-        }
+        // OTHER articles' bytes, so delivered whatever the jobs did, and
+        // an error here is never mooted by this span's re-route.
+        let pending_err = if pending.is_empty() {
+            None
+        } else {
+            self.deliver_fwd(pending).err()
+        };
         let mut fwd_persist: Vec<Persist> = Vec::with_capacity(fwd.len());
-        for f in fwd.iter() {
+        // A failed job already decides this span: its forwards run only
+        // when the jobs went in, as they did before.
+        for f in fwd.iter().filter(|_| job_err.is_none()) {
             // The in-place source travels with the forward. With nested
             // routing on, a store member the root maps is WRITTEN by
             // the child extractor, and a source that stopped here would
@@ -2765,7 +2866,10 @@ impl Extractor {
                 off: ip.off.saturating_add(f.src_start as u64),
                 covered: 0,
             });
-            fwd_persist.push(self.deliver_routed(
+            // As the jobs above (N-UNP-10): a failed forward stops the
+            // forwards, but the RarFallback re-route below still runs and
+            // can make the failure moot.
+            match self.deliver_routed(
                 slot,
                 offset + f.src_start as u64,
                 &f.name,
@@ -2774,7 +2878,13 @@ impl Extractor {
                 &data[f.src_start..f.src_start + f.len],
                 f.repair,
                 child_ip.as_mut(),
-            )?);
+            ) {
+                Ok(p) => fwd_persist.push(p),
+                Err(e) => {
+                    job_err.get_or_insert(e);
+                    break;
+                }
+            }
             if let (Some(ip), Some(c)) = (in_place.as_deref_mut(), child_ip) {
                 ip.covered += c.covered;
             }
@@ -2830,8 +2940,17 @@ impl Extractor {
             let inner = &mut *g;
             if matches!(inner.slots[slot].mode, SlotMode::RarFallback) {
                 self.plain_span(inner, slot, offset, data)?;
+                // The whole span is in the materialized volume now, so a
+                // job that failed against an abandoned inner writer cost
+                // nothing. A pending-forward failure was other bytes.
+                if let Some(e) = pending_err {
+                    return Err(e);
+                }
                 return Ok(Persist::Held(Vec::new()));
             }
+        }
+        if let Some(e) = job_err.or(pending_err) {
+            return Err(e);
         }
         Ok(Self::compose_persist(
             &self.out_dir,
@@ -3119,6 +3238,24 @@ impl Extractor {
         }
     }
 
+    /// The off-lock steps a `write` that returns before the shared
+    /// flush in `write_impl_scratched` still owes (N-UNP-08, 19 Nov 2026
+    /// Neon sweep): the tail-promote probe, the trim spills the routing
+    /// queued, and the wait for a breach it deferred against them. A
+    /// spill left queued keeps `spills_in_flight` raised, so every later
+    /// breach deferred against relief that never ran, and the deferral
+    /// itself leaked onto the next unrelated write.
+    fn flush_after_early_exit(&self, mut g: std::sync::MutexGuard<'_, Inner>) -> io::Result<()> {
+        let wait_spill = std::mem::take(&mut g.defer_breach);
+        drop(g);
+        self.flush_pending_promote();
+        self.flush_pending_spills()?;
+        if wait_spill {
+            self.await_spills_settled();
+        }
+        Ok(())
+    }
+
     /// End-of-download: settle groups that never finished mapping, flush
     /// stray holds, sync writers, and report. A nested child finishes
     /// BEFORE this level's sync phase - its own settle demotes any
@@ -3131,6 +3268,13 @@ impl Extractor {
         // password job - and a miss demotes before the group settle
         // reasons about volumes.
         self.resolve_pw_awaits()?;
+        // Trim spills still queued (N-UNP-08, 19 Nov 2026 Neon sweep)
+        // run BEFORE the chase and 7z finishes below: those drop a
+        // finished volume's writer, and a spill reaching it afterwards
+        // failed a healthy job with NotConnected. A parent's
+        // `flush_pending_fwd` can queue one in this child just before
+        // `c.finish()`, with no write of the child's in between.
+        self.flush_pending_spills()?;
         // Chase workers join FIRST: their sink writes must have landed
         // before the child settles/finishes, and a chase still blocked
         // here (bytes never arrived) aborts and demotes. The 7z workers

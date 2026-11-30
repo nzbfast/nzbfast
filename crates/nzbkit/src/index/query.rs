@@ -133,12 +133,27 @@ pub(super) fn fts_match(query: &str) -> String {
 /// The `LOWER(...)` spelling here and [`fold::sql_twin`] are one
 /// expression in two languages. Change either and change both, or the
 /// two arms of the search start disagreeing about what a stem says.
+///
+/// The LIKEs carry `ESCAPE '\'`, so `p` must be bound through
+/// [`like_escape`]: a user's `%` or `_` is a character to find, not a
+/// wildcard (Gemini4 AIU-14).
 pub(super) fn stem_fold_arm(pfx: &str, p: &str) -> String {
     format!(
         "(REPLACE(REPLACE(REPLACE(LOWER({pfx}stem),'.',' '),'_',' '),'-',' ') \
-           LIKE '%' || {p} || '%' \
-         OR ({pfx}stem_fold <> '' AND {pfx}stem_fold LIKE '%' || {p} || '%'))"
+           LIKE '%' || {p} || '%' ESCAPE '\\' \
+         OR ({pfx}stem_fold <> '' AND {pfx}stem_fold LIKE '%' || {p} || '%' ESCAPE '\\'))"
     )
+}
+
+/// A value to bind into a `LIKE ... ESCAPE '\'` pattern: `\`, `%` and
+/// `_` escaped, so each matches only itself. Every user-typed LIKE in
+/// the index goes through this - unescaped, a query of `%` matched the
+/// whole table (Gemini4 AIU-14). One copy; the NZBLNK filename rung uses
+/// it too.
+pub(super) fn like_escape(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
 }
 
 impl Index {
@@ -300,7 +315,7 @@ impl Index {
                 terms
                     .iter()
                     .enumerate()
-                    .map(|(i, _)| format!("{col} LIKE '%' || ?{} || '%'", i + 1))
+                    .map(|(i, _)| format!("{col} LIKE '%' || ?{} || '%' ESCAPE '\\'", i + 1))
                     .collect::<Vec<_>>()
                     .join(" AND ")
             };
@@ -318,6 +333,7 @@ impl Index {
             terms.len() + 1
         );
         let mut stmt = self.db.prepare(&sql)?;
+        let terms: Vec<String> = terms.iter().map(|t| like_escape(t)).collect();
         let mut params: Vec<&dyn rusqlite::ToSql> =
             terms.iter().map(|t| t as &dyn rusqlite::ToSql).collect();
         params.push(&limit);
@@ -336,8 +352,12 @@ impl Index {
     ///
     /// 1. `stem` equality, which `idx_rel_stem` answers outright;
     /// 2. the FTS index, verified afterwards by normalized containment
-    ///    (FTS matches by token prefix, so an unverified hit would let
-    ///    "abc" claim "abcdefgh");
+    ///    (FTS matches each token by prefix, so a hit can match the
+    ///    header's tokens separately without the header appearing in the
+    ///    stem as one run: "abcd efgh" must not claim "abcdx.efghx").
+    ///    Containment is the rule on purpose, so a header that is a
+    ///    contiguous part of a longer stem DOES resolve to it ("abcd"
+    ///    claims "abcdefgh");
     /// 3. `files.filename`, anchored at the start.
     ///
     /// Rung 3 is a table scan - no index covers `filename` alone - so it
@@ -441,6 +461,19 @@ impl Index {
             return Ok(out);
         }
 
+        // The floor above counts the RAW header, but every rung past 1a
+        // matches loosely, and 2 and 3 match the FOLDED one, which turns `.`, `_` and `-` into
+        // spaces and collapses them. A header of separators (`----`)
+        // folded to "", whose FTS match is empty, so rung 2 ran its
+        // `LIKE '%' || '' || '%'` arm over every row and `contains("")`
+        // verified all of them: an NZBLNK naming nothing queued the
+        // largest recent complete release (bug sweep 18 Nov 2026, B060).
+        // `a---` folding to `a` was the same door with one letter in it.
+        // After 1a, which is exact equality and cannot over-match, so a
+        // stem that really is `a_b_c` still resolves.
+        if want.chars().filter(|c| !c.is_whitespace()).count() < 4 {
+            return Ok(Vec::new());
+        }
         // 1b. Case-insensitively, so a board that SHOUTS the header still
         //     finds the row. Its own statement rather than a UNION ALL arm:
         //     idx_rel_stem is BINARY so this cannot use it, and inside a
@@ -526,8 +559,11 @@ impl Index {
                     "SELECT {REL_COLS} FROM releases WHERE {arm}{extra}
                       ORDER BY first_seen DESC LIMIT ?2"
                 ))?;
-                stmt.query_map(rusqlite::params![want, FIND_SCAN_CAP], release_from_row)?
-                    .collect()
+                stmt.query_map(
+                    rusqlite::params![like_escape(&want), FIND_SCAN_CAP],
+                    release_from_row,
+                )?
+                .collect()
             }
         };
         let mut cands = scan(false)?;
@@ -553,10 +589,7 @@ impl Index {
         // 3. Filenames, anchored. The header's own LIKE metacharacters
         //    are escaped - an obfuscated name is allowed to contain `_`,
         //    and unescaped that is a single-character wildcard.
-        let esc = header
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
+        let esc = like_escape(header);
         // `DISTINCT`, so `FIND_SCAN_CAP` counts RELEASES and not FILE
         // PARTS. Without it the cap is spent on the parts of a handful
         // of releases - a 400-part set eats four fifths of it on its own
@@ -694,8 +727,12 @@ impl Index {
     /// namespace either: with no TMDB key the keyless chain runs OMDb,
     /// which has no TMDB id to give and writes the bare IMDb NUMBER into
     /// this column instead. So `id_src` names the namespace and this
-    /// resolver takes only its own ('' being the legacy, unlabelled
-    /// value - review sweep 7, H2).
+    /// resolver takes only its own: `id_src = 'tmdb'`, and nothing else.
+    /// Legacy unlabelled rows (`id_src = ''`) are NOT admitted - review
+    /// sweep 7 (H2) admitted them, and the bug sweep of 20 Aug
+    /// (212aebf317) took them out of both resolvers, because a pre-label
+    /// row could be an OMDb IMDb number or an AniList id. See the
+    /// tvmaze sibling below for the same rule.
     ///
     /// Returns EVERY movie key filed under the id, not one of them.
     /// Nothing constrains the column to be unique and two shapes make it
@@ -1064,7 +1101,8 @@ mod tests {
     /// needs no key to reach this), and a TMDB series id when a key is
     /// configured; on a movie row it holds the bare IMDb NUMBER when the
     /// keyless chain ran OMDb. So each resolver takes its own namespace
-    /// and the legacy unlabelled rows, and nothing else.
+    /// and nothing else; legacy unlabelled rows answer neither (the
+    /// 20 Aug sweep's 212aebf317, which this doc predated).
     #[test]
     fn an_external_id_resolves_only_within_its_own_namespace() {
         let dir = std::env::temp_dir().join(format!("nzbfast-index-idsrc-{}", std::process::id()));
@@ -1570,6 +1608,15 @@ mod tests {
             ix.find_by_header("7f3", 10).unwrap().is_empty(),
             "too short to identify"
         );
+        // Four RAW characters that fold to fewer than four: separators
+        // fold to spaces, so `----` used to match every row through an
+        // empty LIKE and an empty `contains` (B060).
+        for h in ["----", "....", "_-_-", ". . .", "7f3---", "a---"] {
+            assert!(
+                ix.find_by_header(h, 10).unwrap().is_empty(),
+                "{h:?} names nothing and must resolve to nothing"
+            );
+        }
         teardown(&dir, ix);
     }
 

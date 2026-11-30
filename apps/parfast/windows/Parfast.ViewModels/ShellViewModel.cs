@@ -172,6 +172,14 @@ public sealed class ShellViewModel : Observable, IDisposable
         Settings.Reload();
         ApplySettings();
 
+        // ...and AFTER that, every CHANGED default follows into the Verify form.
+        // The form is built once and reused for every set opened, so a purge or
+        // keep-damaged default turned off in Settings was still submitted on the
+        // next set's repair (18 Nov 2026 sweep, 02). Only the fields that moved
+        // are copied, so a per-job choice made in the Options popover survives an
+        // unrelated settings edit - the macOS VerifyModel.applyChangedDefaults rule.
+        Settings.Changed += (before, after) => Verify.ApplyChangedDefaults(before, after);
+
         _monitor.Refresh();
     }
 
@@ -189,8 +197,26 @@ public sealed class ShellViewModel : Observable, IDisposable
     /// <remarks>
     /// Waiting jobs do not count: they are persisted and come back as they were.
     /// A running or paused one comes back Interrupted and has to start over.
+    /// <para>
+    /// A job HELD while queued is a waiting job too, though it reads Paused since the
+    /// 18 Nov 2026 Mythos sweep: it never started, so closing loses no work. The
+    /// snapshot has no field that says "held, never started", so a paused job counts
+    /// as started when its clock has moved or this window has seen it running (see
+    /// <see cref="StopsWork"/>); the mac app's quit question uses the same rule.
+    /// </para>
     /// </remarks>
-    public bool CloseNeedsConfirmation => _core.QueueSnapshot().Jobs.Any(j => j.IsActive);
+    public bool CloseNeedsConfirmation => _core.QueueSnapshot().Jobs.Any(j => StopsWork(j, _seenRunning));
+
+    /// <summary>Jobs this window has seen Running, so a paused one is known to have started.</summary>
+    private readonly HashSet<long> _seenRunning = [];
+
+    /// <summary>Whether closing under this job stops work in progress.</summary>
+    public static bool StopsWork(JobSnapshot job, IReadOnlySet<long> seenRunning) => job.State switch
+    {
+        JobState.Running => true,
+        JobState.Paused => job.ElapsedMs > 0 || seenRunning.Contains(job.Id),
+        _ => false,
+    };
 
     public VerifyViewModel Verify { get; }
 
@@ -232,7 +258,7 @@ public sealed class ShellViewModel : Observable, IDisposable
             if (Set(ref _mode, value))
             {
                 RaiseAll(nameof(IsVerify), nameof(IsCreate), nameof(IsChecksums), nameof(IsQueue),
-                    nameof(IsSettings), nameof(IsPosting), nameof(LogVisible));
+                    nameof(IsSettings), nameof(IsPosting), nameof(LogVisible), nameof(Log));
                 RevealCommand.Refresh();
             }
         }
@@ -266,9 +292,18 @@ public sealed class ShellViewModel : Observable, IDisposable
     {
         get
         {
+            // Each pane's OWN job, as the mac drawer reads it (RootView.logLines).
+            // It was Verify's or else the progress sheet's, and the sheet holds
+            // whichever job last HAD one: a checksum verify and anything sent with
+            // Add to queue never open it, so Create, Checksums and Posting showed
+            // an earlier, unrelated job's transcript (18 Nov 2026 Mythos sweep,
+            // M59). Queue and Settings have no drawer; the sheet's job stands in.
             var log = _mode switch
             {
                 Mode.Verify => Verify.Log,
+                Mode.Create => JobLog(Create.JobId),
+                Mode.Checksums => JobLog(Checksums.JobId),
+                Mode.Posting => JobLog(Posting.JobId),
                 _ => Progress.Log,
             };
 
@@ -278,6 +313,12 @@ public sealed class ShellViewModel : Observable, IDisposable
             return _decodeErrors.Count == 0 ? log : _decodeErrors.Concat(log).ToList();
         }
     }
+
+    /// <summary>The latest queue snapshot, for the drawer's per-pane job lookup.</summary>
+    private QueueSnapshot _lastQueue = QueueSnapshot.Empty;
+
+    private IReadOnlyList<string> JobLog(long id) =>
+        id < 0 ? [] : _lastQueue.Jobs.FirstOrDefault(j => j.Id == id)?.LogTail ?? [];
 
     private readonly List<string> _decodeErrors = [];
     private readonly HashSet<string> _decodeErrorsSeen = new(StringComparer.Ordinal);
@@ -369,7 +410,9 @@ public sealed class ShellViewModel : Observable, IDisposable
             case DropTarget.Verify when DropRouter.Par2Of(paths) is { } par2:
                 Mode = Mode.Verify;
                 Verify.Open(par2, Settings.VerifyThenRepair);
-                if (!busy)
+                // A refused submit answers -1, and a sheet opened on it sat blank
+                // for ever (N-APP-24).
+                if (!busy && Verify.JobId >= 0)
                 {
                     Progress.Open(Verify.JobId);
                 }
@@ -379,6 +422,21 @@ public sealed class ShellViewModel : Observable, IDisposable
             case DropTarget.ChecksumVerify when DropRouter.ChecksumFileOf(paths) is { } file:
                 Mode = Mode.Checksums;
                 Checksums.Open(file);
+                break;
+
+            // Plain files dropped on the Posting pane are ITS sources; from anywhere
+            // else they start a Create, as they always have. They all went to
+            // Create, which also switched the window away from Posting (F40; the
+            // macOS rule, AppModel.drop).
+            case var _ when Mode == Mode.Posting && Posting.IsAvailable:
+                Posting.Add(paths);
+                break;
+
+            // Likewise on Checksums, unless its Verify side has a file open: then
+            // the drop is a new PAR2 set, as before. Add switches the pane to its
+            // Create side (N-APP-21's Windows sibling; macOS AppModel.drop).
+            case var _ when Mode == Mode.Checksums && (!Checksums.Verifying || Checksums.ChecksumFile is null):
+                Checksums.Add(paths);
                 break;
 
             default:
@@ -413,8 +471,10 @@ public sealed class ShellViewModel : Observable, IDisposable
         {
             Progress.Open(id);
         }
-        else
+        else if (id >= 0)
         {
+            // Not on a refused submit (-1): the job is not in the queue, and
+            // jumping there hid the form that has to be fixed (F60, N-APP-24).
             Mode = Mode.Queue;
         }
     }
@@ -434,6 +494,13 @@ public sealed class ShellViewModel : Observable, IDisposable
         if (_core.TakeDecodeError() is { } decodeError)
         {
             RecordDecodeError(decodeError);
+        }
+
+        NotifyBackgroundFinishes(snapshot);
+        _lastQueue = snapshot;
+        foreach (var job in snapshot.Jobs.Where(j => j.State == JobState.Running))
+        {
+            _seenRunning.Add(job.Id);
         }
 
         // Fixed order, so every screen in the window renders the same instant.
@@ -506,7 +573,38 @@ public sealed class ShellViewModel : Observable, IDisposable
         Raise(nameof(Log));
     }
 
-    private void OnJobFinished(JobSnapshot job)
+    /// <summary>Job ids seen unfinished, so a finish is noticed once, on its transition.</summary>
+    private readonly HashSet<long> _unfinished = [];
+
+    /// <summary>
+    /// The completion toast for a job NOBODY HAS OPEN. Only the job the progress
+    /// sheet shows raised <see cref="ProgressViewModel.Finished"/>, so a job added
+    /// to the queue without its sheet finished silently (Gemini 4 sweep PF-19). A
+    /// finish is a transition, so only a job this window saw unfinished counts:
+    /// a queue restored with finished jobs in it toasts nothing.
+    /// </summary>
+    private void NotifyBackgroundFinishes(QueueSnapshot snapshot)
+    {
+        foreach (var job in snapshot.Jobs)
+        {
+            if (!job.IsFinished)
+            {
+                _unfinished.Add(job.Id);
+                continue;
+            }
+
+            // The sheet's job is OnJobFinished's to announce, under the sheet's own
+            // Notify box, whether the sheet is still open or was dismissed: Close
+            // keeps the job id, so Progress.Finished still fires for it, and this
+            // used to toast it a second time and ignore Notify = off (N-APP-12).
+            if (_unfinished.Remove(job.Id) && Progress.JobId != job.Id)
+            {
+                NotifyFinished(job);
+            }
+        }
+    }
+
+    private void NotifyFinished(JobSnapshot job)
     {
         if (Settings.Notifications && !WindowActive)
         {
@@ -518,6 +616,16 @@ public sealed class ShellViewModel : Observable, IDisposable
                 ? Strings.Fill(Strings.NotifyDoneTitle, "job", job.DisplayTitle)
                 : Strings.Fill(Strings.NotifyFailed, "job", job.DisplayTitle, "reason", reason);
             _host.Notify(title, job.State == JobState.Done ? reason : string.Empty);
+        }
+    }
+
+    private void OnJobFinished(JobSnapshot job)
+    {
+        // The sheet's own "Notify when finished" box is the per-job override; it
+        // was drawn and never read (PF-19).
+        if (Progress.Notify)
+        {
+            NotifyFinished(job);
         }
 
         // A job that finished WITH WARNINGS keeps its sheet open: closing it is
@@ -620,6 +728,7 @@ public sealed class ShellViewModel : Observable, IDisposable
         Verify.Options.KeepDamaged = s.General.KeepDamagedCopies;
         Verify.Options.FastSolver = s.Performance.FastSolver;
         Verify.Options.Threads = s.Performance.Threads;
-        Verify.AutoRepairWhenRepairable = s.AutoRepairOnOpen;
+        // "Verify, then repair" is NOT copied into the pane: Open reads it from
+        // Settings at each open, so it arms that open only (M16).
     }
 }

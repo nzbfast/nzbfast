@@ -124,8 +124,19 @@ final class AppModel: ObservableObject {
     // MARK: - The poll
 
     func refresh() {
-        guard var snapshot = try? core.queueSnapshot() else { return }
+        var snapshot: QueueSnapshot
+        do {
+            snapshot = try core.queueSnapshot()
+        } catch {
+            // Still keeps the last picture, but no longer in silence (M17).
+            noteUnreadable("the queue: \(error.localizedDescription)")
+            return
+        }
+        // A job the decoder left out is said once, and the rest of the queue is
+        // drawn: see QueueSnapshot.init(from:).
+        snapshot.unreadableJobs.forEach(noteUnreadable)
         fillTitles(&snapshot)
+        for job in snapshot.jobs where job.state == .running { seenRunning.insert(job.id) }
         queue = snapshot
         verify.apply(queue: snapshot)
         autoRepairIfDue()
@@ -186,15 +197,32 @@ final class AppModel: ObservableObject {
     ///
     /// It is cleared whether or not the action was carried out. Left
     /// uncleared it falls due again on the next snapshot, and at this poll
-    /// rate that is a shutdown attempt ten times a second - chip C's finding,
-    /// and the reason `clear` is in a `defer` rather than after a success.
+    /// rate that is a shutdown attempt ten times a second - chip C's finding.
+    ///
+    /// CLEARED BEFORE THE ACTION, NOT AFTER IT, and latched. The clear used to
+    /// sit in a `defer` behind `PowerAction.perform`, with a `refresh()` in the
+    /// same `defer`. `NSAppleScript` blocks the main thread while it waits on
+    /// System Events (an Automation consent prompt can hold it for as long as
+    /// the user takes), and the `.common`-mode poll timer still fires inside
+    /// that wait, so each tick re-entered here with the flag still set and
+    /// sent the sleep or shutdown again. And a clear that threw was swallowed
+    /// by `try?`, so the `defer`'s `refresh()` came straight back here and
+    /// recursed until the stack ran out (19 Nov 2026 sweep, N-APP-18).
+    ///
+    /// So: one action per due event. The latch holds until a snapshot shows
+    /// the core no longer due, which is what makes a failed clear safe - it is
+    /// reported once, and the still-due snapshots after it do nothing. No
+    /// `refresh()` here: the core rings the wake on a clear.
     private func runPostActionIfDue() {
-        guard queue.post_action_due else { return }
-        let action = queue.post_action
-        defer {
-            try? core.clearQueuePostAction()
-            refresh()
+        guard queue.post_action_due else {
+            postActionHandled = false
+            return
         }
+        guard !postActionHandled else { return }
+        postActionHandled = true
+        let action = queue.post_action
+        queue.post_action_due = false
+        do { try core.clearQueuePostAction() } catch { report(error) }
         switch action {
         case .none: break
         case .notify:
@@ -203,9 +231,18 @@ final class AppModel: ObservableObject {
             // 5.5: these confirm ONCE, when they are set, so by here the user
             // has already agreed and this only announces it.
             toast = Toast(text: action == .sleep ? S.queueFinishSleep : S.queueFinishShutdown)
-            PowerAction.perform(action)
+            performPowerAction(action)
         }
     }
+
+    /// True from the moment a due post-queue action is taken until a snapshot
+    /// shows the core no longer due. See `runPostActionIfDue`.
+    private var postActionHandled = false
+
+    /// What carries out Sleep and Shut Down. A seam so a test can see the call
+    /// (and re-enter the poll from inside it, as the real AppleScript wait
+    /// does) without putting the machine to sleep.
+    var performPowerAction: (PostAction) -> Void = PowerAction.perform
 
     // MARK: - Notifications
 
@@ -249,7 +286,11 @@ final class AppModel: ObservableObject {
             default: content.body = name
             }
         case (.repairSet, _):
-            content.body = S.notifyRepairDone(set: name)
+            // By the verdict: a repair over an intact set is `complete`, and says
+            // so rather than "repaired" (18 Nov 2026 Mythos sweep, G-F13).
+            content.body = job.survey?.verdict == .complete
+                ? S.notifyVerifyComplete(set: name)
+                : S.notifyRepairDone(set: name)
         case (.create, _):
             let size = job.result?.written?.reduce(Int64(0)) { $0 + $1.size } ?? 0
             content.body = S.notifyCreateDone(set: name, size: Fmt.bytes(size))
@@ -326,6 +367,25 @@ final class AppModel: ObservableObject {
             posting.addSources(paths)
             return
         }
+        // Likewise the Checksums pane, wherever it shows its "files to check"
+        // drop zone: the Create side, and the Verify side before a checksum
+        // file is open. They went to PAR2 Create and switched the pane away
+        // (19 Nov 2026 sweep, N-APP-21). A Verify side that has a file open
+        // keeps the old route, as Verify and Queue do.
+        if mode == .checksums && (checksums.subMode == .create || checksums.file.isEmpty) {
+            checksums.subMode = .create
+            checksums.addSources(paths)
+            return
+        }
+        mode = .create
+        create.addSources(paths)
+    }
+
+    /// Every path as a Create source, whatever its extension: the Finder
+    /// "Create PAR2 with parfast" service, which must not be read as a verify
+    /// of a `.par2` it was pointed at (N-APP-17).
+    func openForCreate(paths: [String]) {
+        guard !paths.isEmpty else { return }
         mode = .create
         create.addSources(paths)
     }
@@ -407,6 +467,46 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// True when quitting now would stop work: a job is running, or paused after
+    /// it STARTED. Read fresh from the core so a job submitted a moment ago
+    /// counts, and from the last snapshot only if the core cannot answer.
+    ///
+    /// Waiting jobs do not count: the store keeps them, and quitting loses no
+    /// work. A job HELD while queued is a waiting job too, though it reads
+    /// `paused` since the 18 Nov 2026 Mythos sweep - so `.paused` alone cannot
+    /// decide it, and the snapshot carries no field that says "held, never
+    /// started". Until it does, a paused job counts as started when it has run
+    /// for any time (`elapsed_ms > 0`) or this app has seen it running; see
+    /// `Self.stopsWork`.
+    var quitNeedsConfirmation: Bool {
+        let jobs = (try? core.queueSnapshot())?.jobs ?? queue.jobs
+        return jobs.contains { Self.stopsWork($0, seenRunning: seenRunning) }
+    }
+
+    /// Jobs this app has seen `.running`, so a paused one is known to have
+    /// started even if it was paused before its clock moved.
+    private(set) var seenRunning: Set<Int64> = []
+
+    /// Whether quitting under this job stops work in progress.
+    static func stopsWork(_ job: JobSnapshot, seenRunning: Set<Int64>) -> Bool {
+        switch job.state {
+        case .running: return true
+        case .paused: return job.elapsed_ms > 0 || seenRunning.contains(job.id)
+        default: return false
+        }
+    }
+
+    /// "Scan another folder": add the folders and verify again, or do NEITHER
+    /// while the set's job is busy (18 Nov 2026 Mythos sweep, M61). False when
+    /// refused or when nothing was picked.
+    @discardableResult
+    func scanAnotherFolder(_ dirs: [String]) -> Bool {
+        guard !dirs.isEmpty, !verify.isBusy else { return false }
+        verify.extraDirs.append(contentsOf: dirs)
+        startVerify()
+        return true
+    }
+
     /// `renameOnly` and `purge` are ONE-SHOT overrides for the buttons that
     /// mean a particular kind of run ("Rename to match set", "Delete .par2
     /// files"). They used to be written into the pane's own options before
@@ -430,6 +530,14 @@ final class AppModel: ObservableObject {
     func startCreate(queueOnly: Bool = false) {
         guard !create.sources.isEmpty else {
             alert = AlertBox(title: S.errorTitle, message: S.errorNoSources)
+            return
+        }
+        // The plan the pane already refused is not submitted from anywhere
+        // else either: the toolbar button and any other caller used to skip
+        // the check `CreateView`'s own buttons make (19 Nov 2026 sweeps,
+        // N-APP-19 / F61). Said, not silent.
+        if let refusal = create.planRefusal {
+            report(refusal)
             return
         }
         let spec = create.spec()
@@ -464,7 +572,9 @@ final class AppModel: ObservableObject {
     }
 
     func startChecksumVerify() {
-        guard !checksums.file.isEmpty else { return }
+        // Not a second verify of the file while the first still runs: the
+        // toolbar button had no guard and queued duplicates (N-APP-21 / F61).
+        guard !checksums.file.isEmpty, !checksums.isBusy else { return }
         if let id = submit(.checksumVerify(ChecksumVerifySpec(file: checksums.file)),
                            showSheet: false) {
             checksums.jobId = id
@@ -587,6 +697,36 @@ final class AppModel: ObservableObject {
         do { try core.settingsSet(merged) } catch { report(error) }
     }
 
+    /// "Reset to defaults": the CORE's defaults (`settingsDefaults`), with the
+    /// queue's own two fields carried over from the core as it stands.
+    ///
+    /// It set the Settings window's draft to `CoreSettings()`, whose values are
+    /// this app's placeholders and not the core's, so a reset wrote recovery
+    /// 10% (the core's is 5, and Settings has no control to put it back), a
+    /// 1 MiB block size, 200 recovery blocks, 100 MiB of recovery and the fast
+    /// solver on - and, being a diff against the queue's live concurrency and
+    /// "When finished", reset the concurrency to 1 and disarmed a "Shut down
+    /// when finished" set on the Queue page (18 Nov 2026 Mythos sweep, M58).
+    /// Windows carries the same two fields (`WithQueueFieldsFromCore`).
+    func resetSettingsToDefaults() {
+        let defaults: CoreSettings, fresh: CoreSettings
+        do {
+            defaults = try core.settingsDefaults()
+            fresh = try core.settingsGet()
+        } catch {
+            report(error)
+            return
+        }
+        var reset = defaults
+        reset.concurrency = fresh.concurrency
+        reset.post_queue_action = fresh.post_queue_action
+        let previous = settings
+        settings = reset
+        verify.applyChangedDefaults(from: previous, to: reset)
+        guard reset != fresh else { return }
+        do { try core.settingsSet(reset) } catch { report(error) }
+    }
+
     /// One field changed in place, by a control that is not the Settings
     /// window (the progress sheet's "Notify me").
     func updateSettings(_ edit: (inout CoreSettings) -> Void) {
@@ -615,6 +755,21 @@ final class AppModel: ObservableObject {
 
     func reveal(_ path: String) {
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+    }
+
+    /// What the poll could not read, each distinct line once.
+    private(set) var unreadableSeen: [String] = []
+
+    /// Says ONCE that part of the core's answer could not be read. The poll
+    /// runs ten times a second and a bad job is bad on every poll, so the same
+    /// line is never raised twice, and after five distinct ones nothing more is
+    /// (the Windows log drawer keeps the same cap). The wording is the Windows
+    /// app's, which has no shared-table key either.
+    private func noteUnreadable(_ line: String) {
+        guard !unreadableSeen.contains(line), unreadableSeen.count < 5 else { return }
+        unreadableSeen.append(line)
+        alert = AlertBox(title: S.errorTitle,
+                         message: "parfast: could not read the core's answer (\(line))")
     }
 
     func report(_ error: Error) {

@@ -201,20 +201,22 @@ int pf_smoke_run(const char *dir) {
     }
     pf_string_free(snap);
 
-    /* ---- 6. a second verify, cancelled from inside the job ----
+    /* ---- 6. a second verify, paused while queued, then cancelled ----
      *
      * Deterministic on purpose. The queue is paused, the job is
-     * submitted and paused, and the queue is let go: the worker then
-     * starts, reaches the FIRST gate in `parfast_session::runner::run`
-     * and parks there. Cancelling releases that park and the job must
+     * submitted and paused, and the queue is let go. A paused QUEUED job
+     * is HELD: it reports `paused` at once and the scheduler does not
+     * start it (Mythos sweep 18 Nov 2026, G-F9; until then it was started
+     * anyway and parked at the first gate in
+     * `parfast_session::runner::run`, holding a slot). Cancelling it must
      * report `cancelled`.
      *
-     * What this does NOT pin is a cancel arriving in the middle of the
-     * hashing of a particular member: making that deterministic needs a
-     * set big enough to be slow, which is a timing assumption in a test
-     * that runs on a loaded CI box. The gate it parks at is the same
-     * `Control::gate` the per-member loop calls, so the mechanism under
-     * test is the same one; what differs is which call site.
+     * What this does NOT pin is a cancel reaching a job a WORKER holds:
+     * from C there is no way to park a worker deterministically, and a
+     * set big enough to be slow is a timing assumption in a test that
+     * runs on a loaded CI box. The Rust queue tests pin that half, with a
+     * hook that parks the worker as it starts
+     * (`queue::tests::mythos_18nov::park_at_start`).
      */
     if (pf_queue_set_paused(s, true) != PF_OK) {
         pf_session_free(s);

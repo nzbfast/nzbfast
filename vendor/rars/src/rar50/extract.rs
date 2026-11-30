@@ -511,9 +511,13 @@ impl FileHeader {
         let output_size = usize::try_from(self.unpacked_size)
             .map_err(|_| Error::InvalidHeader("RAR 5 unpacked size overflows host address size"))?;
         let crc = Crc32::new();
-        // A split member is verified against its LAST fragment's CRC32, and
-        // only that fragment's header carries one, so this header saying
-        // "no CRC32" means nothing for a fragment: those always compute it.
+        // A split member is verified against its LAST fragment's CRC32,
+        // the only header that carries the MEMBER's CRC32. An earlier
+        // fragment's header says nothing about it either way: WinRAR and
+        // rar stamp one with the CRC32 of that fragment's own PACKED bytes
+        // (see `FileHeader::nonfinal_fragment_digests`), and the rars
+        // writer stamps none. So for a fragment this header's "CRC32 or
+        // no CRC32" is no guide, and a fragment always computes it.
         let crc_wanted =
             self.data_crc32.is_some() || self.is_split_before() || self.is_split_after();
 
@@ -1598,6 +1602,24 @@ impl<'a> DecoderSession<'a> {
         self.buffered_decode_limit.min(policy.flat_output_limit)
     }
 
+    /// Ceiling on a member the streaming decoder bailed on (a filter it
+    /// cannot hold) being decoded BUFFERED instead (nzbfast-local, sweep
+    /// 18 Nov 2026 B160). The buffered limit alone was the gate - 512 MiB
+    /// by default, never derived from the caller's policy - and the
+    /// buffered path may hold TWO copies (the filtered decode, then the
+    /// no-filters retry on a digest miss), so a ~150 KB archive bought
+    /// about 1 GiB of heap on a host whose policy allowed a fraction of
+    /// it. Under a policy the fallback fits in half its working memory;
+    /// past that the bail is the answer.
+    fn fallback_buffered_limit(&self) -> u64 {
+        match &self.policy {
+            Some(policy) => self
+                .buffered_decode_limit
+                .min(policy.working_memory_limit / 2),
+            None => self.buffered_decode_limit,
+        }
+    }
+
     fn write_file_to(
         &mut self,
         archive: &Archive,
@@ -1626,8 +1648,8 @@ impl<'a> DecoderSession<'a> {
                 // ceiling, decode it buffered instead.
                 Err(error)
                     if counting.written == 0
-                        && file.unpacked_size <= self.buffered_decode_limit
-                        && file.packed_size() <= self.buffered_decode_limit
+                        && file.unpacked_size <= self.fallback_buffered_limit()
+                        && file.packed_size() <= self.fallback_buffered_limit()
                         && is_streaming_filter_bail(&error) => {}
                 other => return other,
             }
@@ -1643,6 +1665,9 @@ impl<'a> DecoderSession<'a> {
         let decoded = match file.verify_integrity_with_keys(&decoded.data, decoded.keys.as_ref()) {
             Ok(()) => decoded,
             Err(filtered_error) => {
+                // The failed decode is not read again: free it before the
+                // retry allocates a second member-sized buffer (B160).
+                drop(decoded);
                 let unfiltered = if let Some(cp) = &checkpoint {
                     self.decoder.restore_checkpoint(cp);
                     file.decoded_data_with_mode(
@@ -2167,15 +2192,46 @@ where
 /// `Sync`; it must not block for long and must not call back into the
 /// extraction.
 pub fn extract_volume_sequence_to_with_progress<P, F, C>(
-    mut next_volume: P,
+    next_volume: P,
     options: crate::ArchiveReadOptions<'_>,
-    mut open: F,
+    open: F,
     consumed: C,
 ) -> Result<()>
 where
     P: FnMut(usize) -> Result<Option<Archive>> + Send,
     F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
     C: Fn(usize, u64) + Sync,
+{
+    extract_volume_sequence_to_with_progress_and_redirections(
+        next_volume,
+        options,
+        open,
+        consumed,
+        |_, _| Ok(()),
+    )
+}
+
+/// [`extract_volume_sequence_to_with_progress`] that also hands every
+/// redirection entry (symlink, junction, hard link, file copy) to
+/// `redirect`, in archive order, instead of skipping it in silence - the
+/// sequence twin of [`extract_volumes_to_with_redirections`]. An `Err`
+/// from `redirect` ends the walk with that error. A redirection entry has
+/// no data area, so nothing is read for it either way, and a set with no
+/// such entry never calls `redirect` at all. (nzbfast-local change,
+/// 30 Nov 2026 - re-apply on the next rars re-sync, see
+/// vendor/rars/VENDORING.md.)
+pub fn extract_volume_sequence_to_with_progress_and_redirections<P, F, C, R>(
+    mut next_volume: P,
+    options: crate::ArchiveReadOptions<'_>,
+    mut open: F,
+    consumed: C,
+    mut redirect: R,
+) -> Result<()>
+where
+    P: FnMut(usize) -> Result<Option<Archive>> + Send,
+    F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
+    C: Fn(usize, u64) + Sync,
+    R: FnMut(&ExtractedEntryMeta, &FileRedirection) -> Result<()>,
 {
     let password = options.password;
     let mut split = SplitVolumeState::new();
@@ -2235,7 +2291,8 @@ where
                     resume_at = file_index + 1;
                     match split.advance(file.is_split_before(), file.is_split_after()) {
                         SplitVolumeStep::Regular => {
-                            if file.redirection.is_some() {
+                            if let Some(redirection) = &file.redirection {
+                                redirect(&file.metadata(), redirection)?;
                                 continue;
                             }
                             let meta = file.metadata();
@@ -2405,7 +2462,7 @@ where
     // cannot for a member over the buffered ceiling - that guard predates
     // this path - and once the chain has published a watermark it cannot
     // either, whatever the size.
-    let retry_possible = first.unpacked_size <= session.buffered_decode_limit;
+    let retry_possible = first.unpacked_size <= session.fallback_buffered_limit();
     let mut chain = GrowingChainedReader::new(
         std::mem::take(volumes),
         pending,
@@ -3737,6 +3794,17 @@ struct PoolEntry<'a> {
 }
 
 #[cfg(feature = "parallel")]
+impl PoolEntry<'_> {
+    /// What this member holds while a worker has it: its packed buffer
+    /// AND its output, at the same time, so the in-flight budget charges
+    /// both. Charging only the declared unpacked size let eight workers
+    /// each hold a packed buffer the budget never saw (B161).
+    fn charge(&self) -> u64 {
+        self.unpacked_size.saturating_add(self.file.packed_size())
+    }
+}
+
+#[cfg(feature = "parallel")]
 struct MemberPoolPlan<'a> {
     /// (volume_index, file_index) -> pool sequence number, archive order.
     seq_of: std::collections::HashMap<(usize, usize), usize>,
@@ -3770,8 +3838,14 @@ fn member_pool_eligible(file: &FileHeader, buffered_decode_limit: u64, concurren
         && if file.is_stored() {
             concurrent && file.unpacked_size <= POOL_STORED_MAX
         } else {
-            !file.should_stream_decode(buffered_decode_limit)
-                || pool_streaming_band(file.unpacked_size, buffered_decode_limit)
+            // A pool worker reads the member's whole PACKED range into one
+            // buffer, so a member whose packed size passes the buffered
+            // limit never pools, whatever its unpacked size: the 9 Nov fix
+            // streamed it on the serial path and the band arm below
+            // re-admitted it (nzbfast-local, sweep 18 Nov 2026 B161).
+            file.packed_size() <= buffered_decode_limit
+                && (!file.should_stream_decode(buffered_decode_limit)
+                    || pool_streaming_band(file.unpacked_size, buffered_decode_limit))
         }
 }
 
@@ -4160,7 +4234,7 @@ where
                 let mut start = 0;
                 while start < order.len() {
                     let (members, size) = pool_work_batch_shape(
-                        order[start..].iter().map(|entry| entry.unpacked_size),
+                        order[start..].iter().map(PoolEntry::charge),
                         work_batch_size,
                         work_batch_byte_limit,
                     );
@@ -4250,7 +4324,7 @@ where
                             // nothing to write and the feeder can move on.
                             let (lock, cvar) = &*budget;
                             let mut state = lock.lock().expect("pool budget lock");
-                            state.0 = state.0.saturating_sub(entry.unpacked_size);
+                            state.0 = state.0.saturating_sub(entry.charge());
                             drop(state);
                             cvar.notify_all();
                             Ok(PoolPayload::Written)
@@ -4420,7 +4494,7 @@ where
                                 // refused by `decode_pooled_member`, sweep A12, and never
                                 // reaches here - but the credit stays keyed to the charge,
                                 // which is the invariant, whatever a member decodes to.)
-                                state.0 = state.0.saturating_sub(plan.order[seq].unpacked_size);
+                                state.0 = state.0.saturating_sub(plan.order[seq].charge());
                                 drop(state);
                                 cvar.notify_all();
                             } else if let Some(&seq) =
@@ -4710,7 +4784,7 @@ impl PendingSplitRefs {
                 Ok(()) => return Ok(()),
                 Err(error)
                     if counting.written == 0
-                        && final_file.unpacked_size <= session.buffered_decode_limit
+                        && final_file.unpacked_size <= session.fallback_buffered_limit()
                         && is_streaming_filter_bail(&error) =>
                 {
                     // Buffered retry below; a non-solid member must not see
@@ -5398,6 +5472,64 @@ mod tests {
         BLOCK_CONTINUES_IN_NEXT_VOLUME, BLOCK_TYPE_FILE,
     };
     use super::*;
+
+    /// nzbfast-local, sweep 18 Nov 2026 B161: a member whose PACKED range
+    /// passes the buffered limit never pools, however small it unpacks to,
+    /// and the pool's in-flight budget charges the larger of the two sizes.
+    ///
+    /// The eligibility half is a PIN, not a reproduction: under `cfg(test)`
+    /// `MT_MIN_OUTPUT` is 0, so `pool_streaming_band` - the arm that
+    /// re-admitted the member - is empty in every test build and the old
+    /// predicate refuses this member here too. The charge half reproduces:
+    /// charging the unpacked size alone fails it.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn the_member_pool_bounds_packed_bytes_too() {
+        let limit = 4u64 << 20;
+        let member = |packed: u64| {
+            let mut file = plain_file(b"a.bin", &[0u8; 1 << 10], None);
+            // Small enough to sit in the pool's band under every build's
+            // MT threshold (tests lower it).
+            file.unpacked_size = 4 << 10;
+            file.compression_info = 1 << 7; // a compressed method
+            file.block.data_size = Some(packed);
+            file
+        };
+        assert!(member_pool_eligible(&member(2 << 10), limit, false), "the control pools");
+        assert!(
+            !member_pool_eligible(&member(8 << 20), limit, false),
+            "a packed range past the limit is never buffered on a worker"
+        );
+        let big_packed = member(3 << 20);
+        assert!(big_packed.packed_size() > big_packed.unpacked_size);
+        let entry = PoolEntry {
+            volume_index: 0,
+            file: &big_packed,
+            unpacked_size: big_packed.unpacked_size,
+            ordinal: 0,
+        };
+        assert_eq!(
+            entry.charge(),
+            (3 << 20) + (4 << 10),
+            "charged its packed buffer and its output"
+        );
+    }
+
+    /// nzbfast-local, sweep 18 Nov 2026 B160: the buffered fallback for a
+    /// member the streaming decoder bailed on is bounded by the policy as
+    /// well as by the buffered limit - half its working memory, because
+    /// the retry can hold two copies. With no policy nothing changes.
+    #[test]
+    fn the_filter_bail_fallback_follows_the_policy() {
+        let bare = DecoderSession::new_with_password(None, 512 << 20, DEFAULT_STREAM_WINDOW_LIMIT);
+        assert_eq!(bare.fallback_buffered_limit(), 512 << 20);
+        let tight = DecoderSession::new_with_password(None, 512 << 20, DEFAULT_STREAM_WINDOW_LIMIT)
+            .with_policy(Some(crate::Rar50ExecutionPolicy::from_working_memory(64 << 20)));
+        assert_eq!(tight.fallback_buffered_limit(), 32 << 20);
+        let roomy = DecoderSession::new_with_password(None, 1 << 20, DEFAULT_STREAM_WINDOW_LIMIT)
+            .with_policy(Some(crate::Rar50ExecutionPolicy::from_working_memory(64 << 20)));
+        assert_eq!(roomy.fallback_buffered_limit(), 1 << 20, "never above the buffered limit");
+    }
     use std::cell::RefCell;
     use std::io::Cursor;
     use std::rc::Rc;
@@ -7138,6 +7270,50 @@ mod tests {
         .unwrap();
 
         assert_eq!(seen, vec![(b"link".to_vec(), b"target".to_vec())]);
+    }
+
+    /// The sequence walk (what nzbkit's live chase drives) reports a
+    /// redirection entry instead of skipping it, and an `Err` from the
+    /// callback ends the walk with that error. (nzbfast-local change,
+    /// 30 Nov 2026.)
+    #[test]
+    fn extract_volume_sequence_with_redirections_reports_and_can_refuse() {
+        let entry = || {
+            let mut redirect = plain_file(b"copy", b"", None);
+            redirect.redirection = Some(super::super::FileRedirection {
+                redirection_type: 5,
+                flags: 0,
+                target_name: b"source".to_vec(),
+            });
+            archive_with_blocks(vec![Block::File(redirect)], Vec::new())
+        };
+        let mut seen = Vec::new();
+        let mut first = Some(entry());
+        extract_volume_sequence_to_with_progress_and_redirections(
+            |_| Ok(first.take()),
+            crate::ArchiveReadOptions::default(),
+            never_open,
+            |_, _| {},
+            |meta, redirection| {
+                seen.push((meta.name.clone(), redirection.target_name.clone()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(seen, vec![(b"copy".to_vec(), b"source".to_vec())]);
+
+        let mut first = Some(entry());
+        let refused = extract_volume_sequence_to_with_progress_and_redirections(
+            |_| Ok(first.take()),
+            crate::ArchiveReadOptions::default(),
+            never_open,
+            |_, _| {},
+            |_, _| Err(Error::InvalidHeader("refused by the caller")),
+        );
+        assert!(
+            matches!(refused, Err(Error::InvalidHeader("refused by the caller"))),
+            "{refused:?}"
+        );
     }
 
     /// A member the decode pool accepts: v0 algorithm, non-solid, method 3,

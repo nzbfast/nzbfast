@@ -37,7 +37,10 @@
 use crate::profile::{Content, Profile};
 use crate::rng::Rng;
 
-/// Total generated payload this stage will produce for one profile.
+/// Total generated payload one profile may ask for: its `[source]`
+/// files AND every other length an author writes that the generator
+/// fills with bytes - phantom members, the decoy, siblings at every
+/// level and the SFX stub (see [`requested_payload`]).
 ///
 /// Not a schema rule, because a profile asking for a gigabyte is not
 /// contradictory - it is a test that runs on every push and costs the
@@ -98,6 +101,7 @@ pub enum SourceError {
     /// packets) rather than something a source file smuggles in.
     UnsafeName(String),
     /// The profile asks for more payload than [`MAX_TOTAL_PAYLOAD`].
+    /// `asked` is `u64::MAX` when the lengths do not even sum in a `u64`.
     TooLarge { asked: u64, cap: u64 },
 }
 
@@ -112,11 +116,41 @@ impl std::fmt::Display for SourceError {
             ),
             Self::TooLarge { asked, cap } => write!(
                 f,
-                "[source] asks for {asked} bytes of payload, over the {cap}-byte cap: every \
-                 profile runs on every push, so keep the payload as small as the shape allows"
+                "the post asks for {asked} bytes of payload in memory (the [source] files, \
+                 generated or real, plus every phantom, decoy, sibling and leading_bytes \
+                 length), over the {cap}-byte cap: every profile runs on every push, so keep \
+                 the payload as small as the shape allows"
             ),
         }
     }
+}
+
+/// Every byte a profile asks the generator to fill, summed with checked
+/// arithmetic, or `None` when the lengths do not fit a `u64` at all.
+///
+/// One copy of the budget: [`sources`] reads it, and the posting tool's
+/// own pre-read check is over the files it is about to read, which this
+/// sum then counts again as `[source]` once the override has run.
+/// Lengths only - a sibling's `text` is the author's literal and is as
+/// long as the profile that carries it.
+pub fn requested_payload(profile: &Profile) -> Option<u64> {
+    let r = &profile.recovery;
+    let c = &profile.container;
+    let mut lengths = profile
+        .source
+        .files
+        .iter()
+        .map(|f| f.bytes)
+        .chain(r.phantom_covers.iter().map(|ph| ph.bytes))
+        .chain(r.decoy.iter().map(|d| d.bytes))
+        .chain(c.siblings.iter().map(|s| s.bytes))
+        .chain(
+            c.inner
+                .iter()
+                .flat_map(|l| l.siblings.iter().map(|s| s.bytes)),
+        )
+        .chain(std::iter::once(c.leading_bytes));
+    lengths.try_fold(0u64, u64::checked_add)
 }
 
 /// Generate the payload for one profile.
@@ -127,7 +161,12 @@ impl std::fmt::Display for SourceError {
 /// a profile changes the names and message-ids of the files after it -
 /// which is correct, because it is a different layout.
 pub fn sources(profile: &Profile, rng: &mut Rng) -> Result<Vec<SourceFile>, SourceError> {
-    let asked: u64 = profile.source.files.iter().map(|f| f.bytes).sum();
+    // Every author-written length the generator fills, checked here
+    // because this is the first stage and nothing below allocates a
+    // byte before it runs (Mythos 18 Nov sweep B157: the cap read
+    // `[source]` alone, with an unchecked sum, so a typed extra zero on
+    // a sibling or a phantom reached `vec![0u8; n]` unrefused).
+    let asked = requested_payload(profile).unwrap_or(u64::MAX);
     if asked > MAX_TOTAL_PAYLOAD {
         return Err(SourceError::TooLarge {
             asked,
@@ -351,6 +390,71 @@ mod tests {
                 assert_eq!(asked, 536_870_912);
                 assert_eq!(cap, MAX_TOTAL_PAYLOAD);
             }
+            other => panic!("expected TooLarge, got {other:?}"),
+        }
+    }
+
+    /// Mythos 18 Nov sweep B157: the cap read `[source]` alone, so every
+    /// other length an author writes reached an unchecked allocation.
+    /// Each is now part of one budget, refused before anything is drawn.
+    #[test]
+    fn every_generated_length_counts_against_the_cap() {
+        let over = MAX_TOTAL_PAYLOAD + 1;
+        let src = "[layout]\nname = \"t\"\nseed = 1\n\n[source]\n\
+                   files = [{ name = \"a.bin\", bytes = 1024 }]\n";
+        for extra in [
+            format!(
+                "\n[container]\nkind = \"rar-stored\"\nsiblings = [{{ name = \"n.bin\", bytes = {over} }}]\n"
+            ),
+            format!(
+                "\n[container]\nkind = \"rar-stored\"\n\n[[container.inner]]\nkind = \"rar-stored\"\n\
+                 siblings = [{{ name = \"n.bin\", bytes = {over} }}]\n"
+            ),
+            format!("\n[container]\nkind = \"rar-stored\"\nleading_bytes = {over}\n"),
+            format!(
+                "\n[recovery]\nkind = \"par2\"\nredundancy_pct = 10\n\
+                 phantom_covers = [{{ name = \"p.bin\", bytes = {over} }}]\n"
+            ),
+            format!(
+                "\n[recovery]\nkind = \"par2\"\nredundancy_pct = 10\n\
+                 decoy = {{ name = \"x.par2\", bytes = {over} }}\n"
+            ),
+        ] {
+            let p = Profile::parse(&format!("{src}{extra}")).expect("profile parses");
+            match sources(&p, &mut Rng::from_seed(1)) {
+                Err(SourceError::TooLarge { asked, cap }) => {
+                    assert_eq!(asked, over + 1024, "{extra}");
+                    assert_eq!(cap, MAX_TOTAL_PAYLOAD);
+                }
+                other => panic!("{extra}: expected TooLarge, got {other:?}"),
+            }
+            // The control: the same knob at exactly the cap passes this
+            // stage, so it is the budget that refuses and not the key.
+            let at = MAX_TOTAL_PAYLOAD - 1024;
+            let p = Profile::parse(&format!(
+                "{src}{}",
+                extra.replace(&over.to_string(), &at.to_string())
+            ))
+            .expect("profile parses");
+            assert!(
+                sources(&p, &mut Rng::from_seed(1)).is_ok(),
+                "{extra} at the cap"
+            );
+        }
+    }
+
+    /// B157's other half: `[source]` lengths that do not sum in a `u64`
+    /// are a TooLarge refusal, not a debug-build overflow panic or a
+    /// release-build wrap past the cap.
+    #[test]
+    fn source_lengths_that_overflow_are_refused_not_wrapped() {
+        let max = i64::MAX;
+        let p = profile(&format!(
+            "{{ name = \"a.bin\", bytes = {max} }}, {{ name = \"b.bin\", bytes = {max} }}, \
+             {{ name = \"c.bin\", bytes = {max} }}"
+        ));
+        match sources(&p, &mut Rng::from_seed(1)) {
+            Err(SourceError::TooLarge { asked, .. }) => assert_eq!(asked, u64::MAX),
             other => panic!("expected TooLarge, got {other:?}"),
         }
     }

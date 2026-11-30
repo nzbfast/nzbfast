@@ -365,6 +365,17 @@ impl Shared {
     /// beside it, the way [`Self::live_mask`] sits beside
     /// [`Self::live_mask_at`]: every caller here already holds `now_ms`,
     /// so a wrapper would be a second spelling that only tests reach.
+    /// Is `level` this run's PRIMARY tier? That is the lowest level any
+    /// server in the run carries, not the literal 0: a config whose
+    /// level-0 server is disabled, or a SABnzbd import whose priorities
+    /// start at 1, has its primaries at 1, and comparing against 0 left
+    /// the tail latch and the cross-job hand-over unreachable for the
+    /// whole run (NP-05). `required_mask_at` already reads the tiers
+    /// relatively, which is why the fill gate never had this problem.
+    pub(super) fn is_primary_level(&self, level: u32) -> bool {
+        self.levels.iter().min().is_none_or(|m| level <= *m)
+    }
+
     pub(super) fn required_mask_at(&self, level: u32, now_ms: u64) -> u32 {
         let mut m = 0u32;
         for (si, &l) in self.levels.iter().enumerate() {

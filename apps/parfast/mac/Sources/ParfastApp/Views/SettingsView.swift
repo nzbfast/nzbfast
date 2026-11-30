@@ -216,7 +216,12 @@ struct SettingsView: View {
             Button(S.settingsReset, role: .destructive) { confirmingReset = true }
                 .confirmationDialog(S.settingsResetConfirm, isPresented: $confirmingReset) {
                     Button(S.settingsReset, role: .destructive) {
-                        draft = CoreSettings()
+                        // The core's defaults, written by the model, and the
+                        // draft then follows what was written: the `onChange`
+                        // diff this raises lands on that same object and
+                        // writes nothing (M58).
+                        app.resetSettingsToDefaults()
+                        draft = app.settings
                     }
                     Button(S.commonCancel, role: .cancel) {}
                 }

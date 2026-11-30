@@ -21,9 +21,21 @@ use super::*;
 /// configured apikey must match, and an install with ONLY an nzbkey
 /// (the lockout state) opens nothing. Players are unaffected - they
 /// carry the per-job `?t=` stream token, which is checked separately.
-fn full_key_ok(given: Option<&str>, apikey: &Option<String>, nzbkey: &Option<String>) -> bool {
+///
+/// `login` is `websession::login_on`: a keyless install with a dashboard
+/// login configured is NOT open (AIU-01). The owner who set a password
+/// asked for this daemon to be closed, and the keyless arm used to hand
+/// every non-page door - `/api`, `/jsonrpc`, `/newznab`, `/m3u` - to
+/// anybody who could reach the port while only the pages redirected to
+/// the sign-in form.
+fn full_key_ok(
+    given: Option<&str>,
+    apikey: &Option<String>,
+    nzbkey: &Option<String>,
+    login: bool,
+) -> bool {
     match (apikey, nzbkey) {
-        (None, None) => true,
+        (None, None) => !login,
         (Some(k), _) => given.is_some_and(|g| ct_eq(g, k)),
         (None, Some(_)) => false,
     }
@@ -61,7 +73,12 @@ fn read_door_ok(
     apikey: &Option<String>,
     nzbkey: &Option<String>,
 ) -> bool {
-    full_key_ok(given, apikey, nzbkey) || d.sessions.is_live(session_id(req, d).as_deref())
+    full_key_ok(
+        given,
+        apikey,
+        nzbkey,
+        nzbfast_daemon::websession::login_on(d),
+    ) || d.sessions.is_live(session_id(req, d).as_deref())
 }
 
 /// Is this `Range` value one `/preview/media` must refuse with a 416?
@@ -94,12 +111,29 @@ fn preview_range_unhonourable(value: &str) -> bool {
 fn route_stream(req: tiny_http::Request, d: &Arc<Daemon>, path: &str, query: &str) {
     // M11: progressive playback of the active download's media
     // file; M14i: /stream/<nzo_id> fetches a parked library job
-    // on demand. Byte-serving stays unauthenticated (media
-    // players don't do API keys), but the M14i library trigger
-    // is a state mutation - force-starting a parked job past a
-    // user pause - so it needs the API key or the per-job
-    // `?t=` token the authenticated handoffs (/m3u, .strm)
-    // embed. Own thread - a stream can outlive many API polls.
+    // on demand. Own thread - a stream can outlive many API polls.
+    //
+    // Who may read, in two tiers:
+    //
+    // - An install with NO dashboard login keeps byte-serving of the
+    //   active download open (media players don't do API keys). The
+    //   M14i library trigger - a state mutation, force-starting a
+    //   parked job past a user pause - and a finished download's bytes
+    //   still need the API key or the per-job `?t=` token the
+    //   authenticated handoffs (/m3u, .strm, the dashboard player)
+    //   embed.
+    // - An install WITH a login (`websession::login_on`; 30 Nov 2026
+    //   sweep question Q2, the owner's ruling) is closed here too:
+    //   every request needs the full key, that job's `?t=` token or a
+    //   live dashboard session before anything is read or a thread is
+    //   taken. It used to be open on the keyless footing, so anybody
+    //   on the LAN could play the download in front of an owner who
+    //   had asked for the daemon to be closed. Every in-app producer
+    //   of a per-job /stream URL already carries the token; the bare
+    //   `/stream` spelling names no job and has no token to carry, so
+    //   it takes the key or a session - which is why the empty-id
+    //   `/m3u` playlist hands out the ACTIVE job's tokened URL on a
+    //   login install instead of the bare one (`m3u_target`).
     let want = path
         .strip_prefix("/stream/")
         .map(|s| s.trim_matches('/').to_string())
@@ -112,18 +146,31 @@ fn route_stream(req: tiny_http::Request, d: &Arc<Daemon>, path: &str, query: &st
     let key_ok = {
         let a = d.apikey.lock_ok().clone();
         let n = d.nzbkey.lock_ok().clone();
-        full_key_ok(given, &a, &n)
+        full_key_ok(given, &a, &n, nzbfast_daemon::websession::login_on(d))
     };
     let token_ok = want
         .as_deref()
         .zip(sp.get("t").map(String::as_str))
         .is_some_and(|(id, t)| ct_eq(t, &d.stream_token(id)));
     let authed = key_ok || token_ok;
+    // Per request, never per byte: at most one cookie lookup, and only
+    // on a login install whose caller brought no key or token.
+    if !stream_login_gate_ok(nzbfast_daemon::websession::login_on(d), authed, || {
+        d.sessions.is_live(session_id(&req, d).as_deref())
+    }) {
+        let blocked = d.note_auth_failure(peer_ip(&req), "stream signed out");
+        let _ = req.respond(if blocked {
+            tiny_http::Response::from_string("too many bad keys").with_status_code(429)
+        } else {
+            tiny_http::Response::from_string(STREAM_SIGNED_OUT).with_status_code(401)
+        });
+        return;
+    }
     let d = d.clone();
     // Cap concurrent /stream worker threads. Each dedicates an OS
     // thread + open FD + socket and can block for minutes on an
-    // uncovered span, and byte-serving is unauthenticated by
-    // design - so an unbounded spawn is a trivial resource-
+    // uncovered span, and byte-serving is unauthenticated on a
+    // keyless install - so an unbounded spawn is a trivial resource-
     // exhaustion DoS (open thousands of connections, exhaust
     // threads/FDs). 64 is far above any real household (a handful
     // of simultaneous previews); past it we shed load with 503.
@@ -136,17 +183,133 @@ fn route_stream(req: tiny_http::Request, d: &Arc<Daemon>, path: &str, query: &st
         );
         return;
     }
-    std::thread::spawn(move || {
-        // Decrement on exit, including a panic in stream_request.
-        struct Guard;
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                STREAM_THREADS.fetch_sub(1, Ordering::AcqRel);
-            }
-        }
-        let _g = Guard;
+    // Decrement on exit, including a panic in stream_request - and a
+    // thread the OS refused to create (`spawn_capped`).
+    spawn_capped(&STREAM_THREADS, "http-stream", req, move |req| {
         stream_request(d, req, want, authed);
     });
+}
+
+/// What `/stream` answers a caller the sign-in gate refuses. Distinct
+/// from the finished-download refusal in `stream/admit.rs`, so a test
+/// (and a user reading a player's error) can tell which gate spoke.
+const STREAM_SIGNED_OUT: &str = "this daemon has a sign-in: playback needs an apikey, a stream token (?t=) or a signed-in browser";
+
+/// May this `/stream` request pass the sign-in gate?
+///
+/// `login` is `websession::login_on`; `authed` is the full key or the
+/// requested job's `?t=` token, both already compared in constant time
+/// by the caller; `session` is asked only when neither answered, so a
+/// player holding a token never pays for the cookie lookup. With no
+/// login configured this is always `true`: those installs are unchanged,
+/// and the per-arm gates inside `stream_request` still apply.
+fn stream_login_gate_ok(login: bool, authed: bool, session: impl FnOnce() -> bool) -> bool {
+    !login || authed || session()
+}
+
+/// The one `/stream` URL a `/m3u` playlist hands to a player, or `None`
+/// when there is nothing it could honestly point at.
+///
+/// A named job always gets `/stream/<id>?t=<token>`. The EMPTY id is the
+/// "whatever is downloading now" playlist, and that one depends on the
+/// install:
+///
+/// - No dashboard login: the bare `/stream`, exactly as before. The live
+///   download is open to a keyless player there, and the bare spelling
+///   follows the queue on to the next job.
+/// - A login (30 Nov 2026 sweep Q2): the bare `/stream` is refused to a
+///   player with no credential, and every refusal counts toward the
+///   auth limiter's lockout, so handing it out would buy the player a
+///   401 and then a 429. The playlist resolves the job the hub serves
+///   (`active_stream`) at mint time instead and hands out that job's
+///   tokened URL, the same shape as the per-id arm. Never the API key:
+///   a player logs the URL it is given (TODO 61d). With nothing active
+///   there is nothing to play, so it says so rather than mint a URL the
+///   gate would refuse.
+fn m3u_target(
+    base: &str,
+    id: &str,
+    login: bool,
+    active: Option<&str>,
+    token: impl Fn(&str) -> String,
+) -> Option<String> {
+    let tokened = |job: &str| format!("{base}/stream/{job}?t={}", token(job));
+    if !id.is_empty() {
+        Some(tokened(id))
+    } else if !login {
+        Some(format!("{base}/stream"))
+    } else {
+        active.filter(|a| !a.is_empty()).map(tokened)
+    }
+}
+
+/// Run `handle(req)` on a thread of its own under `counter`, a cap the
+/// caller has already counted this request into.
+///
+/// 18 Nov 2026 sweep B147: the three capped routes (`/stream`,
+/// `/preview/probe`, `/preview/media`) used `std::thread::spawn`, which
+/// PANICS when the OS refuses a thread (a container pids limit, an
+/// exhausted 32-bit address space). That unwound the HTTP worker for the
+/// life of the process, and the counter's guard lived inside the closure
+/// that never ran, so its slot leaked: eight such refusals ended the HTTP
+/// surface, and a cap's worth made the route answer 503 forever after the
+/// pressure passed. Here the guard is built BEFORE the spawn and moved
+/// in, so a dropped closure still gives the slot back, and the request
+/// comes back out to be answered 503 rather than reset.
+fn spawn_capped(
+    counter: &'static AtomicUsize,
+    name: &str,
+    req: tiny_http::Request,
+    handle: impl FnOnce(tiny_http::Request) + Send + 'static,
+) {
+    let refused = spawn_capped_with(counter, name, req, handle, |b, job| b.spawn(job).map(drop));
+    if let Some(req) = refused {
+        let _ = req.respond(
+            tiny_http::Response::from_string("busy - try again")
+                .with_status_code(503)
+                .with_header(
+                    tiny_http::Header::from_bytes(&b"Retry-After"[..], &b"2"[..])
+                        .expect("static header"),
+                ),
+        );
+    }
+}
+
+/// [`spawn_capped`] with the spawner injected, so a test can make the OS
+/// refuse. Answers the request back when no thread could be made.
+fn spawn_capped_with<S>(
+    counter: &'static AtomicUsize,
+    name: &str,
+    req: tiny_http::Request,
+    handle: impl FnOnce(tiny_http::Request) + Send + 'static,
+    spawn: S,
+) -> Option<tiny_http::Request>
+where
+    S: FnOnce(std::thread::Builder, Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+{
+    struct CapGuard(&'static AtomicUsize);
+    impl Drop for CapGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    let guard = CapGuard(counter);
+    let slot = Arc::new(Mutex::new(Some(req)));
+    let inner = slot.clone();
+    let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+        let _g = guard;
+        let req = inner.lock_ok().take();
+        if let Some(req) = req {
+            handle(req);
+        }
+    });
+    match spawn(std::thread::Builder::new().name(name.to_string()), job) {
+        Ok(()) => None,
+        Err(e) => {
+            warn!(target: "http", "could not start a {name} thread: {e}");
+            slot.lock_ok().take()
+        }
+    }
 }
 
 fn route_preview_probe(req: tiny_http::Request, d: &Arc<Daemon>, id: &str, query: &str) {
@@ -155,8 +318,9 @@ fn route_preview_probe(req: tiny_http::Request, d: &Arc<Daemon>, id: &str, query
     // dashboard can say "this is the right file" (or the
     // wrong one) before the download finishes.
     //
-    // Same auth as /stream: either key, or the per-job
-    // token the player handoffs already embed. This
+    // Same auth as /stream: the FULL key (never the add-only
+    // nzbkey - `read_door_ok`), a live dashboard session, or the
+    // per-job token the player handoffs already embed. This
     // reads only container headers and never blocks, so
     // unlike /stream it cannot sit on a thread for
     // minutes - but it does open a file and do disk I/O,
@@ -220,14 +384,7 @@ fn route_preview_probe(req: tiny_http::Request, d: &Arc<Daemon>, id: &str, query
         return;
     }
     let d = d.clone();
-    std::thread::spawn(move || {
-        struct Guard;
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                PROBE_THREADS.fetch_sub(1, Ordering::AcqRel);
-            }
-        }
-        let _g = Guard;
+    spawn_capped(&PROBE_THREADS, "http-probe", req, move |req| {
         preview_probe_request(d, req, id);
     });
 }
@@ -346,17 +503,46 @@ fn route_preview_media(req: tiny_http::Request, d: &Arc<Daemon>, id: &str, query
     }
     let d = d.clone();
     let query = query.to_string();
-    std::thread::spawn(move || {
-        // Decrement on exit, including a panic in the handler.
-        struct Guard;
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                REMUX_THREADS.fetch_sub(1, Ordering::AcqRel);
-            }
-        }
-        let _g = Guard;
+    // Decrement on exit, including a panic in the handler.
+    spawn_capped(&REMUX_THREADS, "http-remux", req, move |req| {
         preview_media_request(d, req, id, query);
     });
+}
+
+/// The bytes for the lazy thumbnail `thumb` (the art-dir name) of the
+/// poster `src`: the cached file when there is a usable one, otherwise a
+/// fresh one generated from the poster and cached for next time.
+///
+/// api-http-5 (20 Nov 2026 sweep): this used to `fs::write` the cache
+/// straight over the live name with the result discarded, and to serve
+/// whatever `fs::read` found there. A full disk (or a kill between the
+/// truncate and the write) left a 0-byte `thumb_` file that every later
+/// request then answered as a 200 `image/jpeg` with a 7-day cache, so the
+/// wall's fall-back to the full poster on a 404 never fired. Now the
+/// cache is published by `maint::publish_art` - staged under a dotted
+/// name and renamed into place, so the live name only ever holds a
+/// complete write, and a failed one is removed rather than kept - and an
+/// EMPTY cached file (one an older build left) counts as a miss and is
+/// regenerated over. A torn NON-empty file an older build left is not
+/// detected here: telling one from a good JPEG means decoding it on every
+/// hit, and the atomic publish stops new ones being made.
+#[cfg(feature = "indexer")]
+fn cached_thumb(art_root: &std::path::Path, thumb: &str, src: &str) -> Option<Vec<u8>> {
+    if let Some(b) = std::fs::read(art_root.join(thumb))
+        .ok()
+        .filter(|b| !b.is_empty())
+    {
+        return Some(b);
+    }
+    let t = make_thumb(&std::fs::read(art_root.join(src)).ok()?)?;
+    if t.is_empty() {
+        return None;
+    }
+    // Best effort: a failed publish leaves nothing under either name, so
+    // the next request simply generates again; this one still answers
+    // the bytes it has.
+    let _ = nzbfast_daemon::maint::publish_art(art_root, thumb, &t);
+    Some(t)
 }
 
 #[cfg(feature = "indexer")]
@@ -378,11 +564,7 @@ fn route_art(req: tiny_http::Request, d: &Arc<Daemon>, f: &str) {
     let bytes = if !safe {
         None
     } else if let Some(src) = f.strip_prefix("thumb_") {
-        std::fs::read(art_root.join(f)).ok().or_else(|| {
-            let t = make_thumb(&std::fs::read(art_root.join(src)).ok()?)?;
-            let _ = std::fs::write(art_root.join(f), &t);
-            Some(t)
-        })
+        cached_thumb(&art_root, f, src)
     } else {
         std::fs::read(art_root.join(f)).ok()
     };
@@ -415,7 +597,8 @@ fn route_m3u(req: tiny_http::Request, d: &Arc<Daemon>, id: &str, query: &str) {
     // Infuse), which then speaks HTTP ranges to /stream. The
     // playlist embeds the per-job stream token (that's what
     // lets the keyless player start a parked library job), so
-    // minting one requires either key - the wall's ▶ Play
+    // minting one requires the FULL key or a dashboard session -
+    // never the add-only nzbkey (`read_door_ok`); the wall's ▶ Play
     // passes ?apikey= - or that job's own token, which mints
     // nothing new. Keyless installs stay open, as ever.
     let id = id.trim_matches('/');
@@ -441,7 +624,16 @@ fn route_m3u(req: tiny_http::Request, d: &Arc<Daemon>, id: &str, query: &str) {
     // tokened `m3u` link and no credential travels as an argument at all.
     //
     // An EMPTY id is the "whatever is downloading now" playlist: not a
-    // job, no per-job token, so it stays full-key.
+    // job, no per-job token, so MINTING it stays full-key (or session).
+    // What it hands out on a login install is `m3u_target`'s question.
+    //
+    // REACHED AS `/m3u` and `/m3u/` both. The router trims one trailing
+    // slash before matching, so `/m3u/` arrives as `/m3u`; until the final
+    // pre-release test (30 Nov 2026) only the `/m3u/` prefix arm existed,
+    // both plain spellings fell through to the 404 at the foot of the
+    // loop, and the empty id was reachable only as `/m3u//` - which left
+    // `m3u_target`'s login arm dead to every real client. Both spellings
+    // now land here with an empty id, under the same auth as below.
     let token_ok = !id.is_empty() && sp.get("t").is_some_and(|t| ct_eq(t, &d.stream_token(id)));
     if !(key_ok || token_ok) {
         let blocked = d.note_auth_failure(peer_ip(&req), "m3u/watch");
@@ -459,10 +651,19 @@ fn route_m3u(req: tiny_http::Request, d: &Arc<Daemon>, id: &str, query: &str) {
     // native-TLS daemon now names its own https instead of pointing the
     // player at plaintext on a socket that will reset it.
     let base = public_base(&req, d);
-    let target = if id.is_empty() {
-        format!("{base}/stream")
-    } else {
-        format!("{base}/stream/{id}?t={}", d.stream_token(id))
+    // Cloned out from under its lock before anything else is asked:
+    // `hub_run_still_queued` records the deadlock the other order built.
+    let active = d.active_stream.lock_ok().clone();
+    let Some(target) = m3u_target(
+        &base,
+        id,
+        nzbfast_daemon::websession::login_on(d),
+        active.as_deref(),
+        |job| d.stream_token(job),
+    ) else {
+        let _ =
+            req.respond(tiny_http::Response::from_string("no active media").with_status_code(404));
+        return;
     };
     let _ = req.respond(
         tiny_http::Response::from_string(format!("#EXTM3U\n{target}\n"))
@@ -579,8 +780,9 @@ fn route_watch(req: tiny_http::Request, d: &Arc<Daemon>, query: &str) {
     // One-link streaming: GET /watch?url=<nzb-url> enqueues at
     // Force priority and redirects to the .m3u - bookmark it,
     // paste it in a player, or wire it into an indexer's
-    // "open with". Same key rule as /m3u: either key when
-    // configured; keyless installs stay open.
+    // "open with". The FULL key only - never the add-only nzbkey,
+    // and no dashboard session either, because this enqueues (see
+    // `read_door_ok`); keyless installs stay open.
     let mut sp = parse_query(query);
     if let Some(k) = header_apikey(&req) {
         sp.entry("apikey".to_string()).or_insert(k);
@@ -589,7 +791,7 @@ fn route_watch(req: tiny_http::Request, d: &Arc<Daemon>, query: &str) {
     let ok = {
         let a = d.apikey.lock_ok().clone();
         let n = d.nzbkey.lock_ok().clone();
-        full_key_ok(given, &a, &n)
+        full_key_ok(given, &a, &n, nzbfast_daemon::websession::login_on(d))
     };
     if !ok {
         let blocked = d.note_auth_failure(peer_ip(&req), "m3u/watch");
@@ -735,7 +937,8 @@ fn route_jobnzb(
     // reason `route_getnzb` above takes one - the drawer's "Download
     // .nzb" is a link, which cannot carry a header, and this is a read.
     let full_ok = match (&cur_apikey, &cur_nzbkey) {
-        (None, None) => true,
+        // AIU-01: keyless is open only while no login form is configured.
+        (None, None) => !nzbfast_daemon::websession::login_on(d),
         (Some(k), _) => given.is_some_and(|g| ct_eq(g, k)),
         (None, Some(_)) => false,
     } || d.sessions.is_live(session_id(&req, d).as_deref());
@@ -860,8 +1063,48 @@ fn route_login(req: tiny_http::Request, d: &Arc<Daemon>) {
     // is an UNAUTHENTICATED body read, and the /api pre-drain's 256 MiB
     // would be a free memory sink on the one route that has no key in
     // front of it.
+    //
+    // ...and the read takes a slot of the same pre-credential pool /api's
+    // key-in-body reads use (DT-28). The cap bounds the MEMORY; it never
+    // bounded how many WORKERS such reads hold, so eight peers trickling
+    // a credential form pinned the whole pool and the dashboard, the
+    // *arrs and the tray all stopped getting answers. A caller turned
+    // away gets the same `login.busy` 503 the verification cap answers
+    // with, which the login page already retries.
+    //
+    // UNLESS the body is already in memory (18 Nov 2026 sweep B140).
+    // The pool is shared with /api's key-in-body reads, so four slow
+    // uncredentialed /api uploads held it full and every sign-in was
+    // refused `login.busy` for as long as they dripped. A credential form
+    // is a few hundred bytes, and tiny_http reads a body of at most
+    // 1 KiB on the connection's own thread while it parses the request
+    // (`body_is_buffered`, vendored patch 21) - so reading it here costs
+    // this worker no wait at all, and it needs no slot. Only a body that
+    // is still on the wire (larger, chunked, or held behind
+    // `Expect: 100-continue`) takes one, and the login page sends none
+    // of those.
+    let preauth_slot = if req.body_is_buffered() {
+        None
+    } else {
+        let Some(slot) = PREAUTH_POOL.try_take(PREAUTH_BODY_READERS) else {
+            let mut resp =
+                json_resp(json!({"status": false, "error": "login.busy"})).with_status_code(503);
+            if let Ok(h) = tiny_http::Header::from_bytes(&b"Retry-After"[..], &b"1"[..]) {
+                resp.add_header(h);
+            }
+            let _ = req.respond(resp);
+            return;
+        };
+        Some(slot)
+    };
     let mut req = req;
-    let (raw, _hold) = read_body_capped_hold(req.as_reader(), 4096);
+    // Uncredentialed by definition: this is the form that mints one.
+    let (raw, _hold) = read_body_capped_hold(req.as_reader(), 4096, false);
+    // The slot bounds the READ only. Held through the verification below
+    // it turned a flood from the owner's own address into a lockout: the
+    // pool stayed full for every ~16 ms check, and the verification cap
+    // that is designed to let the owner in never got to run.
+    drop(preauth_slot);
     let fields: std::collections::HashMap<String, String> = std::str::from_utf8(&raw)
         .map(|s| parse_form_body(s).into_iter().collect())
         .unwrap_or_default();
@@ -1005,7 +1248,9 @@ fn redirect_to(req: tiny_http::Request, where_to: &str) {
 /// the *arrs and the tray all stopped getting answers, with no key
 /// needed. Half the pool is the ceiling: a caller whose credential is in
 /// the query, in a signed-in session, or on a keyless install never
-/// queues here, so the other half always stays free for them. A fifth
+/// queues here, so the other half always stays free for them. Nor does a
+/// sign-in whose form is already in memory (`route_login`, B140) - the
+/// caller with no credential yet, whom a full pool used to lock out. A fifth
 /// concurrent key-in-body upload is refused at once rather than parked,
 /// because a parked request holds its worker exactly as the read did.
 const PREAUTH_BODY_READERS: usize = 4;
@@ -1045,7 +1290,9 @@ fn credentialed_before_body(
 ) -> bool {
     let apikey = d.apikey.lock_ok().clone();
     let nzbkey = d.nzbkey.lock_ok().clone();
-    if apikey.is_none() && nzbkey.is_none() {
+    // AIU-01: a keyless install is open only while no login form is
+    // configured; with one, a signed-in session is the credential.
+    if apikey.is_none() && nzbkey.is_none() && !nzbfast_daemon::websession::login_on(d) {
         return true;
     }
     let given = params.get("apikey").map(String::as_str);
@@ -1065,6 +1312,33 @@ fn credentialed_before_body(
     ) && api::config::same_site_only(req).is_ok()
 }
 
+/// The §141 CORS headers for an `/api` request, with the wildcard
+/// withheld while the install is open to anyone (api-http-2): no API
+/// key, no NZB key and no dashboard login means the request is authorised
+/// only by being keyless, and `*` would let any page read the answer.
+/// See [`cors_allow_for`].
+fn api_cors(d: &Daemon, req: &tiny_http::Request, preflight: bool) -> Vec<tiny_http::Header> {
+    let keyless_open = api_keyless_open(d);
+    let allow = d.cors_origin.lock_ok().clone();
+    cors_headers(
+        cors_allow_for(&allow, keyless_open),
+        origin_hdr(req).as_deref(),
+        preflight,
+    )
+}
+
+/// Whether `/api` is open to any caller right now: no API key, no NZB
+/// key and no dashboard login. The same predicate as the `(None, None)
+/// => !login_on(d)` arm that makes `full` true in `handle_api`, split
+/// out so a test can pin the wiring and not only `cors_allow_for`.
+fn api_keyless_open(d: &Daemon) -> bool {
+    // One lock at a time: a `&&` chain would keep each guard alive to
+    // the end of the statement and nest them.
+    let no_apikey = d.apikey.lock_ok().is_none();
+    let no_nzbkey = d.nzbkey.lock_ok().is_none();
+    no_apikey && no_nzbkey && !nzbfast_daemon::websession::login_on(d)
+}
+
 fn handle_api(
     req: tiny_http::Request,
     d: &Arc<Daemon>,
@@ -1073,16 +1347,13 @@ fn handle_api(
 ) {
     let mut req = req;
     let mut params = params;
-    // §141 (issue #33): decided before anything is read, and applied to
-    // BOTH exits below. The refusal needs it as much as the answer does -
-    // without the header on the 403 a browser extension cannot read the
-    // "API Key Incorrect" body either, so a mistyped key presents as an
-    // unreachable daemon instead of a bad key.
-    let cors = cors_headers(
-        &d.cors_origin.lock_ok().clone(),
-        origin_hdr(&req).as_deref(),
-        false,
-    );
+    // §141 (issue #33): decided before anything is read (for the early
+    // 503 below), re-decided after the body against the keys as of the
+    // decision, and applied to BOTH later exits. The refusal needs it as
+    // much as the answer does - without the header on the 403 a browser
+    // extension cannot read the "API Key Incorrect" body either, so a
+    // mistyped key presents as an unreachable daemon instead of a bad key.
+    let cors = api_cors(d, &req, false);
     let mut api_body: Option<Vec<u8>> = None;
     // Keeps the body-budget reservation alive for as long as
     // `api_body` (and the parse of it) is - see [`BodyHold`].
@@ -1135,7 +1406,10 @@ fn handle_api(
             None => API_BODY_DEFAULT,
         };
         // Held until the body is read and parsed; see PREAUTH_BODY_READERS.
-        let _preauth_slot = if credentialed_before_body(&req, d, &params) {
+        // The same answer classes the body's share of the memory pool
+        // (18 Nov 2026 sweep, B102; see `BodyBudget::grow`).
+        let credentialed = credentialed_before_body(&req, d, &params);
+        let _preauth_slot = if credentialed {
             None
         } else {
             match PREAUTH_POOL.try_take(PREAUTH_BODY_READERS) {
@@ -1158,7 +1432,7 @@ fn handle_api(
             }
         };
         {
-            let (raw, hold) = read_body_capped_hold(req.as_reader(), cap);
+            let (raw, hold) = read_body_capped_hold(req.as_reader(), cap, credentialed);
             _api_body_hold = Some(hold);
             match &boundary {
                 Some(b) => {
@@ -1197,6 +1471,9 @@ fn handle_api(
     // returned before this point, are untouched.
     let cur_apikey = d.apikey.lock_ok().clone();
     let cur_nzbkey = d.nzbkey.lock_ok().clone();
+    // Same staleness argument for the CORS answer (api-http-2): whether
+    // the install is keyless-open is decided as of the decision too.
+    let cors = api_cors(d, &req, false);
     let mode = params.get("mode").cloned().unwrap_or_default();
     // Two-tier keys (SABnzbd model): the full API key unlocks
     // everything; the NZB key can only add jobs.
@@ -1208,7 +1485,10 @@ fn handle_api(
         // true whenever no full key was set, silently voiding the
         // nzbkey as a credential and leaving the whole API (queue
         // delete, config writes, shutdown) open to any LAN host.
-        (None, None) => true,
+        // And only while no dashboard login is configured (AIU-01):
+        // with one, a keyless install's credential is the session
+        // folded in below, never "nothing at all".
+        (None, None) => !nzbfast_daemon::websession::login_on(d),
         (Some(k), _) => given.is_some_and(|g| ct_eq(g, k)),
         (None, Some(_)) => false,
     };
@@ -1353,7 +1633,17 @@ fn handle_api(
         );
         // Exact SAB phrases - the *arrs substring-match these to
         // tell "wrong key" from "no key" in their Test() dialog.
-        let msg = if given.is_none() {
+        //
+        // ...except the one refusal no key can answer: a keyless
+        // install whose dashboard login is on (AIU-01). There is no key
+        // to ask for, so the page must be told to sign in instead - it
+        // otherwise opened its "paste the API key" prompt for an
+        // install that has none, straight after the owner set the
+        // password.
+        let keyless = cur_apikey.is_none() && d.nzbkey.lock_ok().is_none();
+        let msg = if given.is_none() && keyless && nzbfast_daemon::websession::login_on(d) {
+            "Login Required"
+        } else if given.is_none() {
             "API Key Required"
         } else {
             "API Key Incorrect"
@@ -1452,6 +1742,63 @@ fn handle_api(
     ));
 }
 
+/// `POST /handoff` behind the pre-credential pool (DT-28).
+///
+/// The token body is read before any credential, so the read takes a
+/// [`PREAUTH_POOL`] slot - but only when it is worth reading at all. A
+/// request from off the box, or on a run with no live token, is refused by
+/// `route_handoff` without its body being read, and must not occupy a slot
+/// while it is.
+fn route_handoff_bounded(req: tiny_http::Request, d: &Arc<Daemon>) {
+    let _preauth_slot =
+        if nzbfast_daemon::bootstrap::handoff_worth_reading(req.remote_addr().copied()) {
+            match PREAUTH_POOL.try_take(PREAUTH_BODY_READERS) {
+                Some(slot) => Some(slot),
+                None => {
+                    let _ = req.respond(
+                        json_resp(json!({"status": false, "error": "busy - try again"}))
+                            .with_status_code(503)
+                            .with_header(
+                                tiny_http::Header::from_bytes(&b"Retry-After"[..], &b"1"[..])
+                                    .expect("static header"),
+                            ),
+                    );
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+    route_handoff(req, d);
+}
+
+/// Has an embedded stop (`super::request_stop`) been asked for since this
+/// run's workers took `stop_baseline`?
+fn stopping(stop_baseline: u64) -> bool {
+    super::STOP_EPOCH.load(std::sync::atomic::Ordering::SeqCst) > stop_baseline
+}
+
+/// The embedded-stop check every HTTP worker makes on each REQUEST, not
+/// only on its idle tick (18 Nov 2026 sweep B142). Checked only on the
+/// tick, a worker fed a request at least every tick - a host polling "is
+/// the old engine down yet?" - never saw the stop, so it kept the port and
+/// the previous run's daemon alive for as long as the poll went on, and
+/// `nzbfast_stop` waited out its whole runtime-shutdown budget for it. The
+/// listener closes only when the LAST worker drops its server handle.
+/// `None` means the request was answered 503 `Connection: close` and the
+/// worker must leave.
+fn refuse_if_stopping(req: tiny_http::Request, stop_baseline: u64) -> Option<tiny_http::Request> {
+    if !stopping(stop_baseline) {
+        return Some(req);
+    }
+    let mut resp = tiny_http::Response::from_string("stopping").with_status_code(503);
+    if let Ok(h) = tiny_http::Header::from_bytes(&b"Connection"[..], &b"close"[..]) {
+        resp.add_header(h);
+    }
+    let _ = req.respond(resp);
+    None
+}
+
 pub(super) fn spawn_http_workers(server: tiny_http::Server, daemon: Arc<Daemon>, config: PathBuf) {
     // A small worker pool over the shared listener (tiny_http's recv() is
     // thread-safe): slow handlers - sysbench (~30-60 s), server_test (12 s),
@@ -1484,15 +1831,13 @@ pub(super) fn spawn_http_workers(server: tiny_http::Server, daemon: Arc<Daemon>,
                     Ok(Some(r)) => r,
                     // Timed out: check for an embedded stop (see
                     // `super::request_stop`), then back to waiting.
-                    Ok(None) => {
-                        if super::STOP_EPOCH.load(std::sync::atomic::Ordering::SeqCst)
-                            > stop_baseline
-                        {
-                            break;
-                        }
-                        continue;
-                    }
+                    Ok(None) if stopping(stop_baseline) => break,
+                    Ok(None) => continue,
                     Err(_) => break,
+                };
+                // ...and on every request too (B142, `refuse_if_stopping`).
+                let Some(req) = refuse_if_stopping(req, stop_baseline) else {
+                    break;
                 };
                 let url = req.url().to_string();
                 let (path, query) = url.split_once('?').unwrap_or((url.as_str(), ""));
@@ -1637,7 +1982,7 @@ pub(super) fn spawn_http_workers(server: tiny_http::Server, daemon: Arc<Daemon>,
                 // route is the right shape here, and why every run that
                 // armed no handoff simply refuses.
                 if path == "/handoff" {
-                    route_handoff(req, &d);
+                    route_handoff_bounded(req, &d);
                     continue;
                 }
                 // §5 i18n catalogues (key→string JSON, embedded like the HTML).
@@ -1793,7 +2138,11 @@ pub(super) fn spawn_http_workers(server: tiny_http::Server, daemon: Arc<Daemon>,
                     route_art(req, &d, f);
                     continue;
                 }
-                if let Some(id) = path.strip_prefix("/m3u/") {
+                // `/m3u` (and `/m3u/`): the empty id, "REACHED AS" in `route_m3u`.
+                let m3u_id = path
+                    .strip_prefix("/m3u/")
+                    .or((path == "/m3u").then_some(""));
+                if let Some(id) = m3u_id {
                     route_m3u(req, &d, id, query);
                     continue;
                 }
@@ -1811,11 +2160,9 @@ pub(super) fn spawn_http_workers(server: tiny_http::Server, daemon: Arc<Daemon>,
                 // response is never reached. 204 with no body: a
                 // preflight answer carries permissions, not content.
                 if path == "/api" && req.method() == &tiny_http::Method::Options {
-                    let hdrs = cors_headers(
-                        &d.cors_origin.lock_ok().clone(),
-                        origin_hdr(&req).as_deref(),
-                        true,
-                    );
+                    // Through `api_cors`, so a keyless-open install
+                    // grants no wildcard preflight either (api-http-2).
+                    let hdrs = api_cors(&d, &req, true);
                     let _ = req.respond(with_cors(tiny_http::Response::empty(204), hdrs));
                     continue;
                 }
@@ -1840,7 +2187,8 @@ pub(super) fn spawn_http_workers(server: tiny_http::Server, daemon: Arc<Daemon>,
                 let nz_authed = || {
                     let given = params.get("apikey").map(String::as_str);
                     match (&cur_apikey, &cur_nzbkey) {
-                        (None, None) => true,
+                        // AIU-01: not open once a login is configured.
+                        (None, None) => !nzbfast_daemon::websession::login_on(&d),
                         (a, n) => {
                             a.as_deref()
                                 .is_some_and(|k| given.is_some_and(|g| ct_eq(g, k)))
@@ -1957,6 +2305,50 @@ pub(super) fn spawn_http_workers(server: tiny_http::Server, daemon: Arc<Daemon>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B147 (18 Nov 2026 sweep): a thread the OS refuses must give its
+    /// cap slot back and hand the request back to be answered - it used to
+    /// panic the worker and leak the slot for the life of the process.
+    #[test]
+    fn a_refused_thread_returns_the_slot_and_the_request() {
+        use std::sync::atomic::AtomicBool;
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        COUNT.fetch_add(1, Ordering::AcqRel);
+        let ran = Arc::new(AtomicBool::new(false));
+        let r2 = ran.clone();
+        let back = spawn_capped_with(
+            &COUNT,
+            "test",
+            tiny_http::TestRequest::new().into(),
+            move |_| r2.store(true, Ordering::SeqCst),
+            |_, _job| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "no threads",
+                ))
+            },
+        );
+        assert!(back.is_some(), "the request must come back to be answered");
+        assert_eq!(COUNT.load(Ordering::Acquire), 0, "the cap slot leaked");
+        assert!(!ran.load(Ordering::SeqCst));
+        // Control: a spawner that works runs the handler, and the slot is
+        // given back when it ends - not before.
+        COUNT.fetch_add(1, Ordering::AcqRel);
+        let r3 = ran.clone();
+        let back = spawn_capped_with(
+            &COUNT,
+            "test",
+            tiny_http::TestRequest::new().into(),
+            move |_| {
+                assert_eq!(COUNT.load(Ordering::Acquire), 1, "held while running");
+                r3.store(true, Ordering::SeqCst);
+            },
+            |b, job| b.spawn(job).map(|h| h.join().expect("handler")),
+        );
+        assert!(back.is_none());
+        assert!(ran.load(Ordering::SeqCst));
+        assert_eq!(COUNT.load(Ordering::Acquire), 0);
+    }
 
     /// RFC 9110 section 14.2: a range unit this endpoint does not
     /// understand is IGNORED, never refused with a 416. The `bytes=`
@@ -2155,6 +2547,130 @@ mod tests {
         );
     }
 
+    /// api-http-5 (20 Nov 2026 sweep): an empty cached `thumb_` file (a
+    /// full disk mid-write, or a kill between truncate and write, under
+    /// the old direct `fs::write`) used to be served forever as a 200
+    /// image. It must count as a miss, be regenerated from the poster,
+    /// and be replaced on disk by a complete file with no staging file
+    /// left behind.
+    #[cfg(feature = "indexer")]
+    #[test]
+    fn an_empty_cached_thumb_is_a_miss_and_is_replaced() {
+        let dir = std::env::temp_dir().join(format!(
+            "nzbfast-thumb-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|t| t.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A real (tiny) image, so `make_thumb` can decode it; at this
+        // width it passes the source bytes through unchanged.
+        let mut poster = Vec::new();
+        image::DynamicImage::new_rgb8(4, 6)
+            .write_to(
+                &mut std::io::Cursor::new(&mut poster),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        std::fs::write(dir.join("p.jpg"), &poster).unwrap();
+        std::fs::write(dir.join("thumb_p.jpg"), b"").unwrap();
+
+        let got = cached_thumb(&dir, "thumb_p.jpg", "p.jpg").expect("regenerated");
+        assert!(!got.is_empty(), "an empty cached thumb was served");
+        assert_eq!(got, poster);
+        assert_eq!(std::fs::read(dir.join("thumb_p.jpg")).unwrap(), poster);
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with('.'))
+            .collect();
+        assert!(left.is_empty(), "staging left behind: {left:?}");
+        // A good cached file is served as-is, without touching the poster.
+        std::fs::remove_file(dir.join("p.jpg")).unwrap();
+        assert_eq!(
+            cached_thumb(&dir, "thumb_p.jpg", "p.jpg").as_deref(),
+            Some(&poster[..])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// api-http-2 (20 Nov 2026 sweep): on a keyless install with no
+    /// login every caller is fully authorised by sending nothing, so the
+    /// default wildcard would let any web page READ the whole API
+    /// (`server_secret`, `backup_export`) cross-origin. Withheld there,
+    /// on the answer AND the preflight; a keyed install is untouched, and
+    /// an explicit origin list is still honoured on a keyless one.
+    /// api-http-2 wiring: each of the three terms in `api_keyless_open`
+    /// on its own closes the install, so dropping any one of them (the
+    /// login term in particular) would hand `*` back to a locked install's
+    /// neighbour - or withhold it from a keyed one.
+    #[test]
+    fn api_keyless_open_needs_no_apikey_no_nzbkey_and_no_login() {
+        let dir = std::env::temp_dir().join(format!("nzbfast-apicors-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let d = nzbfast_daemon::testutil::test_daemon(&dir);
+        let reset = |d: &Daemon| {
+            *d.apikey.lock_ok() = None;
+            *d.nzbkey.lock_ok() = None;
+            *d.web_username.lock_ok() = None;
+            *d.web_password.lock_ok() = None;
+        };
+        reset(&d);
+        assert!(api_keyless_open(&d), "nothing set is open");
+        *d.apikey.lock_ok() = Some("k".into());
+        assert!(!api_keyless_open(&d), "an API key closes it");
+        reset(&d);
+        *d.nzbkey.lock_ok() = Some("n".into());
+        assert!(!api_keyless_open(&d), "an NZB key closes it");
+        reset(&d);
+        *d.web_username.lock_ok() = Some("u".into());
+        *d.web_password.lock_ok() = Some("p".into());
+        assert!(!api_keyless_open(&d), "a dashboard login closes it");
+        drop(d);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_keyless_open_install_gets_no_wildcard_cors() {
+        for pre in [false, true] {
+            let open = cors(
+                cors_allow_for(CORS_DEFAULT, true),
+                Some("https://evil.example"),
+                pre,
+            );
+            assert_eq!(
+                value_of(&open, "Access-Control-Allow-Origin"),
+                None,
+                "keyless-open, preflight={pre}"
+            );
+            let keyed = cors(
+                cors_allow_for(CORS_DEFAULT, false),
+                Some("https://evil.example"),
+                pre,
+            );
+            assert_eq!(
+                value_of(&keyed, "Access-Control-Allow-Origin"),
+                Some("*".to_string()),
+                "keyed, preflight={pre}"
+            );
+        }
+        // Whitespace around the wildcard is still the wildcard.
+        assert_eq!(cors_allow_for(" * ", true), "");
+        let listed = cors(
+            cors_allow_for("moz-extension://abc", true),
+            Some("moz-extension://abc"),
+            false,
+        );
+        assert_eq!(
+            value_of(&listed, "Access-Control-Allow-Origin"),
+            Some("moz-extension://abc".to_string())
+        );
+    }
+
     /// The preflight trio rides OPTIONS only. Without an answer here
     /// Firefox never sends the real request, so the header on the real
     /// response would never be reached.
@@ -2190,6 +2706,51 @@ mod tests {
         assert!(!ct_eq("secret", "secreT"));
         assert!(!ct_eq("secret", "secre"));
         assert!(!ct_eq("", "x"));
+    }
+
+    /// Q2 (30 Nov 2026 sweep): `/stream`'s sign-in gate. No login is
+    /// always open (unchanged installs); a login wants the key or token,
+    /// else a live session - and the session lookup is never paid for by
+    /// a caller that already brought a key or token.
+    #[test]
+    fn stream_login_gate_opens_only_on_key_token_or_session() {
+        let never = || -> bool { panic!("the session was asked for needlessly") };
+        assert!(stream_login_gate_ok(false, false, never));
+        assert!(stream_login_gate_ok(false, true, never));
+        assert!(stream_login_gate_ok(true, true, never));
+        assert!(stream_login_gate_ok(true, false, || true));
+        assert!(!stream_login_gate_ok(true, false, || false));
+    }
+
+    /// Q2 follow-up: on a login install the empty-id `/m3u` playlist must
+    /// not hand a player the bare `/stream` the sign-in gate refuses. It
+    /// resolves the active job and carries that job's token, never the
+    /// key; with nothing active it hands out nothing. No login is
+    /// unchanged.
+    #[test]
+    fn m3u_target_tokens_the_empty_id_playlist_on_a_login_install() {
+        let tok = |job: &str| format!("tok-{job}");
+        let b = "http://h:6789";
+        // Unchanged: no login, the bare playlist follows whatever is live.
+        assert_eq!(
+            m3u_target(b, "", false, Some("nzo_1"), tok).as_deref(),
+            Some("http://h:6789/stream")
+        );
+        // A named job is tokened on either kind of install.
+        for login in [false, true] {
+            assert_eq!(
+                m3u_target(b, "nzo_2", login, Some("nzo_1"), tok).as_deref(),
+                Some("http://h:6789/stream/nzo_2?t=tok-nzo_2")
+            );
+        }
+        // Login: the active job's tokened URL, not the bare route.
+        assert_eq!(
+            m3u_target(b, "", true, Some("nzo_1"), tok).as_deref(),
+            Some("http://h:6789/stream/nzo_1?t=tok-nzo_1")
+        );
+        // Login and nothing active: no URL the gate would refuse.
+        assert_eq!(m3u_target(b, "", true, None, tok), None);
+        assert_eq!(m3u_target(b, "", true, Some(""), tok), None);
     }
 
     /// No token, no answer - and the nonce is charset- and length-gated
@@ -2443,5 +3004,151 @@ mod tests {
         let url = args.last().expect("a url");
         assert_eq!(url, "https://localhost:6789/");
         assert!(slot.lock_ok().is_none(), "nothing armed");
+    }
+
+    /// DT-28: `/handoff` is worth reading only from loopback and only while
+    /// a token is live; everything else is refused before its body is read,
+    /// so an off-box peer cannot hold a worker on a request that was always
+    /// going to be refused.
+    #[test]
+    fn a_handoff_body_is_read_only_when_it_could_redeem() {
+        let lo: std::net::SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let lo6: std::net::SocketAddr = "[::ffff:127.0.0.1]:50000".parse().unwrap();
+        let lan: std::net::SocketAddr = "192.168.1.20:50000".parse().unwrap();
+        let slot = std::sync::Mutex::new(None);
+        // Nothing armed: no peer is worth a read.
+        assert!(!handoff_worth_reading_in(&slot, Some(lo)));
+        let token = arm_handoff_in(&slot, "k").expect("armed");
+        assert!(handoff_worth_reading_in(&slot, Some(lo)));
+        assert!(handoff_worth_reading_in(&slot, Some(lo6)));
+        assert!(!handoff_worth_reading_in(&slot, Some(lan)), "off the box");
+        assert!(!handoff_worth_reading_in(&slot, None), "no peer address");
+        // A spent token is still read: its second presentation is the
+        // Replay that rotates the key.
+        assert_eq!(
+            redeem_handoff_as(&slot, &token, || super::super::peeracct::PeerAccount::Ours),
+            Redeem::Key("k".into())
+        );
+        assert!(handoff_worth_reading_in(&slot, Some(lo)));
+    }
+
+    /// AIU-01: the keyless arm of every credentialed door is open only
+    /// while no dashboard login is configured.
+    #[test]
+    fn a_keyless_door_is_closed_once_a_login_is_configured() {
+        // Open with no login; closed with one.
+        assert!(full_key_ok(None, &None, &None, false));
+        assert!(!full_key_ok(None, &None, &None, true));
+        assert!(!full_key_ok(Some("anything"), &None, &None, true));
+        // A configured key is unaffected by the login either way.
+        let k = Some("fullkey".to_string());
+        assert!(full_key_ok(Some("fullkey"), &k, &None, true));
+        assert!(!full_key_ok(None, &k, &None, false));
+    }
+
+    /// AIU-01 end to end over a real socket: a keyless install that has a
+    /// dashboard login answers `/api`, `/jsonrpc`, `/jobnzb` and `/m3u`
+    /// with a refusal to a caller with no session, where the same daemon
+    /// with the login removed stays open (the control arm).
+    #[test]
+    fn a_keyless_install_with_a_login_refuses_the_api_doors() {
+        use std::io::{Read, Write};
+        let dir = std::env::temp_dir().join(format!("nzbfast-aiu01-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let d = nzbfast_daemon::testutil::test_daemon(&dir);
+        *d.apikey.lock_ok() = None;
+        *d.nzbkey.lock_ok() = None;
+        let server = tiny_http::Server::http("127.0.0.1:0").expect("bind");
+        let port = server.server_addr().to_ip().expect("ip").port();
+        // The workers loop until the process-wide stop epoch moves, which a
+        // test must not touch, so the runtime is shut down WITHOUT waiting
+        // for them - on the way out of a failed assertion too, where an
+        // ordinary drop would park the test forever on the blocking pool.
+        struct Rt(Option<tokio::runtime::Runtime>);
+        impl Drop for Rt {
+            fn drop(&mut self) {
+                if let Some(rt) = self.0.take() {
+                    rt.shutdown_background();
+                }
+            }
+        }
+        let rt = Rt(Some(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .expect("runtime"),
+        ));
+        {
+            let _g = rt.0.as_ref().expect("runtime").enter();
+            spawn_http_workers(server, d.clone(), dir.join("nzbfast.toml"));
+        }
+        let fetch = |line: &str, body: Option<&str>| -> (u16, String) {
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            s.set_read_timeout(Some(std::time::Duration::from_secs(30)))
+                .expect("timeout");
+            let mut r = format!("{line} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n");
+            match body {
+                Some(b) => r.push_str(&format!(
+                    "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}",
+                    b.len()
+                )),
+                None => r.push_str("\r\n"),
+            }
+            s.write_all(r.as_bytes()).expect("write");
+            let mut out = Vec::new();
+            let _ = s.read_to_end(&mut out);
+            let text = String::from_utf8_lossy(&out).into_owned();
+            let head = text.lines().next().unwrap_or("").to_string();
+            let code = head
+                .split(' ')
+                .nth(1)
+                .and_then(|c| c.parse().ok())
+                .unwrap_or(0);
+            (code, text)
+        };
+        let status = |line: &str, body: Option<&str>| -> u16 {
+            let (code, text) = fetch(line, body);
+            // `/api` refuses SABnzbd-shaped: "API Key Required" under a
+            // 403 (or a 200 for some clients). Every refusal reads as 401.
+            if code == 403
+                || (code == 200
+                    && (text.contains("API Key Required") || text.contains("Login Required")))
+            {
+                return 401;
+            }
+            code
+        };
+        let rpc = r#"{"method":"status","params":[]}"#;
+        // Control: no login, the keyless install is open.
+        assert_eq!(status("GET /api?mode=queue&output=json", None), 200);
+        assert_eq!(status("POST /jsonrpc", Some(rpc)), 200);
+        // The empty-id playlist is ROUTED under both spellings (the
+        // router trims one trailing slash first, which once sent both to
+        // the 404 at the foot of the loop): open here, refused below.
+        assert_eq!(status("GET /m3u/", None), 200);
+        assert_eq!(status("GET /m3u", None), 200);
+        // Configure the login, as the settings setter stores it.
+        *d.web_username.lock_ok() = Some("owner".into());
+        *d.web_password.lock_ok() =
+            Some(nzbfast_daemon::websession::hash_password("correct horse").expect("hash"));
+        assert!(nzbfast_daemon::websession::login_on(&d));
+        assert_eq!(status("GET /api?mode=queue&output=json", None), 401);
+        assert_eq!(status("GET /api?mode=get_config&output=json", None), 401);
+        assert_eq!(status("POST /jsonrpc", Some(rpc)), 401);
+        assert_eq!(status("GET /jobnzb/SABnzbd_nzo_1", None), 401);
+        assert_eq!(status("GET /m3u/SABnzbd_nzo_1", None), 401);
+        assert_eq!(status("GET /m3u/", None), 401);
+        assert_eq!(status("GET /m3u", None), 401);
+        // ...and `/api` says WHICH door: there is no key to ask for, so
+        // the page is told to sign in rather than to paste a key (the
+        // dashboard opened its key prompt on a keyless install, the
+        // moment the owner saved the password).
+        let (_, text) = fetch("GET /api?mode=get_config&output=json", None);
+        assert!(text.contains("Login Required"), "{text}");
+        assert!(!text.contains("API Key Required"), "{text}");
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

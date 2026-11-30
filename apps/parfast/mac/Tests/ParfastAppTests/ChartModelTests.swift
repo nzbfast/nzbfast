@@ -400,6 +400,32 @@ final class ChartModelTests: XCTestCase {
         XCTAssertTrue(b.cells.contains { $0.badMark == .damaged })
     }
 
+    /// Gemini 4 sweep PF-14: two members may share a FileDesc name. Keyed by name,
+    /// the second strip overwrote the first and both rows drew one picture (and
+    /// SwiftUI's table saw two rows with one id). The core's `slot` is the key.
+    func testTwoMembersWithOneNameKeepTheirOwnStrips() {
+        var states = [BlockState](repeating: .present, count: 6)
+        states[5] = .damaged
+        var first = file("same.bin", total: 3, ok: 3)
+        first.slot = 0
+        var second = file("same.bin", total: 3, ok: 2, status: .damaged)
+        second.slot = 1
+        XCTAssertNotEqual(first.id, second.id)
+
+        let strips = FileStripModel.build(setStates: states, files: [first, second])
+        XCTAssertEqual(try XCTUnwrap(strips[first.id]).bad, 0)
+        XCTAssertEqual(try XCTUnwrap(strips[second.id]).bad, 1)
+    }
+
+    /// PF-12: a run's length is wire data, and the census sums it saturating.
+    func testCountsSaturateRatherThanTrap() {
+        let survey = Survey(set_name: "x.par2", folder: "/", block_size: 4,
+                            source_blocks: 0, recovery_available: 0,
+                            recovery_needed: 0, verdict: .unrepairable, files: [],
+                            block_runs: [[3, Int.max], [3, Int.max]])
+        XCTAssertEqual(survey.counts()[.missing], Int.max)
+    }
+
     /// The offsets are a running sum of blocks_total, so they mean nothing if that
     /// sum is not the strip. Refusing is the only safe answer: a plausible strip
     /// beside the wrong name reads as information.

@@ -15,8 +15,10 @@ crc32fast = "1"
 # `par2_verify_diff`'s oracle: the FileDesc verdict is an MD5, and the
 # target has to compute it here rather than ask the code under test.
 md-5 = "0.10"
-# url_authority_diff's oracle: the parser ureq dials with. Fuzz-harness
-# only - the daemon itself deliberately links no URL crate.
+# url_authority_diff's oracle: the WHATWG `url` crate, the parser ureq 2
+# dialled with (ureq 3 parses with `http::Uri`; see the target's module
+# docs for what that leaves this oracle). Fuzz-harness only - the daemon
+# itself deliberately links no URL crate.
 url = "2"
 
 # Detach from the parent workspace: cargo-fuzz builds this crate on its own

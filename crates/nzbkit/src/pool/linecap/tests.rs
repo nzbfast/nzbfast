@@ -413,6 +413,7 @@ fn seeded_fleet_tiered(
                     line_anchor_measured: measured,
                     line_cap_uncapped: spawn,
                     holds_cap,
+                    rate: FIXTURE_RATE.with(|r| r.borrow().clone()),
                     ..PoolConfig::default()
                 },
             )
@@ -422,6 +423,15 @@ fn seeded_fleet_tiered(
         Shared::new(vec![ArticleReq::fresh("<a@x>")], &servers).0,
         targets,
     )
+}
+
+thread_local! {
+    /// The speed limiter [`seeded_fleet_tiered`] stamps on every server,
+    /// `None` for every test but B011's. Thread-local rather than a
+    /// parameter so the fixture's many callers stay as they are; each
+    /// test runs on its own thread, so nothing leaks between them.
+    static FIXTURE_RATE: std::cell::RefCell<Option<Arc<crate::pool::ratelimit::RateLimit>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// TODO 277 end to end, and the reason the seed spawns wide: three
@@ -1577,6 +1587,50 @@ fn a_queue_dry_tail_is_never_supply_evidence() {
         targets.iter().all(|t| t.get() == 7),
         "control did not raise"
     );
+}
+
+/// B011 (18 Nov 2026 sweep): a rate the user's speed limiter is
+/// holding down is not supply evidence. The exact reading that raises
+/// the five-server fleet above, taken under a limit below the line,
+/// used to read as "line under-used" and grow the fleet towards the
+/// ceiling - a raise the byte rate could never close. Controls: the same
+/// fixture with the limiter present but UNLIMITED (0, the daemon's
+/// default) still raises, so the gate reads the limit, not the field; and
+/// so does a limit under the line that the fleet is nowhere near, so the
+/// gate reads a BINDING limit, not any limit.
+#[test]
+fn a_speed_limited_run_is_not_read_as_an_under_used_line() {
+    let line = mbit(1_000);
+    let ceiling = server_share(LINE_CAP_MAX_FLEET, 5);
+    let bps = 3_624_000u64 * LINE_CAP_DEFAULT_FLEET as u64;
+    // A limit the fleet is moving within 10% of (binding), the limiter
+    // unlimited, and a limit below the line but far above what the fleet
+    // moves (not binding, so not a reason to freeze the governor).
+    // (~91 MB/s moving on a 125 MB/s line: the third limit, ~113 MB/s, is
+    // under the line and over 90% of the rate, so only "binding" tells it
+    // apart from the first.)
+    for (limit, raises) in [(bps + bps / 20, false), (0, true), (bps * 5 / 4, true)] {
+        FIXTURE_RATE
+            .with(|r| *r.borrow_mut() = Some(crate::pool::ratelimit::RateLimit::new(limit)));
+        let (sh, targets) = seeded_fleet_n(&[ceiling; 5], LINE_CAP_DEFAULT_FLEET, line);
+        FIXTURE_RATE.with(|r| *r.borrow_mut() = None);
+        sh.workers_live.store(ceiling * 5, Ordering::Release);
+        sh.parked_total
+            .store(ceiling * 5 - LINE_CAP_DEFAULT_FLEET, Ordering::Release);
+        feed_and_tick(&sh, 8, bps, false);
+        let got: Vec<usize> = targets.iter().map(|t| t.get()).collect();
+        if raises {
+            assert!(
+                got.iter().all(|&t| t == 7),
+                "control did not raise: {got:?}"
+            );
+        } else {
+            assert!(
+                got.iter().all(|&t| t == 5),
+                "a limited run grew the fleet: {got:?}"
+            );
+        }
+    }
 }
 
 /// The half of GH #62's fix that is about everybody ELSE: an
@@ -2861,27 +2915,36 @@ fn a_recalled_fleet_is_judged_once_it_is_up() {
     let fast = mbit(5_000);
     let slow = LINE_CAP_PROBE_COLD_MIN_BPS - 1;
     // Not dwelt, not up, or no reading: no answer yet.
-    assert_eq!(recall_check(0, 500, fast, 100, 100), None);
-    assert_eq!(recall_check(0, 2_000, fast, 100, 60), None);
-    assert_eq!(recall_check(0, 2_000, 0, 100, 100), None);
+    assert_eq!(recall_check(0, 500, fast, 100, 100, 100), None);
+    assert_eq!(recall_check(0, 2_000, fast, 100, 60, 60), None);
+    assert_eq!(recall_check(0, 2_000, 0, 100, 100, 100), None);
     // Up and dwelt.
-    assert_eq!(recall_check(0, 1_000, fast, 100, 100), Some(true));
-    assert_eq!(recall_check(0, 1_000, slow, 100, 100), Some(false));
+    assert_eq!(recall_check(0, 1_000, fast, 100, 100, 100), Some(true));
+    assert_eq!(recall_check(0, 1_000, slow, 100, 100, 100), Some(false));
     assert_eq!(
-        recall_check(0, 1_000, LINE_CAP_PROBE_COLD_MIN_BPS, 100, 100),
+        recall_check(0, 1_000, LINE_CAP_PROBE_COLD_MIN_BPS, 100, 100, 100),
         Some(true),
         "exactly at the gate keeps it"
     );
     // A slow line is told from a fleet still connecting: 60 of 100 up
     // carrying 100 Mbit project to 167 Mbit, under the gate, so it falls
     // back without waiting; the same 60 carrying 1 Gbit wait for the rest.
-    assert_eq!(recall_check(0, 1_000, mbit(100), 100, 60), Some(false));
-    assert_eq!(recall_check(0, 1_000, mbit(1_000), 100, 60), None);
+    assert_eq!(recall_check(0, 1_000, mbit(100), 100, 60, 60), Some(false));
+    assert_eq!(recall_check(0, 1_000, mbit(1_000), 100, 60, 60), None);
     // An account that never grants the last sockets is judged anyway.
     assert_eq!(
-        recall_check(0, LINE_CAP_PROBE_MAX_DWELL_MS, slow, 100, 60),
+        recall_check(0, LINE_CAP_PROBE_MAX_DWELL_MS, slow, 100, 60, 60),
         Some(false)
     );
+    // B015 (18 Nov 2026 sweep): a cold ramp. 26 sessions up at the
+    // judgement, only 13 of them up across the gauge's window, carrying
+    // 3.6 MB/s between them: over the 26 that projects 13.8 MB/s for
+    // the fleet (under the gate, the old false fall-back), over the 13
+    // that were really carrying it 27.7 MB/s - a line that earns the
+    // fleet, so no answer yet. And no early exit at all on a first tick
+    // with nothing up before it.
+    assert_eq!(recall_check(0, 1_000, 3_600_000, 100, 26, 13), None);
+    assert_eq!(recall_check(0, 1_000, 3_600_000, 100, 26, 0), None);
 }
 
 /// Two servers of 100 sockets on a measured 10 Gbit anchor, seeded at a
@@ -3012,4 +3075,48 @@ fn a_recalled_fleet_falls_back_even_once_the_queue_is_dry() {
     feed_and_tick(&sh, 12, mbit(100), true);
     assert!(targets.iter().all(|t| t.get() == server_share(50, 2)));
     assert_eq!(live.line_cap_settled.load(Ordering::Relaxed), 50);
+}
+
+/// NP-19: a typed line of u64::MAX over a one-byte-a-second socket used
+/// to overflow the rung multiply (a panic in debug); both sizing arms
+/// now saturate rather than wrap or truncate.
+#[test]
+fn an_absurd_line_saturates_instead_of_overflowing() {
+    let n = sockets_for_carry(u64::MAX, 1);
+    assert!(n >= LINE_CAP_RUNG, "{n}");
+    assert_eq!(fleet_for_line(u64::MAX), LINE_CAP_MAX_FLEET);
+}
+
+/// B012 (18 Nov 2026 sweep): a rung judged on a tick the held-span
+/// ledger gates must not latch the probe for the run. The gate lowers
+/// `ceiling` and `proven` to the first ceiling for that tick only, and
+/// `probe_step` read the lowered bound as "the ceiling was reached" and
+/// set `done`. On a gated tick the probe judges nothing and restarts the
+/// dwell; once the ledger drains the same rung pays and climbs.
+#[test]
+fn a_holds_gated_tick_never_latches_the_probe() {
+    let rung = Probe {
+        fleet: LINE_CAP_MAX_FLEET,
+        since: 0,
+        base: Some((mbit(1_050), 35)),
+        done: false,
+        paid: true,
+    };
+    let at = LINE_CAP_PROBE_SETTLE_MS + 10;
+    let rate = mbit(1_500);
+    let fleet = LINE_CAP_MAX_FLEET;
+    // The old path: judged under the gate, ceiling = proven = 50, the
+    // rung pays and still latches.
+    let (_, latched) = probe_step(rung, fleet, at, rate, fleet, fleet, fleet, fleet, false);
+    assert!(latched.done, "the shape this pins: a lowered bound latches");
+    // The gated tick: nothing judged, the dwell restarts, nothing latched.
+    let (want, held) = probe_hold(rung, fleet, at);
+    assert_eq!(want, fleet);
+    assert!(!held.done);
+    assert_eq!(held.since, at, "the dwell is restarted, not carried");
+    // The ledger drains: the same rung, judged on a clean window, climbs.
+    let later = at + LINE_CAP_PROBE_SETTLE_MS + 10;
+    let (want, next) = probe_step(held, fleet, later, rate, fleet, fleet, fleet, 150, false);
+    assert!(want > LINE_CAP_MAX_FLEET, "the probe walks on: {want}");
+    assert!(!next.done);
 }

@@ -98,14 +98,20 @@ fn set_of(id: [u8; 16], bs: usize) -> nzbkit::par2::Par2Set {
 }
 
 /// The census counter, reached the way production reaches it: through a
-/// file on disk. `cached_recovery_blocks` returns its scan whether or
-/// not the file is quiet enough to memoize, so nothing here backdates
-/// mtime - that gate is `par_race_tests`' subject, not this one's.
+/// file on disk. Backdated past `CENSUS_QUIET`, because since B076 a
+/// busy file is not read at all (it counts 0) - that gate is
+/// `par_race_tests`' subject, not this one's.
 fn census_count(tag: &str, vol: &[u8], bs: usize) -> usize {
     let dir = std::env::temp_dir().join(format!("nzbfast-slicelen-{}-{tag}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let p = dir.join("set.vol0+4.par2");
     std::fs::write(&p, vol).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&p)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
+        .unwrap();
     let mut cache = CensusCache::new();
     let n = cached_recovery_blocks(&p, &SET, bs, &mut cache);
     let _ = std::fs::remove_dir_all(&dir);

@@ -18,6 +18,67 @@ use super::chase_shape_tests::chase_decodes_a_volume_before_its_tail_arrives;
 use crate::extract::park::park_engage_mark;
 use crate::extract::testutil::*;
 
+/// Sweep A17, ruled 30 Nov 2026: a COMPRESSED inner set carrying a RAR5
+/// file-copy entry (`rar -oi`, here a real archiver's bytes) must not
+/// chase to an Ok with the copy silently missing - which is what the
+/// engine's skip did. The chase ends at the entry and the set demotes to
+/// the disk pass, the one route that writes it.
+#[test]
+fn a_chased_file_copy_entry_demotes_to_the_disk_pass() {
+    let dir = tmpdir("chase-filecopy");
+    let inner = fixtures::RAR5_FILE_COPY_COMPRESSED;
+    assert_not_store(&inner);
+    let outer = fixtures::rar5_volume(&[("inner.rar", inner.len() as u64, &inner, false, false)]);
+    let ex = Arc::new(Extractor::new(&dir, 1, true));
+    ex.anchor();
+    feed(&ex, 0, "v.rar", &outer, 7000, 9);
+    let rep = finish_within(&ex, 60).unwrap();
+    assert!(
+        rep.fallbacks
+            .iter()
+            .any(|(_, why)| why.contains(crate::extract::LINK_ENTRY_REASON)),
+        "the chase must hand a file-copy set to the disk pass: {:?} / extracted {:?}",
+        rep.fallbacks,
+        rep.extracted
+    );
+    assert!(
+        !rep.extracted.iter().any(|(n, _)| n == "t.txt"),
+        "a demoted chase publishes nothing of its own: {:?}",
+        rep.extracted
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The STORED side of the same ruling: the mapper stops on the entry
+/// (`MapBlocker::LinkEntry`) and the group falls back under the reason
+/// the disk ladder treats as its own - never a mapped run of zeros.
+#[test]
+fn a_stored_file_copy_entry_demotes_to_the_disk_pass() {
+    use fixtures::Rar5Piece::{File, Redirect};
+    let dir = tmpdir("store-filecopy");
+    let data = payload(20_000, 5);
+    let vol = fixtures::rar5_volume_with_links(&[
+        File("a.bin", &data),
+        Redirect("b.bin", 5, "a.bin", data.len() as u64),
+    ]);
+    let ex = Arc::new(Extractor::new(&dir, 1, true));
+    ex.anchor();
+    feed(&ex, 0, "v.rar", &vol, 7000, 3);
+    let rep = finish_within(&ex, 60).unwrap();
+    assert!(
+        rep.fallbacks
+            .iter()
+            .any(|(_, why)| why.contains(crate::extract::LINK_ENTRY_REASON)),
+        "{:?}",
+        rep.fallbacks
+    );
+    assert!(
+        !dir.join("b.bin").exists(),
+        "no mapped copy may be published"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A store outer wrapping a COMPRESSED RAR5 inner: the chase engages
 /// (no demotion), the final payload is byte-identical, and neither
 /// the outer volume nor the inner archive ever exists on disk.
@@ -1318,6 +1379,9 @@ fn nested_under_cap_leg(tag: &str, progress_on: bool, margin: u64) -> (u64, u64,
 /// the two trim call sites that existed both fire under PRESSURE
 /// (`chase_span` on `budget.over()`, `park_reeval` at three quarters
 /// of the cap), and a set that fits under the cap reaches neither.
+/// (`park_reeval`'s trim reaches only its OWN level's chases, so for a
+/// nested chase it was never a trim site at all - Mythos B042, and
+/// why a nested park now needs this progress trim on.)
 ///
 /// So the control arm is doing two jobs. It shows the escape hatch
 /// works, and it shows the ON arm is measuring the PROGRESS trim
@@ -2118,9 +2182,12 @@ fn chase_differing_rewrite_forfeits_and_materializes_repaired() {
         ((BAD + 1) * STEP) as u64,
         std::time::Duration::from_secs(30),
     );
+    // Delivered as the REPAIR it is (mapped PAR2, `patch_volume_span`),
+    // which the outer forwards to the child flagged as one. A plain
+    // `write` here is a second ARTICLE disagreeing with the first, which
+    // forfeits on arrival under its own reason (N-UNP-09).
     let fixed = &outer[BAD * STEP..(BAD + 1) * STEP];
-    ex.write(0, "v.rar", outer.len() as u64, (BAD * STEP) as u64, fixed)
-        .unwrap();
+    ex.patch_volume_span(0, (BAD * STEP) as u64, fixed).unwrap();
 
     let rep = ex.finish().unwrap();
     let reasons: Vec<&str> = rep.fallbacks.iter().map(|(_, w)| w.as_str()).collect();
@@ -2695,6 +2762,23 @@ fn a_top_level_breach_relieves_the_chase_before_demoting_a_volume() {
             &last[ART..2 * ART],
         )
         .unwrap();
+        // N-UNP-08 (19 Nov 2026 Neon sweep): the pre-sniff hold returns
+        // early, and the trim spill the relief just queued used to sit
+        // in `pending_spills` with `spills_in_flight` raised - every
+        // later breach then read as "relief on its way" and deferred,
+        // and a `finish` that dropped the chased volume's writer first
+        // failed the spill with NotConnected. The write that queues it
+        // runs it. NEGATIVE CONTROL, run: without the flush the trim
+        // rung leaves the spill queued here.
+        {
+            let inner = ex.inner.lock_ok();
+            assert!(
+                inner.pending_spills.is_empty() && inner.spills_in_flight == 0,
+                "{rung}: the pre-sniff hold stranded {} queued spill(s), {} in flight",
+                inner.pending_spills.len(),
+                inner.spills_in_flight
+            );
+        }
         ex.inner.lock_ok().budget.sub(fake);
         let mode = format!("{:?}", ex.inner.lock_ok().slots[breach_at].mode);
         assert_ne!(
@@ -2930,4 +3014,194 @@ fn a_compressed_set_with_random_false_sizes_chases_one_pass_on_the_end_blocks_al
     assert_eq!(std::fs::read(dir.join("F.bin")).unwrap(), f);
     assert_eq!(dir_files(&dir), vec!["F.bin".to_string()]);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Mythos B046: a wholly consumed volume (watermark `u64::MAX`) whose
+/// total is still OPEN summed a `u64::MAX` term into the pace gate, and
+/// the next volume's addition overflowed - a panic in a debug build, under
+/// the routing lock. The open total now clamps to what has arrived.
+/// NEGATIVE CONTROL, run: with `consumed_of` back to `wm.min(total)` and an
+/// unsaturated `+=` this panics with "attempt to add with overflow".
+#[test]
+fn pace_gate_sums_a_consumed_open_volume_without_overflow() {
+    let closed = Arc::new(FrontierBuffer::new(1000));
+    assert_eq!(closed.write_span(0, &[7u8; 1000]), 1000);
+    let open = Arc::new(FrontierBuffer::new(OPEN_TOTAL));
+    open.write_span(0, &[7u8; 500]);
+    let behind = Arc::new(FrontierBuffer::new(1000));
+    behind.write_span(0, &[7u8; 1000]);
+    let consumed = vec![
+        (Arc::clone(&open), 0, u64::MAX),
+        (Arc::clone(&closed), 1, u64::MAX),
+    ];
+    assert!(Extractor::rar_engine_keeping_pace(&consumed));
+    // The threshold still bites: nothing consumed is not keeping pace.
+    let idle = vec![(open, 0, 0u64), (behind, 1, 0u64)];
+    assert!(!Extractor::rar_engine_keeping_pace(&idle));
+}
+
+/// Mythos B045: a RAR4 volume's bound closed between the v4 waiter's
+/// check (total still open) and its `wait` lost the wakeup, because the
+/// close notified without taking `ctl.shared`. The hook parks the waiter
+/// in exactly that window, the closer runs, then the waiter waits; it must
+/// wake with the closed bound, not sleep until some unrelated event.
+/// NEGATIVE CONTROL, run: with `notify_chase` not taking `shared`, the
+/// waiter is still parked at the deadline.
+#[cfg(feature = "rar")]
+#[test]
+fn a_v4_bound_closed_inside_the_wait_window_still_wakes_the_waiter() {
+    use std::sync::mpsc;
+    let ctl = Arc::new(ChaseCtl::new(true));
+    let buf = Arc::new(FrontierBuffer::new(OPEN_TOTAL));
+    buf.write_span(0, &[1u8; 64]);
+    ctl.shared.lock_ok().vols.insert(
+        0,
+        ChaseVol {
+            buf: Arc::clone(&buf),
+            slot: 0,
+        },
+    );
+    let (checked_tx, checked_rx) = mpsc::channel::<()>();
+    let (closed_tx, closed_rx) = mpsc::channel::<()>();
+    let closed_rx = Mutex::new(closed_rx);
+    *ctl.pre_wait.lock_ok() = Some(Box::new(move || {
+        let _ = checked_tx.send(());
+        // Fixed code: the closer is blocked on `shared` (held here), so
+        // this times out and the waiter enters `wait` before the notify.
+        // Broken code: the closer notifies into nobody and reports it.
+        let _ = closed_rx
+            .lock_ok()
+            .recv_timeout(std::time::Duration::from_millis(300));
+    }));
+    let (done_tx, done_rx) = mpsc::channel::<u64>();
+    let waiter = {
+        let ctl = Arc::clone(&ctl);
+        std::thread::spawn(move || {
+            let got = Extractor::chase_wait_volume(&ctl, 0)
+                .ok()
+                .flatten()
+                .map(|(_, size)| size)
+                .unwrap_or(0);
+            let _ = done_tx.send(got);
+        })
+    };
+    checked_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the waiter never reached its wait");
+    buf.close_total(64);
+    Extractor::notify_chase(&ctl);
+    let _ = closed_tx.send(());
+    let woke = done_rx.recv_timeout(std::time::Duration::from_secs(3));
+    if woke.is_err() {
+        ctl.abort("test over");
+    }
+    waiter.join().unwrap();
+    assert_eq!(woke, Ok(64), "the waiter slept through the bound closing");
+}
+
+/// Mythos B043: a RAR4 volume whose body article lands BEFORE its head
+/// is Agreed by the head's own write, before the sniff attaches the
+/// chase - so the agreed close, which only ran on the trust TRANSITION,
+/// found no chase, and the volume was born with an open total and held
+/// whole until its last article. The attach now closes it.
+/// NEGATIVE CONTROL, run: without the close in `try_attach_chase` the
+/// out-of-order arm reads `OPEN_TOTAL`. The in-order arm passes either
+/// way (the transition close already covers it).
+#[cfg(feature = "rar")]
+#[test]
+fn a_v4_chase_attached_already_agreed_is_born_closed() {
+    let f = noisy(600_000, 223);
+    let vols = rar4_compressed_volume_set("F.bin", &f, 120_000);
+    assert!(vols.len() >= 2, "want several volumes, got {}", vols.len());
+    for v in &vols {
+        assert_not_store(v);
+    }
+    let art = 7000usize;
+    let v = &vols[0];
+    assert!(
+        v.len() > 3 * art,
+        "the body article must not end the volume"
+    );
+    for out_of_order in [false, true] {
+        let dir = tmpdir(&format!("chase-v4-agreed{}", out_of_order as u8));
+        let ex = Arc::new(Extractor::new(&dir, vols.len(), true));
+        ex.anchor();
+        let total = v.len() as u64;
+        let order: [usize; 2] = if out_of_order { [1, 0] } else { [0, 1] };
+        for k in order {
+            let s = k * art;
+            ex.write(0, "release.part1.rar", total, s as u64, &v[s..s + art])
+                .unwrap();
+        }
+        let born = {
+            let inner = ex.inner.lock_ok();
+            assert!(
+                matches!(inner.slots[0].mode, SlotMode::RarChase),
+                "out_of_order={out_of_order}: the volume did not chase"
+            );
+            inner.slots[0].chase.as_ref().unwrap().buf.total()
+        };
+        assert_eq!(
+            born, total,
+            "out_of_order={out_of_order}: the chase's bound is still open"
+        );
+        drop(ex);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// Mythos B042: a NESTED chase is parked through the child only while
+/// the chase progress trim is on - the one thing that releases its holds
+/// as the engine advances. With it off (the shipped default) the park
+/// could only throttle: holds rose to 7/8 of the cap, the allowance fell
+/// to zero and the tail arrived one article at a time until the breach.
+/// Both arms from one fixture, holds held above the engage mark.
+/// NEGATIVE CONTROL, run: without the progress-trim condition on
+/// `via_child`, the OFF arm parks the outer slot.
+#[test]
+fn a_nested_chase_parks_only_while_something_can_trim_it() {
+    let f = noisy(300_000, 92);
+    let inner_arch = compressed_archive(&[("F.bin", &f)]);
+    assert_not_store(&inner_arch);
+    let outer = fixtures::rar5_volume(&[(
+        "inner.rar",
+        inner_arch.len() as u64,
+        &inner_arch,
+        false,
+        false,
+    )]);
+    const CAP: usize = 8 << 20; // set_holds_cap(1) floors here
+    for progress in [false, true] {
+        let dir = tmpdir(&format!("chase-nested-park{}", progress as u8));
+        let ex = Arc::new(Extractor::new(&dir, 4, true));
+        ex.anchor();
+        ex.set_holds_cap(1);
+        ex.set_chase_progress_trim(progress);
+        let log: Arc<std::sync::Mutex<Vec<(Vec<usize>, Option<u64>)>>> = Arc::default();
+        let sink = log.clone();
+        ex.set_park_hook(
+            Arc::new(move |slots: &[usize], allow: Option<u64>| {
+                sink.lock().unwrap().push((slots.to_vec(), allow));
+            }),
+            None,
+        );
+        // Over the engage mark (3/4 of the cap) with room left for the
+        // whole nested input, so nothing breaches.
+        eat_budget_to(&ex, 1, CAP / 5, 152);
+        assert!(ex.holds_budget_for_tests().len() + outer.len() < CAP);
+        feed(&ex, 0, "v.rar", &outer, 7000, 9);
+        let parked_root = log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(slots, allow)| allow.is_some() && slots.contains(&0));
+        assert_eq!(
+            parked_root,
+            progress,
+            "progress trim {progress}: park log {:?}",
+            log.lock().unwrap()
+        );
+        drop(ex);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

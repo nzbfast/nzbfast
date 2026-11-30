@@ -314,3 +314,24 @@ fn the_log_door_blanks_arr_list_and_scoreboard_credentials() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// DT-15 (Gemini 4 sweep, 10 Nov 2026): a proxy spec's credential is a
+/// credential too, and it has no `://` for the URL pass to find.
+#[test]
+fn the_log_door_blanks_a_proxy_credential() {
+    let dir = scratch("proxy");
+    let d = test_daemon(&dir);
+    std::fs::write(
+        &d.cfg_path,
+        r#"{"servers":[
+             {"host":"news.example.com",
+              "socks5":"proxyperson:proxysecret99@10.0.0.9:1080"}
+           ]}"#,
+    )
+    .unwrap();
+    let s = LogScrub::new(&d);
+    let got = s.line("socks5 dial proxyperson:proxysecret99@10.0.0.9:1080 refused");
+    assert!(!got.contains("proxysecret99"), "{got}");
+    assert!(!got.contains("proxyperson"), "{got}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -66,6 +66,15 @@ public protocol CoreClient: AnyObject {
     func settingsGet() throws -> CoreSettings
     func settingsSet(_ settings: CoreSettings) throws
 
+    /// The core's DEFAULTS: what `pf_settings_get` answers on a fresh session,
+    /// `pf_session_new(NULL)`. The one method here that is not one C function;
+    /// it is two, because the header has no defaults call and "Reset to
+    /// defaults" must not send this app's own placeholder values (`CoreSettings`'
+    /// initialisers), which differed from the core's (18 Nov 2026 Mythos sweep,
+    /// M58). Answers the whole object, queue fields included; the caller keeps
+    /// the live queue's own.
+    func settingsDefaults() throws -> CoreSettings
+
     /// `pf_digest_cache_clear`: "Clear remembered checksums". Answers how many
     /// records went. Safe while a job runs, and leaves the setting alone.
     @discardableResult

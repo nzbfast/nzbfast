@@ -94,6 +94,14 @@ final class CreateModel: ObservableObject {
     @Published var showPreview = true
 
     @Published var preview: PlanPreview?
+    /// Why the core REFUSED to plan the form as it stands, or nil.
+    ///
+    /// `recompute` read the preview with `try?`, so a refusal - a missing source, and
+    /// since the 18 Nov 2026 Mythos sweep a block size that is not a multiple of 4
+    /// (`bad_block_size`) or an explicit count below the file count
+    /// (`block_count_below_files`), both of which the create refuses - left the pane
+    /// with no preview and no reason, and Create still live.
+    @Published var planRefusal: CoreError?
     @Published var previewing = false
     /// What the create will cost on disk, derived from `preview` and nothing
     /// else. Rebuilt in `recompute`, in the SAME assignment as the preview it
@@ -294,12 +302,20 @@ final class CreateModel: ObservableObject {
     func recompute(with core: CoreClient) {
         guard !sources.isEmpty else {
             preview = nil
+            planRefusal = nil
             cost.update(nil)
             return
         }
         previewing = true
         defer { previewing = false }
-        preview = try? core.planPreview(spec())
+        do {
+            preview = try core.planPreview(spec())
+            planRefusal = nil
+        } catch {
+            preview = nil
+            planRefusal = error as? CoreError
+                ?? CoreError(code: "refused", message: error.localizedDescription)
+        }
         cost.update(preview)
     }
 }

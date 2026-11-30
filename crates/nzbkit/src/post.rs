@@ -584,12 +584,23 @@ fn post_response_claims_duplicate(line: &str) -> bool {
 /// posting outright (440) is retried via IHAVE when `allow_ihave` still
 /// holds true. Returns whether IHAVE was used (callers latch it so later
 /// articles skip the doomed POST round-trip).
+///
+/// `ack_outstanding` says an EARLIER attempt in this run sent this
+/// article's body whole and never got its acknowledgement (it came back
+/// [`PostError::Unconfirmed`]). Only then may a "you already have it"
+/// answer (POST's 441, IHAVE's 435) be adopted through STAT: it is the
+/// one case where the copy the server holds can be the one we sent. A
+/// later attempt after a try-again-later or a failed connect is NOT
+/// that - no body went out - and a seed-deterministic Message-ID
+/// (postfast) can name an article some earlier run filed with other
+/// bytes, which STAT will happily confirm (sweep 18 Nov F04, the IHAVE
+/// counterpart to PF-22).
 pub async fn post_article(
     conn: &mut Connection,
     wire: &[u8],
     message_id: &str,
     use_ihave: bool,
-    resent: bool,
+    ack_outstanding: bool,
 ) -> Result<bool, PostError> {
     if !use_ihave {
         let st = conn.exec("POST").await?;
@@ -628,7 +639,7 @@ pub async fn post_article(
                     // hard-failing an upload that most likely landed. If the
                     // budget runs out the post still fails - loudly, and
                     // with the Message-ID in the error text.
-                    if resent && st.code == 441 {
+                    if ack_outstanding && st.code == 441 {
                         // A STAT that cannot be ANSWERED must not erase what
                         // the server just told us. `?` here discarded the 441
                         // duplicate claim and failed with the transport error
@@ -730,7 +741,19 @@ pub async fn post_article(
         // it declines to file at all - the status line cannot tell them
         // apart, and only the first may be written into the NZB.
         //
-        // A STAT miss IS decisive here, unlike on the POST path above:
+        // "Our own" needs a body of ours to be outstanding. With none
+        // (the first offer, or a retry after a try-again-later) a held
+        // article is somebody else's copy under this Message-ID - for a
+        // seeded postfast run, an EARLIER run's different bytes - and
+        // STAT proves only that the id exists. Recording it would write
+        // an NZB naming bytes this run never sent, so it is a definitive
+        // refusal, as a first-attempt duplicate POST is.
+        435 if !ack_outstanding => Err(PostError::Other(format!(
+            "article <{message_id}>: server already holds an article under this \
+             Message-ID that this run never sent: {}",
+            st.line()
+        ))),
+        // With our body outstanding, a STAT miss IS decisive here, unlike on the POST path above:
         // 435 is not a claim of possession, so "we won't take it" plus
         // "it isn't here" is a coherent, final answer rather than a
         // propagation race. Failing now says so clearly instead of
@@ -919,6 +942,22 @@ pub async fn post_files(
 
                 // Up to 3 attempts, reconnecting between failures.
                 let mut attempt = 0u32;
+                // NP-01: an earlier attempt sent the article WHOLE and lost
+                // the acknowledgement, so this random Message-ID may already
+                // be public. A later attempt that dies some other way
+                // (connect, a try-again-later, a STAT miss on an unfamiliar
+                // 441) must not drop it from the rescue set.
+                let mut saw_unconfirmed = false;
+                let keep_possibly_public = |saw: bool| {
+                    if saw {
+                        results[task.file].lock_ok()[task.part as usize - 1] =
+                            Some(PostedSegment {
+                                number: task.part,
+                                message_id: task.message_id.clone(),
+                                bytes: body.len() as u64,
+                            });
+                    }
+                };
                 loop {
                     attempt += 1;
                     if conn.is_none() {
@@ -930,6 +969,7 @@ pub async fn post_files(
                                 continue;
                             }
                             Err(e) => {
+                                keep_possibly_public(saw_unconfirmed);
                                 fail(&failed, format!("connect: {e}"));
                                 break;
                             }
@@ -941,7 +981,7 @@ pub async fn post_files(
                         &wire,
                         &task.message_id,
                         ihave_latch.load(Ordering::Relaxed),
-                        attempt > 1,
+                        saw_unconfirmed,
                     )
                     .await
                     {
@@ -969,10 +1009,12 @@ pub async fn post_files(
                         // back as PostError::Retryable and fall into the
                         // bounded retry arm below.
                         Err(PostError::Other(m)) => {
+                            keep_possibly_public(saw_unconfirmed);
                             fail(&failed, m);
                             break;
                         }
                         Err(e) if attempt < 3 => {
+                            saw_unconfirmed |= matches!(e, PostError::Unconfirmed(_));
                             conn = None; // reconnect and retry the article
                             // A server that said "not now" means it: give it
                             // a moment rather than hammering the same
@@ -1006,6 +1048,7 @@ pub async fn post_files(
                             break;
                         }
                         Err(e) => {
+                            keep_possibly_public(saw_unconfirmed);
                             fail(&failed, format!("article {}: {e}", task.message_id));
                             break;
                         }
@@ -1633,6 +1676,41 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// NP-01: attempt 1 sends the article whole and loses the
+    /// acknowledgement (the server FILED it), then attempts 2 and 3 meet a
+    /// genuine, unfamiliar 441 with STAT lagging, which is Retryable. The
+    /// last error was not Unconfirmed, so the id used to fall out of the
+    /// rescue set even though it is public on the server.
+    #[tokio::test]
+    async fn an_unconfirmed_first_attempt_survives_a_later_unrelated_failure() {
+        let srv = crate::mock::MockServer::start(
+            std::collections::HashMap::new(),
+            crate::mock::Chaos {
+                post: crate::mock::PostChaos {
+                    ack_lost: 1,
+                    ack_lost_keeps: true,
+                    reject_441: Some("posting failed for another reason".into()),
+                    reject_after: 1,
+                    stat_miss: 100,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await;
+        let (dir, plan_files, opts) = corpus("unconfLater", 1, 1000);
+        let err = post_files(&srv.server_config(), &plan_files, &opts, None)
+            .await
+            .expect_err("no attempt was ever confirmed");
+        let PostError::Aborted { posted, .. } = &err else {
+            panic!("a possibly public id needs rescue output, got {err:?}");
+        };
+        assert_eq!(posted.files.len(), 1);
+        assert_eq!(posted.files[0].segments.len(), 1);
+        assert_all_present(&srv, posted).await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A 441 is free-form, so a duplicate rejection we do not recognise
     /// must not be read as "the server does not have it". Here the
     /// article DID land (the acknowledgement was lost), the server says
@@ -1732,12 +1810,106 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Sweep 18 Nov F04, the IHAVE counterpart to PF-22: a 435 on the
+    /// FIRST offer is somebody else's article under this Message-ID (for
+    /// a seeded postfast run, an earlier run's other bytes). STAT finds
+    /// it, and adopting that wrote an NZB naming bytes never sent. Only
+    /// a body of ours whose acknowledgement is outstanding may be
+    /// confirmed through STAT, which is the control half of this test.
+    #[tokio::test]
+    async fn a_first_offer_ihave_435_is_refused_even_though_stat_finds_the_id() {
+        let id = "seeded-1@corpus.example";
+        let old = build_wire_article("a@b", "g", "s", id, 0, b"earlier run's bytes");
+        let held: std::collections::HashMap<String, Vec<u8>> =
+            [(format!("<{id}>"), old.clone())].into_iter().collect();
+        let srv = crate::mock::MockServer::start(
+            held,
+            crate::mock::Chaos {
+                post_rejected: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        let wire = build_wire_article("a@b", "g", "s", id, 0, b"this run's other bytes");
+        let (mut conn, _) = Connection::connect(&srv.server_config())
+            .await
+            .expect("connect");
+        let err = post_article(&mut conn, &wire, id, true, false)
+            .await
+            .expect_err("a held id this run never sent is not ours to record");
+        assert!(
+            matches!(&err, PostError::Other(m) if m.contains(id)),
+            "a first-offer 435 is a definitive refusal naming the id: {err:?}"
+        );
+        assert_eq!(
+            srv.stats.load(Ordering::Relaxed),
+            0,
+            "nothing about the held copy can make it ours, so it is not even asked"
+        );
+        // Control: the same 435 with OUR body outstanding (the first copy
+        // went out whole and its acknowledgement was lost) is the
+        // lost-ack shape and STAT confirms it.
+        let ok = post_article(&mut conn, &wire, id, true, true)
+            .await
+            .expect("an outstanding acknowledgement confirmed by STAT is a post");
+        assert!(ok, "the IHAVE path was used");
+        assert_eq!(srv.stats.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            srv.stored_articles()[&format!("<{id}>")],
+            old,
+            "the server's copy is untouched either way"
+        );
+        conn.quit().await;
+    }
+
+    /// The same refusal over the wire of a whole upload: a 436 on the
+    /// first IHAVE sends no body, so the retry's 435 is still a first
+    /// offer as far as possession goes. Driven here through
+    /// `post_article`'s own flag rather than `post_files`, whose random
+    /// Message-IDs never meet a held one.
+    #[tokio::test]
+    async fn a_retry_after_try_again_later_does_not_adopt_a_held_id() {
+        let id = "seeded-2@corpus.example";
+        let old = build_wire_article("a@b", "g", "s", id, 0, b"old");
+        let held: std::collections::HashMap<String, Vec<u8>> =
+            [(format!("<{id}>"), old)].into_iter().collect();
+        let srv = crate::mock::MockServer::start(
+            held,
+            crate::mock::Chaos {
+                post_rejected: true,
+                post: crate::mock::PostChaos {
+                    try_later: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await;
+        let wire = build_wire_article("a@b", "g", "s", id, 0, b"new");
+        let (mut conn, _) = Connection::connect(&srv.server_config())
+            .await
+            .expect("connect");
+        let first = post_article(&mut conn, &wire, id, true, false).await;
+        assert!(matches!(first, Err(PostError::Retryable(_))), "{first:?}");
+        // No Unconfirmed came back, so no body of ours is outstanding.
+        let second = post_article(&mut conn, &wire, id, true, false).await;
+        assert!(matches!(second, Err(PostError::Other(_))), "{second:?}");
+        conn.quit().await;
+    }
+
     /// A 441 whose free-form text merely MENTIONS a duplicate (or happens
     /// to carry "435") is a rejection, not an acceptance. Recording it
     /// would put a Message-ID in the NZB that no server can answer. The
     /// article is never confirmed by STAT here, so the attempts run out
-    /// and the post fails with nothing recorded - and the failure names
-    /// the Message-ID that was sent, plus the server's own words.
+    /// and the post FAILS - and the failure names the Message-ID that was
+    /// sent, plus the server's own words.
+    ///
+    /// The first attempt went out whole and lost its acknowledgement,
+    /// though, and the client cannot tell "never landed" (this mock) from
+    /// "landed, ack lost" (`PostChaos::ack_lost_keeps` says the two look
+    /// identical and must not be guessed at). So since NP-01 the id rides
+    /// out in the RESCUE set of an abort, exactly as an article whose
+    /// every acknowledgement was lost does - never in a success NZB.
     #[tokio::test]
     async fn a_441_that_only_mentions_duplicates_is_still_a_failure() {
         for text in [
@@ -1766,8 +1938,13 @@ mod tests {
             // server actually said about it.
             assert!(msg.contains("@corpus.example"), "{msg}");
             assert!(msg.contains(text), "{msg}");
-            // Nothing was confirmed, so there is nothing to rescue either.
-            assert!(matches!(err, PostError::Other(_)), "{err:?}");
+            // Nothing was confirmed, but the first copy may be public:
+            // a failure, carrying the id in its rescue set (NP-01).
+            let PostError::Aborted { posted, .. } = &err else {
+                panic!("an ack-lost article belongs in the rescue set, got {err:?}");
+            };
+            assert_eq!(posted.files.len(), 1);
+            assert_eq!(posted.files[0].segments.len(), 1);
             std::fs::remove_dir_all(&dir).unwrap();
         }
     }

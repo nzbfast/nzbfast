@@ -64,8 +64,10 @@ pub const MAX_DEPTH: usize = 16;
 ///
 /// A CAP, not a refusal, since 31 Aug 2026: a component over this is
 /// shortened in place by [`cap_component`] and its tree is KEPT. The
-/// reasoning is on [`sanitize_relpath_for`].
-const MAX_COMPONENT: usize = 255;
+/// reasoning is on [`sanitize_relpath_for`]. `pub(super)` so the
+/// DECLARED member-name policy (`disk/membername.rs`) holds a literal
+/// name to the same number.
+pub(super) const MAX_COMPONENT: usize = 255;
 /// Whole-name byte cap: the OUTPUT budget that keeps a joined path both
 /// writable AND REACHABLE under any job directory up to 511 bytes.
 ///
@@ -151,7 +153,9 @@ const MAX_COMPONENT: usize = 255;
 /// budget it was measured against).
 ///
 /// [`sanitize_filename`]: super::sanitize_filename
-const MAX_TOTAL: usize = 511;
+///
+/// `pub(super)` for the same reason as [`MAX_COMPONENT`].
+pub(super) const MAX_TOTAL: usize = 511;
 
 /// Longest trailing `.ext` [`cap_component`] will carry over onto a
 /// name it had to shorten. Past this the tail is not an extension,
@@ -689,9 +693,17 @@ pub fn out_name_of(root: &Path, path: &Path) -> String {
 /// directory. A DANGLING link is handed back too - `canonicalize` cannot
 /// answer for a target that is not there - which leaves that case
 /// failing exactly as it failed before.
+///
+/// The link is judged on the spelling WITHOUT trailing separators (B022,
+/// 18 Nov 2026 sweep): POSIX resolves `link/` as `link/.`, so an lstat of
+/// a root given as `~/dl/` - which shell tab-completion appends - follows
+/// the link, read as a plain directory, and the unresolved root then
+/// failed every by-path leaf open under it (`Path::parent` drops the
+/// slash and the parent is refused as "not a real directory").
 pub fn resolve_out_root(dir: &Path) -> PathBuf {
-    match std::fs::symlink_metadata(dir) {
-        Ok(m) if m.file_type().is_symlink() => match std::fs::canonicalize(dir) {
+    let judged: PathBuf = dir.components().collect();
+    match std::fs::symlink_metadata(&judged) {
+        Ok(m) if m.file_type().is_symlink() => match std::fs::canonicalize(&judged) {
             Ok(real) => strip_verbatim(real),
             Err(_) => dir.to_path_buf(),
         },
@@ -2664,6 +2676,33 @@ mod tests {
         assert_eq!(resolved, std::fs::canonicalize(&real).unwrap());
         drop(open_out_leaf(&resolved.join("payload.bin"), LeafOpen::Truncate).unwrap());
         assert!(real.join("payload.bin").is_file());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// B022 (18 Nov 2026 sweep): the same linked root spelled with a
+    /// trailing slash (`--out ~/dl/`, as tab-completion writes it). An
+    /// lstat of `link/` follows the link, so the root came back
+    /// unresolved and every by-path leaf open under it was refused. An
+    /// ordinary directory spelled `real/` still comes back unchanged.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_root_with_a_trailing_slash_still_resolves() {
+        let root = scratch("resolveslash");
+        let real = root.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let slashed = PathBuf::from(format!("{}/", link.display()));
+        let resolved = resolve_out_root(&slashed);
+        assert_eq!(resolved, std::fs::canonicalize(&real).unwrap());
+        drop(open_out_leaf(&join_out_name(&resolved, "x.bin"), LeafOpen::Truncate).unwrap());
+        assert!(real.join("x.bin").is_file());
+        let plain = PathBuf::from(format!("{}/", real.display()));
+        assert_eq!(
+            resolve_out_root(&plain),
+            plain,
+            "byte-identical when not a link"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 

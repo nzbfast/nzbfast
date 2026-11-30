@@ -82,6 +82,7 @@ pub use nzbkit_base::disk;
 /// PLAN M31 stage 1: borrow a lost segment's bytes from a duplicate
 /// posting, proved block by block against the target's own PAR2 set.
 pub use nzbkit_base::dupedonor;
+pub mod entrypath;
 pub mod extract;
 /// Role-aware fault selection for the chaos mock (TODO 283): resolve a
 /// FILE ROLE - payload, recovery index, volume N - to the ids the

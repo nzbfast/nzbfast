@@ -1604,11 +1604,23 @@ pub fn unsupported_archive_present(root: &std::path::Path) -> Option<Unsupported
 /// with something in the download".
 ///
 /// A container we cannot open answers false - unreadable is a gap, not a
-/// delivery. So does one naming a path outside `dir` (`../`, absolute,
-/// or a Windows drive letter): the extractor refuses those, so nothing
-/// under `dir` can be its output, and resolving them here would let a
-/// crafted entry name point the check at an unrelated file.
+/// delivery. So does one naming a path the extractor refuses (`../`, a
+/// drive or UNC prefix): nothing under `dir` can be its output. Every
+/// other entry is looked for exactly where the extractor writes it,
+/// through the extractor's own rule (`nzbkit::entrypath`) - a leading
+/// `/` trimmed, each component sanitised and capped.
+///
+/// A zip an unlock OPENED and recorded in [`UNLOCKED_CONTAINER_MARKER`]
+/// also counts, whatever is beside it now. Its content can be another
+/// layer the same unlock then CONSUMED - an AES zip holding an encrypted
+/// `inner.rar`, whose extraction deletes the volume - and the member
+/// check alone then read the spent zip as undelivered: the unlock spent
+/// the password on it again and republished the RAR it had just opened,
+/// so no password could ever answer the job (18 Nov 2026 sweep F07).
 pub fn zip_already_delivered(dir: &std::path::Path, f: &nzbkit::zip::Finding) -> bool {
+    if recorded_unlocked(dir, &f.parts) {
+        return true;
+    }
     let Ok(archive) = nzbkit::zip::Archive::open(&f.parts) else {
         return false;
     };
@@ -1616,13 +1628,56 @@ pub fn zip_already_delivered(dir: &std::path::Path, f: &nzbkit::zip::Finding) ->
     if files.is_empty() {
         return false;
     }
+    // The path the EXTRACTOR wrote the entry to - its own sanitised,
+    // capped spelling, through the one copy of that rule - not the raw
+    // archive name (18 Nov 2026 sweep B202). A `None` is a name the
+    // extractor refuses, so nothing under `dir` can be its output.
     files.iter().all(|e| {
-        let name = e.name.replace('\\', "/");
-        let safe = !name.starts_with('/')
-            && !name.contains(':')
-            && name.split('/').all(|c| c != ".." && c != ".");
-        safe && std::fs::metadata(dir.join(&name)).is_ok_and(|m| m.is_file() && m.len() == e.size())
+        nzbkit::entrypath::entry_path_for(dir, &e.name, cfg!(windows))
+            .is_some_and(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == e.size()))
     })
+}
+
+/// The delivery record for containers an unlock opened, kept in the
+/// job's directory: one line per part, `<length>\t<mtime ns>\t<file
+/// name>`, written and pruned by `nzbfast_unpack::unlockpw` (its
+/// `UNLOCKED_7Z_MARKER` notes say why the record has to exist). Here
+/// because [`zip_already_delivered`] reads it too. The file keeps the
+/// name it had when only 7z sets were recorded, so a job parked locked
+/// before the zip half landed keeps its record.
+pub const UNLOCKED_CONTAINER_MARKER: &str = ".nzbfast.unlocked-7z";
+
+/// The [`UNLOCKED_CONTAINER_MARKER`] line for one part, or None when it
+/// cannot be stamped honestly (unreadable metadata, or a name the line
+/// format cannot carry). An unstampable part is simply never recorded,
+/// which fails toward asking again rather than toward skipping a lock.
+pub fn unlocked_part_stamp(p: &std::path::Path) -> Option<String> {
+    let name = p.file_name()?.to_str()?;
+    if name.contains(['\t', '\n', '\r']) {
+        return None;
+    }
+    let md = std::fs::metadata(p).ok()?;
+    let mtime = md
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some(format!("{}\t{mtime}\t{name}", md.len()))
+}
+
+/// Did an earlier unlock in `dir` open the container made of `parts`,
+/// and is every part still the file it opened? A container rewritten
+/// under the same name (a retry, a re-download) is a fresh lock again.
+pub fn recorded_unlocked(dir: &std::path::Path, parts: &[std::path::PathBuf]) -> bool {
+    let Ok(text) = std::fs::read_to_string(dir.join(UNLOCKED_CONTAINER_MARKER)) else {
+        return false;
+    };
+    let lines: std::collections::HashSet<&str> = text.lines().collect();
+    !parts.is_empty()
+        && parts
+            .iter()
+            .all(|p| unlocked_part_stamp(p).is_some_and(|s| lines.contains(s.as_str())))
 }
 
 /// `Release.Name{{password}}.nzb` (also `{pw}` / `password=pw`) → the
@@ -1809,8 +1864,16 @@ pub fn bomb_failure() -> String {
 /// the matcher `bomb_failure` is documented to keep true, rather than
 /// with a fourth literal that would drift the first time the sentence
 /// is reworded.
+///
+/// And the engine's own unpack verdict ("... could not be unpacked",
+/// `get::tail`), the one fetch failure the automatic ladder in
+/// `job::settle_locked_failure` already treats as answered by an unlock.
+/// Without it the manual arm left that job Failed over a delivered
+/// payload - unless a wrong password had first overwritten the reason
+/// with one this list does name (18 Nov 2026 sweep F06).
 pub fn unlock_answers(fail_message: &str) -> bool {
     fail_message == PASSWORD_REQUIRED
+        || fail_message.contains("could not be unpacked")
         || fail_message == "password did not unlock the archive"
         || fail_message == UNLOCK_LAYER_LEFT
         || unlock_left_packed_says(fail_message)
@@ -1900,7 +1963,12 @@ pub fn first_rar_volume(rars: &[PathBuf]) -> Option<PathBuf> {
                     .collect();
                 d.parse::<u64>().ok()
             });
-            (part.is_none(), part.unwrap_or(0), n)
+            // `.rar` before any other tail at the same part rank: an
+            // old-style set is `movie.rar`, `movie.r00`... and ASCII puts
+            // `movie.r00` first (`'0' < 'a'`), which would lead the set
+            // from a continuation volume (N-UNP-01, 19 Nov 2026 sweep).
+            let not_rar = !n.ends_with(".rar");
+            (part.is_none(), part.unwrap_or(0), not_rar, n)
         })
         .cloned()
 }

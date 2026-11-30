@@ -389,9 +389,15 @@ pub fn crc32(data: &[u8], init_crc: u32) -> u32 {
 /// already run it. One `unsafe` block for all three call sites.
 #[inline]
 fn crc32_raw(data: &[u8], init_crc: u32) -> u32 {
-    // SAFETY: reads exactly data.len() bytes from the live `data` slice;
-    // every caller has run init(), so rapidyenc's CRC tables are built.
-    unsafe { rapidyenc_crc(data.as_ptr().cast(), data.len(), init_crc) }
+    // In KERNEL_MAX_LEN pieces, each seeded with the CRC so far: the
+    // kernels' `long` arithmetic overflows past 2 GiB on 64-bit Windows.
+    let mut crc = init_crc;
+    for piece in data.chunks(KERNEL_MAX_LEN) {
+        // SAFETY: reads exactly piece.len() bytes from the live slice;
+        // every caller has run init(), so rapidyenc's CRC tables are built.
+        crc = unsafe { rapidyenc_crc(piece.as_ptr().cast(), piece.len(), crc) };
+    }
+    crc
 }
 
 /// (decode_kernel, crc_kernel) as RYKERN_* values - for diagnostics/bench.
@@ -566,6 +572,56 @@ pub(crate) fn decode_into_integrity_opts(
     }
 }
 
+/// The longest slice handed to a rapidyenc kernel in one call.
+///
+/// The C++ kernels take `size_t` and then do their arithmetic in `long`,
+/// which is 32 bits on 64-bit Windows (LLP64): a slice of 2 GiB or more
+/// went NEGATIVE there - a `memcpy` of a negative-turned-huge length into
+/// a 16-byte stack buffer in `crc_folding.cc`, and out-of-bounds pointer
+/// reads in the decoder (Gemini4 sweep VC-20). No caller in the tree
+/// reaches it (articles are capped far below; whole-file hashing uses
+/// `crc32fast`), but these are safe `pub fn`s, so the bound is enforced
+/// here rather than trusted. 1 GiB leaves the signed arithmetic a factor
+/// of two of room on every target.
+const KERNEL_MAX_LEN: usize = 1 << 30;
+
+/// The scalar oracle's FRAMED pass, reported in this module's shape. The
+/// END_NONE fallback and an over-[`KERNEL_MAX_LEN`] body both land here.
+fn decode_framed_scalar(
+    body: &[u8],
+    data: &mut Vec<u8>,
+    verify_crc: bool,
+    enc_ok: bool,
+) -> Result<(Meta, DecodeIntegrity), YencError> {
+    let (d, crc_verified) = crate::yenc::decode_framed(body, enc_ok)?;
+    data.clear();
+    data.extend_from_slice(&d.data);
+    // The scalar oracle enforced length + CRC itself. Report
+    // the REAL crc_checked: a bare-LF article that carried no
+    // pcrc32/crc32 was NOT verified, so it must fall through to
+    // the stronger MD5 settle read-back downstream rather than
+    // being marked decoder-vouched (a same-CRC/different-MD5
+    // swap would otherwise slip through). Honour verify_crc too
+    // for parity with the normal SIMD path.
+    Ok((
+        Meta {
+            name: d.name,
+            file_size: d.file_size,
+            part: d.part,
+            begin: d.begin,
+            end: d.end,
+            len: data.len(),
+            encryption: d.encryption,
+        },
+        DecodeIntegrity {
+            crc_checked: crc_verified && verify_crc,
+            // The oracle checked it without handing back
+            // the value; no reuse from this rare path.
+            verified_article_crc: None,
+        },
+    ))
+}
+
 /// [`decode_into_integrity`] over a body already framed with LF or CRLF.
 fn decode_framed(
     body: &[u8],
@@ -575,6 +631,11 @@ fn decode_framed(
 ) -> Result<(Meta, DecodeIntegrity), YencError> {
     init();
     out.clear();
+    if body.len() > KERNEL_MAX_LEN {
+        // See KERNEL_MAX_LEN: never hand the kernel a slice whose length
+        // its `long` arithmetic cannot hold.
+        return decode_framed_scalar(body, out, verify_crc, enc_ok);
+    }
     // No BOM strip here: `decode_into_integrity_opts` took it off once.
 
     let mut name = String::new();
@@ -903,33 +964,7 @@ fn decode_framed(
                     // stripped a second BOM that the oracle proper reads as
                     // payload - `DuplicateBegin` here, `Ok` there, for the
                     // same bytes (fuzz run 34931238885).
-                    let (d, crc_verified) = crate::yenc::decode_framed(body, enc_ok)?;
-                    data.clear();
-                    data.extend_from_slice(&d.data);
-                    // The scalar oracle enforced length + CRC itself. Report
-                    // the REAL crc_checked: a bare-LF article that carried no
-                    // pcrc32/crc32 was NOT verified, so it must fall through to
-                    // the stronger MD5 settle read-back downstream rather than
-                    // being marked decoder-vouched (a same-CRC/different-MD5
-                    // swap would otherwise slip through). Honour verify_crc too
-                    // for parity with the normal SIMD path.
-                    return Ok((
-                        Meta {
-                            name: d.name,
-                            file_size: d.file_size,
-                            part: d.part,
-                            begin: d.begin,
-                            end: d.end,
-                            len: data.len(),
-                            encryption: d.encryption,
-                        },
-                        DecodeIntegrity {
-                            crc_checked: crc_verified && verify_crc,
-                            // The oracle checked it without handing back
-                            // the value; no reuse from this rare path.
-                            verified_article_crc: None,
-                        },
-                    ));
+                    return decode_framed_scalar(body, data, verify_crc, enc_ok);
                 }
             }
         }
@@ -1105,6 +1140,21 @@ mod tests {
     /// oracle's tests).
     fn test_data(len: usize) -> Vec<u8> {
         (0..len).map(|i| (i * 7 + i / 251) as u8).collect()
+    }
+
+    /// VC-20: `crc32_raw` feeds the kernel in `KERNEL_MAX_LEN` pieces, each
+    /// seeded with the CRC so far. That is only right if the kernel's seed
+    /// CHAINS - crc(a ++ b) == crc(b, seed = crc(a)) - which this pins at a
+    /// size a test can afford, at several split points.
+    #[test]
+    fn crc_seed_chains_so_pieces_compose() {
+        let data = test_data(100_003);
+        let whole = crc32(&data, 0);
+        assert_eq!(whole, crc32fast::hash(&data));
+        for split in [0usize, 1, 15, 64, 4096, 65_537, 100_003] {
+            let (a, b) = data.split_at(split);
+            assert_eq!(crc32(b, crc32(a, 0)), whole, "split at {split}");
+        }
     }
 
     fn assert_matches_oracle(article: &[u8]) {

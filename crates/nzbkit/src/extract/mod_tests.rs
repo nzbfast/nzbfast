@@ -2171,6 +2171,58 @@ fn protect_sources_happy_path_extracts_normally() {
 /// truncates). Protect-sources mode must leave the source files
 /// byte-identical, never create slot writers, and delete any partial
 /// inner file.
+/// Sweep 18 Nov 2026 B119: a member named like the source volume being
+/// read. Re-extraction feeds `Rel.rar` from disk into an extractor that
+/// writes into the SAME directory: with nested routing off the root's own
+/// member writer claimed the free name and truncated the volume, and with
+/// it on the nested child's fallback did - the child must still write
+/// (that is how a plain member is delivered), so the defence is the
+/// reserved source name both levels share. Both shapes must leave the
+/// source byte-identical, and the member is still delivered.
+#[test]
+fn a_member_named_like_its_source_volume_never_truncates_it() {
+    for nested in [false, true] {
+        let dir = tmpdir(&format!("protect-samename-{nested}"));
+        // The member's bytes are not a RAR, so a nested child that gets
+        // it can only fall back.
+        let inner = payload(200_000, 7);
+        let vol = fixtures::rar5_volume(&[("Rel.rar", inner.len() as u64, &inner, false, false)]);
+        std::fs::write(dir.join("Rel.rar"), &vol).unwrap();
+        let ex = Extractor::new(&dir, 1, true);
+        ex.set_protect_sources();
+        ex.reserve_source_names(["Rel.rar"]);
+        ex.set_nested_one_pass(nested);
+        let on_disk = std::fs::read(dir.join("Rel.rar")).unwrap();
+        for (i, chunk) in on_disk.chunks(65_000).enumerate() {
+            ex.write(
+                0,
+                "Rel.rar",
+                on_disk.len() as u64,
+                (i * 65_000) as u64,
+                chunk,
+            )
+            .unwrap();
+        }
+        let _ = ex.finish();
+        assert_eq!(
+            std::fs::read(dir.join("Rel.rar")).unwrap(),
+            vol,
+            "nested={nested}: the source volume is untouched"
+        );
+        let delivered = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.file_name().unwrap() != "Rel.rar")
+            .any(|p| std::fs::read(&p).is_ok_and(|b| b == inner));
+        assert!(
+            delivered,
+            "nested={nested}: the member lands under another name"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 #[test]
 fn protect_sources_fallback_never_touches_source_files() {
     let dir = tmpdir("protect-fb");

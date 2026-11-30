@@ -42,6 +42,16 @@ const FRAG_MAX_NS: u64 = 6_000_000_000;
 /// Hard ceiling on one fragment's payload, so a pathological file cannot
 /// make the session hold an unbounded buffer.
 const FRAG_MAX_BYTES: usize = 64 << 20;
+/// What one queued sample costs against [`FRAG_MAX_BYTES`] beyond its
+/// payload (EE-14): its `Sample`, its buffer's header and allocation,
+/// and its 16-byte `trun` entry. Charging payload alone let a fragment
+/// of empty samples - Matroska fixed lacing at 0 bytes a frame, or an
+/// MP4 track with `stts` and nothing in `stsz` - queue tens of millions
+/// of them for free, gigabytes of RAM in one `pull`, and past 2^28 of
+/// them the `trun`, `traf` and `moof` sizes wrapped their u32 fields.
+/// At 128 a fragment holds at most 512 Ki samples, which is still
+/// hours of 60 fps video plus audio: no real fragment comes near it.
+const SAMPLE_COST: usize = 128;
 
 /// Every sample's presentation time, in nanoseconds, from `stts`.
 ///
@@ -61,7 +71,14 @@ fn mp4_sample_times_ns(t: &Mp4Track) -> Vec<u64> {
             if out.len() >= MAX_SAMPLES {
                 return out;
             }
-            out.push(dts.saturating_mul(1_000_000_000) / ts);
+            // u128, as `Mp4Cursor::dts_ns` does (EE-22): `dts * 1e9` in
+            // u64 saturates past 2^64 / 1e9 ticks, which on a 10 MHz
+            // (100 ns, `timescale = 10_000_000`) track is 30m44s - and
+            // every sample after it then read as the same instant, so
+            // the planner saw no keyframe past that point and the
+            // playlist ended there.
+            let ns = u128::from(dts) * 1_000_000_000 / u128::from(ts);
+            out.push(u64::try_from(ns).unwrap_or(u64::MAX));
             dts = dts.saturating_add(u64::from(dur));
         }
     }
@@ -339,11 +356,8 @@ impl RemuxSession {
                     .collect())
             }
             Layout::Mp4(l) => {
-                let t = l
-                    .tracks
-                    .iter()
-                    .find(|t| t.track_id == vt.src_id)
-                    .ok_or(RemuxError::NoIndex)?;
+                let t =
+                    crate::mediaprobe::samples::mp4_track_for(l, vt).ok_or(RemuxError::NoIndex)?;
                 let Some(stss) = &t.stss else {
                     // No sync table means every sample is a sync sample.
                     // Every frame being a cut point is not a useful
@@ -507,7 +521,10 @@ impl RemuxSession {
             // exists so a malformed file cannot make us buffer without
             // limit, and a real one never reaches it.
             if !self.pending.is_empty()
-                && self.pending_bytes.saturating_add(s.size as usize) > FRAG_MAX_BYTES
+                && self
+                    .pending_bytes
+                    .saturating_add(s.size as usize + SAMPLE_COST)
+                    > FRAG_MAX_BYTES
             {
                 self.warn("a single group of pictures exceeded the fragment size limit");
                 self.held = Some(s);
@@ -539,7 +556,7 @@ impl RemuxSession {
             if self.pending.is_empty() {
                 self.frag_start_ns = s.dts_ns;
             }
-            self.pending_bytes += buf.len();
+            self.pending_bytes += buf.len() + SAMPLE_COST;
             self.pending.push((s, buf));
         }
     }
@@ -623,10 +640,7 @@ impl RemuxSession {
                     .find(|t| t.kind == TrackKind::Video)
                     .or_else(|| self.tracks.first())
                     .ok_or(RemuxError::NoUsableTrack)?;
-                let track = lay
-                    .tracks
-                    .iter()
-                    .find(|t| t.track_id == vt.src_id)
+                let track = crate::mediaprobe::samples::mp4_track_for(&lay, vt)
                     .ok_or(RemuxError::NoUsableTrack)?;
                 let ticks = (u128::from(t_ms) * u128::from(track.timescale) / 1000) as u64;
                 let idx = mp4_sync_before(track, ticks).ok_or(RemuxError::NoIndex)?;
@@ -683,6 +697,96 @@ mod tests {
     use super::*;
     use crate::mediaprobe::source::MemSource;
     use crate::mediaprobe::testmux;
+
+    /// EE-14, the session half: empty samples still cost something, so
+    /// a run of them cuts a fragment like a run of heavy ones does. The
+    /// tables here describe two million zero-byte samples at one
+    /// instant with a single keyframe, so no time boundary ever falls;
+    /// before the per-sample charge every one of them queued into the
+    /// first fragment (gigabytes on a real attack, and a `trun` that
+    /// wraps its u32 sizes past 2^28 entries).
+    #[test]
+    fn empty_samples_still_count_against_the_fragment_ceiling() {
+        use crate::mediaprobe::samples::{Mp4SampleIter, Stsz};
+        let src = MemSource(testmux::mp4_remux_fixture());
+        let mut s = RemuxSession::new(&src, None, Duration::ZERO).unwrap();
+        let Layout::Mp4(lay) = &s.layout else {
+            panic!("fixture is not an MP4")
+        };
+        let mut lay = (**lay).clone();
+        const N: u32 = 1_000_000;
+        for t in &mut lay.tracks {
+            t.stsz = Stsz::Uniform(0);
+            t.stts = vec![(N, 0)];
+            t.ctts.clear();
+            t.stsc = vec![(1, N)];
+            t.chunk_offsets = vec![0];
+            t.stss = Some(vec![1]);
+        }
+        s.iter = Box::new(Mp4SampleIter::new(&lay, &s.tracks).unwrap());
+        assert!(matches!(
+            s.pull(&src, Duration::ZERO).unwrap(),
+            Emit::Init(_)
+        ));
+        let Emit::Fragment(f) = s.pull(&src, Duration::ZERO).unwrap() else {
+            panic!("no fragment")
+        };
+        // 16 bytes of `trun` per sample: the cap is FRAG_MAX_BYTES /
+        // SAMPLE_COST samples, about 8 MiB of table, where queueing all
+        // 2M would be 32 MiB.
+        let cap = FRAG_MAX_BYTES / SAMPLE_COST;
+        assert!(
+            f.len() <= cap * 16 + (1 << 20),
+            "one fragment carried {} bytes of sample table",
+            f.len()
+        );
+    }
+
+    /// EE-14, the parser half: a `trak` with no `stsz` (or `stz2`) has
+    /// no sample sizes, and is dropped rather than read as every sample
+    /// being empty.
+    #[test]
+    fn a_trak_without_sample_sizes_is_not_a_track() {
+        let mut bytes = testmux::mp4_remux_fixture();
+        let mut hits = 0;
+        let mut i = 0;
+        while i + 4 <= bytes.len() {
+            if &bytes[i..i + 4] == b"stsz" {
+                bytes[i..i + 4].copy_from_slice(b"free");
+                hits += 1;
+            }
+            i += 1;
+        }
+        assert!(hits >= 1, "fixture carries no stsz");
+        let lay =
+            crate::mediaprobe::samples::mp4_layout(&MemSource(bytes), Duration::ZERO).unwrap();
+        assert!(
+            lay.tracks.is_empty(),
+            "kept {} track(s) with no sample sizes",
+            lay.tracks.len()
+        );
+    }
+
+    /// EE-22: sample times on a 100 ns (10 MHz) track run past the
+    /// 30m44s point where `dts * 1e9` stops fitting a u64. They must
+    /// keep advancing - a saturated product made every later sample the
+    /// same instant and the playlist ended at half an hour.
+    #[test]
+    fn sample_times_keep_advancing_past_half_an_hour_on_a_10mhz_track() {
+        let lay = crate::mediaprobe::samples::mp4_layout(
+            &MemSource(testmux::mp4_remux_fixture()),
+            Duration::ZERO,
+        )
+        .unwrap();
+        let mut t = lay.tracks[0].clone();
+        t.timescale = 10_000_000;
+        // One sample a second for an hour.
+        t.stts = vec![(3600, 10_000_000)];
+        let times = mp4_sample_times_ns(&t);
+        assert_eq!(times.len(), 3600);
+        assert_eq!(times[3599], 3599 * 1_000_000_000);
+        assert!(times.windows(2).all(|w| w[1] > w[0]), "times stalled");
+    }
 
     /// The planner and the emitter must agree, because an HLS playlist
     /// is a PROMISE about where segments begin: a client told a segment

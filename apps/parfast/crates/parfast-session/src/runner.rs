@@ -69,7 +69,7 @@
 //! that does nothing, and `pf_capabilities.pause` is what a host reads
 //! to decide whether to show one at all.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -168,7 +168,12 @@ pub struct Publisher {
 }
 
 impl Publisher {
-    pub fn new(snapshot: JobSnapshot) -> Arc<Publisher> {
+    /// Bounded for the wire on the way in, as every update is below: a
+    /// RESTORED snapshot comes through here from the store, and a store
+    /// written before the bound carried whatever the old rate was
+    /// (`JobSnapshot::bound_for_wire`).
+    pub fn new(mut snapshot: JobSnapshot) -> Arc<Publisher> {
+        snapshot.bound_for_wire();
         Arc::new(Publisher {
             snapshot: Mutex::new(snapshot),
             wake: Mutex::new(None),
@@ -218,6 +223,9 @@ impl Publisher {
         {
             s.elapsed_ms = s.elapsed_ms.max(t.elapsed().as_millis() as u64);
         }
+        // EVERY snapshot a host or the store is given came through here,
+        // so this is the one place the wire bound has to be.
+        s.bound_for_wire();
     }
 
     pub fn ring(&self) {
@@ -271,17 +279,27 @@ impl Publisher {
 /// are single-instance. A host that wants a second Session needs this
 /// lock moved to a process-wide static FIRST - the type is deliberately
 /// the only thing that would have to change.
-pub struct KnobLock(pub RwLock<()>);
+///
+/// # Writers are preferred, by hand
+///
+/// The second field counts write-side jobs WAITING for the lock. A job
+/// takes its side by trying, so that it can still be cancelled while it
+/// waits (`hold_knobs`), and a writer that only polls is never queued
+/// inside the `RwLock`: read-side creates started after it kept taking the
+/// lock between its polls, and a job that said "Waiting for the job ahead"
+/// was overtaken by the jobs behind it (Mythos sweep review). So a reader
+/// does not take the lock while this is above zero.
+pub struct KnobLock(pub RwLock<()>, AtomicUsize);
 
 impl KnobLock {
     pub fn new() -> Arc<KnobLock> {
-        Arc::new(KnobLock(RwLock::new(())))
+        Arc::new(KnobLock::default())
     }
 }
 
 impl Default for KnobLock {
     fn default() -> KnobLock {
-        KnobLock(RwLock::new(()))
+        KnobLock(RwLock::new(()), AtomicUsize::new(0))
     }
 }
 
@@ -336,7 +354,7 @@ fn apply_knobs(threads: Option<usize>, memory_mb: Option<u64>, digest_cache: boo
         Some(t) => nzbkit::mem::set_cpu_workers(t),
         None => nzbkit::mem::clear_cpu_workers(),
     }
-    match memory_mb.filter(|&m| m > 0) {
+    match memory_limit_bytes(memory_mb) {
         // `from_user_limit`, not a struct literal: this is a figure a
         // person typed into the Settings pane's Memory limit picker (or
         // sent as `Perf::memory_mb` over the FFI), and that funnel is
@@ -346,8 +364,8 @@ fn apply_knobs(threads: Option<usize>, memory_mb: Option<u64>, digest_cache: boo
         // through it. It also clamps and warns on its own, so the
         // hand-rolled `.max(MemBudget::MIN)` this replaced was a second
         // copy of a floor `with_total` already owns.
-        Some(mb) => nzbkit::mem::set_process_budget(nzbkit::mem::MemBudget::from_user_limit(
-            mb.saturating_mul(1024 * 1024),
+        Some(bytes) => nzbkit::mem::set_process_budget(nzbkit::mem::MemBudget::from_user_limit(
+            bytes,
             "the Memory limit setting",
         )),
         None => nzbkit::mem::clear_process_budget(),
@@ -372,6 +390,30 @@ fn apply_knobs(threads: Option<usize>, memory_mb: Option<u64>, digest_cache: boo
     } else {
         None
     });
+}
+
+/// A per-job knob over the Settings pane's, with `Some(0)` read as unset
+/// on BOTH sides. `job.or(setting)` let a job's `Some(0)` - Auto, as
+/// [`apply_knobs`] says - shadow a positive setting and then filter to
+/// Auto, so a job that asked for nothing in particular ran unlimited past
+/// the user's thread and memory caps, and `pairing::shape_of` read two
+/// identical Auto creates as different (19 Nov 2026 sweeps N-APP-06 /
+/// F32). Every site that resolves a thread count or a memory limit goes
+/// through this one function.
+pub(crate) fn knob<T: Copy + PartialEq + Default>(job: Option<T>, setting: Option<T>) -> Option<T> {
+    let set = |v: Option<T>| v.filter(|&n| n != T::default());
+    set(job).or_else(|| set(setting))
+}
+
+/// The bytes a Memory limit of `memory_mb` asks for, or `None` for Auto.
+/// `Some(0)` is Auto, as for the thread count above. The ONE mapping from
+/// the setting to a figure: [`apply_knobs`] publishes it and
+/// `planner::job_budget_total` prices a preview's volumes with it, so the
+/// pane and the run cannot read one setting two ways.
+pub(crate) fn memory_limit_bytes(memory_mb: Option<u64>) -> Option<u64> {
+    memory_mb
+        .filter(|&m| m > 0)
+        .map(|mb| mb.saturating_mul(1024 * 1024))
 }
 
 /// [`Control::gate`], with the job's STATE kept in step.
@@ -424,20 +466,11 @@ pub fn run(job: &Job) {
         s.phase = Phase::Scanning;
         s.progress = 0.0;
     });
-    let outcome = if !gated(job) {
+    let held = if gated(job) { hold_knobs(job) } else { None };
+    let outcome = if held.is_none() {
         Outcome::cancelled()
     } else {
-        let _held = if job.shared {
-            (
-                Some(job.knobs.0.read().unwrap_or_else(|p| p.into_inner())),
-                None,
-            )
-        } else {
-            (
-                None,
-                Some(job.knobs.0.write().unwrap_or_else(|p| p.into_inner())),
-            )
-        };
+        let _held = held;
         match &job.spec {
             JobSpec::Create { create } => run_create(job, create, started),
             JobSpec::Verify { verify } => run_verify(job, verify, started),
@@ -475,6 +508,10 @@ pub fn run(job: &Job) {
         s.phase = Phase::Finishing;
         s.elapsed_ms = elapsed;
         s.eta_ms = None;
+        // A rate is a figure about work in progress, and a finished job's
+        // last one was persisted and shown forever (Mythos sweep 18 Nov
+        // 2026, H-F4).
+        s.rate_bytes_per_s = None;
         s.progress = if state == JobState::Done {
             1.0
         } else {
@@ -489,6 +526,95 @@ pub fn run(job: &Job) {
             s.phase_text = "Cancelled".to_string();
         }
     });
+}
+
+/// The knob lock's guard a job holds for its whole run: the READ side for
+/// a [`Job::shared`] create, the write side for everything else.
+type KnobGuard<'a> = (
+    Option<std::sync::RwLockReadGuard<'a, ()>>,
+    Option<std::sync::RwLockWriteGuard<'a, ()>>,
+);
+
+/// Take this job's side of the [`KnobLock`], or `None` when the job was
+/// cancelled while it waited.
+///
+/// # A job waiting here is still a job a host can cancel
+///
+/// Above concurrency 1 the queue starts a second job that then waits here
+/// for the first, and this used to be a blocking `write()`: the job said
+/// `running` at 0%, a Cancel answered OK and changed nothing, and pausing
+/// the job AHEAD froze this one for as long as that pause lasted (Mythos
+/// sweep 18 Nov 2026, G-F8). So the lock is TRIED, and between tries the
+/// job's own control is read: a cancel ends the wait, a pause shows as
+/// `paused`, and the sentence under the bar says what it is waiting for.
+/// The wait itself is the lock's reason for existing and is unchanged.
+fn hold_knobs(job: &Job) -> Option<KnobGuard<'_>> {
+    use std::sync::TryLockError;
+    /// This writer's place in [`KnobLock`]'s waiting count, given back on
+    /// every way out of the wait.
+    struct Waiting<'a>(&'a AtomicUsize);
+    impl Drop for Waiting<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let mut waiting: Option<Waiting<'_>> = None;
+    let mut said = false;
+    loop {
+        let got = if job.shared {
+            if job.knobs.1.load(Ordering::SeqCst) > 0 {
+                None
+            } else {
+                match job.knobs.0.try_read() {
+                    Ok(g) => Some((Some(g), None)),
+                    Err(TryLockError::Poisoned(p)) => Some((Some(p.into_inner()), None)),
+                    Err(TryLockError::WouldBlock) => None,
+                }
+            }
+        } else {
+            match job.knobs.0.try_write() {
+                Ok(g) => Some((None, Some(g))),
+                Err(TryLockError::Poisoned(p)) => Some((None, Some(p.into_inner()))),
+                Err(TryLockError::WouldBlock) => {
+                    if waiting.is_none() {
+                        job.knobs.1.fetch_add(1, Ordering::SeqCst);
+                        waiting = Some(Waiting(&job.knobs.1));
+                    }
+                    None
+                }
+            }
+        };
+        if let Some(g) = got {
+            // The state is left as the wait last set it: a job still
+            // paused parks at the engine's first gate, which says so.
+            if said {
+                job.publisher.update(|s| s.phase_text.clear());
+            }
+            return Some(g);
+        }
+        if job.control.is_cancelled() {
+            return None;
+        }
+        let paused = job.control.is_paused();
+        let mut moved = !said;
+        job.publisher.update_quiet(|s| {
+            if !said {
+                s.phase_text = "Waiting for the job ahead to finish".to_string();
+            }
+            let next = match (s.state, paused) {
+                (JobState::Running, true) => JobState::Paused,
+                (JobState::Paused, false) => JobState::Running,
+                (other, _) => other,
+            };
+            moved |= next != s.state;
+            s.state = next;
+        });
+        said = true;
+        if moved {
+            job.publisher.ring();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 /// A hook a test installs to stand at the top of [`run`] - to make one
@@ -638,7 +764,9 @@ fn verify_options(
 ) -> parfast::cli::Options {
     parfast::cli::Options {
         level,
-        threads: o.threads,
+        // 0 is Auto, as `apply_knobs` reads it, and never a `-t0` on the
+        // job's command line, which the CLI refuses.
+        threads: o.threads.filter(|&t| t > 0),
         purge,
         rename_only: o.rename_only,
         data_skip: o.data_skipping,
@@ -655,6 +783,10 @@ fn verify_options(
         // sets process-wide.
         par2: Some(par2.to_path_buf()),
         files: extra.to_vec(),
+        // A path from a picker or a drop, so `?` and `*` in it are part
+        // of a real name and not the shell patterns the CLI refuses
+        // (B190).
+        literal_set_name: true,
         ..Default::default()
     }
 }
@@ -713,7 +845,7 @@ fn run_verify(job: &Job, spec: &VerifySpec, started: Instant) -> Outcome {
         job.settings.advanced.log_level,
     );
     apply_knobs(
-        spec.options.threads.or(job.settings.performance.threads),
+        knob(spec.options.threads, job.settings.performance.threads),
         job.settings.performance.memory_mb,
         job.settings.performance.digest_cache,
     );
@@ -759,7 +891,7 @@ fn run_verify(job: &Job, spec: &VerifySpec, started: Instant) -> Outcome {
     let watch = HashWatch {
         job,
         started,
-        bytes: loaded.set.files.iter().map(|f| f.length).sum(),
+        bytes: declared_bytes(&loaded.set.files),
     };
     let Some((mut survey, bits)) =
         parfast::verify::survey_watched(&loaded, &opts, &mut sink, &watch)
@@ -770,9 +902,20 @@ fn run_verify(job: &Job, spec: &VerifySpec, started: Instant) -> Outcome {
         survey.recovery_blocks = parfast::verify::ensure_recovery(&mut loaded);
     }
     parfast::verify::print_targets(&survey, &mut sink);
-    let code = parfast::verify::print_verdict(&loaded, &survey, &mut sink);
+    // THE CLI'S VERDICT, donors and all (`parfast::verify::run_watched`):
+    // a missing member whose whole bytes sit in the folder under another
+    // name is a rename and owes no parity. Without the donors an
+    // index-only set with one member renamed read "not possible", exit 2,
+    // where `parfast v` says possible and this session's own Repair
+    // finishes it (19 Nov 2026 parfast sweep F30).
+    let donors = parfast::verify::whole_file_donors(&loaded, &opts, &survey);
+    let code = parfast::verify::print_verdict_with(&loaded, &survey, &donors, &mut sink);
     let candidates = parfast::verify::extra_candidates(&loaded, &survey);
-    let model = SurveyModel::from_parfast(&loaded, &survey, &bits, &candidates);
+    let mut model = SurveyModel::from_parfast(&loaded, &survey, &bits, &candidates);
+    // And the model's verdict is the code's, which also answers for a
+    // non-recovery member the model does not see: a missing one exits 2
+    // and the model said Complete beside it (F29).
+    model.verdict = Verdict::of_exit(code);
     Outcome {
         state: JobState::Done,
         result: Some(JobResult {
@@ -808,7 +951,7 @@ fn run_repair(job: &Job, spec: &RepairSpec, started: Instant) -> Outcome {
         parfast::cli::BackupPolicy::Remove
     };
     apply_knobs(
-        spec.options.threads.or(job.settings.performance.threads),
+        knob(spec.options.threads, job.settings.performance.threads),
         job.settings.performance.memory_mb,
         job.settings.performance.digest_cache,
     );
@@ -836,6 +979,16 @@ fn run_repair(job: &Job, spec: &RepairSpec, started: Instant) -> Outcome {
         ),
         par2: &spec.par2,
         described: described.as_ref(),
+    };
+    // The recovery files on disk BEFORE the repair, so the result can say
+    // whether a purge HAPPENED rather than whether one was asked for. The
+    // flag was `spec.purge && repaired`, and a rename-only repair returns
+    // success before the engine's cleanup, so the app reported "purged"
+    // over an index and volumes still on disk (18 Nov 2026 sweep, 10).
+    let set_before = if spec.purge {
+        recovery_files_on_disk(&spec.par2)
+    } else {
+        Vec::new()
     };
     let code = parfast::repair::run_watched(&opts, &mut sink, &watch);
     // The window a late Cancel lands in, named for the test that stands
@@ -870,10 +1023,15 @@ fn run_repair(job: &Job, spec: &RepairSpec, started: Instant) -> Outcome {
         })
         .unwrap_or(0);
     if let Some(m) = model.as_mut() {
-        m.verdict = if repaired {
-            Verdict::Repaired
-        } else {
-            Verdict::Failed
+        // A repair over a set that needed nothing exits 0 too, and the
+        // watch captured its model all the same (`before_fold` runs for
+        // every described survey), so `Repaired` was reported over files
+        // nothing touched. `Complete` is the verify's word for that set,
+        // and the truth (Mythos sweep 18 Nov 2026, G-F13).
+        m.verdict = match (repaired, repaired_files) {
+            (true, 0) => Verdict::Complete,
+            (true, _) => Verdict::Repaired,
+            (false, _) => Verdict::Failed,
         };
         if repaired {
             for f in &mut m.files {
@@ -892,6 +1050,7 @@ fn run_repair(job: &Job, spec: &RepairSpec, started: Instant) -> Outcome {
             };
         }
         describe_model(m, &spec.par2, described.as_ref(), repaired);
+        m.bound_for_wire();
     }
     let state = if repaired {
         JobState::Done
@@ -902,7 +1061,12 @@ fn run_repair(job: &Job, spec: &RepairSpec, started: Instant) -> Outcome {
         state,
         result: Some(JobResult {
             repaired_files: if repaired { repaired_files } else { 0 },
-            purged: spec.purge && repaired,
+            // From the OUTCOME: every recovery file that was there before
+            // the run is gone now. Asking was never the same as happening.
+            purged: spec.purge
+                && repaired
+                && !set_before.is_empty()
+                && set_before.iter().all(|p| !p.exists()),
             exit_code: Some(code),
             ..Default::default()
         }),
@@ -933,6 +1097,26 @@ pub(crate) static REPAIR_RETURNED_SEAM: Seam = Seam::new();
 #[cfg(test)]
 fn repair_returned_seam(job: &Job) {
     REPAIR_RETURNED_SEAM.fire(job);
+}
+
+/// A checksum create's last moment before it publishes: every file is
+/// hashed and the manifest is staged, the rename has not happened. Same
+/// rules as [`RUN_SEAM`].
+#[cfg(test)]
+pub(crate) static CHECKSUM_STAGED_SEAM: Seam = Seam::new();
+
+#[cfg(test)]
+fn checksum_staged_seam(job: &Job) {
+    CHECKSUM_STAGED_SEAM.fire(job);
+}
+
+/// ...and its first moment after: the rename has replaced the manifest.
+#[cfg(test)]
+pub(crate) static CHECKSUM_PUBLISHED_SEAM: Seam = Seam::new();
+
+#[cfg(test)]
+fn checksum_published_seam(job: &Job) {
+    CHECKSUM_PUBLISHED_SEAM.fire(job);
 }
 
 /// Is `name` a file of the recovery set based on `base`? The index
@@ -974,26 +1158,119 @@ fn set_member(base: &str, name: &str) -> bool {
         .is_some_and(|(first, second)| digits(first) && digits(second))
 }
 
-/// The first file of `output`'s recovery set already on disk, if any.
-/// See [`set_member`], and the guard in [`run_create`] that reads this.
-fn existing_set_member(output: &std::path::Path) -> Option<std::path::PathBuf> {
-    let dir = output
+/// Every file of `index`'s recovery set on disk now - the index itself
+/// and each volume [`set_member`] recognises, in the index's folder.
+fn recovery_files_on_disk(index: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let dir = index
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| std::path::PathBuf::from("."));
-    let base = planner::base_name(output);
+    // The SET's base, not the file's: a set opened through a volume
+    // (`Movie.vol0+1.par2`) read `Movie.vol0+1` as its base and missed
+    // the index and every other volume (19 Nov 2026 parfast sweep F33).
+    let named = planner::base_name(index);
+    let base = without_volume(&named);
     let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| set_member(&base, &e.file_name().to_string_lossy()))
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            set_member(base, &name) || same_member_in_another_case(&dir, base, &name)
+        })
         .map(|e| e.path())
         .collect();
-    // Sorted so the message names the same file every time rather than
-    // whatever the directory happened to hand back first.
     found.sort();
-    found.into_iter().next()
+    found
+}
+
+/// `base` without a trailing volume part (`.vol0+1`, any case), which is
+/// what a volume's own name carries before `.par2`.
+fn without_volume(base: &str) -> &str {
+    let lower = base.to_ascii_lowercase();
+    let Some(at) = lower.rfind(".vol") else {
+        return base;
+    };
+    // `.vol` is ASCII, so `at` is a char boundary in `base` as well, and
+    // `set_member` is the one judge of a real volume shape.
+    let stem = &base[..at];
+    if set_member(stem, &format!("{base}.par2")) {
+        stem
+    } else {
+        base
+    }
+}
+
+/// A file whose name is a member of `base`'s set in every letter but the
+/// case of the base, and which the requested spelling OPENS: one file
+/// under two spellings, which is a case-insensitive volume (APFS's
+/// default, NTFS). The base match is exact, so `movie.par2` missed
+/// `Movie.par2` there, and a create refused nothing and failed, and a
+/// purge called an index it had deleted "not purged" (F33). On a
+/// case-sensitive volume the requested spelling is a different file or
+/// none, and nothing changes.
+fn same_member_in_another_case(dir: &std::path::Path, base: &str, name: &str) -> bool {
+    let Some(head) = name.get(..base.len()) else {
+        return false;
+    };
+    if head == base || !head.eq_ignore_ascii_case(base) {
+        return false;
+    }
+    let respelt = format!("{base}{}", &name[base.len()..]);
+    set_member(base, &respelt) && same_file(&dir.join(&respelt), &dir.join(name))
+}
+
+/// What tells one file from another under the same name: a file the
+/// create published was renamed into place, so its inode (unix) or
+/// creation time (windows) and its modification time are new.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    identity: u64,
+}
+
+impl FileStamp {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            meta.ino()
+        };
+        #[cfg(windows)]
+        let identity = {
+            use std::os::windows::fs::MetadataExt;
+            meta.creation_time()
+        };
+        #[cfg(not(any(unix, windows)))]
+        let identity = 0;
+        FileStamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            identity,
+        }
+    }
+}
+
+/// {name -> stamp} for every file of `index`'s recovery set on disk now.
+fn set_member_stamps(index: &std::path::Path) -> std::collections::BTreeMap<String, FileStamp> {
+    recovery_files_on_disk(index)
+        .into_iter()
+        .filter_map(|path| {
+            let meta = std::fs::metadata(&path).ok()?;
+            let name = path.file_name()?.to_string_lossy().into_owned();
+            Some((name, FileStamp::of(&meta)))
+        })
+        .collect()
+}
+
+/// The first file of `output`'s recovery set already on disk, if any.
+/// See [`set_member`], and the guard in [`run_create`] that reads this.
+fn existing_set_member(output: &std::path::Path) -> Option<std::path::PathBuf> {
+    // Sorted (by `recovery_files_on_disk`) so the message names the same
+    // file every time rather than whatever the directory handed back first.
+    recovery_files_on_disk(output).into_iter().next()
 }
 
 /// The create, through `parfast::create::run` for the same reason.
@@ -1005,7 +1282,10 @@ fn run_create(job: &Job, spec: &CreateSpec, _started: Instant) -> Outcome {
 /// job's 0..1 - which is how a posting set puts its PAR2 half after its
 /// RAR half on one bar. A plain create is the whole band.
 fn run_create_banded(job: &Job, spec: &CreateSpec, band: (f64, f64)) -> Outcome {
-    let planner::Expansion { members, left_out } = match planner::expand_sources(
+    let planner::Expansion {
+        members,
+        mut left_out,
+    } = match planner::expand_sources(
         &spec.sources,
         spec.path_mode,
         spec.base_path.as_deref(),
@@ -1014,6 +1294,7 @@ fn run_create_banded(job: &Job, spec: &CreateSpec, band: (f64, f64)) -> Outcome 
         Ok(m) => m,
         Err(e) => return Outcome::failed(e.code, e.message),
     };
+    left_out.drop_own_outputs(&spec.output);
     // WHAT THE WALK COULD NOT TAKE IN, said twice: once into the log
     // tail the moment it is known, and once into the result the pane
     // shows beside Done. The preview says it too, but the preview is a
@@ -1037,7 +1318,7 @@ fn run_create_banded(job: &Job, spec: &CreateSpec, band: (f64, f64)) -> Outcome 
             early.line(Level::Terse, line);
         }
     }
-    let preview = match planner::preview(spec) {
+    let preview = match planner::preview_under(spec, &job.settings) {
         Ok(p) => p,
         Err(e) => return Outcome::failed(e.code, e.message),
     };
@@ -1068,9 +1349,11 @@ fn run_create_banded(job: &Job, spec: &CreateSpec, band: (f64, f64)) -> Outcome 
         Err(e) => return Outcome::failed("bad_plan", e.message),
     }
     opts.level = job.settings.advanced.log_level;
+    // The output path came out of a save panel, not a shell (B190).
+    opts.literal_set_name = true;
     apply_knobs(
-        spec.perf.threads.or(job.settings.performance.threads),
-        spec.perf.memory_mb.or(job.settings.performance.memory_mb),
+        knob(spec.perf.threads, job.settings.performance.threads),
+        knob(spec.perf.memory_mb, job.settings.performance.memory_mb),
         job.settings.performance.digest_cache,
     );
     // THE WHOLE SET, not just the index. A create writes one `.par2`
@@ -1121,6 +1404,9 @@ fn run_create_banded(job: &Job, spec: &CreateSpec, band: (f64, f64)) -> Outcome 
             preview.recovery_blocks, preview.block_count
         );
     });
+    // Every set member already on disk, with its identity, so the result
+    // below can name only what THIS create published. See `written`.
+    let before = set_member_stamps(&spec.output);
     let mut sink = sink_for(job);
     // ONE cancel bit and ONE pause bit, as for the repair above: the
     // engine's gate IS this job's `Control`.
@@ -1168,28 +1454,27 @@ fn run_create_banded(job: &Job, spec: &CreateSpec, band: (f64, f64)) -> Outcome 
             committed: false,
         };
     }
-    // What is ON DISK, not what was planned. Since 9 Nov 2026 the engine
-    // writes par2cmdline's names itself (`par2gen::VolumeNaming`), so the
-    // two agree; the directory is still the authority, because it is what
-    // the user will see. `set_member` matches no staging name
-    // (`.<name>.<pid>-<n>.tmp`), so a leftover of a killed run is never
-    // reported as this job's output.
-    let dir = spec
-        .output
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    let base = planner::base_name(&spec.output);
-    let mut written: Vec<WrittenFile> = std::fs::read_dir(&dir)
+    // What is ON DISK, not what was planned, and only what THIS create
+    // published. Since 9 Nov 2026 the engine writes par2cmdline's names
+    // itself (`par2gen::VolumeNaming`), so plan and disk agree; the
+    // directory is still the authority, because it is what the user will
+    // see. `set_member` matches no staging name (`.<name>.<pid>-<n>.tmp`),
+    // so a leftover of a killed run is never reported as this job's output.
+    //
+    // A basename scan alone claimed an OLDER run's volume as new: an
+    // overwrite create at exponent 0 over a set once written from 99 left
+    // `set.vol099+1.par2` untouched on disk and listed it in `written`,
+    // bytes and mtime unchanged (18 Nov 2026 sweep, 18). The engine
+    // publishes by renaming a staged file into place, so every file it
+    // wrote carries a new identity; a member whose stamp is the one it had
+    // before the run is somebody else's output and stays off the list.
+    // The old file itself stays on disk under the existing overwrite rule.
+    let mut written: Vec<WrittenFile> = set_member_stamps(&spec.output)
         .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            set_member(&base, &name).then(|| {
-                let size = e.metadata().map(|m| m.len()).unwrap_or(0);
-                WrittenFile { name, size }
-            })
+        .filter(|(name, stamp)| before.get(name) != Some(stamp))
+        .map(|(name, stamp)| WrittenFile {
+            name,
+            size: stamp.len,
         })
         .collect();
     written.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1209,6 +1494,18 @@ fn run_create_banded(job: &Job, spec: &CreateSpec, band: (f64, f64)) -> Outcome 
         // outcome when this was written; `run`'s comment lists the rest.)
         committed: true,
     }
+}
+
+/// The bytes a set's FileDescs declare, SATURATING. Each length is wire
+/// data with nothing bounding it when no IFSC packet is present, so two
+/// members declaring 2^63 bytes each overflowed the plain `.sum()`: a
+/// panic in a debug build (caught, and the verify failed) and a silent
+/// wrap in a release one (Mythos sweep 18 Nov 2026, H-N1). The CLI
+/// saturates the same total.
+fn declared_bytes(files: &[nzbkit::par2::Par2File]) -> u64 {
+    files
+        .iter()
+        .fold(0u64, |acc, f| acc.saturating_add(f.length))
 }
 
 /// The verify pass's progress and cancel, as `parfast` sees them.
@@ -1625,13 +1922,15 @@ impl parfast::repair::RepairWatch for FoldWatch<'_> {
         let ms = self.started.elapsed().as_millis() as u64;
         let mut model = model_from_counts(survey);
         describe_model(&mut model, self.par2, self.described, false);
+        model.bound_for_wire();
         self.job.publisher.update(|s| {
             s.phase = Phase::Solving;
-            s.phase_text = format!(
-                "Rebuilding {} of {} blocks",
-                survey.owed(),
-                survey.total_blocks
-            );
+            // An intact set reaches this too, and "Rebuilding 0 of N
+            // blocks" described work that was not going to happen.
+            s.phase_text = match survey.owed() {
+                0 => "Nothing to rebuild".to_string(),
+                owed => format!("Rebuilding {owed} of {} blocks", survey.total_blocks),
+            };
             s.elapsed_ms = ms;
             s.survey = Some(model);
         });
@@ -1653,14 +1952,15 @@ fn model_from_counts(survey: &parfast::verify::Survey) -> SurveyModel {
 
     let mut files = Vec::with_capacity(survey.targets.len());
     let mut runs: Vec<[u64; 2]> = Vec::new();
-    for (name, t) in &survey.targets {
+    for (slot, (name, t)) in survey.targets.iter().enumerate() {
         let (status, ok, total) = match t {
             Target::Found => (FileStatus::Complete, 0usize, 0usize),
             Target::Damaged { have, total } => (FileStatus::Damaged, *have, *total),
             Target::Missing => (FileStatus::Missing, 0, 0),
         };
-        let bits: Vec<bool> = (0..total).map(|i| i < ok).collect();
-        crate::survey::push_blocks(&mut runs, status, &bits, total);
+        // By count, not through a `total`-long bitmap: `total` is wire
+        // data (Gemini 4 sweep PF-12).
+        crate::survey::push_counted(&mut runs, status, ok, total);
         files.push(FileRow {
             name: name.clone(),
             size: 0,
@@ -1669,9 +1969,10 @@ fn model_from_counts(survey: &parfast::verify::Survey) -> SurveyModel {
             blocks_total: total,
             found_as: None,
             progress: 1.0,
+            slot,
         });
     }
-    SurveyModel {
+    let mut model = SurveyModel {
         set_name: String::new(),
         folder: String::new(),
         block_size: 0,
@@ -1685,7 +1986,21 @@ fn model_from_counts(survey: &parfast::verify::Survey) -> SurveyModel {
         },
         files,
         block_runs: runs,
-    }
+    };
+    model.bound_for_wire();
+    model
+}
+
+/// The largest `.par2` [`describe_set`] reads whole when its seeking frame
+/// comes out short. 64 MiB: an index over PAR2's 32,768-member ceiling is a
+/// few MB.
+const DESCRIBE_WHOLE_READ_CAP: u64 = 64 << 20;
+
+#[cfg(test)]
+thread_local! {
+    /// Whole-file reads [`describe_set`] made on this thread, for the test
+    /// that pins [`DESCRIBE_WHOLE_READ_CAP`].
+    static DESCRIBE_WHOLE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The block size and each member's declared length, from the CRITICAL
@@ -1697,11 +2012,29 @@ fn describe_set(par2: &std::path::Path) -> Option<(u64, Vec<(String, u64)>)> {
     use nzbkit::par2::{self, Par2Set};
     let file = std::fs::File::open(par2).ok()?;
     let len = file.metadata().ok()?.len();
-    let critical = match par2::sparse_frame(&file, len) {
-        Some(frame) => frame.bytes,
-        None => std::fs::read(par2).ok()?,
+    // The seeking frame first, and the whole file when that comes out
+    // short: a damaged recovery LENGTH swallows the critical packets
+    // behind it from the frame, and only the whole read resyncs past it
+    // (Gemini 4 sweep PF-01, `Par2Set::describes_every_member`).
+    let framed = par2::sparse_frame(&file, len)
+        .and_then(|frame| Par2Set::parse(&[&frame.bytes]).ok())
+        .filter(Par2Set::describes_every_member);
+    // ...but never a whole RECOVERY VOLUME. The frame fails "on any
+    // structural anomaly", and a damaged volume is the ordinary input to a
+    // repair, so a user who opened a damaged multi-GB `.volNNN+MMM.par2`
+    // had all of it read into memory, outside every budget, for display
+    // data the function already says it may go without (Mythos sweep
+    // 18 Nov 2026, G-F11). An index is critical packets alone and is far
+    // under the cap however many members it describes.
+    let set = match framed {
+        Some(set) => set,
+        None if len > DESCRIBE_WHOLE_READ_CAP => return None,
+        None => {
+            #[cfg(test)]
+            DESCRIBE_WHOLE_READS.with(|n| n.set(n.get() + 1));
+            Par2Set::parse(&[&std::fs::read(par2).ok()?]).ok()?
+        }
     };
-    let set = Par2Set::parse(&[&critical]).ok()?;
     Some((
         set.block_size,
         set.files
@@ -1744,7 +2077,13 @@ fn describe_model(
         m.block_size = *block_size;
     }
     for f in &mut m.files {
-        let Some((_, length)) = members.iter().find(|(n, _)| *n == f.name) else {
+        // By slot first, as `SurveyModel::from_parfast` pairs them: two
+        // members may share a name (Gemini 4 sweep PF-14).
+        let Some((_, length)) = members
+            .get(f.slot)
+            .filter(|(n, _)| *n == f.name)
+            .or_else(|| members.iter().find(|(n, _)| *n == f.name))
+        else {
             continue;
         };
         if f.size == 0 {
@@ -1753,7 +2092,7 @@ fn describe_model(
         let blocks = if *block_size == 0 {
             0
         } else {
-            length.div_ceil(*block_size) as usize
+            usize::try_from(length.div_ceil(*block_size)).unwrap_or(usize::MAX)
         };
         // Only once the repair completed: before then the block map is
         // built from the engine's counts, which say nothing of a whole
@@ -1926,11 +2265,12 @@ mod checksums {
             );
         }
         // ...and the LINE must read back as the name. The reader trims
-        // each line and skips `;` / `#` comments, so a name with a
-        // trailing space (or a leading one in an SFV, or a leading
-        // comment marker there) was written and then verified as
-        // Missing; the round trip above put the raw name through the
-        // resolver and never through the line (Gemini sweep M1).
+        // an SFV line and skips `;` / `#` comments, so a name with a
+        // leading or trailing space or a leading comment marker in an
+        // SFV was written and then verified as Missing; the round trip
+        // above put the raw name through the resolver and never through
+        // the line (Gemini sweep M1). A digest-first line keeps its name
+        // byte for byte since 18 Nov 2026, so those names pass here.
         if let Some(odd) = members.iter().find(|m| {
             checksum::name_as_read_back(&m.name, spec.format).as_deref() != Some(m.name.as_str())
         }) {
@@ -1975,10 +2315,26 @@ mod checksums {
             let _ = std::fs::remove_file(&tmp);
             return Outcome::failed("io", format!("{}: {e}", tmp.display()));
         }
+        // THE CANCELLATION BOUNDARY IS HERE, immediately before the
+        // publication, and nowhere later. The per-file hook above asks
+        // before each HASH, so the last file went straight from hashing
+        // to the rename below: a Cancel accepted during it replaced the
+        // existing manifest and then reported `cancelled` over the new
+        // one (18 Nov 2026 sweep, 11). So the flag is read once more
+        // with the staged bytes ready, and a cancel that lands here
+        // leaves the old manifest exactly as it was.
+        #[cfg(test)]
+        checksum_staged_seam(job);
+        if job.control.is_cancelled() {
+            let _ = std::fs::remove_file(&tmp);
+            return Outcome::cancelled();
+        }
         if let Err(e) = std::fs::rename(&tmp, &spec.output) {
             let _ = std::fs::remove_file(&tmp);
             return Outcome::failed("io", format!("{}: {e}", spec.output.display()));
         }
+        #[cfg(test)]
+        checksum_published_seam(job);
         let size = std::fs::metadata(&spec.output)
             .map(|m| m.len())
             .unwrap_or(0);
@@ -2002,21 +2358,63 @@ mod checksums {
             }),
             error: None,
             survey: None,
-            committed: false,
+            // PUBLISHED: the rename has replaced whatever manifest was
+            // there, so a cancel that arrives from here on lost the race
+            // and the job reports what it did - Done, naming the file -
+            // rather than `cancelled` over a manifest it wrote.
+            committed: true,
         }
     }
 
     pub(super) fn verify(job: &Job, spec: &ChecksumVerifySpec, started: Instant) -> Outcome {
         // BYTES, then decoded: `read_to_string` refused a UTF-16 file and
         // read a UTF-8 BOM into the first name. See `checksum::decode_text`.
-        let text = match std::fs::read(&spec.file) {
-            Ok(b) => match checksum::decode_text(&b) {
-                Ok(t) => t,
-                Err(e) => {
-                    return Outcome::failed(e.code, format!("{}: {e}", spec.file.display()));
-                }
-            },
-            Err(e) => return Outcome::failed("io", format!("{}: {e}", spec.file.display())),
+        // BOUNDED: see `checksum::MANIFEST_READ_CAP`.
+        //
+        // OPENED AS AN ORDINARY FILE, and capped on the handle and on the
+        // read. A `metadata` look and a plain `std::fs::read` ran here,
+        // under the knob lock's write guard: a fifo reports length 0, so it
+        // passed the cap and the read blocked forever on a fifo with no
+        // writer, uncancellable, holding the lock every later job waits on;
+        // `/dev/zero` or a file growing past the look read without bound
+        // (19 Nov 2026 sweeps N-APP-02 / F28). The handle's own length is
+        // asked first so a huge ordinary file is refused unread; the `take`
+        // holds the line against one that grows after that.
+        let too_large = || {
+            Outcome::failed(
+                "too_large",
+                format!(
+                    "{}: larger than the {} MiB a checksum file may be",
+                    spec.file.display(),
+                    checksum::MANIFEST_READ_CAP >> 20
+                ),
+            )
+        };
+        let io = |e: std::io::Error| Outcome::failed("io", format!("{}: {e}", spec.file.display()));
+        let file = match checksum::open_ordinary(&spec.file) {
+            Ok(f) => f,
+            Err(e) => return io(e),
+        };
+        match file.metadata() {
+            Ok(m) if m.len() > checksum::MANIFEST_READ_CAP => return too_large(),
+            Ok(_) => {}
+            Err(e) => return io(e),
+        }
+        let mut bytes = Vec::new();
+        if let Err(e) = std::io::Read::read_to_end(
+            &mut std::io::Read::take(file, checksum::MANIFEST_READ_CAP + 1),
+            &mut bytes,
+        ) {
+            return io(e);
+        }
+        if bytes.len() as u64 > checksum::MANIFEST_READ_CAP {
+            return too_large();
+        }
+        let text = match checksum::decode_text(&bytes) {
+            Ok(t) => t,
+            Err(e) => {
+                return Outcome::failed(e.code, format!("{}: {e}", spec.file.display()));
+            }
         };
         let hint = spec
             .file
@@ -2034,7 +2432,12 @@ mod checksums {
             .unwrap_or_else(|| std::path::PathBuf::from("."));
         let total = parsed.entries.len();
         let mut tally = ChecksumResult::default();
-        let mut rows = Vec::with_capacity(total);
+        // The rows are capped AS THEY ARE MADE (`checksum::RowCap`), and
+        // the log keeps only its last `log_tail_lines` of them, so a verify
+        // of a manifest of millions holds a bounded number of either.
+        let cap = job.settings.log_tail_lines.max(1);
+        let mut rows = checksum::RowCap::default();
+        let mut tail: std::collections::VecDeque<String> = std::collections::VecDeque::new();
         for (i, e) in parsed.entries.iter().enumerate() {
             if !gated(job) {
                 return Outcome::cancelled();
@@ -2048,36 +2451,43 @@ mod checksums {
                 Ok(mut r) => r.remove(0),
                 Err(err) => return Outcome::failed("io", err.to_string()),
             };
-            match row.status {
-                checksum::RowStatus::Ok => tally.ok += 1,
-                checksum::RowStatus::Mismatch => tally.mismatch += 1,
-                checksum::RowStatus::Missing => tally.missing += 1,
+            let word = match row.status {
+                checksum::RowStatus::Ok => {
+                    tally.ok += 1;
+                    "OK"
+                }
+                checksum::RowStatus::Mismatch => {
+                    tally.mismatch += 1;
+                    "MISMATCH"
+                }
+                checksum::RowStatus::Missing => {
+                    tally.missing += 1;
+                    "MISSING"
+                }
+            };
+            if tail.len() == cap {
+                tail.pop_front();
             }
+            tail.push_back(format!("{}: {word}", row.name));
             rows.push(row);
         }
         let clean = tally.mismatch == 0 && tally.missing == 0;
         // Read off before the tally is moved into the result below.
         let (mismatch, missing) = (tally.mismatch, tally.missing);
         // Held to `log_tail_lines` like every other log line (`sink_for`):
-        // the rows are all in `result.checksum.entries` anyway, and a
+        // the rows are in `result.checksum.entries` anyway (every non-OK
+        // one, and OK ones up to `checksum::ENTRY_ROWS_CAP`), and a
         // 100,000-entry manifest put 100,000 lines into a snapshot the
         // host re-reads at every wake.
-        let cap = job.settings.log_tail_lines.max(1);
         job.publisher.update(|s| {
-            s.log_tail.extend(rows.iter().map(|r| {
-                format!(
-                    "{}: {}",
-                    r.name,
-                    match r.status {
-                        checksum::RowStatus::Ok => "OK",
-                        checksum::RowStatus::Mismatch => "MISMATCH",
-                        checksum::RowStatus::Missing => "MISSING",
-                    }
-                )
-            }));
+            s.log_tail.extend(tail);
             let over = s.log_tail.len().saturating_sub(cap);
             s.log_tail.drain(..over);
         });
+        // CAPPED, the counts staying whole: the rows ride in every
+        // snapshot and in the persisted queue (Mythos sweep 18 Nov 2026,
+        // G-F15). See `checksum::RowCap`.
+        let (entries, entries_omitted) = rows.finish();
         Outcome {
             state: if clean {
                 JobState::Done
@@ -2086,7 +2496,8 @@ mod checksums {
             },
             result: Some(JobResult {
                 checksum: Some(ChecksumResult {
-                    entries: rows,
+                    entries,
+                    entries_omitted,
                     ..tally
                 }),
                 ..Default::default()
@@ -2149,9 +2560,51 @@ pub fn kind_label(kind: JobKind) -> &'static str {
     }
 }
 
+/// The Mythos 18 Nov 2026 sweep's runner regressions (G-F8, G-F11,
+/// G-F15, H-F4, H-N1), in a file of their own.
+#[cfg(test)]
+mod mythos_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Gemini 4 sweep PF-14 and PF-12, on the repair's model: two members
+    /// sharing a FileDesc name each get THEIR OWN length (paired by slot,
+    /// not by name), and a wire-supplied length no host can decode or
+    /// draw is bounded rather than wedging the worker or the hosts.
+    #[test]
+    fn a_repair_model_pairs_members_by_slot_and_stays_on_the_wire() {
+        let survey = parfast::verify::Survey {
+            targets: vec![
+                ("same.bin".into(), parfast::verify::Target::Missing),
+                ("same.bin".into(), parfast::verify::Target::Missing),
+            ],
+            total_blocks: usize::MAX,
+            available_blocks: 0,
+            recovery_blocks: 0,
+        };
+        let started = std::time::Instant::now();
+        let mut m = model_from_counts(&survey);
+        let described = (
+            4u64,
+            vec![("same.bin".into(), 8u64), ("same.bin".into(), u64::MAX)],
+        );
+        describe_model(
+            &mut m,
+            std::path::Path::new("/nowhere/set.par2"),
+            Some(&described),
+            true,
+        );
+        m.bound_for_wire();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(m.files[0].size, 8);
+        assert_eq!(m.files[1].size, i64::MAX as u64);
+        assert_eq!(m.files[0].blocks_total, 2);
+        assert_eq!(m.files[1].blocks_total, i32::MAX as usize);
+        assert_eq!(m.source_blocks, i32::MAX as usize);
+        assert_eq!((m.files[0].slot, m.files[1].slot), (0, 1));
+    }
 
     /// The no-overwrite guard and the written-file report read one
     /// predicate, and it has to recognise the set the engine writes for

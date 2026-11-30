@@ -2502,3 +2502,47 @@ async fn preflight_does_not_drop_a_text_release_as_furniture() {
         ),
     }
 }
+
+/// Sweep 18 Nov 2026 B117: a post whose ONLY loss is its `.par2` index,
+/// with no recovery volumes, has its whole payload - and pre-flight
+/// called it IMPOSSIBLE, because the index counted toward the payload
+/// deficit and `verdict_of` condemns any deficit with no live volumes.
+/// The control: the same post missing a PAYLOAD article instead still
+/// comes back IMPOSSIBLE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_par2_index_alone_is_not_a_payload_loss() {
+    use nzbkit::mock::{Chaos, MockServer, make_file_articles};
+
+    let data: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+    for payload_lost in [false, true] {
+        let mut articles = std::collections::HashMap::new();
+        let mut payload = make_file_articles("rel.mkv", &data, 8_192, "b117pay", &mut articles);
+        if payload_lost {
+            let gone = payload.remove(1);
+            payload.insert(1, (format!("b117gone-{}@mock", gone.2), gone.1, gone.2));
+        }
+        // The index: one article, posted nowhere.
+        let index = vec![("b117idx-1@mock".to_string(), 4_000u64, 1u32)];
+        let srv = MockServer::start(articles, Chaos::default()).await;
+        let (dir, config_path, nzb_path) = write_rig(
+            &format!("b117-{payload_lost}"),
+            srv.addr.port(),
+            &[("rel.mkv", payload), ("rel.par2", index)],
+        );
+        let verdict = check(&config_path, &nzb_path, 100, 4, 16, false)
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        if payload_lost {
+            assert!(
+                matches!(verdict, Verdict::Impossible { .. }),
+                "a payload loss with no recovery is still impossible: {verdict:?}"
+            );
+        } else {
+            assert!(
+                !matches!(verdict, Verdict::Impossible { .. }),
+                "the whole payload is on the server: {verdict:?}"
+            );
+        }
+    }
+}

@@ -63,19 +63,20 @@ where
         "SELECT segments, total_parts FROM files WHERE release_id=?1 AND filename=?2",
     )?;
     for (fname, parts) in files {
-        let Some((raw, total)) = q
+        // `SegList`, never `Vec<u8>` + `segcodec::decode`: a row not yet
+        // through segmig holds JSON TEXT, which a `Vec<u8>` read refuses
+        // outright (rolling the whole promotion back without spending a
+        // try) and `decode` reads as nothing (so the contradiction test
+        // saw an empty row). Gemini4 AIU-09.
+        let Some((segcodec::SegList(segs), total)) = q
             .query_row(rusqlite::params![rid, fname], |r| {
-                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?))
+                Ok((r.get::<_, segcodec::SegList>(0)?, r.get::<_, i64>(1)?))
             })
             .optional()?
         else {
             continue;
         };
-        let held: HashMap<u32, String> = segcodec::decode(&raw)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(n, id, _)| (n, id))
-            .collect();
+        let held: HashMap<u32, String> = segs.into_iter().map(|(n, id, _)| (n, id)).collect();
         for (n, id) in parts {
             if total > 0 && i64::from(n) > total {
                 return Ok(true);
@@ -174,10 +175,13 @@ impl Index {
         let mut stmt = self.db.prepare(
             "SELECT id, msgid, title, category, subcats, size, date,
                     spotter_id, verified, hashcash_ok, nzb_msgids
-             FROM spots WHERE title LIKE '%' || ?1 || '%'
+             FROM spots WHERE title LIKE '%' || ?1 || '%' ESCAPE '\\'
              ORDER BY date DESC LIMIT ?2",
         )?;
-        let rows = stmt.query_map(rusqlite::params![query, limit], spot_from_row)?;
+        let rows = stmt.query_map(
+            rusqlite::params![super::query::like_escape(query), limit],
+            spot_from_row,
+        )?;
         rows.collect()
     }
 
@@ -192,8 +196,8 @@ impl Index {
         let mut where_sql = String::from(" WHERE 1=1");
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         if !q.q.trim().is_empty() {
-            where_sql.push_str(" AND title LIKE '%' || ? || '%'");
-            args.push(Box::new(q.q.trim().to_string()));
+            where_sql.push_str(" AND title LIKE '%' || ? || '%' ESCAPE '\\'");
+            args.push(Box::new(super::query::like_escape(q.q.trim())));
         }
         if let Some(c) = q.category {
             where_sql.push_str(" AND category = ?");
@@ -604,7 +608,7 @@ impl Index {
         self.db.execute_batch("SAVEPOINT promote_spot")?;
         let out = self.promote_spot_locked(spot_msgid, &title, nzb, now);
         match &out {
-            Ok(_) => self.db.execute_batch("RELEASE promote_spot")?,
+            Ok(_) => self.release_savepoint("promote_spot")?,
             Err(_) => {
                 let _ = self
                     .db
@@ -839,8 +843,8 @@ impl Index {
             }
         }
         // Does the row this promotion is about to write already exist?
-        // Only the adult marker below cares, and it cares a lot: see
-        // the note at that write.
+        // The adult marker, the title and the return value below all
+        // care, and the marker cares a lot: see the note at that write.
         let born_here = if poster_key == poster {
             prior.is_none()
         } else {
@@ -858,10 +862,16 @@ impl Index {
                 // need, '' for an ASCII stem. Not in the DO UPDATE arm
                 // because `stem` is part of the conflict key - see the
                 // same write in ingest.rs, and index/fold.rs.
+                //
+                // The conflict arm leaves `first_posted` alone. It only
+                // fires on a row that already existed (`born_here` is
+                // false exactly then), whose date the scanner read off
+                // the wire, and the spot's is whatever its NZB declares:
+                // `MIN` let `date="1"` drag a scanner-held release back
+                // to 1970 (B061, bug sweep 18 Nov 2026).
                 "INSERT INTO releases(stem, poster, grp, first_seen, first_posted, stem_fold)
                  VALUES(?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(stem, poster, grp) DO UPDATE SET
-                   first_posted=MIN(first_posted, excluded.first_posted)",
+                 ON CONFLICT(stem, poster, grp) DO NOTHING",
             )?
             .execute(rusqlite::params![
                 stem,
@@ -875,6 +885,33 @@ impl Index {
             .db
             .prepare_cached("SELECT id FROM releases WHERE stem=?1 AND poster=?2 AND grp=?3")?
             .query_row(rusqlite::params![stem, poster_key, grp], |r| r.get(0))?;
+        // On a row that already existed, the spot's declared part sizes
+        // are claims and the row's are observations, so a declared size is
+        // held to twice the largest average part the row already carries,
+        // and never below `SPOT_PART_FLOOR`, which is larger than any
+        // article a poster actually sends. A phantom part at
+        // 999,999,999,999 bytes used to lift a scanner-held release to the
+        // 1 TiB file cap, where a max_size gate makes `prune_size` delete
+        // it (B061, bug sweep 18 Nov 2026). The floor is what keeps an
+        // honest spot whole on a row that so far holds only its small
+        // files (an .nfo, an .sfv), whose average part says nothing about
+        // the RARs. Whether a below-quorum spot may add files the row
+        // lacks at all is the documented adopt design (see
+        // `spot_contradicts_row`) and is left as it is.
+        const SPOT_PART_FLOOR: u64 = 8 << 20;
+        let part_cap: Option<u64> = if born_here {
+            None
+        } else {
+            let avg = self
+                .db
+                .prepare_cached(
+                    "SELECT MAX(bytes / nsegs) FROM files WHERE release_id=?1 AND nsegs > 0",
+                )?
+                .query_row([rid], |r| r.get::<_, Option<i64>>(0))?
+                .unwrap_or(0)
+                .max(0) as u64;
+            Some(avg.saturating_mul(2).max(SPOT_PART_FLOOR))
+        };
         for f in &files {
             // MERGE with what the row already holds, never replace it.
             //
@@ -893,11 +930,22 @@ impl Index {
             let held = self
                 .db
                 .prepare_cached("SELECT segments FROM files WHERE release_id=?1 AND filename=?2")?
-                .query_row(rusqlite::params![rid, f.fname], |r| r.get::<_, Vec<u8>>(0))
+                .query_row(rusqlite::params![rid, f.fname], |r| {
+                    r.get::<_, segcodec::SegList>(0)
+                })
                 .optional()?
-                .and_then(|raw| segcodec::decode(&raw))
+                .map(|l| l.0)
                 .unwrap_or_default();
-            let parts = merge_spot_parts(held, &f.parts);
+            let incoming: std::borrow::Cow<'_, [segcodec::Seg]> = match part_cap {
+                Some(cap) => f
+                    .parts
+                    .iter()
+                    .map(|(n, id, b)| (*n, id.clone(), (*b).min(cap)))
+                    .collect::<Vec<_>>()
+                    .into(),
+                None => (&f.parts[..]).into(),
+            };
+            let parts = merge_spot_parts(held, &incoming);
             let bytes = ingest::file_bytes(parts.iter().map(|(_, _, b)| *b));
             let seg_blob = segcodec::encode(&parts);
             // `total_parts`: a row that already knows its total keeps it.
@@ -1005,13 +1053,34 @@ impl Index {
         // it would have refused 262 of 869 spot-named rows, mostly ones
         // where the spot title is the better name ("…-Retail", "NL
         // Subs", a real title over a blob stem).
+        //
+        // ONLY on a row this promotion brought into being, the same rule
+        // as the adult marker above and for the same reason. Every
+        // promotion that reaches this point fell short of the naming
+        // quorum (the quorum branch returned long ago), so a row that
+        // already existed was ADOPTED on the strength of article overlap
+        // alone - one real message-id is enough, and any NZB of a post
+        // has them. `apply_named` names an unnamed row outright and
+        // `apply_proven_name` hands an unnamed row the winner (and
+        // displaces a correlation-applied name), so either one let a
+        // signed spot with one lifted id put its own title on somebody
+        // else's obfuscated card - the RENAME the quorum exists to
+        // guard. No ledger row either: a claim on file is a candidate
+        // the next `apply_proven_name` on this row would weigh.
+        // Gemini4 AIU-08.
         let claim = NameClaim {
             name: title.to_string(),
             evidence: SPOT_EVIDENCE,
             key: set_key,
             source: SPOT_SOURCE.into(),
         };
-        if self.apply_named(
+        if !born_here {
+            warn!(
+                target: "index",
+                "spot {spot_msgid}: merged into existing release {rid} below the naming \
+                 quorum - its title is not applied there"
+            );
+        } else if self.apply_named(
             rid,
             title,
             &claims::proven_label(SPOT_EVIDENCE, SPOT_SOURCE),
@@ -1031,7 +1100,11 @@ impl Index {
             "UPDATE spots SET release_id=?2 WHERE msgid=?1",
             rusqlite::params![spot_msgid, rid],
         )?;
-        Ok(SpotPromotion::Promoted(rid))
+        Ok(if born_here {
+            SpotPromotion::Promoted(rid)
+        } else {
+            SpotPromotion::Merged(rid)
+        })
     }
 }
 
@@ -1140,6 +1213,16 @@ pub enum SpotPromotion {
     Upgraded(i64),
     /// A fresh release row was created from the spot's NZB.
     Promoted(i64),
+    /// The spot's NZB was merged into a release that ALREADY existed -
+    /// adopted on article overlap below the naming quorum, or an unkeyed
+    /// row on an unconverged map - so no card was created and the title
+    /// was not applied. The row's completeness is the scanner's
+    /// observation, not the spot's declaration, so the resolver must not
+    /// STAT it the way it corroborates a fresh card: a self-signed spot
+    /// with one lifted message-id and a phantom largest file used to get
+    /// a scanner-complete release STAT-demoted to incomplete (bug sweep
+    /// 18 Nov 2026, B061).
+    Merged(i64),
     /// The NZB parsed to nothing usable; the spot stays list-only.
     Unusable,
 }
@@ -1292,6 +1375,37 @@ mod tests {
     /// rows from the NZB, the title through the sanctioned naming seam
     /// with its own provenance label, and an NZB synthesizable back out
     /// of the stored segments.
+    /// A failed outermost RELEASE of `promote_spot` must not strand the
+    /// writer inside a transaction (19 Nov 2026 sweep N-IDX-05).
+    #[test]
+    fn a_failed_promote_commit_restores_autocommit() {
+        let d = dir("promote-release-failure");
+        let mut ix = Index::open(&d.join("index.db")).unwrap();
+        let s = spot("<sp1@spot>", "Some.Show.S01E01.1080p.WEB.x264-GRP", "a09");
+        ix.insert_spot(&s).unwrap();
+        let nzb = crate::nzb::Nzb {
+            files: vec![nzb_file(
+                r#""abc123xy.part01.rar" yEnc (1/1)"#,
+                "alt.binaries.misc",
+                &[(1, "d1@x", 2_000_000_000)],
+            )],
+            meta: Vec::new(),
+        };
+        crate::index::testutil::fail_commits_on(&ix, "INSERT", "releases");
+        assert!(ix.promote_spot(&s.msgid, &s.title, &nzb, 2000).is_err());
+        assert!(
+            ix.db.is_autocommit(),
+            "a failed RELEASE left a live transaction"
+        );
+        crate::index::testutil::clear_commit_failure(&ix);
+        assert!(matches!(
+            ix.promote_spot(&s.msgid, &s.title, &nzb, 2001).unwrap(),
+            SpotPromotion::Promoted(_)
+        ));
+        assert!(ix.db.is_autocommit());
+        teardown(&d, ix);
+    }
+
     #[test]
     fn a_promoted_spot_is_a_first_class_named_release() {
         let d = dir("fresh");
@@ -1645,7 +1759,9 @@ mod tests {
             meta: Vec::new(),
         };
         let rid = match ix.promote_spot(&s.msgid, &s.title, &nzb, 2000).unwrap() {
-            SpotPromotion::Upgraded(rid) | SpotPromotion::Promoted(rid) => rid,
+            SpotPromotion::Upgraded(rid)
+            | SpotPromotion::Promoted(rid)
+            | SpotPromotion::Merged(rid) => rid,
             other => panic!("expected the spot to resolve, got {other:?}"),
         };
         let marked: i64 = ix
@@ -2159,7 +2275,7 @@ mod tests {
         };
         assert_eq!(
             ix.promote_spot("<ok@spot>", title, &nzb, 2000).unwrap(),
-            SpotPromotion::Promoted(first),
+            SpotPromotion::Merged(first),
             "an agreeing spot must still adopt the row"
         );
         let total: i64 = ix
@@ -2175,6 +2291,208 @@ mod tests {
         for id in ["t11", "t12", "t13", "t21", "t22", "t23", "n31"] {
             assert!(one.contains(id), "the honest merge lost {id}");
         }
+        teardown(&d, ix);
+    }
+
+    /// A spot merged into a release the scanner already holds is not a
+    /// fresh card: it must not come back as `Promoted` (the resolver
+    /// STATs those, and a phantom largest file then demoted a
+    /// scanner-complete release), and its self-declared date must not
+    /// drag the row's `first_posted` (bug sweep 18 Nov 2026, B061).
+    ///
+    /// NEGATIVE CONTROL: return `Promoted(rid)` unconditionally, or put
+    /// back `first_posted=MIN(...)` in the upsert's conflict arm.
+    #[test]
+    fn a_spot_merged_below_the_quorum_is_not_a_fresh_card() {
+        let d = dir("mergedvariant");
+        let mut ix = Index::open(&d.join("index.db")).unwrap();
+        let subj = |vol: u32| {
+            format!(r#""Held.Release.2026.1080p.WEB.x264-GRP.part0{vol}.rar" yEnc (1/1)"#)
+        };
+        let mut a = entry(&subj(1), "spotter@x", "h1", 1 << 30);
+        a.date = 1_700_000_000;
+        let mut b = entry(&subj(2), "spotter@x", "h2", 1 << 30);
+        b.date = 1_700_000_000;
+        ix.ingest("alt.binaries.misc", &[a, b], 1_700_000_100)
+            .unwrap();
+        let (first, posted): (i64, i64) = ix
+            .db
+            .query_row("SELECT id, first_posted FROM releases", [], |x| {
+                Ok((x.get(0)?, x.get(1)?))
+            })
+            .unwrap();
+        assert!(posted > 0);
+        let title = "Held.Release.2026.1080p.WEB.x264-GRP";
+        ix.insert_spot(&spot("<merge@spot>", title, "a09")).unwrap();
+        let mut real = nzb_file(&subj(1), "alt.binaries.misc", &[(1, "h1", 1 << 30)]);
+        real.date = 1;
+        let mut phantom = nzb_file(
+            r#""Held.Release.2026.1080p.WEB.x264-GRP.part99.rar" yEnc (1/1)"#,
+            "alt.binaries.misc",
+            &[(1, "bogus@x", 999_999_999_999)],
+        );
+        phantom.date = 1;
+        let nzb = crate::nzb::Nzb {
+            files: vec![real, phantom],
+            meta: Vec::new(),
+        };
+        assert_eq!(
+            ix.promote_spot("<merge@spot>", title, &nzb, 1_700_000_200)
+                .unwrap(),
+            SpotPromotion::Merged(first),
+            "a merge into a scanner-held row must not read as a fresh card"
+        );
+        let after: i64 = ix
+            .db
+            .query_row(
+                "SELECT first_posted FROM releases WHERE id=?1",
+                [first],
+                |x| x.get(0),
+            )
+            .unwrap();
+        assert_eq!(after, posted, "a spot's declared date dragged the row back");
+        // The phantom's declared size is held to the row's own scale, so
+        // it cannot lift the release anywhere near a max_size gate.
+        let total: i64 = ix
+            .db
+            .query_row(
+                "SELECT total_bytes FROM releases WHERE id=?1",
+                [first],
+                |x| x.get(0),
+            )
+            .unwrap();
+        assert!(
+            total <= 4 * (1i64 << 30),
+            "the phantom inflated the release to {total} bytes"
+        );
+        teardown(&d, ix);
+    }
+
+    /// Gemini4 AIU-08. A spot that ADOPTS an existing release below the
+    /// naming quorum (one real message-id in a two-file NZB, agreeing
+    /// with every part it shares) must not put its title on that row.
+    /// The quorum guards the rename; adoption on overlap alone is not
+    /// proof the spot describes this posting, and any NZB of a post
+    /// carries its ids.
+    ///
+    /// NEGATIVE CONTROL, run: drop the `!born_here` arm before
+    /// `apply_named` and the obfuscated card takes the spot's title.
+    #[test]
+    fn a_spot_adopting_a_row_below_the_quorum_cannot_name_it() {
+        let d = dir("adoptname");
+        let mut ix = Index::open(&d.join("index.db")).unwrap();
+        let subj = |vol: u32| format!(r#""p5cbKvaDJ1Y0PW6DvKCIfztzZ.part0{vol}.rar" yEnc (1/1)"#);
+        ix.ingest(
+            "alt.binaries.misc",
+            &[
+                entry(&subj(1), "spotter@x", "o1", 4 << 30),
+                entry(&subj(2), "spotter@x", "o2", 4 << 30),
+            ],
+            1000,
+        )
+        .unwrap();
+        let first: i64 = ix
+            .db
+            .query_row("SELECT id FROM releases", [], |x| x.get(0))
+            .unwrap();
+        let title = "Hostile.Title.2026.1080p.WEB.x264-EVIL";
+        ix.insert_spot(&spot("<adopt@spot>", title, "a09")).unwrap();
+        // Payload [o1, n3]: one match against a two-entry payload, so no
+        // quorum; o1 agrees with the row, so no contradiction either.
+        let nzb = crate::nzb::Nzb {
+            files: vec![
+                nzb_file(&subj(1), "alt.binaries.misc", &[(1, "o1", 4 << 30)]),
+                nzb_file(&subj(3), "alt.binaries.misc", &[(1, "n3", 4 << 30)]),
+            ],
+            meta: Vec::new(),
+        };
+        assert_eq!(
+            ix.promote_spot("<adopt@spot>", title, &nzb, 2000).unwrap(),
+            SpotPromotion::Merged(first),
+            "the fixture must reach the below-quorum adopt path"
+        );
+        let pre: String = ix
+            .db
+            .query_row("SELECT pre_title FROM releases WHERE id=?1", [first], |x| {
+                x.get(0)
+            })
+            .unwrap();
+        assert_eq!(pre, "", "a below-quorum spot renamed somebody else's card");
+        assert!(
+            ix.name_claims(first).unwrap().is_empty(),
+            "a below-quorum spot left a claim the next arbitration would weigh"
+        );
+        teardown(&d, ix);
+    }
+
+    /// Gemini4 AIU-09. A row segmig has not reached yet holds its
+    /// `segments` as JSON TEXT. The contradiction test and the merge read
+    /// the column as `Vec<u8>`, which rusqlite refuses for TEXT: the
+    /// promotion errored and rolled back without spending a try, so the
+    /// resolver re-fetched that spot's NZB on every pass, forever.
+    ///
+    /// NEGATIVE CONTROL, run: put back the `Vec<u8>` read in
+    /// `spot_contradicts_row` and `promote_spot` returns Err here.
+    #[test]
+    fn a_pre_segmig_text_row_is_still_read_by_spot_promotion() {
+        let d = dir("textseg");
+        let mut ix = Index::open(&d.join("index.db")).unwrap();
+        let subj =
+            |n: u32| format!(r#""Text.Row.2026.1080p.WEB.x264-GRP.part01.rar" yEnc ({n}/2)"#);
+        ix.ingest(
+            "alt.binaries.misc",
+            &[
+                entry(&subj(1), "spotter@x", "t1", 1 << 20),
+                entry(&subj(2), "spotter@x", "t2", 1 << 20),
+            ],
+            1000,
+        )
+        .unwrap();
+        let first: i64 = ix
+            .db
+            .query_row("SELECT id FROM releases", [], |x| x.get(0))
+            .unwrap();
+        // Rewrite the row the way a pre-segmig index stored it.
+        let segs: SegList = ix
+            .db
+            .query_row("SELECT segments FROM files", [], |x| x.get(0))
+            .unwrap();
+        let json = serde_json::to_string(&segs.0).unwrap();
+        ix.db
+            .execute("UPDATE files SET segments=?1", [&json])
+            .unwrap();
+        let ty: String = ix
+            .db
+            .query_row("SELECT typeof(segments) FROM files", [], |x| x.get(0))
+            .unwrap();
+        assert_eq!(ty, "text", "the fixture must hold a TEXT row");
+
+        // A hostile spot: the real part 1, its own id for part 2, and a
+        // second file so the payload [t1, n9] matches once and stays
+        // below the naming quorum. Only the contradiction test can
+        // refuse it, and only if it can read the row.
+        let title = "Text.Row.2026.1080p.WEB.x264-GRP";
+        ix.insert_spot(&spot("<txt@spot>", title, "a09")).unwrap();
+        let nzb = crate::nzb::Nzb {
+            files: vec![
+                nzb_file(
+                    &subj(1),
+                    "alt.binaries.misc",
+                    &[(1, "t1", 1 << 20), (2, "evil2", 1 << 20)],
+                ),
+                nzb_file(
+                    r#""Text.Row.2026.1080p.WEB.x264-GRP.part02.rar" yEnc (1/1)"#,
+                    "alt.binaries.misc",
+                    &[(1, "n9", 1 << 20)],
+                ),
+            ],
+            meta: Vec::new(),
+        };
+        let got = ix
+            .promote_spot("<txt@spot>", title, &nzb, 2000)
+            .expect("a TEXT segments row must not fail the promotion");
+        assert_ne!(got, SpotPromotion::Promoted(first), "contradiction unread");
+        assert!(!ix.make_nzb(first).unwrap().contains("evil2"));
         teardown(&d, ix);
     }
 
@@ -2366,7 +2684,7 @@ mod tests {
         };
         assert_eq!(
             ix.promote_spot(&s.msgid, &s.title, &nzb, 2000).unwrap(),
-            SpotPromotion::Promoted(first)
+            SpotPromotion::Merged(first)
         );
         let n: i64 = ix
             .db

@@ -729,13 +729,15 @@ verificeres i baggrunden, og den rigtige download starter, når du åbner den f�
 </ul>
 <div class="note"><b>Afspiller-note</b>VLC, IINA, mpv og Infuse åbner alle
 <code>/stream</code>-URL'er. For at kontrollere fra en anden maskine: brug din maskines LAN-adresse i
-stedet for <code>localhost</code>.</div>
+stedet for <code>localhost</code>.
+Med et dashboard-login sat åbner en bar adresse skrevet i hånden ikke: giv afspilleren den playliste eller pegefil, appen udleverer, som bærer jobbets token.</div>
 <div class="note"><b>Godkendelses-note</b>Med en API-nøgle sat kræver det en pr.-job-token
 (<code>?t=…</code>) at åbne en parkeret biblioteks-post over <code>/stream/&lt;id&gt;</code>
 - afspillere kan ikke sende API-nøgler, så <code>/m3u</code>-overdragelsen
 og <code>.strm</code>-pegepinden indlejrer den for dig; at udstede den (<code>/m3u</code>)
 kræver nøglen. Ren byte-servering af en allerede aktiv download er fortsat åben, og
-nøglefri installationer opfører sig som før.</div>
+nøglefri installationer opfører sig som før.
+Med et dashboard-login sat er den ikke åben: hver <code>/stream</code>-anmodning kræver nøglen, jobbets token eller en indlogget browser. Overdragelserne ovenfor bærer allerede tokenet, også playlisten for det, der downloades lige nu, så afspillere virker stadig.</div>
 
 <p><b>At tjekke en mappe længe efter.</b> Hver download beviser en tjeksum for
 hver fil, den henter, og de <code>.par2</code>-filer, der bar de tjeksummer, bliver
@@ -765,7 +767,7 @@ server ind i eller ud af puljen. Hver server har:</p>
 <div class="tblwrap"><table>
 <tr><th>Felt</th><th>Noter</th></tr>
 <tr><td>Host / port</td><td>Brug SSL-port <b>563</b>. TLS koster intet måleligt - nzbfast krypterer altid.</td></tr>
-<tr><td>Brugernavn / adgangskode</td><td>Gemmes lokalt i <code>config.local.json</code>, vises aldrig tilbage til browseren. Lader du adgangskoden stå tom ved redigering, beholdes den gemte. Adgangskoder er <a href="#passwords">sløret på disken, ikke krypteret</a>.</td></tr>
+<tr><td>Brugernavn / adgangskode</td><td>Gemmes lokalt i <code>config.local.json</code>, vises aldrig tilbage til browseren. Lader du adgangskoden stå tom ved redigering, beholdes den gemte, medmindre du ændrer vært eller port: så beholdes den ikke, og du skriver den igen. Adgangskoder er <a href="#passwords">sløret på disken, ikke krypteret</a>.</td></tr>
 <tr><td>Forbindelser</td><td>Samtidige forbindelser pr. server. Brug <b>Forbindelsestuning</b> (<a href="#performance">§14</a>) til at finde hver udbyders bedste punkt frem for at gætte højt.</td></tr>
 <tr><td>Niveau (tier)</td><td>0 = primær; højere niveauer er fill-servere, der kun spørges om artikler, som alle lavere niveauer missede. Sæt ubegrænsede konti på 0, blok-konti på 1+.</td></tr>
 <tr><td>Blokstørrelse (GB)</td><td>Til blok-konti (betaling pr. GB): nzbfast holder styr på livstidsforbruget mod dette og holder op med at bruge serveren, når den er brugt op (advarsel ved 85%).</td></tr>
@@ -1006,7 +1008,7 @@ spørge dem. Hvad funktionen gør, og hvordan man søger med den, står i
 <tr><th>Felt</th><th>Hvad det gør</th></tr>
 <tr><td>Navn</td><td>En etiket efter eget valg, og den identitet, dagens tællere og grænser føres under. At omdøbe en linje begynder en ny linje, så indtast nøglen igen.</td></tr>
 <tr><td>API-adresse</td><td>Webstedets API-adresse. Dets almindelige webadresse er nok; en Prowlarr- eller NZBHydra2-linje ser ud som <code>http://host:9696/1/api</code>.</td></tr>
-<tr><td>API-nøgle</td><td>Fra din kontoside på det websted. Bliver på denne maskine, sendes kun til det websted, den hører til, vises aldrig igen og skrives aldrig i loggen. Tom beholder den gemte.</td></tr>
+<tr><td>API-nøgle</td><td>Fra din kontoside på det websted. Bliver på denne maskine, sendes kun til det websted, den hører til, vises aldrig igen og skrives aldrig i loggen. Tom beholder den gemte, så længe adressen bliver på samme websted; flyt den til et andet websted, og skriv nøglen igen.</td></tr>
 <tr><td>Søgninger om dagen</td><td>Hvor mange søgninger denne konto må bruge om dagen. 0 = ubegrænset, og standard.</td></tr>
 <tr><td>Downloads om dagen</td><td>Hvor mange hentninger den må bruge om dagen. 0 = ubegrænset. Begge tællere begynder forfra ved midnat UTC.</td></tr>
 <tr><td>til, Test</td><td><b>til</b> er det, der gør en linje søgbar; fjern fluebenet for at beholde en konto uden at bruge den. <b>Test</b> spørger webstedet, hvad det understøtter, og viser svaret, eller fejlen, på stedet.</td></tr>

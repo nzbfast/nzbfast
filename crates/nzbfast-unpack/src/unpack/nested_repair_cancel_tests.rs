@@ -210,6 +210,9 @@ fn a_cancelled_nested_repair_stops_the_level_and_is_not_a_broken_set() {
         nzbkit::extract::nested_depth_cap(),
         &mut why,
         Some(&cancel),
+        true,
+        None,
+        &[],
     )
     .expect("the pass returns rather than erroring");
     assert_eq!(

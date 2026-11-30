@@ -212,10 +212,10 @@ struct VerifyView: View {
                         // missing strip is an extra file, or a survey whose block
                         // totals did not reconcile - and in both cases the honest
                         // answer is to draw none and leave the figure to speak.
-                        // Looked up BY NAME: see `VerifyModel.strips` for why an
+                        // Looked up BY ROW ID: see `VerifyModel.strips` for why an
                         // index into the filtered rows is the one thing that must
                         // never reach this chart.
-                        if let strip = model.strips[file.name] {
+                        if let strip = model.strips[file.id] {
                             MiniBlockStripView(strip: strip)
                         }
                     }
@@ -230,10 +230,12 @@ struct VerifyView: View {
             // an inset table stretched to fill the window is ten empty striped
             // rows, which reads as a list that failed to load.
             .frame(height: min(460, max(120, CGFloat(model.rows().count) * 30 + 44)))
-            .contextMenu(forSelectionType: String.self) { names in
+            // The menu is handed row IDS (`#<slot>` for a real row), never
+            // file names: resolve them to rows first (18 Nov 2026 sweep, 19).
+            .contextMenu(forSelectionType: String.self) { ids in
                 Button(S.commonReveal) {
-                    if let name = names.first, let folder = model.survey?.folder {
-                        app.reveal(folder + "/" + name)
+                    if let path = model.revealPath(selected: ids) {
+                        app.reveal(path)
                     }
                 }
                 Button(S.verifyRowRename) {
@@ -242,9 +244,7 @@ struct VerifyView: View {
                     // repairing is what MultiPar's rename button does too.
                     app.startRepair(renameOnly: true)
                 }
-                .disabled(!names.contains { name in
-                    model.survey?.files.first { $0.name == name }?.status == .misnamed
-                })
+                .disabled(!model.canRename(selected: ids))
             }
         }
     }
@@ -296,11 +296,14 @@ struct VerifyView: View {
 
             Button(S.verifyActionScanOther) {
                 let picked = FilePicker.chooseMany(directories: true)
-                if !picked.isEmpty {
-                    model.extraDirs.append(contentsOf: picked)
-                    app.startVerify()
-                }
+                app.scanAnotherFolder(picked)
             }
+            // Live during a repair, this submitted a verify of the same set,
+            // retargeted the pane to it and dropped the repair's id, so the
+            // repair ran on unobserved (M61). Disabled like Verify again; the
+            // model refuses too, since the picker is modal and a job can start
+            // while it is open.
+            .disabled(model.isBusy)
             .help(model.extraDirs.isEmpty ? "" :
                     S.verifyScanAdded(count: Fmt.count(model.extraDirs.count)))
 
@@ -422,6 +425,12 @@ extension VerifyModel {
         if snapshot.kind == .repairSet {
             if snapshot.state == .failed {
                 return S.verifyPillRepairFailed(reason: snapshot.error?.message ?? "")
+            }
+            // BY THE VERDICT, not by the kind: a repair over an intact set answers
+            // `complete` since the 18 Nov 2026 Mythos sweep (G-F13), and this said
+            // "Repaired" for any repair that had not failed.
+            if snapshot.state == .done, survey?.verdict == .complete {
+                return S.verifyPillComplete
             }
             return S.verifyPillRepaired
         }

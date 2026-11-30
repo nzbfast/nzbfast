@@ -22,7 +22,7 @@ public class PostingSetTests
     private static (ShellViewModel Shell, MockCore Core) NewShell(Capabilities? caps = null)
     {
         // Speed 0: the timer still ticks but moves no clock, so only Advance does.
-        var core = new MockCore(speed: 0);
+        var core = new MockCore(speed: 0, clock: false);
         if (caps is not null)
         {
             core.Capabilities = caps;
@@ -310,7 +310,7 @@ public class PostingSetTests
     [Fact]
     public void WithoutTheCapabilityTheScreenIsHiddenAndUnreachable()
     {
-        var (shell, _) = NewShell(new MockCore().Capabilities with { PostingSet = false });
+        var (shell, _) = NewShell(new MockCore(clock: false).Capabilities with { PostingSet = false });
 
         Assert.False(shell.ShowPosting);
         Assert.False(shell.Posting.IsAvailable);

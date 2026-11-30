@@ -223,6 +223,19 @@ impl GiveupState {
         })
     }
 
+    /// The subset of `keys` whose own failure count has reached
+    /// `threshold` - the keys a give-up may latch on its own evidence.
+    pub fn keys_at(&self, keys: &[String], threshold: usize) -> Vec<String> {
+        keys.iter()
+            .filter(|k| {
+                self.targets
+                    .get(*k)
+                    .is_some_and(|t| t.stems.len() >= threshold)
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Latch "the *arr-side give-up fired" on `keys`. Returns false when
     /// every key was already actioned - the caller must not fire again.
     pub fn latch_action(&mut self, keys: &[String]) -> bool {
@@ -455,8 +468,22 @@ fn api_send(
             crate::netfetch::call_keeping_refusal(req.header("X-Api-Key", &inst.apikey))
         }
     }
-    .map(|_| ())
     .map_err(err_str)
+    .and_then(|r| {
+        // No redirects are followed, so a 3xx comes back as a response:
+        // the unmonitor or blocklist did NOT happen, and reading it as
+        // Ok told the breaker it had (18 Nov 2026 sweep B127, sibling
+        // site - an http:// *arr url behind a force-https proxy).
+        if r.status().is_redirection() {
+            Err(format!(
+                "HTTP {}: {} redirected and the redirect is not followed - check its url",
+                r.status().as_u16(),
+                inst.name
+            ))
+        } else {
+            Ok(())
+        }
+    })
 }
 
 /// A failure an *arr's name can be hung off, with no URL in it. Nothing
@@ -810,7 +837,22 @@ impl Daemon {
                     let count = st.record_failure(&keys, &name, now);
                     // The latch makes one storm one action (and one log
                     // line); a later success re-arms it.
-                    let fire = count >= threshold as usize && st.latch_action(&keys);
+                    //
+                    // Only the keys that are THEMSELVES at the threshold
+                    // are latched, unless the job came from an *arr: a
+                    // latched key reads as given up whatever its count,
+                    // so latching every key of a double-episode post let
+                    // one episode's third failure give up its neighbour
+                    // after a single one (18 Nov 2026 sweep B092). An
+                    // *arr job keeps the whole set, because the remote
+                    // action really does unmonitor every episode the job
+                    // covers. The token keeps every key either way.
+                    let latch = if from_arr {
+                        keys.clone()
+                    } else {
+                        st.keys_at(&keys, threshold as usize)
+                    };
+                    let fire = count >= threshold as usize && st.latch_action(&latch);
                     let token = if fire {
                         st.action_token(&keys)
                     } else {
@@ -1032,6 +1074,55 @@ mod tests {
             "a dead-post failure still counts"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B092 (18 Nov 2026 sweep): a double-episode failure that takes ONE
+    /// of its episodes to the threshold gives up that episode only. The
+    /// neighbour, failed once, stays wanted - unless the job came from an
+    /// *arr, whose remote action covers every episode the job does.
+    #[test]
+    fn a_double_episode_failure_latches_only_the_episode_at_the_threshold() {
+        for (origin, e04_given_up) in [("watchlist", false), ("arr", true)] {
+            let dir = std::env::temp_dir().join(format!(
+                "nzbfast-giveup-latch-{origin}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let d = crate::testutil::test_daemon(&dir);
+            d.arr_giveup_threshold
+                .store(3, std::sync::atomic::Ordering::Relaxed);
+            let job = |stem: &str| {
+                Arc::new(Mutex::new(
+                    crate::job::job_from_json(&json!({
+                        "nzo_id": format!("nzf_{stem}"),
+                        "name": stem,
+                        "origin": origin,
+                        "state": "Failed",
+                        "fail_message": "download incomplete: 1 file(s) with missing \
+                                         segments, 0 decode/write errors",
+                        "out_dir": crate::naming::out_dir(&d).join(stem).to_string_lossy(),
+                        "nzb_path": d.spool.join("t.nzb").to_string_lossy(),
+                    }))
+                    .expect("job"),
+                ))
+            };
+            d.giveup_note_outcome(&job("Show.S02E03.1080p.WEB.H264-AAA"), false);
+            d.giveup_note_outcome(&job("Show.S02E03.720p.HDTV.x264-BBB"), false);
+            d.giveup_note_outcome(&job("Show.S02E03E04.1080p.WEB.H264-CCC"), false);
+            let st = d.giveup.lock_ok();
+            assert!(
+                st.tripped(&parse_release("Show.S02E03.1080p.WEB-X"), 3),
+                "{origin}: E03 reached the threshold"
+            );
+            assert_eq!(
+                st.tripped(&parse_release("Show.S02E04.1080p.WEB-X"), 3),
+                e04_given_up,
+                "{origin}: E04 failed once"
+            );
+            drop(st);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// Review sweep 2, 3 Aug M3. The *arr give-up runs on a spawned
@@ -1298,6 +1389,82 @@ mod tests {
             }
         });
         (url, seen)
+    }
+
+    /// One connection answered with `status` and no body.
+    fn answer_once(status: &'static str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            sock.set_read_timeout(Some(std::time::Duration::from_millis(500)))
+                .ok();
+            // Read the WHOLE request - headers, then the body its
+            // Content-Length declares - before answering. One `read` can
+            // return the headers alone (the client writes the PUT body
+            // separately), and closing with the body still unread makes
+            // Windows reset the connection: the client then fails with
+            // os error 10054 before it reads the answer, which reddened
+            // windows-unit on 30 Nov 2026 (1175b2e55e).
+            let mut req = Vec::new();
+            let mut buf = [0u8; 8192];
+            let mut want: Option<usize> = None;
+            while want.is_none_or(|w| req.len() < w) {
+                match sock.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => req.extend_from_slice(&buf[..n]),
+                }
+                if want.is_none()
+                    && let Some(end) = req.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let head = String::from_utf8_lossy(&req[..end]).to_ascii_lowercase();
+                    let body = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    want = Some(end + 4 + body);
+                }
+            }
+            let _ = sock.write_all(
+                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            );
+            let _ = sock.shutdown(std::net::Shutdown::Write);
+        });
+        url
+    }
+
+    /// B127, sibling site: the *arr agent follows no redirect, so a 3xx
+    /// means the unmonitor or blocklist never happened and must not read
+    /// as done. A 200 still does.
+    #[test]
+    fn an_arr_that_redirects_has_not_acted() {
+        let a = agent();
+        let url = answer_once("301 Moved Permanently\r\nLocation: https://elsewhere/");
+        let e = api_send(
+            &a,
+            &inst("sonarr", url),
+            "PUT",
+            "/api/v3/x",
+            Some(&json!({})),
+        )
+        .expect_err("a redirect read as success");
+        assert!(e.contains("HTTP 301"), "{e}");
+        let url = answer_once("200 OK");
+        assert_eq!(
+            api_send(
+                &a,
+                &inst("sonarr", url),
+                "PUT",
+                "/api/v3/x",
+                Some(&json!({}))
+            ),
+            Ok(())
+        );
     }
 
     fn inst(kind: &str, url: String) -> ArrInstance {

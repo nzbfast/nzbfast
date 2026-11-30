@@ -241,6 +241,44 @@ pub async fn fetch_volumes(
     file_indexes: &[usize],
     cancel: Option<&SideCancel>,
 ) -> Result<VolumeYield> {
+    fetch_volumes_claiming(
+        servers,
+        nzb,
+        out_dir,
+        buf_pool,
+        file_indexes,
+        cancel,
+        &VolumeClaims::default(),
+    )
+    .await
+}
+
+/// Which file index each destination path belongs to, across EVERY
+/// fetch one repair makes (sweep 18 Nov 2026 B123).
+///
+/// The consumer's same-destination guard used to be a set local to one
+/// fetch, so the escalation fetch of a repair saw a COMPLETE volume the
+/// first batch had landed - a merged repost listing it twice, or two
+/// volumes posted under one yEnc name - as "an earlier copy of this
+/// same volume" (it starts with a PAR2 packet head) and truncated it,
+/// turning a repairable set into a block shortfall. Keyed by file index
+/// rather than a bare set, so the deliberate refetch of a volume that
+/// landed PARTIAL - the same index, the same path - still writes over
+/// its own bytes, while a different index aimed at that path is
+/// declined as it always was within one fetch.
+pub type VolumeClaims = Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>;
+
+/// [`fetch_volumes`] sharing `claims` with the other fetches of one
+/// repair - see [`VolumeClaims`].
+pub async fn fetch_volumes_claiming(
+    servers: &[(ServerConfig, nzbkit::pool::PoolConfig)],
+    nzb: &Nzb,
+    out_dir: &Path,
+    buf_pool: &Arc<nzbkit::pool::BufPool>,
+    file_indexes: &[usize],
+    cancel: Option<&SideCancel>,
+    claims: &VolumeClaims,
+) -> Result<VolumeYield> {
     let mut ids: Vec<nzbkit::pool::ArticleReq> = Vec::new();
     let mut id_to_file: std::collections::HashMap<Arc<str>, usize> =
         std::collections::HashMap::new();
@@ -261,7 +299,7 @@ pub async fn fetch_volumes(
     // the denominator alone, as they were until 26 Aug 2026, they drag
     // it down.
     let asked = (ids.len() as u32).saturating_add(omitted);
-    fetch_volume_articles(
+    fetch_volume_articles_claiming(
         servers,
         ids,
         id_to_file,
@@ -269,6 +307,8 @@ pub async fn fetch_volumes(
         buf_pool,
         volume_prealloc_cap(nzb),
         cancel,
+        VolumeOpen::Fresh,
+        claims.clone(),
     )
     .await
     .map(|(failures, _paths)| {
@@ -815,6 +855,33 @@ pub async fn fetch_volume_articles_with(
     cancel: Option<&SideCancel>,
     open: VolumeOpen,
 ) -> Result<(VolumeFailures, Vec<PathBuf>)> {
+    fetch_volume_articles_claiming(
+        servers,
+        ids,
+        id_to_file,
+        out_dir,
+        buf_pool,
+        prealloc_cap,
+        cancel,
+        open,
+        VolumeClaims::default(),
+    )
+    .await
+}
+
+/// [`fetch_volume_articles_with`] sharing `claims` - see [`VolumeClaims`].
+#[expect(clippy::too_many_arguments)]
+async fn fetch_volume_articles_claiming(
+    servers: &[(ServerConfig, nzbkit::pool::PoolConfig)],
+    ids: Vec<nzbkit::pool::ArticleReq>,
+    id_to_file: std::collections::HashMap<Arc<str>, usize>,
+    out_dir: &Path,
+    buf_pool: &Arc<nzbkit::pool::BufPool>,
+    prealloc_cap: u64,
+    cancel: Option<&SideCancel>,
+    open: VolumeOpen,
+    claims: VolumeClaims,
+) -> Result<(VolumeFailures, Vec<PathBuf>)> {
     use nzbkit::pool::{FetchOutcome, fetch_all_multi_ctl};
     // Refuse outright rather than fetch and discard: a cancelled owner
     // may still have a ladder of volumes queued behind this one, and
@@ -870,7 +937,16 @@ pub async fn fetch_volume_articles_with(
     let out_dir2 = out_dir.to_path_buf();
     let pool2 = buf_pool.clone();
     let consumer = tokio::spawn(async move {
-        consume_volume_articles(rx, id_to_file, out_dir2, pool2, prealloc_cap, open).await
+        consume_volume_articles_claiming(
+            rx,
+            id_to_file,
+            out_dir2,
+            pool2,
+            prealloc_cap,
+            open,
+            claims,
+        )
+        .await
     });
     // A QueueControl even when the caller has no cancel handle (the
     // CLI): the watchdog below needs one to read `deferred` and to
@@ -1217,13 +1293,40 @@ fn destination_takes_a_volume(path: &Path) -> bool {
 /// side-fetch. Absent from the returned paths means "we did not get that
 /// volume", which every caller already handles - the slices are counted
 /// from the files that actually landed, so nothing is over-credited.
+///
+/// The unshared form, for the consumer's own tests: every production
+/// driver goes through [`fetch_volume_articles_claiming`].
+#[cfg(test)]
 pub(crate) async fn consume_volume_articles(
+    rx: tokio::sync::mpsc::Receiver<nzbkit::pool::FetchOutcome>,
+    id_to_file: std::collections::HashMap<Arc<str>, usize>,
+    out_dir: PathBuf,
+    buf_pool: Arc<nzbkit::pool::BufPool>,
+    prealloc_cap: u64,
+    open: VolumeOpen,
+) -> (VolumeFailures, Vec<PathBuf>) {
+    consume_volume_articles_claiming(
+        rx,
+        id_to_file,
+        out_dir,
+        buf_pool,
+        prealloc_cap,
+        open,
+        VolumeClaims::default(),
+    )
+    .await
+}
+
+/// [`consume_volume_articles`] with the destination claims shared across
+/// the fetches of one repair - see [`VolumeClaims`].
+pub(crate) async fn consume_volume_articles_claiming(
     mut rx: tokio::sync::mpsc::Receiver<nzbkit::pool::FetchOutcome>,
     id_to_file: std::collections::HashMap<Arc<str>, usize>,
     out_dir: PathBuf,
     buf_pool: Arc<nzbkit::pool::BufPool>,
     prealloc_cap: u64,
     open: VolumeOpen,
+    claims: VolumeClaims,
 ) -> (VolumeFailures, Vec<PathBuf>) {
     use nzbkit::disk::{FileWriter, join_out_name, sanitize_out_name};
     use nzbkit::pool::FetchOutcome;
@@ -1236,9 +1339,9 @@ pub(crate) async fn consume_volume_articles(
     // full disk that would be thousands of failing opens - and so the
     // failure is reported once.
     let mut unwritable: HashSet<usize> = HashSet::new();
-    // Destinations this fetch has already taken - see the collision
-    // note at the claim below.
-    let mut claimed: HashSet<String> = HashSet::new();
+    // Destinations already taken, by this fetch or an earlier one of
+    // the same repair - see the collision note at the claim below and
+    // [`VolumeClaims`].
     let fold = nzbkit::disk::case_insensitive_dir(&out_dir);
     let mut failures = VolumeFailures::default();
     while let Some(outcome) = rx.recv().await {
@@ -1288,7 +1391,18 @@ pub(crate) async fn consume_volume_articles(
                                 } else {
                                     path.to_string_lossy().into_owned()
                                 };
-                                if !claimed.insert(key) || !destination_takes_a_volume(&path) {
+                                let ours = {
+                                    use crate::tools::MutexExt as _;
+                                    let mut c = claims.lock_ok();
+                                    match c.get(&key) {
+                                        Some(&owner) if owner != fi => false,
+                                        _ => {
+                                            c.insert(key, fi);
+                                            true
+                                        }
+                                    }
+                                };
+                                if !ours || !destination_takes_a_volume(&path) {
                                     warn!(
                                         target: "repair",
                                         "declined to write recovery volume {} under the name \
@@ -1395,6 +1509,31 @@ pub(crate) async fn consume_volume_articles(
                 };
                 failures.charge_id(&id_to_file, &id, blame);
                 failures.spelling.note_failed(code);
+            }
+        }
+    }
+    // A volume that came back SHORT gives its destination up: what is on
+    // disk there is a partial copy, and a later fetch of a DIFFERENT index
+    // under that name (the complete half of a merged repost) must be free
+    // to land a whole volume over it, as it could before claims outlived
+    // one fetch (review of B123). A whole volume keeps its claim, which is
+    // the half B123 is about. Only failures charged to THIS index count:
+    // an unattributable loss cannot be pinned on it, and releasing on one
+    // would hand a complete volume back to the truncation.
+    {
+        use crate::tools::MutexExt as _;
+        let mut c = claims.lock_ok();
+        for (fi, (path, _)) in &writers {
+            if failures.per_file.get(fi).copied().unwrap_or(0) == 0 {
+                continue;
+            }
+            let key = if fold {
+                path.to_string_lossy().to_lowercase()
+            } else {
+                path.to_string_lossy().into_owned()
+            };
+            if c.get(&key) == Some(fi) {
+                c.remove(&key);
             }
         }
     }
@@ -2312,6 +2451,128 @@ mod recovery_volume_tests {
 </nzb>"#;
         let nzb2 = nzbkit::nzb::Nzb::parse(xml2).unwrap();
         assert_eq!(volume_prealloc_cap(&nzb2), 1_500_000);
+    }
+
+    /// Sweep 18 Nov 2026 B123: the same-destination guard lived for ONE
+    /// fetch, so a repair's escalation fetch truncated a COMPLETE volume
+    /// its first batch had landed whenever a second volume declared the
+    /// same yEnc name (a merged repost, or a poster's naming slip): the
+    /// file starts with a PAR2 packet head, which read as "an earlier
+    /// copy of this same volume". One claim map per repair now; the
+    /// control is the same two fetches with unshared claims, which is
+    /// what every repair had before.
+    #[tokio::test]
+    async fn a_later_fetch_of_one_repair_never_truncates_an_earlier_fetch_s_volume() {
+        const VOL: &[u8] =
+            include_bytes!("../../../nzbkit-base/tests/fixtures/par2/testset.vol0+4.par2");
+        async fn feed(
+            dir: &Path,
+            fi: usize,
+            body: Vec<u8>,
+            then_missing: bool,
+            claims: VolumeClaims,
+        ) -> VolumeFailures {
+            let (tx, rx) = tokio::sync::mpsc::channel::<FetchOutcome>(8);
+            let mut id_to_file: HashMap<Arc<str>, usize> = HashMap::new();
+            let id: Arc<str> = format!("<b123-{fi}-1@test>").into();
+            id_to_file.insert(id.clone(), fi);
+            tx.send(FetchOutcome::Done { id, raw: body }).await.unwrap();
+            if then_missing {
+                let id: Arc<str> = format!("<b123-{fi}-2@test>").into();
+                id_to_file.insert(id.clone(), fi);
+                tx.send(FetchOutcome::Missing {
+                    id,
+                    cause: nzbkit::pool::MissingCause::Gone { takedown: false },
+                })
+                .await
+                .unwrap();
+            }
+            drop(tx);
+            consume_volume_articles_claiming(
+                rx,
+                id_to_file,
+                dir.to_path_buf(),
+                BufPool::new(4),
+                u64::MAX,
+                VolumeOpen::Fresh,
+                claims,
+            )
+            .await
+            .0
+        }
+        let name = "x.vol00+01.par2";
+        for shared in [true, false] {
+            let dir = temp_dir(&format!("b123-{shared}"));
+            let claims = VolumeClaims::default();
+            // Fetch 1: volume A, file index 0, lands whole.
+            let f = feed(
+                &dir,
+                0,
+                article(name, VOL.len() as u64, VOL),
+                false,
+                claims.clone(),
+            )
+            .await;
+            assert_eq!(f.total(), 0);
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), VOL);
+            // Fetch 2: volume B, file index 1, same yEnc name, one good
+            // article and then a loss.
+            let mut other = VOL.to_vec();
+            other.truncate(VOL.len() / 2);
+            let second = if shared {
+                claims.clone()
+            } else {
+                VolumeClaims::default()
+            };
+            let f = feed(
+                &dir,
+                1,
+                article(name, VOL.len() as u64 * 2, &other),
+                true,
+                second,
+            )
+            .await;
+            let on_disk = std::fs::read(dir.join(name)).unwrap();
+            if shared {
+                assert_eq!(on_disk, VOL, "volume A survives the second fetch");
+                assert!(f.ours() >= 1, "B is declined as OURS, not the source's");
+            } else {
+                assert_ne!(on_disk, VOL, "the control: unshared claims overwrite A");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // A claim whose owner came back SHORT is released: a merged
+        // repost's complete copy under another index may then land.
+        let dir = temp_dir("b123-release");
+        let claims = VolumeClaims::default();
+        let _ = feed(
+            &dir,
+            0,
+            article(name, VOL.len() as u64, &VOL[..100]),
+            true,
+            claims.clone(),
+        )
+        .await;
+        let f = feed(&dir, 1, article(name, VOL.len() as u64, VOL), false, claims).await;
+        assert_eq!(f.total(), 0, "the complete repost lands");
+        assert_eq!(std::fs::read(dir.join(name)).unwrap(), VOL);
+        let _ = std::fs::remove_dir_all(&dir);
+        // And the refetch the design depends on still works: the SAME
+        // index may write over its own partial volume in a later fetch.
+        let dir = temp_dir("b123-refetch");
+        let claims = VolumeClaims::default();
+        let _ = feed(
+            &dir,
+            0,
+            article(name, VOL.len() as u64, &VOL[..100]),
+            true,
+            claims.clone(),
+        )
+        .await;
+        let f = feed(&dir, 0, article(name, VOL.len() as u64, VOL), false, claims).await;
+        assert_eq!(f.total(), 0);
+        assert_eq!(std::fs::read(dir.join(name)).unwrap(), VOL);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Sweep 8, L3: a message-id repeated across recovery volumes stays

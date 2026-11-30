@@ -431,6 +431,24 @@ impl Daemon {
             .flatten()
     }
 
+    /// The directory a job of category `cat` is placed UNDER, and whether
+    /// that placement writes through to the category's destination - the
+    /// two answers `Daemon::enqueue` and the retry refile derive, for a
+    /// caller outside this crate that re-places a queued job.
+    ///
+    /// A queued job's rename or recategorize used to spell the base
+    /// itself as `out_root/<category>`, which ignored a `cat_meta.dir`
+    /// rename and never wrote through, while leaving the record's
+    /// `write_through` flag as it was - so a job moved OUT of a
+    /// write-through category finished in the download folder with the
+    /// mover told it owed nothing (Gemini 4 sweep 10 Nov 2026, DT-04).
+    pub fn placement_root(&self, cat: &str) -> (PathBuf, bool) {
+        match self.write_through_root(cat) {
+            Some(root) => (root, true),
+            None => (self.cat_dir(cat), false),
+        }
+    }
+
     /// Where a job whose payload is currently at `cur` (its `out_dir`,
     /// or whatever a rename left it as) will land under the destination
     /// root for `cat`. `None` = no destination is configured, which is
@@ -444,7 +462,7 @@ impl Daemon {
     /// wrong device - and the failure here is sharper: a file published
     /// to a directory the move never visits is a payload split across
     /// two folders with nothing to say so.
-    pub(super) fn move_dest_for(&self, cur: &std::path::Path, cat: &str) -> Option<PathBuf> {
+    pub(crate) fn move_dest_for(&self, cur: &std::path::Path, cat: &str) -> Option<PathBuf> {
         // A per-category override IS that category's root, so the
         // category component is not repeated inside it - which is what
         // `from_cat` is for below.
@@ -540,7 +558,12 @@ impl Daemon {
     pub fn mover_process(self: &Arc<Self>, job: &Arc<Mutex<Job>>) -> bool {
         let (id, out_dir, cat) = {
             let mut g = job.lock_ok();
-            if !g.move_pending || g.state != JobState::Completed || g.tombstone {
+            // `write_through`: N-API-01 defence in depth. Such a job is
+            // already at its destination, outside the download root, and
+            // `move_dest_for` would fall back to `category/<folder>` and
+            // relocate it (a shared `Show/Season NN` with it). Every
+            // setter gates on the flag; this is the backstop.
+            if !g.move_pending || g.state != JobState::Completed || g.tombstone || g.write_through {
                 // Nothing owed (a delete or a second enqueue got here
                 // first). Clear the marker if it survived a tombstone,
                 // so a restart does not resurrect the move. Under the
@@ -596,7 +619,11 @@ impl Daemon {
             let h = self.history.lock_ok();
             h.iter().any(|x| Arc::ptr_eq(x, job)) && {
                 let g = job.lock_ok();
-                g.move_pending && g.state == JobState::Completed && !g.tombstone && !g.finalizing
+                g.move_pending
+                    && g.state == JobState::Completed
+                    && !g.tombstone
+                    && !g.finalizing
+                    && !g.write_through
             }
         };
         if !still_owed {
@@ -621,7 +648,10 @@ impl Daemon {
         // file that is already at the destination must not be counted,
         // moved, or merged over.
         self.early_reconcile(job);
-        let (moved, split, failed) = self.relocate_completed(&out_dir, &cat, None);
+        let (moved, split, failed) = match self.carried_by_a_sibling(job, &out_dir, &cat) {
+            Some(dest) => (Some(dest), None, None),
+            None => self.relocate_completed(&out_dir, &cat, None),
+        };
         let mut j = job.lock_ok();
         j.move_pending = false;
         j.move_failed = failed.unwrap_or_default();
@@ -779,6 +809,50 @@ impl Daemon {
         } else {
             format!(" - {} does not exist", missing.display())
         })
+    }
+
+    /// Did a SIBLING's move already carry this TV-filed job to the
+    /// completed folder? `Some(dest)` when the job is filed, its recorded
+    /// folder no longer exists, and its own episode is already in the
+    /// folder the move would have taken it to.
+    ///
+    /// A filed job's `out_dir` is the SHARED `Show/Season NN` folder, and
+    /// `relocate_completed` moves that folder whole - so the first sibling
+    /// to move takes every filed-but-unmoved episode with it, and each
+    /// later sibling's own move then ran against a folder that was gone:
+    /// ENOENT, `move_failed`, a retry ladder that could never succeed, and
+    /// a Completed row published as "the downloaded files are no longer
+    /// on disk" while they sat whole at the destination (18 Nov 2026 sweep
+    /// B087). This is the stop-gap the finding names: it recognises the
+    /// carried state rather than moving each job's own files out of the
+    /// shared folder, which is the full fix and is not done here. It also
+    /// does nothing about two redrives racing on one source, nor for a
+    /// filed season pack (`filed_bases` names no single episode) or a
+    /// filed job with no video file: those keep the old failure - see
+    /// the lane file.
+    pub(crate) fn carried_by_a_sibling(
+        &self,
+        job: &Arc<Mutex<Job>>,
+        out_dir: &std::path::Path,
+        cat: &str,
+    ) -> Option<PathBuf> {
+        let (filed, stem, tail) = {
+            let g = job.lock_ok();
+            let tail = delete_tail(&g, || crate::naming::job_suffix(self, filed_stem(&g)));
+            (g.filed, filed_stem(&g).to_string(), tail)
+        };
+        if !filed || out_dir.exists() {
+            return None;
+        }
+        let dest = self.move_dest_for(out_dir, cat)?;
+        crate::smart::find_filed_episode_media(&dest, &stem, &tail)?;
+        info!(
+            target: "move",
+            "{} was already carried to {} by another episode's move - nothing left to move",
+            stem,
+            dest.display()
+        );
+        Some(dest)
     }
 
     /// M33: relocate a finished job to the `move_completed` destination

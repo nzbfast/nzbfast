@@ -137,6 +137,26 @@ fn deleted_cost(job: &Arc<Mutex<Job>>) -> String {
     )
 }
 
+/// The longest automatic-retry delay a deadline is stamped with: a year,
+/// the bound `arm_pause_timer` puts on a timed pause for the same reason
+/// - a retry a year out is indistinguishable from one that never comes.
+pub(crate) const AUTO_RETRY_DELAY_CAP_SECS: u64 = 365 * 24 * 3600;
+
+/// The `auto_retry_at` stamp for a delay of `secs` from `now`, shared by
+/// the missing-articles retry (`arm_auto_retry`) and the move ladder
+/// (`settle_move_attempt`).
+///
+/// `auto_retry_mins` is a bare u64 from the API and settings.json, and
+/// its setter saturates the `* 60` only, so `secs` can be u64::MAX. The
+/// plain `now + secs` both sites used panicked in an overflow-checked
+/// build and, in release, WRAPPED to a deadline in the past, so a
+/// "practically never" setting retried on the very next scheduler tick
+/// (20 Nov 2026 sweep, daemon-state-5). Capped, then saturating, so the
+/// stamp is always a real date in the future the drawer can render.
+pub(crate) fn retry_deadline(now: u64, secs: u64) -> u64 {
+    now.saturating_add(secs.min(AUTO_RETRY_DELAY_CAP_SECS))
+}
+
 /// What `park_gen` has settled about a job by the time it files it: the
 /// three flags its two closing steps read between them.
 ///
@@ -352,6 +372,12 @@ impl Daemon {
     /// Returns the sidecar it fired at (see [`Self::refire_sidecar_abort`]
     /// for why that is the cancel flag rather than the id), or None when
     /// there is nothing to fire at.
+    /// One signal at a prefetch serving `nzo_id`, for a caller that holds
+    /// no `Arc` to re-fire from (`altcand`'s switch). Whether it found one.
+    pub(crate) fn signal_sidecar_for(&self, nzo_id: &str) -> bool {
+        self.fire_sidecar_abort(&|i: &str| i == nzo_id).is_some()
+    }
+
     fn fire_sidecar_abort(&self, hit: &impl Fn(&str) -> bool) -> Option<Arc<AtomicBool>> {
         let sc = self.sidecar.lock_ok();
         let sc = sc.as_ref().filter(|s| hit(&s.nzo_id))?;
@@ -932,7 +958,7 @@ impl Daemon {
         };
         {
             let mut g = job.lock_ok();
-            g.auto_retry_at = Some(now + secs);
+            g.auto_retry_at = Some(retry_deadline(now, secs));
             // Beside the stamp, because the delay above was chosen
             // from it: the drawer says "2 minutes, because this was
             // the link and not the post" in the user's own language,
@@ -1702,9 +1728,52 @@ impl Daemon {
     }
 
     /// The worker half of [`Self::park_drop_failed_payload`].
+    ///
+    /// THE FOLDER IS RESERVED BEFORE ANYTHING IS DECIDED, and the record
+    /// is re-read after. The park that spawned this worker has already
+    /// published `job.failed` and released `add_lock`, so a webhook's
+    /// retry or a same-name re-add can claim this folder at any point
+    /// from here on: a Failed record reads as Free, and both reuse the
+    /// folder in place. Checked first and reserved second, the claim
+    /// could land between the two and this worker then deleted the
+    /// journal and volumes the new run was writing into (Gemini 4 sweep
+    /// 10 Nov 2026, DT-01). Reserved first, a claimant that has not yet
+    /// asked sees `DirClaim::Active` and places itself elsewhere, and one
+    /// that already took the record out of history is seen by the re-read
+    /// below - retry removes the row BEFORE it asks `dir_claim`, so the
+    /// two orders cover every interleaving.
     fn drop_failed_payload_now(self: &Arc<Self>, job: &Arc<Mutex<Job>>, id: &str) {
+        let dir = job.lock_ok().out_dir.clone();
+        // Only give back a reservation this call made: another custody
+        // transaction holding the same folder is not ours to release.
+        let fresh = self.reserved.lock_ok().insert(dir.clone());
+        let release = || {
+            if fresh {
+                self.reserved.lock_ok().remove(&dir);
+            }
+        };
+        // What the removal needs, taken BEFORE the re-check below: a
+        // retry that lands after that check rewrites this same record
+        // (a fresh `out_dir`, `filed` cleared), and the removal must act
+        // on the failure that was checked, never on the re-run.
+        let (name, filed, tail) = {
+            let g = job.lock_ok();
+            let t = delete_tail(&g, || crate::naming::job_suffix(self, filed_stem(&g)));
+            (filed_stem(&g).to_string(), g.filed, t)
+        };
+        let still_failed = {
+            let h = self.history.lock_ok();
+            h.iter().any(|j| Arc::ptr_eq(j, job)) && {
+                let g = job.lock_ok();
+                g.state == JobState::Failed && !g.tombstone && g.out_dir == dir
+            }
+        };
+        if !still_failed {
+            release();
+            return;
+        }
         if !crate::watchlist::settle_may_remove_files(self, id) {
-            let dir = job.lock_ok().out_dir.clone();
+            release();
             info!(
                 target: "queue",
                 "{id}: failed, and its files were kept: {} belongs to another \
@@ -1713,11 +1782,8 @@ impl Daemon {
             );
             return;
         }
-        let (dir, name, filed, tail) = {
-            let g = job.lock_ok();
-            let t = delete_tail(&g, || crate::naming::job_suffix(self, filed_stem(&g)));
-            (g.out_dir.clone(), filed_stem(&g).to_string(), g.filed, t)
-        };
+        #[cfg(any(test, feature = "test-support"))]
+        crate::storecut::drop_failed_gap(self);
         let sidecar = self.sidecar_owner();
         match self.remove_files_in_custody(
             sidecar.as_ref(),
@@ -1728,8 +1794,14 @@ impl Daemon {
             tail,
         ) {
             Some(FilesGone::Kept(why)) => {
-                let nzb = job.lock_ok().nzb_path.clone();
-                self.note_delete_kept(&name, &dir, &why, Some(&nzb));
+                // No NZB for the notice: the Failed row stays in history
+                // and its retry reads `nzb_path` back, and every exit of
+                // a notice (dismiss, "download it again", the ring
+                // overflow) unlinks the copy it carries - the M11 shape
+                // `note_delete_kept`'s doc forbids, through this door
+                // (18 Nov 2026 sweep B089). The surviving row is the
+                // retry; the notice keeps only the folder handle.
+                self.note_delete_kept(&name, &dir, &why, None);
             }
             Some(_) => info!(
                 target: "queue",
@@ -3131,6 +3203,104 @@ mod failed_payload_tests {
         }
     }
 
+    /// DT-01 (Gemini 4 sweep, 10 Nov 2026): a retry that lands between
+    /// the claimant check and the removal must not have its folder
+    /// emptied under it. Before the fix the retry found the folder Free,
+    /// re-queued the job IN PLACE, and the worker then deleted the
+    /// journal and volumes the re-run was about to use.
+    #[test]
+    fn a_retry_inside_the_removal_window_keeps_its_folder() {
+        let dir = scratch("retry-gap");
+        let d = test_daemon(&dir);
+        d.failed_delete_files.store(true, Ordering::Relaxed);
+        let out = crate::naming::out_dir(&d).join("Bad.Release");
+        let job = failed_job(&d, "nzo-fail-retry", &out);
+        crate::storecut::on_drop_failed_gap(|d| {
+            assert!(d.retry("nzo-fail-retry"), "the retry itself was refused");
+        });
+        d.drop_failed_payload_now(&job, "nzo-fail-retry");
+        crate::storecut::disarm();
+        let requeued = d
+            .queue
+            .lock_ok()
+            .iter()
+            .find(|j| j.lock_ok().nzo_id == "nzo-fail-retry")
+            .cloned()
+            .expect("the retried job is in the queue");
+        let q_out = requeued.lock_ok().out_dir.clone();
+        assert!(
+            q_out != out || out.join("rel.part01.rar").exists(),
+            "the re-queued job's folder {} was emptied under it",
+            q_out.display()
+        );
+        assert!(!d.reserved.lock_ok().contains(&out), "reservation leaked");
+    }
+
+    /// A record that left history (a retry that won the race outright)
+    /// is not this worker's to clean up after.
+    #[test]
+    fn a_record_already_retried_keeps_its_folder() {
+        let dir = scratch("retried");
+        let d = test_daemon(&dir);
+        d.failed_delete_files.store(true, Ordering::Relaxed);
+        let out = crate::naming::out_dir(&d).join("Bad.Release");
+        let job = failed_job(&d, "nzo-fail-gone", &out);
+        assert!(d.retry("nzo-fail-gone"));
+        d.drop_failed_payload_now(&job, "nzo-fail-gone");
+        assert!(out.join("rel.part01.rar").exists());
+        assert!(!d.reserved.lock_ok().contains(&out), "reservation leaked");
+    }
+
+    /// B089 (18 Nov 2026 sweep): a refused removal files a kept-files
+    /// notice, and that notice must not carry the NZB the still-retryable
+    /// Failed row names - every exit of a notice unlinks its copy, which
+    /// took the row's retry with it.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_removal_leaves_the_failed_rows_nzb_to_the_row() {
+        use std::os::unix::fs::PermissionsExt;
+        let _steady = crate::smart::trash_globals_steady();
+        let dir = scratch("kept-nzb");
+        let d = test_daemon(&dir);
+        d.failed_delete_files.store(true, Ordering::Relaxed);
+        let holder = crate::naming::out_dir(&d).join("holder");
+        let out = holder.join("Bad.Release");
+        let job = failed_job(&d, "nzo-fail-kept", &out);
+        let nzb = job.lock_ok().nzb_path.clone();
+        std::fs::write(&nzb, b"<nzb/>").unwrap();
+
+        std::fs::set_permissions(&holder, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::write(holder.join(".probe"), b"").is_ok() {
+            // Running as root: mode 555 refuses nothing, so there is no
+            // refused removal to test against here.
+            std::fs::set_permissions(&holder, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        d.drop_failed_payload_now(&job, "nzo-fail-kept");
+        std::fs::set_permissions(&holder, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(
+            out.exists(),
+            "the fixture never refused the removal, so this test proves nothing"
+        );
+        let notes: Vec<KeptNote> = d.delete_kept.lock_ok().iter().cloned().collect();
+        assert_eq!(notes.len(), 1, "the refusal files one notice");
+        assert!(
+            notes[0].nzb.is_empty(),
+            "the notice names the Failed row's own NZB: {}",
+            notes[0].nzb
+        );
+        // Every exit of a notice runs this; the row's retry must survive it.
+        for n in &notes {
+            crate::job::drop_kept_nzb(n);
+        }
+        assert!(nzb.exists(), "dismissing the notice took the row's NZB");
+        assert!(
+            d.history.lock_ok().iter().any(|j| Arc::ptr_eq(j, &job)),
+            "the failure itself must stay in history"
+        );
+    }
+
     /// A folder another record still names is not this failure's to
     /// remove - the claimant check the history delete takes.
     #[test]
@@ -3154,5 +3324,33 @@ mod failed_payload_tests {
             out.join("rel.part01.rar").exists(),
             "a live job's folder was removed"
         );
+    }
+}
+
+/// 20 Nov 2026 sweep daemon-state-5: the missing-articles arm of the
+/// auto-retry deadline, with `auto_retry_mins` saturated to u64::MAX
+/// seconds. `now + secs` panicked here and wrapped to the past in release.
+#[cfg(test)]
+mod retry_deadline_tests {
+    use super::*;
+
+    #[test]
+    fn a_huge_auto_retry_setting_arms_a_future_deadline() {
+        crate::testutil::with_daemon("park-huge-retry", |d| {
+            d.auto_retry_secs.store(u64::MAX, Ordering::Relaxed);
+            let job = crate::testutil::jv(
+                "SABnzbd_nzo_huge",
+                "Huge.Release",
+                serde_json::json!({"state": "Failed", "fail_message": "articles missing"}),
+            );
+            let now = crate::job::unix_now() as u64;
+            d.arm_auto_retry(&job, "SABnzbd_nzo_huge");
+            let at = job.lock_ok().auto_retry_at.expect("armed");
+            assert!(
+                at > now,
+                "the deadline wrapped into the past: {at} <= {now}"
+            );
+            assert!(at <= now + AUTO_RETRY_DELAY_CAP_SECS + 5);
+        });
     }
 }

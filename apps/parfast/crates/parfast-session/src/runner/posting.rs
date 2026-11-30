@@ -100,7 +100,10 @@ pub(super) fn run(job: &Job, spec: &PostingSetSpec, _started: Instant) -> Outcom
             }
         },
     };
-    let planner::Expansion { members, left_out } = match planner::expand_sources(
+    let planner::Expansion {
+        members,
+        mut left_out,
+    } = match planner::expand_sources(
         &spec.sources,
         spec.path_mode,
         spec.base_path.as_deref(),
@@ -109,6 +112,9 @@ pub(super) fn run(job: &Job, spec: &PostingSetSpec, _started: Instant) -> Outcom
         Ok(m) => m,
         Err(e) => return Outcome::failed(e.code, e.message),
     };
+    // A re-post into its own source folder walks over this set's own
+    // PAR2 files, which are not "another set's" (see `drop_own_outputs`).
+    left_out.drop_own_outputs(&spec.output_dir.join(format!("{}.par2", spec.name)));
     let coverage = left_out.lines();
     let mut sink = sink_for(job);
     for line in &coverage {
@@ -117,12 +123,35 @@ pub(super) fn run(job: &Job, spec: &PostingSetSpec, _started: Instant) -> Outcom
     if let Err(e) = distinct_names(&members) {
         return *e;
     }
+    // Before `clear_or_refuse`, which with `overwrite` on removes the old
+    // set: a recovery count the engine can never write must not cost the
+    // poster the set it was meant to replace (bug sweep 18 Nov 2026 F03).
+    if let Err(e) = check_recovery(job, spec) {
+        return *e;
+    }
+    // And every member: its name the archive can store, its bytes this
+    // job can open. Both used to be found only after the clear, by
+    // `Writer::add` and `open_members`, so with Overwrite on a source the
+    // job could not read or a name the archive refuses deleted the set it
+    // was meant to replace and then failed the same way on every retry
+    // (18 Nov 2026 Mythos sweep B191).
+    if let Err(e) = check_members(&members) {
+        return *e;
+    }
+    // And what the two writers refuse whatever the archive turns out to
+    // be: the RAR options, the PAR2 comment and a block size past the
+    // engine's ceiling. Each was found only after the clear, by
+    // `Writer::new` or the PAR2 half, so with Overwrite on the old set
+    // was gone before the job failed (19 Nov 2026 sweeps N-APP-01 / F03).
+    if let Err(e) = check_writers(job, spec, &members, password.as_deref()) {
+        return *e;
+    }
     if let Err(e) = clear_or_refuse(spec, &members) {
         return *e;
     }
     apply_knobs(
-        spec.perf.threads.or(job.settings.performance.threads),
-        spec.perf.memory_mb.or(job.settings.performance.memory_mb),
+        knob(spec.perf.threads, job.settings.performance.threads),
+        knob(spec.perf.memory_mb, job.settings.performance.memory_mb),
         job.settings.performance.digest_cache,
     );
     let source_bytes: u64 = members.iter().map(|m| m.length).sum();
@@ -132,6 +161,7 @@ pub(super) fn run(job: &Job, spec: &PostingSetSpec, _started: Instant) -> Outcom
         members: &members,
         password: password.as_deref(),
         source_bytes,
+        created: std::cell::RefCell::new(Vec::new()),
     };
     let why_not = one_pass_refusal(spec);
     let outcome = match why_not {
@@ -143,9 +173,15 @@ pub(super) fn run(job: &Job, spec: &PostingSetSpec, _started: Instant) -> Outcom
     };
     // Whatever a failed or cancelled job wrote is removed, both halves:
     // a partial archive beside a PAR2 set that does not describe it is
-    // the one thing a posting must never carry.
+    // the one thing a posting must never carry. The PAR2 half removes
+    // its own files (`par2gen`'s `CreateTrail`), so what is left is the
+    // RAR half, and ONLY the paths this job created: a set that appeared
+    // under the same name after `clear_or_refuse` (a sibling queue job,
+    // or anything else racing the source pre-read) is what made a
+    // `create_new` refuse with `exists`, and it is not ours to delete
+    // (Gemini 4 sweep PF-13).
     if outcome.state != JobState::Done {
-        remove_set(spec);
+        remove_created(&ctx.created.borrow());
     }
     with_coverage(outcome, coverage)
 }
@@ -157,6 +193,15 @@ struct Ctx<'a> {
     members: &'a [PlannedMember],
     password: Option<&'a str>,
     source_bytes: u64,
+    /// Every RAR-half path this job created with `create_new` and still
+    /// holds under that name: the only files a failure may unlink.
+    created: std::cell::RefCell<Vec<PathBuf>>,
+}
+
+impl Ctx<'_> {
+    fn note_created(&self, path: &Path) {
+        self.created.borrow_mut().push(path.to_path_buf());
+    }
 }
 
 /// The refusals a spec earns before anything is read.
@@ -177,15 +222,40 @@ fn check_spec(spec: &PostingSetSpec) -> Result<(), Refused> {
         ));
     }
     // TODO 358 sweep F3: `.name.rar` is a dot-file, which the PAR2 half's
-    // source rule (`planner::SourceRules::Par2`) drops, so a two-pass job
-    // wrote the whole archive, found no sources and deleted it. Hidden
-    // files are no posting anyway.
+    // source rule (`planner::SourceRules::Par2`) then dropped, so a two-pass
+    // job wrote the whole archive, found no sources and deleted it. That
+    // rule now takes a NAMED dot-file (decision D4 of the Mythos sweep,
+    // 18 Nov 2026), so the archive would be protected; the refusal stays
+    // because hidden files are no posting anyway, and any walk over the
+    // output folder (a downloader's, or this app's own) leaves them out.
     if name.starts_with('.') {
         return Err(refuse(
             "bad_spec",
             format!(
                 "{:?} starts with a dot, which hides the files and leaves them out of \
                  the PAR2 set; choose a name that does not",
+                spec.name
+            ),
+        ));
+    }
+    // A NAME THE PAR2 HALF CANNOT FIND AGAIN, by the CLI's own read-back
+    // test (`nzbkit::disk::member_out_name` under `NamePolicy::Declared`):
+    // a control or format character other than a joiner, and on Windows a
+    // trailing dot or space or a device name. The two routes went two
+    // different wrong ways over one (Mythos sweep 18 Nov 2026, G-F12): the
+    // one-pass route wrote a set parfast's own verify then could not
+    // resolve, and the two-pass route wrote the whole archive and then the
+    // create refused its member at exit 3, and the job deleted it. Refused
+    // here, before anything is written. Every archive and set name is this
+    // name plus an ASCII suffix, so the `.rar` spelling decides for all.
+    let archive = format!("{name}.rar");
+    let back = nzbkit::disk::member_out_name(&archive, nzbkit::disk::NamePolicy::Declared);
+    if back != archive {
+        return Err(refuse(
+            "bad_spec",
+            format!(
+                "{:?} cannot be a set name: verify and repair would look for {archive} as \
+                 {back}, so the recovery set could never find it; choose a name without it",
                 spec.name
             ),
         ));
@@ -322,6 +392,55 @@ fn distinct_names(members: &[PlannedMember]) -> Result<(), Refused> {
     Ok(())
 }
 
+/// The per-member refusals `rarkit::Writer::add` and [`open_members`]
+/// would give, asked BEFORE [`clear_or_refuse`] (B191): the member name
+/// rule and "can this job open it". NOT every refusal the writer has -
+/// `Writer::new`'s option checks and `add`'s member-table limit still run
+/// after the clear - so a case missed here is still refused later, by the
+/// writer itself, and what it costs then is the old set.
+///
+/// THE NAME RULE IS RARKIT'S `check_name` (`write.rs`, pinned tag
+/// `rarfast-v0.9.0`), which the crate does not export, for the RAR 5
+/// family this job always writes: non-empty, no NUL, not rooted at `/` or
+/// a backslash, no `..` component behind either separator, no drive (a
+/// letter, a colon and a separator). The likeliest way to meet it is a
+/// Relative member outside its base path, which `planner::add` names by
+/// its ABSOLUTE path.
+fn check_members(members: &[PlannedMember]) -> Result<(), Refused> {
+    for m in members {
+        let n = m.name.as_bytes();
+        let bad = n.is_empty()
+            || n.contains(&0)
+            || matches!(n.first(), Some(b'/' | b'\\'))
+            || n.split(|b| *b == b'/' || *b == b'\\')
+                .any(|part| part == b"..")
+            || (n.len() >= 3
+                && n[0].is_ascii_alphabetic()
+                && n[1] == b':'
+                && matches!(n[2], b'/' | b'\\'));
+        if bad {
+            return Err(refuse(
+                "bad_spec",
+                format!(
+                    "{} would be stored in the archive as {:?}, which a RAR archive cannot \
+                     hold (an absolute path, a drive or a `..` step); with relative paths, \
+                     choose a base folder that holds every source",
+                    m.path.display(),
+                    m.name
+                ),
+            ));
+        }
+        // Opened and dropped: `open_members`' own test, asked early.
+        if let Err(e) = File::open(&m.path) {
+            return Err(refuse(
+                "io",
+                format!("{} could not be opened: {e}", m.path.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The overwrite rule: refuse if a set is there and the spec did not
 /// say replace it; remove all of it if the spec did.
 ///
@@ -377,11 +496,13 @@ fn clear_or_refuse(spec: &PostingSetSpec, members: &[PlannedMember]) -> Result<(
     Ok(())
 }
 
-/// Remove whatever this job wrote, on a failure or a cancel. The set was
-/// absent when the job started (`clear_or_refuse`), so every file under
-/// the name is this job's.
-fn remove_set(spec: &PostingSetSpec) {
-    for p in existing_members(spec) {
+/// Remove what this job wrote, on a failure or a cancel. Not "every file
+/// under the set's name": the set was absent when the job started
+/// (`clear_or_refuse`), but a file that arrived since is somebody else's,
+/// and its arrival is exactly what fails a `create_new` here with
+/// `exists` (PF-13).
+fn remove_created(paths: &[PathBuf]) {
+    for p in paths {
         let _ = std::fs::remove_file(p);
     }
 }
@@ -886,17 +1007,52 @@ impl Write for Tee<'_> {
 /// as the planner sees them. `members` is the finished volumes on the
 /// two-pass route, and one estimated archive on the one-pass route.
 fn par2_spec(ctx: &Ctx<'_>, sources: Vec<Source>) -> CreateSpec {
-    let d = &ctx.job.settings.create;
-    let p = &ctx.spec.par2;
-    let block = p.block.or(Some(match d.block_allocation {
-        crate::settings::BlockAllocation::Count => crate::job::BlockSpec::Count {
+    par2_spec_for(ctx.job, ctx.spec, sources)
+}
+
+/// [`par2_spec`] from the job and the spec alone, for the check that runs
+/// before there is a `Ctx` (`check_recovery`).
+fn par2_spec_for(job: &Job, spec: &PostingSetSpec, sources: Vec<Source>) -> CreateSpec {
+    let d = &job.settings.create;
+    let p = &spec.par2;
+    let block = p.block.or(match d.block_allocation {
+        crate::settings::BlockAllocation::Count => Some(crate::job::BlockSpec::Count {
             count: d.block_count,
-        },
+        }),
+        // 0 is the settings DEFAULT beside `block_allocation: size`, so it
+        // means no size was chosen: the size is derived, as no block spec
+        // derives it. Spelt through it became `-s0`, which the two-pass
+        // route's re-parse refuses AFTER the archive is written, and the
+        // job then deleted the archive (Mythos sweep 18 Nov 2026, G-F4).
+        crate::settings::BlockAllocation::Size if d.block_size == 0 => None,
         crate::settings::BlockAllocation::Size => {
-            crate::job::BlockSpec::Size { size: d.block_size }
+            Some(crate::job::BlockSpec::Size { size: d.block_size })
         }
-    }));
-    let recovery = p.recovery.or(Some(match d.recovery_allocation {
+    });
+    let recovery = Some(recovery_of(job, spec));
+    let volumes = p.volumes.clone().unwrap_or_else(|| scheme_from(&d.scheme));
+    CreateSpec {
+        sources,
+        path_mode: PathMode::Basename,
+        base_path: None,
+        block,
+        recovery,
+        output: spec.output_dir.join(format!("{}.par2", spec.name)),
+        volumes,
+        first_recovery_block: p.first_recovery_block,
+        comment: p.comment.clone(),
+        overwrite: spec.overwrite,
+        std_naming: p.std_naming.unwrap_or(d.std_naming),
+        unicode: UnicodePolicy::Auto,
+        perf: spec.perf,
+    }
+}
+
+/// The recovery the PAR2 half asks for: the spec's own, else the
+/// Settings pane's default.
+fn recovery_of(job: &Job, spec: &PostingSetSpec) -> crate::job::RecoverySpec {
+    let d = &job.settings.create;
+    spec.par2.recovery.unwrap_or(match d.recovery_allocation {
         crate::settings::RecoveryAllocation::Percent => crate::job::RecoverySpec::Percent {
             percent: d.recovery_percent,
         },
@@ -906,23 +1062,117 @@ fn par2_spec(ctx: &Ctx<'_>, sources: Vec<Source>) -> CreateSpec {
         crate::settings::RecoveryAllocation::Size => crate::job::RecoverySpec::Size {
             size: d.recovery_size,
         },
-    }));
-    let volumes = p.volumes.clone().unwrap_or_else(|| scheme_from(&d.scheme));
-    CreateSpec {
-        sources,
-        path_mode: PathMode::Basename,
-        base_path: None,
-        block,
-        recovery,
-        output: ctx.spec.output_dir.join(format!("{}.par2", ctx.spec.name)),
-        volumes,
-        first_recovery_block: p.first_recovery_block,
-        comment: p.comment.clone(),
-        overwrite: ctx.spec.overwrite,
-        std_naming: p.std_naming.unwrap_or(d.std_naming),
-        unicode: UnicodePolicy::Auto,
-        perf: ctx.spec.perf,
+    })
+}
+
+/// The recovery geometry the engine refuses whatever the archive turns
+/// out to be, refused here before an existing set is cleared. Only an
+/// exact COUNT is knowable this early: a percentage or a size resolves
+/// against the finished archive's block count, which the PAR2 half
+/// still checks through the same predicates. Both predicates are the
+/// engine's own, so this cannot drift from the create's refusal.
+fn check_recovery(job: &Job, spec: &PostingSetSpec) -> Result<(), Refused> {
+    // EVERY SWITCH OF THE PAR2 HALF, through the planner's translation and
+    // so through the CLI's own parser (`planner::options_for`), over one
+    // stand-in archive. The one-pass route never re-parses its argv and
+    // the two-pass route parses it only after the archive is written, so
+    // a switch the parser refuses (an `-f` past 32768, a block size that is
+    // not a multiple of 4) failed the job after the whole RAR was written,
+    // and the job then deleted it (Mythos sweep review). Refused here,
+    // before anything is.
+    let probe = PlannedMember {
+        path: spec.output_dir.join(format!("{}.rar", spec.name)),
+        name: format!("{}.rar", spec.name),
+        length: 1,
+        named: true,
+    };
+    if let Err(e) = planner::options_for(&par2_spec_for(job, spec, Vec::new()), &[probe]) {
+        return Err(refuse("bad_spec", e.message));
     }
+    let crate::job::RecoverySpec::Count { count } = recovery_of(job, spec) else {
+        return Ok(());
+    };
+    if let Err(e) = nzbkit::par2gen::check_recovery_count(count) {
+        return Err(refuse("bad_spec", e.to_string()));
+    }
+    let first = usize::try_from(spec.par2.first_recovery_block).unwrap_or(usize::MAX);
+    let n = usize::try_from(count).unwrap_or(usize::MAX);
+    if let Some((first, last)) = nzbkit::par2gen::spec_exponent_end(first, Some(n)) {
+        return Err(refuse(
+            "bad_spec",
+            format!(
+                "recovery exponents {first}..{last} run past the PAR2 limit of 65535; \
+                 lower the recovery block count or the first recovery block"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The writer refusals a spec earns before [`clear_or_refuse`] (N-APP-01 /
+/// F03), each the writer's own predicate so this cannot drift from it:
+///
+/// - `rarkit::Writer::new` over the options either route builds, with the
+///   resolved volume cap (the two-pass route passes it, and the writer
+///   checks it), and nothing opened;
+/// - the PAR2 comment through `par2gen::check_comment`, which the stream
+///   and the file create both call;
+/// - the block size against `MAX_CREATE_BLOCK_SIZE`, taken from the
+///   RESOLVED spec (`par2_spec_for`), so a size inherited from the
+///   Settings pane is checked as well as one the spec names.
+///
+/// The block size is resolved over the smallest archive this job can
+/// write: the payload for a stored archive, one byte for a compressed
+/// one. A block size only grows with the length it is derived from, so a
+/// size already past the ceiling at that floor is past it for the real
+/// archive too, and a refusal here never refuses a set the writer would
+/// have taken. A recovery percentage or size past the slice ceiling is
+/// NOT refused here: it resolves against the real archive, which only
+/// the write can measure, and the PAR2 half refuses it then.
+fn check_writers(
+    job: &Job,
+    spec: &PostingSetSpec,
+    members: &[PlannedMember],
+    password: Option<&str>,
+) -> Result<(), Refused> {
+    let threads = knob(spec.perf.threads, job.settings.performance.threads);
+    let cap = volume_cap(spec, members);
+    if let Err(e) = rarkit::Writer::new(write_options(spec, password, cap, threads)) {
+        return Err(refuse("bad_spec", format!("RAR options refused: {e}")));
+    }
+    let par = par2_spec_for(job, spec, Vec::new());
+    if !par.comment.is_empty()
+        && let Err(e) = nzbkit::par2gen::check_comment(&par.comment)
+    {
+        return Err(refuse("bad_spec", e.to_string()));
+    }
+    let floor = if spec.rar.compression == 0 {
+        members.iter().map(|m| m.length).sum::<u64>().max(1)
+    } else {
+        1
+    };
+    let probe = PlannedMember {
+        path: spec.output_dir.join(format!("{}.rar", spec.name)),
+        name: format!("{}.rar", spec.name),
+        length: floor,
+        named: true,
+    };
+    let opts = match planner::options_for(&par, &[probe]) {
+        Ok((o, _)) => o,
+        Err(e) => return Err(refuse("bad_spec", e.message)),
+    };
+    let (bs, _) = parfast::create::block_size(&opts, &[floor]);
+    if bs > nzbkit::par2gen::MAX_CREATE_BLOCK_SIZE {
+        return Err(refuse(
+            "bad_spec",
+            format!(
+                "a PAR2 block size of {bs} bytes is past the engine's limit of {} bytes; \
+                 choose a smaller block size or more blocks",
+                nzbkit::par2gen::MAX_CREATE_BLOCK_SIZE
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// The Settings pane's scheme word as a volume spec. Only the two
@@ -950,6 +1200,7 @@ fn one_pass(ctx: &Ctx<'_>, sink: &mut Sink) -> Outcome {
         path: archive_path.clone(),
         name: archive_name.clone(),
         length: bound,
+        named: true,
     };
     let (opts, warnings) = match planner::options_for(&par, std::slice::from_ref(&estimated)) {
         Ok(v) => v,
@@ -989,14 +1240,32 @@ fn one_pass(ctx: &Ctx<'_>, sink: &mut Sink) -> Outcome {
         control,
     ) {
         Ok(s) => s,
-        Err(e) => return Outcome::failed("create_failed", e.to_string()),
+        // `fits` above is a reading, and this is the admission that binds:
+        // a sibling create admitted since (a second queue job) leaves this
+        // one less, and the stream refuses. That is a reason to make the
+        // set from the finished archive, not a failed job (Gemini 4 sweep
+        // PF-07). Nothing is on disk yet; only the CRC pre-read is spent.
+        // What else the stream refuses is either refused before the clear
+        // already (a block size past the ceiling, the comment, a recovery
+        // COUNT) or depends on the archive's length, which `bound` only
+        // over-estimates: a recovery percentage past the slice ceiling at
+        // the bound may fit at the real length, so the two-pass route,
+        // which knows it, is the right judge of those too (N-APP-01 trap 3).
+        Err(e) => {
+            let reason = format!("the one-pass create was refused: {e}");
+            sink.line(Level::Normal, &format!("Two passes: {reason}"));
+            return two_pass(ctx, reason);
+        }
     };
     let file = match File::options()
         .write(true)
         .create_new(true)
         .open(&archive_path)
     {
-        Ok(f) => f,
+        Ok(f) => {
+            ctx.note_created(&archive_path);
+            f
+        }
         Err(e) => {
             return Outcome::failed(
                 "exists",
@@ -1008,7 +1277,7 @@ fn one_pass(ctx: &Ctx<'_>, sink: &mut Sink) -> Outcome {
         Ok(o) => o,
         Err(o) => return *o,
     };
-    let threads = spec.perf.threads.or(job.settings.performance.threads);
+    let threads = knob(spec.perf.threads, job.settings.performance.threads);
     let mut writer = match rarkit::Writer::new(write_options(spec, ctx.password, None, threads)) {
         Ok(w) => w,
         Err(e) => return Outcome::failed("bad_spec", format!("RAR options refused: {e}")),
@@ -1062,6 +1331,33 @@ fn one_pass(ctx: &Ctx<'_>, sink: &mut Sink) -> Outcome {
     // recovery count the options ask for, which the bound kept within
     // the rows the stream was sized for.
     let length = stream.len();
+    // The options again, from the REAL length: they were taken from the
+    // bound, and a scheme sized from a length (`Uniform`'s file size or
+    // blocks per file) laid a small archive's recovery out as one volume
+    // per block where the two-pass route, which knows the length, did not
+    // (Gemini 4 sweep PF-17). The block size and first exponent are the
+    // stream's and cannot move, so the bound's options stand if either
+    // would.
+    // PINNED to the stream's block size: a spec that left the block to be
+    // derived would otherwise be derived again from the real length, and
+    // the scheme and recovery count resolved against a block the stream
+    // never used - too few volumes for a file-size scheme, and for a
+    // recovery size more blocks than the rows the stream holds, which
+    // threw the streamed pass away (19 Nov 2026 F58).
+    let pinned = CreateSpec {
+        block: Some(crate::job::BlockSpec::Size { size: bs }),
+        ..par.clone()
+    };
+    let opts = match planner::options_for(
+        &pinned,
+        &[PlannedMember {
+            length,
+            ..estimated
+        }],
+    ) {
+        Ok((real, _)) if real.first_block == opts.first_block => real,
+        _ => opts,
+    };
     let recovery =
         parfast::create::recovery_blocks(&opts, parfast::create::slice_total(&[length], bs), bs);
     let Ok(recovery_n) = usize::try_from(recovery) else {
@@ -1167,7 +1463,7 @@ fn two_pass(ctx: &Ctx<'_>, reason: String) -> Outcome {
         Ok(o) => o,
         Err(o) => return *o,
     };
-    let threads = spec.perf.threads.or(job.settings.performance.threads);
+    let threads = knob(spec.perf.threads, job.settings.performance.threads);
     let cap = volume_cap(spec, ctx.members);
     let mut writer = match rarkit::Writer::new(write_options(spec, ctx.password, cap, threads)) {
         Ok(w) => w,
@@ -1196,7 +1492,10 @@ fn two_pass(ctx: &Ctx<'_>, reason: String) -> Outcome {
             .create_new(true)
             .open(&path)
         {
-            Ok(f) => f,
+            Ok(f) => {
+                ctx.note_created(&path);
+                f
+            }
             Err(e) => {
                 return Outcome::failed(
                     "exists",
@@ -1214,7 +1513,13 @@ fn two_pass(ctx: &Ctx<'_>, reason: String) -> Outcome {
             name: &spec.name,
             written: Vec::new(),
         };
-        if let Err(e) = writer.finish_volumes_with(&mut out, &mut progress) {
+        let wrote = writer.finish_volumes_with(&mut out, &mut progress);
+        // Every partial this job opened is its own, whatever the writer
+        // answered; each one renamed below is swapped for its final name.
+        for p in &out.written {
+            ctx.note_created(p);
+        }
+        if let Err(e) = wrote {
             return rar_failure(job, &e);
         }
         // The count is known now, and with it the width of every
@@ -1233,6 +1538,11 @@ fn two_pass(ctx: &Ctx<'_>, reason: String) -> Outcome {
             }
             if let Err(e) = std::fs::rename(from, &to) {
                 return Outcome::failed("io", format!("{}: {e}", to.display()));
+            }
+            {
+                let mut created = ctx.created.borrow_mut();
+                created.retain(|p| p != from);
+                created.push(to.clone());
             }
             finals.push(to);
         }
@@ -1254,12 +1564,36 @@ fn two_pass_par2(ctx: &Ctx<'_>, rar_files: Vec<PathBuf>, reason: &str) -> Outcom
             recursive: false,
         })
         .collect();
-    let par = par2_spec(ctx, sources);
+    let mut par = par2_spec(ctx, sources);
+    // A BLOCK COUNT BELOW THE VOLUME COUNT is one the create refuses
+    // (`block_count_below_files`: every volume needs a block of its own),
+    // and the volume count is only known now, with the archive written.
+    // Refusing here deleted the archive the poster had just paid for
+    // (Mythos sweep review, M12 for posting), and a count is a target for
+    // the set's geometry, so it is RAISED to the least the volumes allow
+    // and the result says so. The default count is a goal and never
+    // reaches this (`planner::options_for` leaves it off the line).
+    let volumes = rar_files.len() as u64;
+    let mut note = None;
+    if let Some(crate::job::BlockSpec::Count { count }) = par.block
+        && count < volumes
+        && count != parfast::help::DEFAULT_BLOCK_COUNT
+    {
+        par.block = Some(crate::job::BlockSpec::Count { count: volumes });
+        note = Some(format!(
+            "a block count of {count} is fewer than the {volumes} RAR volumes, and every \
+             volume needs a block of its own, so the PAR2 set uses {volumes}"
+        ));
+    }
     let created = run_create_banded(ctx.job, &par, (RAR_BAND, 1.0 - RAR_BAND));
     if created.state != JobState::Done {
         return created;
     }
-    done(ctx, TWO_PASS, reason.to_string(), rar_files)
+    let mut out = done(ctx, TWO_PASS, reason.to_string(), rar_files);
+    if let (Some(note), Some(r)) = (note, out.result.as_mut()) {
+        r.warnings.push(note);
+    }
+    out
 }
 
 /// The finished job's outcome: every file of both halves, from disk.

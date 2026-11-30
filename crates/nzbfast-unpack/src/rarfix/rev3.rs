@@ -224,10 +224,18 @@ fn name_slot(name: &str) -> Option<usize> {
     usize::try_from(slot).ok()
 }
 
-/// Name for `slot` derived from `known`, an old-style (`.rar`, `.rNN`)
-/// volume name that fills `known_slot`. `None` when `known` is not that
-/// shape or the slot needs more digits than `.rNN` carries.
-fn derive_old_name(known: &str, known_slot: usize, slot: usize) -> Option<String> {
+/// Name for `slot` derived from `known`, an old-style (`.rar`, `.rNN`,
+/// and past `.r99` the rolled-over `.sNN` .. `.zNN`) volume name that
+/// fills `known_slot`. The inverse of [`nzbkit::extract::vol_sort_key`],
+/// which keys `.s00` as slot 101: each letter is another `10^digits`
+/// volumes. `None` when `known` is not that shape, its name is not its
+/// own slot, or the slot runs past `.z` at that width.
+///
+/// It refused every slot past `.r99` (sweep 18 Nov 2026 B122), so a
+/// rebuilt `x.s04` was published as `rebuilt.part106.rar` - a foreign
+/// stem no retry groups with `x`, leaving the set a volume short and a
+/// full-size orphan beside it.
+pub(crate) fn derive_old_name(known: &str, known_slot: usize, slot: usize) -> Option<String> {
     let (base, ext) = known.rsplit_once('.')?;
     let lower = ext.to_ascii_lowercase();
     let width = if lower == "rar" {
@@ -236,22 +244,56 @@ fn derive_old_name(known: &str, known_slot: usize, slot: usize) -> Option<String
         }
         2
     } else if lower.len() >= 3
-        && lower.starts_with('r')
+        && (b'r'..=b'z').contains(&lower.as_bytes()[0])
         && lower[1..].bytes().all(|b| b.is_ascii_digit())
     {
-        if lower[1..].parse::<usize>().ok()? + 1 != known_slot {
+        // The slot from the EXTENSION alone, by `vol_sort_key`'s rule.
+        // Not `vol_sort_key(known)` itself: it reads a `.partN` anywhere
+        // in the name first, so `Kill.Bill.Part1.DVDRip.r05` keyed as
+        // slot 1 and no `.rNN` neighbour of such a set could name a
+        // rebuild (review of B122).
+        let width = lower.len() - 1;
+        let span = 10usize.checked_pow(u32::try_from(width).ok()?)?;
+        let own = usize::from(lower.as_bytes()[0] - b'r')
+            .checked_mul(span)?
+            .checked_add(lower[1..].parse::<usize>().ok()?)?
+            .checked_add(1)?;
+        if own != known_slot {
             return None;
         }
-        lower.len() - 1
+        width
     } else {
         return None;
     };
-    let r = if ext.starts_with('R') { "R" } else { "r" };
+    let upper = ext.starts_with(|c: char| c.is_ascii_uppercase());
     if slot == 0 {
-        return Some(format!("{base}.{}", if r == "R" { "RAR" } else { "rar" }));
+        return Some(format!("{base}.{}", if upper { "RAR" } else { "rar" }));
     }
     let n = slot - 1;
-    (n < 10usize.pow(width as u32)).then(|| format!("{base}.{r}{n:0width$}"))
+    let span = 10usize.checked_pow(u32::try_from(width).ok()?)?;
+    let letter = u8::try_from(usize::from(b'r') + n / span)
+        .ok()
+        .filter(|l| *l <= b'z')?;
+    let letter = if upper {
+        letter.to_ascii_uppercase()
+    } else {
+        letter
+    } as char;
+    Some(format!("{base}.{letter}{:0width$}", n % span))
+}
+
+/// The name a rebuilt `slot` is published under, from ANY proved
+/// neighbour in `known` (slot, file name) and ANY of the three volume
+/// namings: `.partNN`, old-style `.rNN`, and numeric `.NNN`. Both
+/// rebuild paths ask this, so a RAR 5 set named old-style or numerically
+/// no longer falls to the `rebuilt.partNN.rar` fallback where the RAR 3
+/// path would have named it (B122).
+pub(crate) fn derive_volume_name(known: &[(usize, String)], slot: usize) -> Option<String> {
+    known.iter().find_map(|(i, n)| {
+        derive_part_name(n, *i, slot)
+            .or_else(|| derive_old_name(n, *i, slot))
+            .or_else(|| derive_numeric_name(n, *i, slot))
+    })
 }
 
 /// The window [`try_rev3_group`] solves at once, or `None` when even the
@@ -341,22 +383,18 @@ pub(crate) fn try_rev3_reconstruct_in(dir: &Path, budget: u64, floor: u64) -> bo
         |path: &PathBuf| check_volume(path),
     );
     // A group is tried against every release in the folder whose volumes
-    // fit it; the volume list is already sorted by release stem.
+    // fit it, each release keyed by [`set_key`].
     let mut sets: Vec<Vec<usize>> = Vec::new();
-    let mut last_stem: Option<String> = None;
+    let mut keys: Vec<String> = Vec::new();
     for (i, path) in volumes.iter().enumerate() {
-        let stem = nzbkit::extract::release_stem(
-            &path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_lowercase(),
-        );
-        if last_stem.as_deref() != Some(stem.as_str()) {
-            sets.push(Vec::new());
-            last_stem = Some(stem);
+        let key = set_key(path);
+        match keys.iter().position(|k| *k == key) {
+            Some(at) => sets[at].push(i),
+            None => {
+                keys.push(key);
+                sets.push(vec![i]);
+            }
         }
-        sets.last_mut().expect("pushed above").push(i);
     }
     let mut rebuilt_any = false;
     for group in &groups {
@@ -365,6 +403,48 @@ pub(crate) fn try_rev3_reconstruct_in(dir: &Path, budget: u64, floor: u64) -> bo
         }
     }
     rebuilt_any
+}
+
+/// The release a volume belongs to, for matching survivors to a `.rev`
+/// group.
+///
+/// `release_stem` keeps a bare numeric tail on purpose (`Backup.2019.001`
+/// stays one release in the index), so keyed by it alone every volume of a
+/// WinRAR numeric set (`film.001` ... `film.004`) was its own release: one
+/// survivor per set, three slots "missing" against two rows, and a
+/// one-volume loss that the same bytes under `.partN.rar` names repair
+/// read as unrepairable (bug sweep 18 Nov 2026, F09). A numeric volume is
+/// keyed by its numeric base instead, in a namespace no `release_stem` can
+/// produce - and only where it carries the Rar! magic, which
+/// [`collect_rar_volumes`] already requires of every numeric name it
+/// lists, so a byte-split `.7z.001` or a magicless `.001` never joins. Two
+/// independent numeric sets keep two bases, and a `movie.rar.001`
+/// byte-split keeps the base `movie.rar`, apart from a `movie` set.
+fn set_key(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase();
+    match super::numeric_vol_base(&name) {
+        Some(base) if rar_magic(path) => format!("\u{0}num:{base}"),
+        _ => nzbkit::extract::release_stem(&name).to_string(),
+    }
+}
+
+/// Name for `slot` derived from `known`, a WinRAR numeric volume name
+/// (`film.001`, 1-based) that fills `known_slot`: same base, same digit
+/// width, same casing. `None` when `known` is not that shape, its ordinal
+/// is not its own slot, or the slot needs more digits than it carries.
+fn derive_numeric_name(known: &str, known_slot: usize, slot: usize) -> Option<String> {
+    let (base, tail) = known.rsplit_once('.')?;
+    super::numeric_vol_base(known)?;
+    if tail.parse::<usize>().ok()? != known_slot + 1 {
+        return None;
+    }
+    let width = tail.len();
+    let n = slot + 1;
+    (n < 10usize.pow(width as u32)).then(|| format!("{base}.{n:0width$}"))
 }
 
 /// The files in `dir` that could be a RAR 3.x `.rev`: a `.rev` name, or a
@@ -579,18 +659,18 @@ fn try_rev3_group(
     }
 
     // Publish by rename. A name is derived from a proved neighbour.
-    let known = slot_path.iter().enumerate().find_map(|(i, p)| {
-        p.as_ref()
-            .and_then(|p| p.file_name())
-            .map(|n| (i, n.to_string_lossy().into_owned()))
-    });
+    let known: Vec<(usize, String)> = slot_path
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            p.as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| (i, n.to_string_lossy().into_owned()))
+        })
+        .collect();
     let mut rebuilt = 0usize;
     for (t, &slot) in missing.iter().enumerate() {
-        let name = known
-            .as_ref()
-            .and_then(|(i, n)| {
-                derive_part_name(n, *i, slot).or_else(|| derive_old_name(n, *i, slot))
-            })
+        let name = derive_volume_name(&known, slot)
             .unwrap_or_else(|| format!("rebuilt.part{:02}.rar", slot + 1));
         let target = dir.join(&name);
         // Never over a volume that proved itself as another slot; a

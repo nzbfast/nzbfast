@@ -739,6 +739,25 @@ pub(super) fn engage(d: &Arc<Daemon>, ev: &Evidence, path: &Path, probe: &Probe)
         );
         return false;
     };
+    // A pause ALREADY in force is somebody else's - a person, a timed
+    // pause, the schedule, or offline - and engaging over it would take
+    // it over: `pause_source` rewritten to "storage" makes `still_ours`
+    // true, so a healed probe would then LIFT a pause nobody asked this
+    // feature to lift, and the engage itself would drop a timed pause's
+    // deadline (20 Nov 2026 sweep, daemon-state-1). The judge can get
+    // here under one because a Force job runs through a queue pause and
+    // a graceful wind-down keeps the pool live for a while. Stand down:
+    // the queue is already stopped for everything but what its owner
+    // chose to let through, and that choice is theirs too.
+    if d.paused.load(Ordering::Relaxed) {
+        info!(
+            target: "storage",
+            "write stalls looked chronic on {} ({ms} ms probe), but the queue is already paused \
+             by something else - not taking that pause over",
+            path.display()
+        );
+        return false;
+    }
     let sentence = ev.sentence(path);
     let nzo_id = d.active_dl.lock_ok().clone();
     *d.slow_storage.held.lock_ok() = Some(Held {
@@ -753,8 +772,10 @@ pub(super) fn engage(d: &Arc<Daemon>, ev: &Evidence, path: &Path, probe: &Probe)
     });
     // A storage pause cancels any pending timed auto-resume: coming back
     // is the probe's call now, not a clock's.
-    crate::set_paused_cancel_timer(d, true);
+    // The source first, for the reason `timed_pause` gives: the flag's
+    // writer announces the edge and reads it on the way out (DT-14).
     *d.pause_source.lock_ok() = "storage";
+    crate::set_paused_cancel_timer(d, true);
     bump(d);
     // Graceful: in-flight articles finish and journal, so the resume
     // refetches only what was never started.
@@ -953,6 +974,7 @@ pub async fn watch(d: Arc<Daemon>) {
     let mut prev: Option<(Arc<nzbkit::pool::LiveStats>, u64, u64, u64)> = None;
     let mut last_probe_ms = 0u64;
     let mut last_diag_ms = 0u64;
+    let in_flight: InFlight = Arc::default();
     loop {
         tokio::time::sleep(TICK).await;
         let todo = step(&d);
@@ -984,7 +1006,7 @@ pub async fn watch(d: Arc<Daemon>) {
                 .as_ref()
                 .map(|h| h.path.clone())
                 .unwrap_or_else(|| crate::naming::out_dir(&d));
-            let probe = run_probe(path, bytes, slow).await;
+            let probe = run_probe(&in_flight, path, bytes, slow).await;
             if heal(&d, &probe) {
                 judge.rearm(nzbkit::pool::now_ms());
             }
@@ -1034,7 +1056,7 @@ pub async fn watch(d: Arc<Daemon>) {
                     let t = d.slow_storage.tune();
                     (t.probe_bytes, t.probe_slow_ms)
                 };
-                let probe = run_probe(affected_path(&d), bytes, slow).await;
+                let probe = run_probe(&in_flight, affected_path(&d), bytes, slow).await;
                 if note_diag(&d, &probe, nzbkit::pool::now_ms()) {
                     // Opinion only - the queue keeps running. The panel
                     // reads this; nothing else does.
@@ -1054,7 +1076,7 @@ pub async fn watch(d: Arc<Daemon>) {
             let t = d.slow_storage.tune();
             (t.probe_bytes, t.probe_slow_ms)
         };
-        let probe = run_probe(path.clone(), bytes, slow).await;
+        let probe = run_probe(&in_flight, path.clone(), bytes, slow).await;
         if !engage(&d, &ev, &path, &probe) {
             // Not confirmed: build the next verdict from a whole fresh
             // window rather than re-nominating on the same evidence.
@@ -1078,18 +1100,60 @@ fn totals(live: &nzbkit::pool::LiveStats) -> (u64, u64, u64) {
     })
 }
 
-/// Run one probe on the blocking pool. A wedged volume is precisely the
-/// case where this does not return, so the await is bounded and a
-/// timeout reports as slow-by-observation rather than hanging the
-/// watcher - the write is still outstanding on its own thread, and the
-/// next tick's probe simply starts a new one.
 fn diag_secs_now(d: &Daemon) -> u64 {
     d.slow_storage.tune().diag_secs
 }
 
-async fn run_probe(path: PathBuf, bytes: u64, slow_ms: u64) -> Probe {
+/// Run one probe on the blocking pool. A wedged volume is precisely the
+/// case where this does not return, so the await is bounded and a
+/// timeout reports as slow-by-observation rather than hanging the
+/// watcher - the write is still outstanding on its own thread, and every
+/// probe asked for until it lands answers slow WITHOUT starting another
+/// (see [`run_probe_with`]).
+async fn run_probe(in_flight: &InFlight, path: PathBuf, bytes: u64, slow_ms: u64) -> Probe {
     let budget = Duration::from_millis(slow_ms.saturating_mul(4).max(5_000));
-    let job = tokio::task::spawn_blocking(move || probe_write(&path, bytes, slow_ms));
+    run_probe_with(in_flight, budget, move || {
+        probe_write(&path, bytes, slow_ms)
+    })
+    .await
+}
+
+/// "A probe thread is still out." Shared by every probe one watcher
+/// starts, and cleared by the blocking thread itself when its write
+/// finally returns - never by the await that gave up on it.
+type InFlight = Arc<std::sync::atomic::AtomicBool>;
+
+/// [`run_probe`] with the measurement handed in, so a test can stand a
+/// wedged write in for a real one.
+///
+/// ONE PROBE AT A TIME, which `probe_write`'s own doc always claimed and
+/// nothing enforced: a timed-out probe dropped its `JoinHandle` and the
+/// next tick spawned another, so a volume stuck in uninterruptible I/O
+/// took a fresh blocking thread and a fresh `probe_bytes` buffer every
+/// probe interval until the runtime's 512 blocking threads were gone -
+/// starving SQLite, `statfs`, the health checks and the scripts daemon
+/// wide (Gemini 4 sweep 10 Nov 2026, DT-09). A probe still out is
+/// itself the answer: the volume has not finished a write in a whole
+/// budget, so it reads as slow without asking it again.
+async fn run_probe_with(
+    in_flight: &InFlight,
+    budget: Duration,
+    probe: impl FnOnce() -> Probe + Send + 'static,
+) -> Probe {
+    if in_flight.swap(true, Ordering::AcqRel) {
+        return Probe::Slow(budget.as_millis() as u64);
+    }
+    struct Landed(InFlight);
+    impl Drop for Landed {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let landed = Landed(in_flight.clone());
+    let job = tokio::task::spawn_blocking(move || {
+        let _landed = landed;
+        probe()
+    });
     match tokio::time::timeout(budget, job).await {
         Ok(Ok(p)) => p,
         // The task itself died (panic / runtime shutdown): no verdict.

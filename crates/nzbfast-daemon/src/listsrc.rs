@@ -221,13 +221,27 @@ pub(super) fn set_list_sources(
     // added one starts clean rather than inheriting a stale error, and
     // drop the items they owned: a source the user deleted stops
     // watching what it added. Nothing downloaded is touched.
-    {
-        let live: std::collections::HashSet<u64> = list.iter().map(|s| s.id).collect();
-        d.lists.health.lock_ok().retain(|id, _| live.contains(id));
-        d.lists.items.lock_ok().retain(|i| live.contains(&i.src));
-    }
+    //
+    // ONE critical section with the swap, under the sources lock, and in
+    // the lock order `apply_outcome` takes (sources, then items, then
+    // health). Pruned first and swapped after under separate locks, a
+    // sync result landing between the two passed its authorization check
+    // against the OLD list and re-added a just-deleted source's items
+    // (18 Nov 2026 sweep B101).
     let persist = serde_json::to_value(&list).unwrap_or(json!([]));
-    *d.lists.sources.lock_ok() = list;
+    {
+        let mut sources = d.lists.sources.lock_ok();
+        let live: std::collections::HashSet<u64> = list.iter().map(|s| s.id).collect();
+        {
+            let mut items = d.lists.items.lock_ok();
+            items.retain(|i| live.contains(&i.src));
+            // A reorder of the sources is a reorder of who wins a title
+            // two of them carry (N-IDX-06).
+            nzbfast_meta::listsrc::order_by_sources(&mut items, &list);
+        }
+        d.lists.health.lock_ok().retain(|id, _| live.contains(id));
+        *sources = list;
+    }
     write_spool(d);
     // A source that just changed its defaults should restamp them now,
     // not in six hours.
@@ -318,12 +332,19 @@ pub(super) fn sync_one(d: &Arc<Daemon>, src: &ListSource) -> SyncOutcome {
 /// user deleted mid-fetch is gone from the live list; one they edited has a
 /// different fingerprint, and the answer we are holding was fetched under
 /// the OLD address, credential and rules.
-fn still_authorized(d: &Arc<Daemon>, src: &ListSource) -> bool {
-    d.lists
-        .sources
-        .lock_ok()
+fn still_authorized(sources: &[ListSource], src: &ListSource) -> bool {
+    sources
         .iter()
         .any(|s| s.id == src.id && s.fetch_fingerprint() == src.fetch_fingerprint())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: run between `apply_outcome`'s authorization check and
+    /// its first write - the window B101 is about. Thread-local, so it
+    /// reaches only the test that set it.
+    static APPLY_GAP: std::cell::Cell<Option<fn(&Arc<Daemon>)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Everything a sync does with what it fetched - the half with no
@@ -334,13 +355,23 @@ fn apply_outcome(d: &Arc<Daemon>, src: &ListSource, outcome: &SyncOutcome) {
     // reinserted the deleted source's items, wrote them to the spool,
     // republished its health and woke the watcher - so the account kept
     // auto-grabbing and came back after a restart (review sweep 12 Aug F6a).
-    if !still_authorized(d, src) {
+    //
+    // And the check and every write below are ONE critical section: the
+    // sources guard is held until health is written, so a delete cannot
+    // land between them (B101). Lock order sources, items, health - the
+    // order `set_list_sources` takes too.
+    let sources = d.lists.sources.lock_ok();
+    if !still_authorized(&sources, src) {
         info!(
             target: "list",
             "{}: deleted or changed while it was being fetched - discarding that result",
             src.name
         );
         return;
+    }
+    #[cfg(test)]
+    if let Some(gap) = APPLY_GAP.with(std::cell::Cell::get) {
+        gap(d);
     }
     let now = unix_now();
     let watching = {
@@ -356,6 +387,10 @@ fn apply_outcome(d: &Arc<Daemon>, src: &ListSource, outcome: &SyncOutcome) {
             src: src.id,
             item: item.clone(),
         }));
+        // Back into configured source order: the extend above moved this
+        // source to the END, and `union_watchlist`'s first-copy-wins
+        // would then flip its winner with every sync (N-IDX-06).
+        nzbfast_meta::listsrc::order_by_sources(&mut items, &sources);
         merged.len()
     };
     {
@@ -373,6 +408,7 @@ fn apply_outcome(d: &Arc<Daemon>, src: &ListSource, outcome: &SyncOutcome) {
         };
         health.insert(src.id, h);
     }
+    drop(sources);
 }
 
 /// One pass over the sources that are due. Returns how many it synced.
@@ -477,6 +513,8 @@ pub fn seed_lists(settings_path: &std::path::Path, spool: &std::path::Path) -> L
                             total - kept.len()
                         );
                     }
+                    let mut kept = kept;
+                    nzbfast_meta::listsrc::order_by_sources(&mut kept, &sources);
                     kept
                 } else {
                     s.items
@@ -631,6 +669,13 @@ pub fn plex_link_poll(d: &Arc<Daemon>, pin_id: &str) -> std::result::Result<Valu
         // The normal answer to almost every poll.
         return Ok(json!({"status": true, "linked": false}));
     }
+    // `list_sources`' own settings transaction, held across the mutation
+    // and its save: an edit of the source list landing in between would
+    // otherwise be written over by this snapshot, or write the old token
+    // back over this one (Gemini 4 sweep 10 Nov 2026, DT-11). Taken after
+    // the network poll, so a slow plex.tv never holds up a settings edit.
+    let tx = crate::settings::setting_tx("list_sources");
+    let _held = tx.lock_ok();
     // The PREVIOUS token, kept for the rollback below. A credential that
     // could not be written down must not stay live in memory: the restart
     // would silently un-link the account and nothing would have said so.
@@ -677,6 +722,12 @@ pub fn plex_link_poll(d: &Arc<Daemon>, pin_id: &str) -> std::result::Result<Valu
 /// stored one" everywhere else: there is otherwise no way to erase one.
 /// This is the comment's "one button forgets it".
 pub fn plex_forget(d: &Arc<Daemon>, src_id: u64) -> std::result::Result<Value, String> {
+    // One transaction with any `list_sources` edit, for the reason
+    // `plex_link_poll` gives: unheld, a concurrent save of the list could
+    // write the erased token straight back after this answered
+    // status:true (Gemini 4 sweep 10 Nov 2026, DT-11).
+    let tx = crate::settings::setting_tx("list_sources");
+    let _held = tx.lock_ok();
     let (sources, prev) = {
         let mut sources = d.lists.sources.lock_ok();
         let Some(s) = sources.iter_mut().find(|s| s.id == src_id) else {
@@ -922,6 +973,44 @@ mod tests {
         assert_eq!(d.lists.items.lock_ok().len(), 1);
     }
 
+    /// B101 (18 Nov 2026 sweep): a delete that lands between a sync's
+    /// authorization check and its writes must win - the deleted source's
+    /// items must not come back. The seam starts the delete on another
+    /// thread inside that window and gives it time to finish if nothing
+    /// holds it off.
+    #[test]
+    fn a_delete_inside_the_sync_window_is_not_undone_by_the_sync() {
+        let (_t, d) = daemon_in("delete-window");
+        set_list_sources(&d, "list_sources", &one("account", "", "tok")).unwrap();
+        let src = d.lists.sources.lock_ok()[0].clone();
+        let fetched = SyncOutcome::Fetched(vec![entry("tv", "The Bear")]);
+        static DELETER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+        APPLY_GAP.with(|g| {
+            g.set(Some(|d: &Arc<Daemon>| {
+                let d = d.clone();
+                *DELETER.lock_ok() = Some(std::thread::spawn(move || {
+                    set_list_sources(&d, "list_sources", "[]").unwrap();
+                }));
+                // Long enough for an unblocked delete to finish.
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }))
+        });
+        apply_outcome(&d, &src, &fetched);
+        APPLY_GAP.with(|g| g.set(None));
+        DELETER
+            .lock_ok()
+            .take()
+            .expect("the seam ran")
+            .join()
+            .unwrap();
+        assert!(d.lists.sources.lock_ok().is_empty(), "the delete landed");
+        assert!(
+            d.lists.items.lock_ok().iter().all(|i| i.src != src.id),
+            "the sync re-added a deleted source's items"
+        );
+        assert!(!d.lists.health.lock_ok().contains_key(&src.id));
+    }
+
     /// The invariant everything else hangs off: a fetch that failed
     /// changes NOTHING. Run on the mode where removal IS allowed, which
     /// is the only one where getting this wrong could unwatch anything.
@@ -1018,6 +1107,117 @@ mod tests {
         // tab would copy them into the user's list and the two writers
         // would start losing each other's rows.
         assert_eq!(d.watchlist.lock_ok().len(), 1);
+    }
+
+    /// Two sources carrying one title watch it ONCE, and always under the
+    /// SAME source's id, however the syncs interleave (N-IDX-06). Slots
+    /// are keyed on `"<item id>:"`, so a winner that flipped with each
+    /// sync would re-grab every episode under the other id on alternate
+    /// passes - the dedupe alone does not stop that, because each sync
+    /// moved its own source's items to the END of `lists.items`.
+    #[test]
+    fn two_sources_with_one_title_keep_one_stable_winner() {
+        let (_t, d) = daemon_in("two-src");
+        let mk = |id: u64| {
+            json!({
+                "id": id, "name": format!("plex {id}"), "kind": "plex", "mode": "rss",
+                "url": "https://x/y", "token": "", "enabled": true,
+                "interval_secs": 21600, "min_quality": "720p",
+                "target_quality": "1080p", "category": "tv", "upgrade": true,
+                "series_scope": "new",
+            })
+        };
+        let list = json!([mk(1), mk(2)]).to_string();
+        set_list_sources(&d, "list_sources", &list).unwrap();
+        let (a, b) = {
+            let s = d.lists.sources.lock_ok();
+            (s[0].clone(), s[1].clone())
+        };
+        let bear = || SyncOutcome::Fetched(vec![entry("tv", "The Bear")]);
+        let mut winners = Vec::new();
+        for src in [&a, &b, &a, &b] {
+            apply_outcome(&d, src, &bear());
+            let all = d.watch_items();
+            assert_eq!(all.len(), 1, "one title, one watch item: {all:?}");
+            winners.push(all[0].id);
+        }
+        let a_id = d
+            .lists
+            .items
+            .lock_ok()
+            .iter()
+            .find(|i| i.src == a.id)
+            .unwrap()
+            .item
+            .id;
+        assert!(winners.iter().all(|w| *w == a_id), "{winners:?} vs {a_id}");
+        // Reordering the sources reorders the winner, at once.
+        let list = json!([mk(2), mk(1)]).to_string();
+        set_list_sources(&d, "list_sources", &list).unwrap();
+        let b_id = d
+            .lists
+            .items
+            .lock_ok()
+            .iter()
+            .find(|i| i.src == b.id)
+            .unwrap()
+            .item
+            .id;
+        assert_eq!(d.watch_items()[0].id, b_id);
+    }
+
+    /// Run `f` on a thread while the settings transaction `name` is held
+    /// here, and answer whether it finished before the hold was released.
+    /// It must not have: a writer outside the transaction is the race.
+    fn ran_outside_tx(name: &str, f: impl FnOnce() + Send + 'static) -> bool {
+        let tx = crate::settings::setting_tx(name);
+        let held = tx.lock_ok();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let h = std::thread::spawn(move || {
+            f();
+            let _ = done_tx.send(());
+        });
+        let early = done_rx
+            .recv_timeout(std::time::Duration::from_millis(200))
+            .is_ok();
+        drop(held);
+        h.join().unwrap();
+        early
+    }
+
+    /// DT-11 (Gemini 4 sweep, 10 Nov 2026): the three writers that
+    /// persist a settings key from outside `apply_and_save` take that
+    /// key's transaction, so an edit of the same key cannot interleave
+    /// between their read and their save.
+    #[test]
+    fn writers_outside_the_setter_take_the_settings_transaction() {
+        let (_t, d) = daemon_in("settingtx");
+        set_list_sources(&d, "list_sources", &one("account", "", "tok")).unwrap();
+        let d2 = d.clone();
+        assert!(
+            !ran_outside_tx("list_sources", move || {
+                plex_forget(&d2, 7).unwrap();
+            }),
+            "plex_forget wrote list_sources outside its transaction"
+        );
+        let d2 = d.clone();
+        assert!(
+            !ran_outside_tx("verify_mode", move || {
+                crate::settings::apply_and_save(&d2, "fast_verify", "0").unwrap();
+            }),
+            "set_fast_verify wrote verify_mode outside its transaction"
+        );
+        #[cfg(feature = "indexer")]
+        {
+            *d.index_interests.lock_ok() = "books".into();
+            let d2 = d.clone();
+            assert!(
+                !ran_outside_tx("index_groups", move || {
+                    crate::groupscan::apply_interests(&d2);
+                }),
+                "apply_interests wrote index_groups outside its transaction"
+            );
+        }
     }
 
     /// Forget is its own action precisely because blank-means-keep: with

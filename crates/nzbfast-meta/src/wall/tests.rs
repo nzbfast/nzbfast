@@ -806,6 +806,41 @@ fn wikidata_candidate_picking_honors_year_and_p345() {
     );
 }
 
+/// Gemini4 AIU-20. P345 is free text on a public wiki and its value is
+/// interpolated into an OMDb URL, so only a real tconst is taken; a
+/// candidate whose P345 is anything else is skipped like one with none.
+#[test]
+fn wikidata_p345_must_be_a_real_tconst() {
+    use super::wikidata::is_tconst;
+    assert!(is_tconst("tt0133093"));
+    assert!(is_tconst("tt12345678"));
+    for bad in [
+        "",
+        "tt",
+        "0133093",
+        "tt01&apikey=x",
+        "tt0133093 ",
+        "nm0000206",
+    ] {
+        assert!(!is_tconst(bad), "{bad:?}");
+    }
+    let search: serde_json::Value =
+        serde_json::from_str(r#"{"search":[{"id":"Q1"},{"id":"Q2"}]}"#).unwrap();
+    let entities: serde_json::Value = serde_json::from_str(
+        r#"{"entities":{
+          "Q1":{"claims":{"P345":[{"mainsnak":{"datavalue":{"value":"tt1&i=tt2"}}}]}},
+          "Q2":{"claims":{"P345":[{"mainsnak":{"datavalue":{"value":"tt0133093"}}}]}}
+        }}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        pick_wikidata_imdb(&search, &entities, 0).as_deref(),
+        Some("tt0133093")
+    );
+    // And the OMDb lookup refuses one outright, before any request.
+    assert!(omdb_lookup_imdb("k", "tt1&i=tt2").is_none());
+}
+
 #[test]
 fn anilist_parses_and_rescales_score() {
     let v: serde_json::Value = serde_json::from_str(
@@ -1476,5 +1511,33 @@ fn a_retry_never_cuts_into_a_long_retry_after() {
     assert!(
         matches!(outcome(false), Outcome::Transient { .. }),
         "giving up on a refusal is could-not-ask, never an answer"
+    );
+}
+
+/// Gemini4 AIU-16. A 200 whose body is not an image (a CDN error page,
+/// a captive portal, a JSON error) is no image, never cached art.
+/// NEGATIVE CONTROL, run: drop `!looks_image` from `vet_image_body` and
+/// the HTML and JSON bodies come back Ok.
+#[test]
+fn an_art_body_that_is_not_an_image_is_refused() {
+    let cap = 4 * 1024 * 1024;
+    for bad in [
+        &b"<html><body>Sign in to the WiFi</body></html>"[..],
+        b"{\"status_code\":34}",
+        b"",
+    ] {
+        assert_eq!(
+            vet_image_body(bad.to_vec(), cap),
+            Err(ArtMiss::NoImage),
+            "{:?}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+    let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 0x10];
+    assert_eq!(vet_image_body(jpeg.clone(), cap), Ok(jpeg.clone()));
+    assert_eq!(
+        vet_image_body(jpeg, 3),
+        Err(ArtMiss::NoImage),
+        "past the cap"
     );
 }

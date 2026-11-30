@@ -1,20 +1,25 @@
 //! Differential fuzz of nzbkit::urlauth (`url_host` / `url_netloc`)
-//! against the `url` crate - the parser ureq actually dials with.
+//! against the `url` crate - the parser ureq 2 dialled with.
 //!
 //! Why this exists (M12 follow-up): the daemon's origin-bound fetch
 //! rules compare `url_netloc(origin_url)` against the netloc ureq hands
-//! its resolver, which ureq builds from the `url` crate's parse
-//! (`host_str():port_or_known_default()`). If the hand-rolled parser
-//! drifts from that spelling, the origin comparison silently never
+//! its resolver. Under ureq 2 ureq built that from the `url` crate's
+//! parse (`host_str():port_or_known_default()`), which is the oracle
+//! below. Since the ureq 3 port (26fd70bcb3) ureq parses with
+//! `http::Uri`, and the resolver-side netloc is `uri_netloc` in
+//! nzbfast-core's netfetch.rs (`DefaultResolver::host_and_port` over
+//! the `Uri`'s authority), so this target now checks agreement with the
+//! WHATWG reading rather than with the dialler itself. If the
+//! hand-rolled parser drifts from that spelling, the origin comparison silently never
 //! matches and every private target is refused - a "guard works!" that
 //! has actually broken every LAN indexer. And in the port-blind
 //! `url_host` direction, a divergence where OURS names the origin while
-//! ureq dials somewhere else is the backslash-authority bug shape all
-//! over again. The unit tests pin the known cases; this target covers
+//! the WHATWG reading names somewhere else is the backslash-authority
+//! bug shape (ureq 2 dialled that reading) all over again. The unit tests pin the known cases; this target covers
 //! the class.
 //!
-//! Known, accepted divergences (each skipped below, matching the docs
-//! on `url_netloc`): the `url` crate punycodes IDN hosts,
+//! Known, accepted divergences (each skipped below; `url_netloc`'s
+//! docs name only the IDN one): the `url` crate punycodes IDN hosts,
 //! percent-decodes authorities, strips tabs/newlines/leading controls,
 //! coerces numeric-tailed hosts to IPv4 (`0x7f.1` -> `127.0.0.1`),
 //! canonicalizes IPv6 literals, and skips any extra slashes after the
@@ -136,13 +141,14 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
     // No known divergence applies: ours must now agree exactly with the
-    // spelling ureq dials and hands its resolver. An empty answer here
+    // `url` crate's spelling, which is what ureq 2 dialled and handed
+    // its resolver (see the module docs for ureq 3). An empty answer here
     // is NOT acceptable - that is the every-LAN-indexer-refused drift.
     let their_host = u.host_str().unwrap_or("");
     let their_port = u.port_or_known_default().unwrap_or(0);
     assert_eq!(
         host, their_host,
-        "url_host disagrees with the parser ureq dials with: {s:?}"
+        "url_host disagrees with the url crate (the parser ureq 2 dialled with): {s:?}"
     );
     assert_eq!(
         netloc,

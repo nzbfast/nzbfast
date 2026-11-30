@@ -208,8 +208,12 @@ struct ProgressSheet: View {
         guard app.capabilities.pause else { return false }
         // A posting set's PAR2 half IS a create, so the same capability
         // speaks for it.
+        // QUEUED AND PAUSED ALWAYS QUALIFY: a queued job is held by Pause since the
+        // 18 Nov 2026 Mythos sweep (the core reads it `paused` at once), and a job
+        // reading Paused must be resumable whatever the fold can do. This read
+        // `== .queued` alone, so a create held while queued showed Resume disabled.
         if (job.kind == .create || job.kind == .postingSet) && !app.capabilities.pause_in_fold {
-            return job.state == .queued
+            return job.state == .queued || job.state == .paused
         }
         return true
     }

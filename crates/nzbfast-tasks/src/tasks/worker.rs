@@ -103,7 +103,7 @@ struct Runner {
     /// (and its period) are live settings now.
     ledger: Option<QuotaLedger>,
     /// In-flight statfs probe for the min-free guard (≤1 outstanding).
-    disk_probe: Option<tokio::task::JoinHandle<Option<u64>>>,
+    disk_probe: Option<super::runner::DiskProbe>,
     /// §156 item 7: the no-servers guard's config read, on the blocking
     /// pool under the same one-outstanding rule.
     server_probe: ServerProbe,
@@ -489,6 +489,15 @@ fn start_gap_refusal(j: &Job, insurance: bool) -> bool {
         }
 }
 
+/// Has a pause, a suspension or a delete reached this picked row while
+/// a pre-start arm awaited the network? The arms ask before they stamp
+/// a terminal verdict (DT-21).
+fn paused_or_gone(d: &Arc<Daemon>, job: &Arc<Mutex<Job>>, insurance: bool) -> bool {
+    let still_ours = d.queue.lock_ok().iter().any(|q| Arc::ptr_eq(q, job));
+    let j = job.lock_ok();
+    !still_ours || j.tombstone || j.suspended || (j.paused && !insurance)
+}
+
 /// The pre-pipeline arms' re-check (`start_next`, right before the hub is
 /// claimed): did the user PAUSE this job while the start sample or the
 /// pre-flight sweep held the runner? `None` means launch.
@@ -628,6 +637,9 @@ async fn start_next(st: &mut Runner, quick: bool, carry: Carry<'_>, spill: Optio
             return Start::Ended;
         }
         j.state = JobState::Downloading;
+        // B125 (18 Nov 2026 sweep): the first write of this run is about
+        // to happen - see `Job::stamp_run_began`.
+        j.stamp_run_began();
         // An insurance pick is a background errand, not the user's
         // download starting - see the helper for what it skips.
         if !insurance {
@@ -671,6 +683,17 @@ async fn start_next(st: &mut Runner, quick: bool, carry: Carry<'_>, spill: Optio
         );
         warn!(target: "queue", "{detail}");
         d.note_event("indexer", detail);
+    }
+
+    // The rendezvous above can wait out an index pass, and a pause or
+    // queue pause landing in it used to reach the three arms below,
+    // which dial NNTP probes and can stamp a TERMINAL verdict - failing
+    // a job the user had just paused, or completing a library entry's
+    // `.strm` under it (Gemini 4 sweep 10 Nov 2026, DT-21). Asked here
+    // as well as after the arms, where it already stood.
+    if let Some(ended) = prestart_gap_refusal(&d, &job, &nzo_id, insurance) {
+        job_ended_before_pipeline(&d, carry.overlapping());
+        return ended;
     }
 
     // What the three arms that can end this job before any pipeline

@@ -285,10 +285,46 @@ fn bridge_obfuscated_by_length(
         let Some(fi) = super::dupefill::donor_file_by_length(nzb, set, f.length) else {
             continue;
         };
+        // THE NECESSARY CONDITION ABOVE DOES NOT HOLD, and this is the
+        // guard it was standing in for (Gemini 4 sweep EE-16, 10 Nov
+        // 2026). The true carrier is outside the window whenever the NZB
+        // itself lists it short - an incomplete post, segments the
+        // indexer never saw - and a companion that happens to sit inside
+        // it (`featurette.mkv` at 1.02 against a `movie.mkv` member) was
+        // then struck from the plan at rc=0. The length bridge exists for
+        // OBFUSCATED carriers, so a candidate whose subject already names
+        // a real, different file is that file and never this member. Not
+        // "exclude every `want` value": an obfuscated carrier is in
+        // `want` too, under its hash, and is exactly what must bridge.
+        if let Some(hint) = nzb.files[fi].filename_hint_lenient()
+            && nzbkit::release::stem_is_a_name(hint)
+            && fold(hint) != key
+        {
+            continue;
+        }
         want.insert(key, fi);
         bridged += 1;
     }
     bridged
+}
+
+/// `donate_whole_files` off the async worker (B079, 18 Nov 2026 sweep).
+///
+/// This pass is awaited from the job's task on the daemon runtime, and
+/// the donation is whole-file MD5 screens plus full COPIES (it copies by
+/// design): a promoted spare, a parked switch or a heal job can move tens
+/// of GB here, and doing it inline blocked one runtime worker for minutes
+/// with no yield point - the other jobs' fetch and decode tasks, timers
+/// and whatever sat in that worker's local queue waited behind it.
+/// `blocking_db` is `block_in_place` on a multi-thread runtime (the
+/// worker hands its other tasks off) and inline on `current_thread`, so
+/// the CLI path is unchanged.
+fn donate_off_runtime(
+    set: &nzbkit::par2::Par2Set,
+    donors: &[PathBuf],
+    out_dir: &Path,
+) -> Vec<nzbkit::par2repair::Donation> {
+    crate::persist::blocking_db(|| nzbkit::par2repair::donate_whole_files(set, donors, out_dir))
 }
 
 pub(super) async fn adopt_from_donors(
@@ -325,7 +361,10 @@ pub(super) async fn adopt_from_donors(
     // already swept, or unreadable - can never repay it. The second
     // half of the question is asked below, once `want` is built: a
     // donor with nothing to give is not the same as nothing to find.
-    let donors_offer = nzbkit::par2repair::donor_candidates(donors, out_dir);
+    // B079: every disk leg of this pass runs under `blocking_db`, as
+    // build_intake's do - see `donate_off_runtime`.
+    let donors_offer =
+        crate::persist::blocking_db(|| nzbkit::par2repair::donor_candidates(donors, out_dir));
     // Which member names this NZB actually posts, so a member the plan
     // could not strike out is never copied: bytes in `out_dir` under a
     // name no slot writes are bytes the fetch would then write a second
@@ -400,7 +439,7 @@ pub(super) async fn adopt_from_donors(
     // yet. A size-only arm would be the rule with its one guard removed.
     if donors_offer == 0
         && !a_donation_may_already_be_here(
-            &nzbkit::par2repair::placed_names(out_dir),
+            &crate::persist::blocking_db(|| nzbkit::par2repair::placed_names(out_dir)),
             &want,
             &unfetched,
         )
@@ -447,7 +486,7 @@ pub(super) async fn adopt_from_donors(
     if set.files.is_empty() {
         return out;
     }
-    let placed = nzbkit::par2repair::donate_whole_files(&set, donors, out_dir);
+    let placed = donate_off_runtime(&set, donors, out_dir);
     // Copied off a donor, or recognised where an earlier pass of THIS
     // job left it: the plan strikes the articles either way, and the
     // log has to say which, because they are two different facts about
@@ -842,6 +881,34 @@ mod tests {
         assert_eq!(want.get(&fold("readme.txt")), Some(&0));
     }
 
+    /// Gemini 4 sweep EE-16: the true obfuscated carrier is listed SHORT
+    /// in the NZB (outside the window) and a NAMED companion sits inside
+    /// it. Bridging the member to the companion struck the companion
+    /// from the fetch plan at rc=0. A candidate whose subject names a
+    /// real, different file is never the carrier.
+    #[test]
+    fn a_named_companion_in_the_window_is_never_the_obfuscated_carrier() {
+        const LEN: u64 = 4 << 20;
+        let n = posting(&[
+            // The carrier, NZB-listed at well under the member's length.
+            ("a1b2c3d4e5f60718", &[LEN * 9 / 10]),
+            // A different, NAMED file whose size lands in the window.
+            ("featurette.mkv", &[encoded_for(LEN)]),
+        ]);
+        let set = par2_set(&[("movie.mkv", LEN)]);
+        let mut want = wanted_names(&n);
+        assert_eq!(bridge_obfuscated_by_length(&n, &set, &mut want), 0);
+        assert!(
+            !want.contains_key(&fold("movie.mkv")),
+            "the member must never resolve to a file that names itself"
+        );
+        // The trap the sweep recorded: an obfuscated candidate is in
+        // `want` too, and must still bridge.
+        let lone = posting(&[("a1b2c3d4e5f60718", &[encoded_for(LEN)])]);
+        let mut w = wanted_names(&lone);
+        assert_eq!(bridge_obfuscated_by_length(&lone, &set, &mut w), 1);
+    }
+
     /// Ambiguity refuses, exactly as two NZB files posting one NAME
     /// refuse in the `want` build above. A wrong pairing here spends a
     /// fetch, so the rule is unique-or-refuse and never nearest-match.
@@ -898,5 +965,85 @@ mod tests {
             (1.0322..=1.0324).contains(&ratio),
             "fixture ratio {ratio:.5} has drifted off the measured median 1.03232"
         );
+    }
+
+    /// B079: the donation's whole-file MD5s and copies run off the async
+    /// worker. On a ONE-worker runtime nothing else can run while that
+    /// worker is held, so a ticker task that advances during the call
+    /// proves the worker was handed off (`block_in_place`), and the
+    /// donation still places the member.
+    /// NEGATIVE CONTROL, run: calling `donate_whole_files` directly here
+    /// leaves the ticker at exactly zero ticks for the whole call.
+    #[test]
+    fn the_donation_runs_off_the_async_worker() {
+        let root = std::env::temp_dir().join(format!("nzbfast-b079-donor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let donor = root.join("donor");
+        let out = root.join("out");
+        std::fs::create_dir_all(&donor).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        let member = donor.join("m.bin");
+        let data: Vec<u8> = (0..(24u32 << 20))
+            .map(|i| (i.wrapping_mul(2654435761) >> 11) as u8)
+            .collect();
+        std::fs::write(&member, &data).unwrap();
+        let made = nzbkit::par2gen::create_into(
+            &root,
+            &[nzbkit::par2gen::Member {
+                name: "m.bin".into(),
+                path: member.clone(),
+            }],
+            "m",
+            &nzbkit::par2gen::Par2Spec {
+                redundancy_pct: 0,
+                block_size: Some(1 << 20),
+            },
+        )
+        .expect("par2gen builds the index");
+        let index = std::fs::read(root.join(&made[0])).unwrap();
+        let sets = nzbkit::live::LiveVerifier::new(1)
+            .activate(&[&index])
+            .expect("the index activates");
+        let set = sets[0].clone();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let ticks = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        // SPAWNED, not run by `block_on` directly: `block_on`'s own future
+        // runs on the calling thread, where blocking it holds nothing the
+        // ticker needs. A spawned task runs on the runtime's one worker,
+        // which is the thread production blocks.
+        let (placed, during) = rt
+            .block_on(rt.spawn({
+                let ticks = ticks.clone();
+                let donors = vec![donor.clone()];
+                let out = out.clone();
+                async move {
+                    let t = ticks.clone();
+                    let ticker = tokio::spawn(async move {
+                        loop {
+                            t.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                        }
+                    });
+                    // Let the ticker get going before the call.
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    let before = ticks.load(std::sync::atomic::Ordering::Relaxed);
+                    let placed = donate_off_runtime(&set, &donors, &out);
+                    let during = ticks.load(std::sync::atomic::Ordering::Relaxed) - before;
+                    ticker.abort();
+                    (placed, during)
+                }
+            }))
+            .expect("the test task completes");
+        assert_eq!(placed.len(), 1, "the member is donated");
+        assert_eq!(std::fs::read(out.join("m.bin")).unwrap(), data);
+        assert!(
+            during > 0,
+            "nothing else ran on the runtime while the donation hashed and copied 24 MiB"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

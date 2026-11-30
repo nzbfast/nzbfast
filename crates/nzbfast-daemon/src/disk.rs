@@ -195,6 +195,26 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+/// Test seam: runs `park_on_full_disk`'s hook for the keyed job between
+/// the free-space probe and the requeue - the window B091 is about.
+/// Keyed by nzo_id, like `postproc::TAIL_GEN_BARRIER`, so a parallel
+/// test never trips another's.
+#[cfg(test)]
+pub(crate) static DISK_PARK_GAP: Mutex<Option<(String, fn(&Arc<Mutex<Job>>))>> = Mutex::new(None);
+
+#[cfg(test)]
+fn disk_park_gap(job: &Arc<Mutex<Job>>) {
+    let id = job.lock_ok().nzo_id.clone();
+    let hook = DISK_PARK_GAP
+        .lock_ok()
+        .as_ref()
+        .filter(|(k, _)| *k == id)
+        .map(|(_, f)| *f);
+    if let Some(f) = hook {
+        f(job);
+    }
+}
+
 /// Mid-download disk full (the fast halt in get/workers.rs): when the
 /// min-free guard is armed AND the output volume is still under its
 /// floor, prefer the guard's existing hold over a hard Failed - the job
@@ -209,11 +229,22 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 /// `spawn_download_worker`'s tail task in tasks.rs for the size gate
 /// (the §91 rule: the gate forces fixes into helpers), and it lives
 /// with the free-space measurement it is built on.
+///
+/// `gen0` is the round the tail was run for. The free-space probe awaits
+/// for up to two seconds with no lock held, so the tombstone read before
+/// it is stale by the time the requeue writes: a delete (with files)
+/// landing in that window was answered "files pending", and the requeue
+/// then stamped the orphaned record Queued and returned past `park_gen`,
+/// so its payload, its `reserved` folder and its masked spool copy were
+/// never released (18 Nov 2026 sweep B091). So the test is made again
+/// after the await, against both the tombstone and the generation, and a
+/// record that moved falls through to the caller's fenced path.
 pub(crate) async fn park_on_full_disk(
     d: &Arc<Daemon>,
     job: &Arc<Mutex<Job>>,
     err: Option<&anyhow::Error>,
     on_disk_bytes: u64,
+    gen0: (u32, u64),
 ) -> bool {
     let disk_full_hold = err.is_some_and(|e| crate::disk_full_mid_download(&e.to_string()))
         && !job.lock_ok().tombstone
@@ -241,8 +272,24 @@ pub(crate) async fn park_on_full_disk(
     if !disk_full_hold {
         return false;
     }
+    #[cfg(test)]
+    disk_park_gap(job);
+    let still_ours = |j: &Job| !j.tombstone && Daemon::same_generation(j, Some(gen0));
+    let id = {
+        let j = job.lock_ok();
+        if !still_ours(&j) {
+            return false;
+        }
+        j.nzo_id.clone()
+    };
+    crate::postproc::release_requeued_tail(d, &id);
     {
         let mut j = job.lock_ok();
+        // Again under the hold that writes, so the test and the requeue
+        // are one operation (the release above takes no job lock).
+        if !still_ours(&j) {
+            return false;
+        }
         j.state = JobState::Queued;
         j.downloaded_bytes = on_disk_bytes;
         // Same as the pause requeue: the abort's whyslow verdict and
@@ -265,4 +312,54 @@ pub(crate) async fn park_on_full_disk(
     );
     d.save_queue();
     true
+}
+
+#[cfg(test)]
+mod full_disk_park_tests {
+    use super::*;
+
+    fn halted(d: &Arc<Daemon>, id: &str) -> Arc<Mutex<Job>> {
+        let out = crate::naming::out_dir(d).join(id);
+        std::fs::create_dir_all(&out).unwrap();
+        let job = Arc::new(Mutex::new(crate::testutil::job(serde_json::json!({
+            "nzo_id": id,
+            "name": id,
+            "nzb_path": out.with_extension("nzb").to_string_lossy(),
+            "state": "Downloading",
+            "out_dir": out.to_string_lossy(),
+        }))));
+        // Set by hand: a record loaded as Downloading reads back Queued.
+        job.lock_ok().state = JobState::Downloading;
+        d.queue.lock_ok().push_back(job.clone());
+        job
+    }
+
+    /// B091 (18 Nov 2026 sweep): what lands while the free-space probe
+    /// awaits - a delete, or a retry moving the generation - must stop
+    /// the requeue. Untouched, the same record parks (the control).
+    #[tokio::test]
+    async fn a_record_that_moved_during_the_probe_is_not_requeued() {
+        let dir = std::env::temp_dir().join(format!("nzbfast-diskpark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = crate::testutil::test_daemon(&dir);
+        d.min_free.store(u64::MAX, Ordering::Relaxed);
+        let err = anyhow::anyhow!("out of disk space while writing");
+        let cases: [(&str, fn(&Arc<Mutex<Job>>), bool); 3] = [
+            ("diskpark-control", |_| {}, true),
+            ("diskpark-deleted", |j| j.lock_ok().tombstone = true, false),
+            ("diskpark-retried", |j| j.lock_ok().retries += 1, false),
+        ];
+        for (id, poke, parks) in cases {
+            let job = halted(&d, id);
+            let gen0 = Daemon::record_generation(&job.lock_ok());
+            *DISK_PARK_GAP.lock_ok() = Some((id.to_string(), poke));
+            let parked = park_on_full_disk(&d, &job, Some(&err), 4096, gen0).await;
+            *DISK_PARK_GAP.lock_ok() = None;
+            assert_eq!(parked, parks, "{id}");
+            let state = job.lock_ok().state;
+            assert_eq!(state == JobState::Queued, parks, "{id}: state {state:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

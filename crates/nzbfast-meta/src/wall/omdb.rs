@@ -41,7 +41,8 @@ pub(super) fn parse_omdb(v: &serde_json::Value) -> Option<TitleMeta> {
 /// OMDb: movie metadata by title (+year hint).
 pub fn omdb_lookup(key: &str, title: &str, year: u32) -> Option<TitleMeta> {
     let mut url = format!(
-        "https://www.omdbapi.com/?apikey={key}&type=movie&t={}",
+        "https://www.omdbapi.com/?apikey={}&type=movie&t={}",
+        percent_encode(key),
         percent_encode(title)
     );
     if year > 0 {
@@ -53,9 +54,18 @@ pub fn omdb_lookup(key: &str, title: &str, year: u32) -> Option<TitleMeta> {
 /// OMDb: exact lookup by IMDb tconst (Wikidata resolves those keyless,
 /// so an OMDb title-miss often still lands via the id).
 pub fn omdb_lookup_imdb(key: &str, tconst: &str) -> Option<TitleMeta> {
+    // Both are interpolated into a query string: the key is the user's
+    // free text and the tconst came off Wikidata (Gemini4 AIU-20).
+    if !super::wikidata::is_tconst(tconst) {
+        return None;
+    }
     get_json(
         Provider::Omdb,
-        &format!("https://www.omdbapi.com/?apikey={key}&i={tconst}"),
+        &format!(
+            "https://www.omdbapi.com/?apikey={}&i={}",
+            percent_encode(key),
+            percent_encode(tconst)
+        ),
     )
     .as_ref()
     .and_then(parse_omdb)

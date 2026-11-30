@@ -327,6 +327,23 @@ mod tests {
 
     use super::*;
 
+    /// nzbfast (README-nzbfast.md item 14, Gemini4 sweep VC-12): RISC-V
+    /// formed its PC with a checked `self.pos + i`, unlike every sibling
+    /// filter, and panicked past `usize::MAX`. The buffer carries a JAL
+    /// and AUIPC pairs so the PC sites are reached.
+    #[test]
+    fn large_start_pos_does_not_panic_riscv() {
+        let mut data = [0u8; 64];
+        data[4] = 0xEF; // JAL, rd = x0, at a nonzero offset past the start
+        data[12] = 0x17; // AUIPC
+        data[16] = 0x97; // AUIPC rd = x1
+        data[20] = 0x67; // JALR
+        data[21] = 0x80;
+        let mut reader = BcjReader::new_riscv(Cursor::new(data), usize::MAX);
+        let mut out = Vec::new();
+        copy(&mut reader, &mut out).unwrap();
+    }
+
     #[test]
     fn large_start_pos_does_not_panic() {
         let data = [0u8; 64];

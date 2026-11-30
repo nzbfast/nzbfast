@@ -156,7 +156,7 @@ pub fn reextract_dir_outcome(
             // Strays travel out by name and weight - see
             // `crate::rarfix::obf_outcome`.
             return Ok(crate::rarfix::obf_outcome(
-                extract_obfuscated_rar(dir, &obf, password, 1),
+                extract_obfuscated_rar(dir, &obf, password, true, None),
                 password.is_some(),
             ));
         }
@@ -267,11 +267,16 @@ pub fn reextract_dir_outcome(
     // nzbfast entry points (`serve`, the CLI's `run`, `embedded_init`)
     // publish one before anything can reach this path - so this pass gets
     // the operator's 45% slice without a second copy of the arithmetic.
-    // Audited the same day: no FrontierBuffer can fill here for two
-    // independent reasons - `set_protect_sources` below gates off all four
-    // container attaches (extract/chase.rs, sevenz.rs, zip.rs, tar.rs),
-    // and this extractor is not in an `Arc`, so `self_weak` never
-    // upgrades and every attach declines regardless. Ordinary holds CAN
+    // Audited the same day: no FrontierBuffer can fill here -
+    // `set_protect_sources` below gates off all four container attaches
+    // (extract/chase.rs, sevenz.rs, zip.rs, tar.rs). This root extractor
+    // is not in an `Arc` either, so its own `self_weak` never upgrades.
+    // That half does NOT hold for a nested child, which `ensure_child`
+    // gives a live `self_weak`, and the child does NOT inherit
+    // `protect_sources` - its fallback is how a plain member is
+    // delivered, so it must write. What keeps a child (or the root's
+    // member writer) off a SOURCE volume is the name reservation below
+    // (sweep 18 Nov 2026 B119). Ordinary holds CAN
     // still accumulate, though: the volumes below are fed whole and in
     // `vol_sort_key` order, which an obfuscated set has no ordering for,
     // so a continuation volume fed first holds its bytes until the head
@@ -279,6 +284,13 @@ pub fn reextract_dir_outcome(
     // to the unrar rung) but it is exactly the RAM the operator sized.
     let ex = Extractor::new(dir, rars.len(), true);
     ex.set_protect_sources();
+    // And the volumes' own names are taken, so a member named like one
+    // cannot be written over the file this loop is reading (B119).
+    ex.reserve_source_names(
+        rars.iter()
+            .filter_map(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned()),
+    );
     // Same two bounds as the download path, with the on-disk volume set
     // standing in for the NZB's posted bytes: an inner file's declared
     // unpacked_size is still an untrusted header vint after a repair.
@@ -467,7 +479,9 @@ pub fn reextract_dir_outcome(
         // never by what the volumes did, and `collect_container_split_sets`
         // will not join a `.par2`/`.par`/`.rev`/`.sfv` base in the first
         // place. A refusal anywhere leaves every part exactly where it was.
-        Err(_) if rescue_split_after_failed_unpack(dir, password) => {
+        // `Err(None)` only, as at the get tail's two: a named reason is a
+        // bomb verdict, and joining writes the container again (EE-13).
+        Err(None) if rescue_split_after_failed_unpack(dir, password) => {
             Ok(Ok(crate::rarfix::UnpackOutcome::default()))
         }
         // G2 (TODO 358 pre-release sweep, review lane 4 item 3): the feed
@@ -2152,6 +2166,9 @@ pub async fn fetch_and_repair(
     // and the claim this closes, `repair-report-name-vs-path-render`.
     mismatches: &mut Vec<(String, String)>,
 ) -> Result<bool> {
+    // ONE claim map for every fetch this repair makes, so the escalation
+    // can never truncate a volume the first batch landed (B123).
+    let claims = sidefetch::VolumeClaims::default();
     // §282 item 4: the most recent measurement of whether this source
     // will serve this recovery set at all. Seeded from the declined
     // mapped attempt, overwritten by each of this function's own
@@ -2335,13 +2352,14 @@ pub async fn fetch_and_repair(
                 dl_bytes as f64 / 1e6
             );
             let pulled = cpu
-                .without_permit(fetch_volumes(
+                .without_permit(sidefetch::fetch_volumes_claiming(
                     servers,
                     nzb,
                     out_dir,
                     &buf_pool,
                     &fetched_files,
                     cancel,
+                    &claims,
                 ))
                 .await?;
             wire = pulled;
@@ -2452,8 +2470,8 @@ pub async fn fetch_and_repair(
     // a ladder that got here, usually the largest sample it takes. See
     // the verdict at the bottom of this function.
     wire = cpu
-        .without_permit(fetch_volumes(
-            servers, nzb, out_dir, &buf_pool, &remaining, cancel,
+        .without_permit(sidefetch::fetch_volumes_claiming(
+            servers, nzb, out_dir, &buf_pool, &remaining, cancel, &claims,
         ))
         .await?;
     // Shadows the pre-escalation verdict on purpose: this pass ran with

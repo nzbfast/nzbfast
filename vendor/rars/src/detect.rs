@@ -12,6 +12,13 @@ pub const RAR50_SIGNATURE: &[u8; 8] = b"Rar!\x1a\x07\x01\x00";
 /// bundled runtime) can push the offset past 1 MiB.
 pub const SFX_SCAN_LIMIT: usize = 8 * 1024 * 1024;
 
+/// How many bytes a FILE-backed scan must read for `find_archive_start(..,
+/// SFX_SCAN_LIMIT)` to see everything it can match: a signature may START
+/// at `SFX_SCAN_LIMIT` and runs `MAX_SIGNATURE_LEN` past it. Reading only
+/// the limit cut such a signature off and refused a valid SFX archive
+/// (nzbfast-local change, 10 Nov 2026, Gemini4 sweep VC-08).
+pub(crate) const SFX_SCAN_READ_LEN: usize = SFX_SCAN_LIMIT + MAX_SIGNATURE_LEN;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ArchiveSignature {
@@ -25,7 +32,10 @@ pub fn detect_archive_family(input: &[u8]) -> Option<ArchiveSignature> {
 }
 
 const SIGNATURES: &[&[u8]] = &[RAR50_SIGNATURE, RAR15_SIGNATURE, RAR13_SIGNATURE];
-const MAX_SIGNATURE_LEN: usize = {
+/// `pub(crate)` so the file-backed scans can read the signature tail past
+/// `SFX_SCAN_LIMIT` (nzbfast-local change, 10 Nov 2026, Gemini4 sweep
+/// VC-08; see `SFX_SCAN_READ_LEN`).
+pub(crate) const MAX_SIGNATURE_LEN: usize = {
     let mut max_len = 0;
     let mut i = 0;
     while i < SIGNATURES.len() {

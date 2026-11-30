@@ -113,11 +113,15 @@ impl LiveVerifier {
         // above and the re-match, so this slot ends the article with no
         // binding at all - and its gate cell is still engaged at
         // whatever watermark the dropped binding reached (F13). It STAYS
-        // engaged: a re-match on a later article re-engages from zero,
-        // and a reader that had already seen a release would never
-        // consult the gate again (the frontier caches with `fetch_max`),
-        // so the rebound slot would be ungated. `finish_slot_from`
-        // releases it if no later article rebinds this slot.
+        // engaged, because a reader that had already seen a release
+        // would never consult the gate again (the frontier caches with
+        // `fetch_max`), so a slot that rebinds would be ungated.
+        // `finish_slot_from` releases it if no later article rebinds
+        // this slot. A re-match does NOT re-engage from zero, which this
+        // note claimed until the 30 Nov 2026 sweep (A10): `engage` is a
+        // no-op on an engaged cell, so the rebound slot keeps the
+        // dropped binding's mark until its own claims pass it. See the
+        // note beside `VerifyGate::advance`.
         s.try_match(slot, active, true);
     }
 

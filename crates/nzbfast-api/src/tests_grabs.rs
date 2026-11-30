@@ -2392,9 +2392,10 @@ fn private_fetch_ips_cover_the_lan_and_the_forbidden_set() {
     }
 }
 
-/// `url_netloc` has to spell a URL the way ureq spells it for its
-/// resolver (`host:port`, scheme default filled in), or the origin
-/// comparison never matches and every private target is refused.
+/// `url_netloc` has to spell a URL the way the resolver side spells it
+/// (`uri_netloc` in nzbfast-core's netfetch.rs: `host:port`, scheme
+/// default filled in), or the origin comparison never matches and every
+/// private target is refused.
 #[test]
 fn url_netloc_matches_ureqs_spelling() {
     let n = super::url_netloc;
@@ -2410,8 +2411,11 @@ fn url_netloc_matches_ureqs_spelling() {
     assert_eq!(n("https://[fd00::1]/api"), "[fd00::1]:443");
     // userinfo is not the host - the LAST '@' separates it.
     assert_eq!(n("http://user:p@ss@127.0.0.1:9696/x"), "127.0.0.1:9696");
-    // The backslash trap `url_host` documents: ureq dials 192.168.1.1,
-    // so this must not answer `indexer.example`.
+    // The backslash trap `url_host` documents: ureq 2 (the `url` crate)
+    // dialled 192.168.1.1, so this must not answer `indexer.example`.
+    // ureq 3's `http::Uri` refuses a backslash in the authority, so it
+    // dials nothing for this string; the pin keeps the refuse-safe answer
+    // either way.
     assert_eq!(
         n("https://192.168.1.1\\@indexer.example/x"),
         "192.168.1.1:443"

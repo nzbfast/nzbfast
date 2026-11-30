@@ -38,10 +38,21 @@ public sealed class MockCore : ICoreClient
     private JobError? _lastError;
     private bool _disposed;
 
-    public MockCore(double speed = 1.0)
+    /// <param name="speed">Multiplier on the simulated clock.</param>
+    /// <param name="clock">
+    /// False for a test: NO TIMER, so the clock moves only through <see cref="Advance"/>
+    /// and every wake fires on the caller's thread. With the timer, its thread raised
+    /// <see cref="Wake"/> and, through the tests' ImmediateDispatcher (which runs work
+    /// where it is called), drove the view models from a second thread
+    /// while the test thread touched them too: the test host died once in four runs on an
+    /// ArgumentOutOfRangeException in Rows.Sync (18 Nov 2026 Mythos sweep review).
+    /// </param>
+    public MockCore(double speed = 1.0, bool clock = true)
     {
         Speed = speed;
-        _timer = new Timer(_ => Tick(), null, TickMs, TickMs);
+        _timer = clock
+            ? new Timer(_ => Tick(), null, TickMs, TickMs)
+            : new Timer(_ => { }, null, Timeout.Infinite, Timeout.Infinite);
     }
 
     public event Action? Wake;
@@ -105,17 +116,55 @@ public sealed class MockCore : ICoreClient
         PostingOnePass = true,
     };
 
+    /// <summary>
+    /// Every spec submitted, in order, so a test can assert what a screen
+    /// actually SENT rather than what its fields say now.
+    /// </summary>
+    public IReadOnlyList<JobSpec> Submitted
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _submitted.ToList();
+            }
+        }
+    }
+
+    private readonly List<JobSpec> _submitted = [];
+
+    /// <summary>
+    /// Makes every Submit answer -1, the way pf_job_submit refuses a spec it
+    /// cannot take (PF_ERR_ARG / PF_ERR_JSON / PF_ERR_REFUSED), so a test can
+    /// reach the refused-submit path of every screen.
+    /// </summary>
+    public bool RefuseSubmits { get; set; }
+
     public long Submit(JobSpec spec)
     {
+        if (RefuseSubmits)
+        {
+            return -1;
+        }
+
         long id;
         lock (_gate)
         {
+            _submitted.Add(spec);
             id = _nextId++;
             var set = spec.Kind switch
             {
                 JobKind.Create => CreateScenario,
                 JobKind.Verify => MockScenarios.ForPath(spec.Verify?.Par2),
                 JobKind.Repair => MockScenarios.ForPath(spec.Repair?.Par2),
+
+                // A checksum file NAMED for a scenario (`damaged.sfv`) verifies as
+                // that scenario, so a test can reach a mismatched row; any other
+                // name stays the clean set it always was.
+                JobKind.ChecksumVerify => MockScenarios.All.FirstOrDefault(s =>
+                        PathUtil.FileName(spec.ChecksumVerify?.File ?? string.Empty)
+                            .ToLowerInvariant().Contains(s.Key, StringComparison.Ordinal))
+                    ?? MockScenarios.Clean,
                 _ => MockScenarios.Clean,
             };
 

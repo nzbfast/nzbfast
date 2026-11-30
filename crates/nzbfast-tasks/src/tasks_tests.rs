@@ -1321,3 +1321,114 @@ fn a_library_vanished_verdict_lands_only_on_the_row_it_sampled() {
     assert_eq!(live.lock_ok().state, JobState::Failed);
     assert_eq!(live.lock_ok().fail_code, Some(FailKind::Gone));
 }
+
+/// DT-S1 (Gemini 4 sweep, 10 Nov 2026): the idle-server prefetch picks
+/// by `pick_job`'s refusals too. A row mid-relocation (its partials
+/// being merged into a new folder) or tombstoned is never prefetched.
+#[test]
+fn the_prefetch_never_picks_a_relocating_or_deleted_row() {
+    let dir = tdir("sidecar-pick");
+    let d = super::super::testutil::test_daemon(&dir);
+    let row = |id: &str, prio: i32| {
+        Arc::new(Mutex::new(
+            super::super::job_from_json(&json!({
+                "nzo_id": id, "name": id, "nzb_path": "/tmp/x.nzb",
+                "out_dir": dir.join(id).to_string_lossy(),
+                "state": "Queued", "priority": prio,
+            }))
+            .unwrap(),
+        ))
+    };
+    let moving = row("moving", 2);
+    moving.lock_ok().relocating = 1;
+    let deleted = row("deleted", 2);
+    deleted.lock_ok().tombstone = true;
+    let plain = row("plain", 0);
+    {
+        let mut q = d.queue.lock_ok();
+        q.push_back(moving);
+        q.push_back(deleted);
+        q.push_back(plain);
+    }
+    let picked = super::stall::sidecar_pick(&d, &Default::default()).expect("a runnable row");
+    assert_eq!(picked.lock_ok().nzo_id, "plain");
+}
+
+/// DT-25 (Gemini 4 sweep, 10 Nov 2026): the category re-key is a
+/// maintenance leg like the others. With the index switched off it must
+/// neither run nor re-create the database by opening it, and the pending
+/// flag waits for a pass that may.
+#[cfg(feature = "indexer")]
+#[tokio::test]
+async fn a_reclassify_waits_for_the_maintenance_gate() {
+    let dir = tdir("reclass-gate");
+    let d = super::super::testutil::test_daemon(&dir);
+    d.index_enabled.store(false, Ordering::Relaxed);
+    d.spot_enabled.store(false, Ordering::Relaxed);
+    assert!(!d.db_maintenance_ok(), "the premise: the index is off");
+    d.reclassify_pending.store(true, Ordering::Relaxed);
+    let db = dir.join("gated-index.sqlite");
+    super::reclassify_pending_rows(&d, &db, &[]).await;
+    assert!(
+        !db.exists(),
+        "a switched-off index was re-created by the sweep"
+    );
+    assert!(
+        d.reclassify_pending.load(Ordering::Relaxed),
+        "the pending sweep was spent on a pass that could not run it"
+    );
+}
+
+/// indexer-1 (bug sweep 20 Nov 2026): one removed item answering
+/// `300 No such item` is marked seen and the pass goes on to the items
+/// listed below it; an account refusal still ends the pass unmarked, and
+/// an HTML page is never marked and ends the pass only at the second.
+#[test]
+fn a_dead_rss_item_does_not_strand_the_items_below_it() {
+    // Walk a feed the way the poller does: each body is a grab answer,
+    // None is an NZB that enqueued. Returns (judged, marked seen).
+    fn walk(bodies: &[Option<&[u8]>]) -> (Vec<usize>, Vec<usize>) {
+        let (mut judged, mut marked) = (Vec::new(), Vec::new());
+        let mut unknown = false;
+        for (i, b) in bodies.iter().enumerate() {
+            judged.push(i);
+            let Some(body) = b else {
+                marked.push(i);
+                continue;
+            };
+            let r = crate::newznab::classify_grab_refusal(body).expect("a refusal");
+            let step = rss_refusal_step(r.scope, &mut unknown);
+            if step.mark_seen {
+                marked.push(i);
+            }
+            if step.end_pass {
+                break;
+            }
+        }
+        (judged, marked)
+    }
+    let gone: &[u8] = br#"<error code="300" description="No such item"/>"#;
+    let limit: &[u8] = br#"<error code="501" description="Download limit reached"/>"#;
+    let html: &[u8] = b"<!DOCTYPE html><html><body>Not found</body></html>";
+
+    // The finding's scenario: [A, B dead, C, D].
+    assert_eq!(
+        walk(&[None, Some(gone), None, None]),
+        (vec![0, 1, 2, 3], vec![0, 1, 2, 3])
+    );
+    // B132 still holds for the account: the pass ends at B, B unmarked.
+    assert_eq!(
+        walk(&[None, Some(limit), None, None]),
+        (vec![0, 1], vec![0])
+    );
+    // One HTML page: stepped over unmarked, the rest still judged.
+    assert_eq!(
+        walk(&[None, Some(html), None, None]),
+        (vec![0, 1, 2, 3], vec![0, 2, 3])
+    );
+    // The site answering HTML for everything: two fetches, then stop.
+    assert_eq!(
+        walk(&[Some(html), Some(html), Some(html), Some(html)]),
+        (vec![0, 1], vec![])
+    );
+}

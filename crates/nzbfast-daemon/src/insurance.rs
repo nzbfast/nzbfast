@@ -176,8 +176,26 @@ impl Daemon {
     /// spare (`hold_for`): a spare that downloads payload is the one
     /// outcome §282 forbids outright. And never a library row, whose
     /// whole mode is not-downloading.
-    pub(super) fn insurance_at_add(&self, priority: i32, held: bool, library: bool) -> bool {
-        priority == -2 && !held && !library && self.insurance_cap_gb.load(Ordering::Relaxed) > 0
+    ///
+    /// And never a REFEED child (an NZB found inside a finished
+    /// download). Its -2 is a consent gate, not a deferral: the refeed
+    /// module's contract is that nothing is fetched until someone looks,
+    /// and a chain cannot advance without a click. Stamped here, both
+    /// opt-in features on meant its payload was fetched in the
+    /// background unasked (18 Nov 2026 sweep B097). The per-row Insure
+    /// control still works on one - that IS the click.
+    pub(super) fn insurance_at_add(
+        &self,
+        priority: i32,
+        held: bool,
+        library: bool,
+        origin: &str,
+    ) -> bool {
+        priority == -2
+            && !held
+            && !library
+            && origin != crate::refeed::REFEED_ORIGIN
+            && self.insurance_cap_gb.load(Ordering::Relaxed) > 0
     }
 
     /// The deferred row whose payload should be banked next, or None.
@@ -313,6 +331,42 @@ mod tests {
         }))
         .unwrap();
         Arc::new(Mutex::new(j))
+    }
+
+    /// B097: an add-paused NZB is stamped for insurance, but a refeed
+    /// child - paused as a consent gate, not deferred - never is.
+    #[test]
+    fn a_refeed_child_is_never_insured_at_add() {
+        let dir = tmp("refeed");
+        let d = test_daemon(&dir);
+        d.insurance_cap_gb.store(50, Ordering::Relaxed);
+        let add = |seg: &str, name: &str, origin: &str| {
+            let nzb = crate::testutil::one_file_nzb(seg);
+            let e = d
+                .enqueue(nzb.as_bytes(), name, "", -2, None, None, origin, false)
+                .expect("enqueue");
+            let q = d.queue.lock_ok();
+            q.iter()
+                .find(|j| j.lock_ok().nzo_id == e.nzo_id)
+                .expect("queued")
+                .clone()
+        };
+        let child = add("child", "Inner.Release", crate::refeed::REFEED_ORIGIN);
+        {
+            let g = child.lock_ok();
+            assert!(g.paused, "a refeed child waits for a click");
+            assert!(!g.insurance, "a refeed child was stamped for insurance");
+        }
+        assert!(
+            d.pick_insurance_job().is_none(),
+            "the picker took a refeed child"
+        );
+        // Control: an ordinary add-paused NZB IS stamped and picked, so the
+        // None above is not a feature that was off.
+        let plain = add("plain", "Deferred.Release", "api");
+        assert!(plain.lock_ok().insurance);
+        let picked = d.pick_insurance_job().expect("the deferred add is picked");
+        assert!(Arc::ptr_eq(&picked, &plain));
     }
 
     /// Off (cap 0) picks nothing whatever the queue holds - the

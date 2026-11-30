@@ -36,6 +36,18 @@ mod reference_switch {
 #[cfg(test)]
 pub(crate) use reference_switch::with_reference_decoder;
 
+/// nzbfast (README-nzbfast.md item 14, Gemini4 sweep VC-13): a match
+/// distance as a buffer offset. `reps` holds distances as `i32` (shared
+/// with the encoder), and `as usize` SIGN-extended any distance in
+/// `2 GiB..4 GiB - 2` to a huge offset on a 64-bit target, failing a
+/// legitimate archive with a dictionary over 2 GiB as "dist overflow".
+/// Through `u32` the bits read as the unsigned distance they are. (`-1`,
+/// the end marker, is tested before any use.)
+#[inline(always)]
+fn rep_dist(rep: i32) -> usize {
+    rep as u32 as usize
+}
+
 pub(crate) struct LzmaDecoder {
     coder: LzmaCoder,
     literal_decoder: LiteralDecoder,
@@ -101,7 +113,7 @@ impl LzmaDecoder {
                 } else {
                     self.decode_rep_match(state, pos_state, rc)
                 };
-                lz.repeat(self.coder.reps[0] as _, len as _)?;
+                lz.repeat(rep_dist(self.coder.reps[0]), len as _)?;
             }
         }
         // Normalise only if we stopped because the output is full. If we
@@ -265,7 +277,7 @@ impl LiteralSubDecoder {
             }
             symbol
         } else {
-            let mut match_byte = lz.get_byte(coder.reps[0] as usize) as usize;
+            let mut match_byte = lz.get_byte(rep_dist(coder.reps[0])) as usize;
             let mut offset = 0x100usize;
             let mut symbol = 1usize;
             loop {
@@ -330,7 +342,7 @@ impl LzmaDecoder {
                 } else {
                     self.decode_rep_match_reference(pos_state, rc)
                 };
-                lz.repeat(self.coder.reps[0] as _, len as _)?;
+                lz.repeat(rep_dist(self.coder.reps[0]), len as _)?;
             }
         }
         if !lz.has_space() && rc.can_normalize() {
@@ -445,7 +457,7 @@ impl LiteralSubDecoder {
             }
         } else {
             let r = coder.reps[0];
-            let mut match_byte = lz.get_byte(r as usize) as u32;
+            let mut match_byte = lz.get_byte(rep_dist(r)) as u32;
             let mut offset = 0x100;
             let mut match_bit;
             let mut bit;
@@ -734,5 +746,27 @@ mod differential {
                 );
             }
         }
+    }
+}
+
+/// nzbfast: README-nzbfast.md item 14 (Gemini4 sweep VC-13, VC-14).
+#[cfg(test)]
+mod nzbfast_item14_tests {
+    use super::rep_dist;
+    use crate::{Lzma2Reader, Read};
+
+    #[test]
+    fn a_rep_distance_past_2_gib_is_not_sign_extended() {
+        assert_eq!(rep_dist(0x8000_0000u32 as i32), 0x8000_0000usize);
+        assert_eq!(rep_dist(0xFFFF_FFFEu32 as i32), 0xFFFF_FFFEusize);
+        assert_eq!(rep_dist(5), 5);
+    }
+
+    #[test]
+    fn a_zero_dictionary_does_not_panic() {
+        let mut out = Vec::new();
+        let mut reader = Lzma2Reader::new(&[0u8][..], 0, None);
+        reader.read_to_end(&mut out).unwrap();
+        assert!(out.is_empty());
     }
 }

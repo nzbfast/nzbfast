@@ -104,8 +104,14 @@ fn the_key_is_sent_when_there_is_one_and_omitted_when_there_is_not() {
     };
     // Trimmed and percent-encoded, on every URL that reaches them.
     assert!(search_url(&c, &q("x")).contains("&key=s3cret%2Fkey"));
-    assert!(download_url(&c, "id").contains("&key=s3cret%2Fkey"));
     assert!(probe_url(&c).contains("&key=s3cret%2Fkey"));
+    // The download URL has no query string of its own, so the key must
+    // OPEN one: `.nzb&key=` puts the key in the PATH, which both drops
+    // the key and breaks the load-bearing `.nzb` suffix (N-IDX-03).
+    let d = download_url(&c, "id");
+    assert!(d.ends_with("/download/id.nzb?key=s3cret%2Fkey"), "{d}");
+    assert_eq!(d.matches('?').count(), 1, "{d}");
+    assert!(!download_url(&cfg(), "id").contains('?'));
 }
 
 /// The raw-subject wariness, as shipped: complete-only is ON unless the

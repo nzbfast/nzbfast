@@ -120,6 +120,23 @@ pub(super) struct NttProbe {
     pub(super) pinned_rows: Option<Vec<u32>>,
 }
 
+impl NttProbe {
+    /// One slab's construction: did the dispatcher select the NTT for
+    /// it? Sticky across slabs (F53, 19 Nov 2026 parfast sweep): only
+    /// slab 0 used to be recorded, so a multi-slab repair whose narrower
+    /// trailing slab alone ran the transform read as "NTT never live" and
+    /// a whole-file verify failure there got no fold retry.
+    pub(super) fn note_selected(&mut self, selected: bool) {
+        self.selected |= selected;
+    }
+
+    /// One slab's fold report: did the transform compute its syndromes?
+    /// Sticky across slabs for the same reason as [`Self::note_selected`].
+    pub(super) fn note_used(&mut self, used: bool) {
+        self.used |= used;
+    }
+}
+
 fn record_ntt_divergence(probe: &NttProbe, panicked: bool) {
     FAST_PAR_TRIPPED.store(true, std::sync::atomic::Ordering::Relaxed);
     let d = NttDivergence {

@@ -1,6 +1,6 @@
 //! TODO 334: the surveying entry point's lazy catalog, its provisional
-//! verify pass, the contested-name restart, and the scan report an
-//! observer is shown - a child module of `unit_tests` for the same two
+//! verify pass, the contested-name rule (which since 18 Nov 2026 never
+//! restarts on this door, M02), and the scan report an observer is shown - a child module of `unit_tests` for the same two
 //! reasons as its neighbours (the parent's size-gate entry, and
 //! `use super::*` reaching the real PAR2 fixtures).
 //!
@@ -40,7 +40,7 @@ fn keep(answer: AfterSurvey) -> Keep {
 
 /// Two sets in one directory, each declaring `Contested.bin` for
 /// DIFFERENT content, the member absent - the shape `contested` exists
-/// for. Set A is the one repaired.
+/// for on the DAEMON's doors. Set A is the one repaired.
 fn contested_dir(tag: &str) -> (PathBuf, Vec<u8>, Vec<u8>) {
     let dir = tmpdir(tag);
     let a = payload(600, 31);
@@ -100,13 +100,18 @@ fn assert_report_matches_census(dir: &Path, report: &ScanReport) {
     assert_eq!(seen_files, on_disk, "every packet file is in the report");
 }
 
-/// The whole point: a contested name found AFTER the provisional pass
-/// restarts the attempt with the settled context, and the repair lands
-/// where the eager entry point would have landed it - the disambiguated
-/// path, both payloads intact. The observer sees ONE report and ONE
-/// survey, and the census says a provisional pass was discarded.
+/// M02 (18 Nov 2026 Mythos sweep, `C-F1`): on the CLI's surveying door
+/// a NEIGHBOUR set declaring the same name for other content does not
+/// divert the requested set. Until then this test pinned the opposite -
+/// the repair landed at `Contested.bin.dup-<fid>` and "nothing may take
+/// the declared name while another set claims it" - and through the
+/// binary that was a "Repair complete." at exit 0 with the real file
+/// left damaged and `-p` deleting the set. The user named set A, so set
+/// A's bytes land at the name set A declares, as the reference does, in
+/// ONE pass: `contested` is settled against set A alone, so the
+/// provisional pass is never thrown away.
 #[test]
-fn a_contested_name_restarts_the_provisional_pass_and_lands_disambiguated() {
+fn a_neighbour_sets_claim_does_not_divert_the_cli_door() {
     let (dir, a, _b) = contested_dir("scan-report-contested");
     let rec = testing::record();
 
@@ -123,6 +128,37 @@ fn a_contested_name_restarts_the_provisional_pass_and_lands_disambiguated() {
     let RepairStatus::Repaired(report) = status else {
         panic!("set A was missing its member and had the parity: {status:?}");
     };
+    assert_eq!(report.per_file[0].path, dir.join("Contested.bin"));
+    assert_eq!(
+        std::fs::read(dir.join("Contested.bin")).unwrap(),
+        a,
+        "set A's own bytes, at set A's declared name"
+    );
+    assert!(no_dup_files(&dir), "nothing was diverted to a `.dup-` name");
+
+    assert_eq!(o.reports.len(), 1, "one report");
+    assert_eq!(o.surveys, 1, "one survey");
+    assert_report_matches_census(&dir, &o.reports[0]);
+    assert!(
+        rec.of_kind("provisional_discarded").is_empty(),
+        "the CLI door never restarts over a neighbour's claim"
+    );
+    assert_eq!(rec.of_kind("admission").len(), 1, "one pass, one corpus");
+}
+
+/// The DAEMON's sibling of the test above, and the half of M02 that must
+/// NOT move: `get::latesets` applies several sets to one folder in turn
+/// through the scoped door, where two sets each landing their rebuild on
+/// one name is a real collision, so the contested name is still
+/// disambiguated there and nothing takes the declared name.
+#[test]
+fn the_daemon_door_still_lands_a_contested_name_disambiguated() {
+    let (dir, a, _b) = contested_dir("scan-report-contested-daemon");
+    let status = repair_dir_set_with_donors_scoped(&dir, &SET, &[], PacketScope::Flat, false, None)
+        .expect("the repair runs");
+    let RepairStatus::Repaired(report) = status else {
+        panic!("{status:?}");
+    };
     let path = &report.per_file[0].path;
     let leaf = path.file_name().unwrap().to_string_lossy().into_owned();
     assert!(
@@ -134,30 +170,14 @@ fn a_contested_name_restarts_the_provisional_pass_and_lands_disambiguated() {
         !dir.join("Contested.bin").exists(),
         "nothing may take the declared name while another set claims it"
     );
-
-    assert_eq!(
-        o.reports.len(),
-        1,
-        "one report per attempt, restart included"
-    );
-    assert_eq!(o.surveys, 1, "one survey per attempt, restart included");
-    assert_report_matches_census(&dir, &o.reports[0]);
-
-    let discarded = rec.of_kind("provisional_discarded");
-    assert_eq!(discarded.len(), 1, "{discarded:?}");
-    assert_eq!(discarded[0]["contested_names"], 1);
-    assert_eq!(
-        rec.of_kind("admission").len(),
-        2,
-        "the rerun admits its own corpus after the provisional one is dropped"
-    );
 }
 
-/// And the same directory through the EAGER scoped entry point lands
-/// at the same path: the restart is that path, not a second spelling
-/// of it.
+/// And the CLI's two doors - the surveying one and the declared door its
+/// resurveying route takes - land at the same path. Before 18 Nov 2026
+/// this compared the surveying door with the daemon's eager door, which
+/// is exactly the agreement M02 had to break.
 #[test]
-fn the_restart_lands_where_the_eager_entry_point_lands() {
+fn the_cli_doors_land_where_each_other_lands() {
     let (dir_lazy, _, _) = contested_dir("scan-report-lazy-arm");
     let (dir_eager, _, _) = contested_dir("scan-report-eager-arm");
     let mut o = keep(AfterSurvey::Repair);
@@ -170,11 +190,11 @@ fn the_restart_lands_where_the_eager_entry_point_lands() {
     )
     .unwrap()
     .unwrap();
-    let eager = repair_dir_set_with_donors_as(
+    let eager = repair_dir_set_declared_as(
         &dir_eager,
         &SET,
         &[],
-        RetentionCaller::new(CallerSite::ParfastRepair),
+        RetentionCaller::new(CallerSite::ParfastResurvey),
     )
     .unwrap();
     let leaf = |s: &RepairStatus| match s {
@@ -186,7 +206,16 @@ fn the_restart_lands_where_the_eager_entry_point_lands() {
             .into_owned(),
         other => panic!("{other:?}"),
     };
+    assert_eq!(leaf(&lazy), "Contested.bin");
     assert_eq!(leaf(&lazy), leaf(&eager));
+    assert!(no_dup_files(&dir_eager));
+}
+
+fn no_dup_files(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .all(|e| !e.file_name().to_string_lossy().contains(".dup-"))
 }
 
 /// The ordinary directory - one set, nothing contested - pays no

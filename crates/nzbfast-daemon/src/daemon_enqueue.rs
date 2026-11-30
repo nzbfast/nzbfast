@@ -486,6 +486,7 @@ impl Daemon {
             paused: duplicate || priority == -2 || add_paused,
             queued_at: Some(Instant::now()),
             queued_unix: Some(unix_now()),
+            run_began_unix: None,
             idle_at_add: runner_idle,
             // Carried in by `enqueue_fetched_with` when the NZB came from
             // a URL and the indexer sent an X-DNZB-Failure header. Set
@@ -513,7 +514,12 @@ impl Daemon {
             dupe_key: key,
             held_for: held_for_of(collision.as_ref(), hold_for),
             library,
-            insurance: self.insurance_at_add(priority, duplicate || hold_for.is_some(), library),
+            insurance: self.insurance_at_add(
+                priority,
+                duplicate || hold_for.is_some(),
+                library,
+                origin,
+            ),
             insurance_attempts: 0,
             insurance_note: String::new(),
             fetched: false,
@@ -542,6 +548,7 @@ impl Daemon {
             filed_base: None,
             password,
             password_required: false,
+            unlock_cause: String::new(),
             eat_volumes_ok: false,
             zip_packed,
             unpack_blocked_by: String::new(),
@@ -817,7 +824,7 @@ impl Daemon {
                         g.paused = priority == -2 || add_paused;
                         g.held_for.clear();
                         // No longer held: the add-time insurance stamp applies.
-                        g.insurance = self.insurance_at_add(priority, false, g.library);
+                        g.insurance = self.insurance_at_add(priority, false, g.library, &g.origin);
                     }
                     info!(
                         target: "queue",
@@ -1059,6 +1066,13 @@ impl Daemon {
             password.get_or_insert(pw);
             stem = clean;
         }
+        // A control character has no business in a release name, and an
+        // interior NUL is worse than none: the name reaches the
+        // pre-queue hook and every post-processing script as an argv
+        // word and an env value, where it makes the spawn fail - and
+        // both fail OPEN, so a hook used as a reject policy silently
+        // accepted the add (18 Nov 2026 sweep B094).
+        stem.retain(|c| !c.is_control());
         if password.is_none() {
             password = nzb.password().map(str::to_string);
             if let (Some(meta), false) = (&password, header_password.is_empty())
@@ -1102,6 +1116,9 @@ impl Daemon {
         // itself - its `<meta type="category">` or its newsgroups -
         // before Smart Folders get a say. An explicit `cat=` is never
         // second-guessed, and a Smart Folder rule still overrides both.
+        // No control-character strip needed here: the category goes
+        // through `sanitize_filename` below before it reaches the hook
+        // (B094's category half, verified by its test).
         let mut category = category.to_string();
         if category.trim().is_empty()
             && let Some((c, how)) = self.infer_category(nzb)
@@ -1232,8 +1249,13 @@ impl Daemon {
                 if !v.accept {
                     hook_reject = Some("rejected by the pre-queue script".to_string());
                 }
-                if let Some(n) = v.name {
-                    *stem = n;
+                if let Some(mut n) = v.name {
+                    // Same rule as the add's own name (B094): the
+                    // post-processing scripts get this one as argv too.
+                    n.retain(|c| !c.is_control());
+                    if !n.trim().is_empty() {
+                        *stem = n;
+                    }
                 }
                 if let Some(c) = v.category {
                     *category = nzbkit::disk::sanitize_filename(&c);

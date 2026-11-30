@@ -564,6 +564,13 @@ pub async fn sample_top_groups(d: &Arc<Daemon>, config: &Path, burst: bool) -> u
 ///    answer.
 #[cfg(feature = "indexer")]
 pub fn apply_interests(d: &Arc<Daemon>) {
+    // `index_groups`' own settings transaction: this reads the group
+    // list, reconciles it and saves it, and a hand edit of the list
+    // landing in between was written over by the stale copy (Gemini 4
+    // sweep 10 Nov 2026, DT-11). Lock order: whatever setter called this
+    // (`index_interests`, `index_enabled`), then this one.
+    let tx = crate::settings::setting_tx("index_groups");
+    let _held = tx.lock_ok();
     let want = d.index_interests.lock_ok().clone();
     if want == *d.index_interests_applied.lock_ok() {
         return;

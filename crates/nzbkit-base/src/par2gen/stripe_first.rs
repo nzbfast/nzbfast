@@ -22,8 +22,10 @@
 //! into its recovery packet's payload at the right offset (the volume
 //! files are laid out up front, headers first, MD5 fields zero) and fed
 //! to that packet's running MD5; the seal is patched into the header
-//! after the last chunk. The transform's independent check - row `first`
-//! by the fold over the same sources - is computed before the chunks
+//! after the last chunk. The transform's independent check - the batch's
+//! LAST row (never row `first`, which on a default create is the all-ones
+//! row no transform fault disturbs: `ntt::probe_index`, B037) by the
+//! fold over the same sources - is computed before the chunks
 //! and compared chunk by chunk; a disagreement returns `None` and the
 //! caller runs the batched path, which recreates every volume.
 //! Staging is bounded (64 MiB); nothing else grows with the row count
@@ -477,13 +479,19 @@ pub(super) fn try_run(
 /// doc, "Bands"). A slice whose data ends inside or before the band - a
 /// member's tail block - is zero-padded from there, which is the padding
 /// the mapped arm gives its tails. Positional reads over `readers`
-/// contiguous runs of the plan, sharing one handle per member:
-/// `disk::read_exact_at` takes its offset per call on every platform (see
-/// `scan::scan_parallel_positional`).
-#[expect(clippy::too_many_arguments)]
+/// contiguous runs of the plan: `disk::read_exact_at` takes its offset per
+/// call on every platform (see `scan::scan_parallel_positional`).
+///
+/// ONE HANDLE PER READER, opened as its run reaches a member and dropped
+/// when it moves on. Every member used to be opened up front and held for
+/// the whole run, which is `scanned.len()` descriptors at once - up to
+/// `MAX_FILES` (32,768) - while the volume writers beside them are bounded
+/// at `MAX_VOLUME_WRITERS`: a set of a few hundred files failed with
+/// EMFILE in a macOS GUI app (descriptor limit 256), a thousand or so on
+/// a default Linux shell (Gemini 4 sweep PF-05). The plan is in member
+/// order, so a reader's run reopens each member it covers once per band.
 fn read_band(
     control: &CreateControl,
-    files: &[std::fs::File],
     scanned: &[(PathBuf, u64)],
     plan: &[(usize, u64, usize)],
     b0: usize,
@@ -499,6 +507,7 @@ fn read_band(
             .zip(arena.chunks_mut(per * slot))
             .map(|(jobs, slots)| {
                 sc.spawn(move || -> Result<(), Par2GenError> {
+                    let mut held: Option<(usize, std::fs::File)> = None;
                     for (k, &(mi, off, want)) in jobs.iter().enumerate() {
                         // Cancel only: a reader owns its run of slots and
                         // nothing else, and the driver parks between chunks.
@@ -508,12 +517,15 @@ fn read_band(
                         let dst = &mut slots[k * slot..(k + 1) * slot];
                         let have = want.saturating_sub(b0).min(slot);
                         if have > 0 {
-                            crate::disk::read_exact_at(
-                                &files[mi],
-                                &mut dst[..have],
-                                off + b0 as u64,
-                            )
-                            .map_err(io(&scanned[mi].0))?;
+                            if held.as_ref().is_none_or(|(j, _)| *j != mi) {
+                                // The old handle closes before the next opens.
+                                drop(held.take());
+                                let path = &scanned[mi].0;
+                                held = Some((mi, std::fs::File::open(path).map_err(io(path))?));
+                            }
+                            let (_, f) = held.as_ref().expect("opened just above");
+                            crate::disk::read_exact_at(f, &mut dst[..have], off + b0 as u64)
+                                .map_err(io(&scanned[mi].0))?;
                         }
                         dst[have..].fill(0);
                     }
@@ -533,17 +545,19 @@ fn read_band(
         .map_or(Ok(()), Err)
 }
 
-/// Row `first` by the fold over `srcs`, `words` columns of it: the check
-/// the transform's rows are compared against. The fold is linear column
+/// Row `e` by the fold over `srcs`, `words` columns of it: the check
+/// the transform's rows are compared against. `e` is the batch's LAST
+/// exponent, never `first` (`super::ntt::probe_index` says why: row 0 is
+/// the all-ones row, which no transform fault disturbs - B037). The fold is linear column
 /// by column, so over a band's sources this is exactly that band's
 /// columns of the whole row.
-fn probe_row(srcs: &[&[u8]], logs: &[u32], first: usize, words: usize) -> Vec<u16> {
+fn probe_row(srcs: &[&[u8]], logs: &[u32], e: usize, words: usize) -> Vec<u16> {
     let mut probe = vec![vec![0u16; words]];
     // `None`: no honest creator `Sub` - see `fold_parallel`.
     crate::par2repair::linalg::fold_parallel(
         &mut probe,
         srcs,
-        &|_, i| crate::gf16::pow2(logs[i] as u64 * first as u64 % crate::gf16::ORDER as u64),
+        &|_, i| crate::gf16::pow2(logs[i] as u64 * e as u64 % crate::gf16::ORDER as u64),
         None,
     );
     probe.pop().expect("one probe row")
@@ -564,7 +578,6 @@ fn band_chunk(
     slot: usize,
     plan: &[(usize, u64, usize)],
     logs: &[u32],
-    sources: &[std::fs::File],
     readers: usize,
     c0: usize,
     w: usize,
@@ -579,23 +592,19 @@ fn band_chunk(
     // SAFETY: the workers are parked at the start gate, so the arena is
     // the driver's alone until the chunk is posted.
     let arena = unsafe { std::slice::from_raw_parts_mut(band, a.n_slices * slot) };
-    read_band(
-        a.control,
-        sources,
-        a.scanned,
-        plan,
-        c0 * w * 2,
-        slot,
-        arena,
-        readers,
-    )?;
+    read_band(a.control, a.scanned, plan, c0 * w * 2, slot, arena, readers)?;
     *t_read += t_band.elapsed();
     let t0 = std::time::Instant::now();
     let srcs: Vec<&[u8]> = arena
         .chunks_exact(slot)
         .map(|s| &s[..chunk_words * 2])
         .collect();
-    let probe = probe_row(&srcs, logs, a.first, chunk_words);
+    let probe = probe_row(
+        &srcs,
+        logs,
+        a.first + super::ntt::probe_index(a.first, a.rows),
+        chunk_words,
+    );
     *t_probe += t0.elapsed();
     Ok(Some(probe))
 }
@@ -773,29 +782,28 @@ pub(super) fn run(a: &Args) -> Result<Option<Vec<(String, CriticalPatch)>>, Par2
             off += want as u64;
         }
     }
-    // Mapped: the sources, and the independent check - row `first` by the
-    // fold over the same sources, compared chunk by chunk below - up
-    // front. Bands: one read handle per member now, the check per band.
-    let (maps, sources) = match a.corpus {
+    // Mapped: the sources, and the independent check - the batch's last
+    // row by the fold over the same sources, compared chunk by chunk below - up
+    // front. Bands: nothing held here; each band's readers open what they
+    // read (`read_band`, PF-05), and the check is per band.
+    let maps = match a.corpus {
         Corpus::Mapped => {
             let Some(maps) = MappedPlan::open(a.scanned, &plan, bs, window.saturating_mul(bs))
             else {
                 return Ok(None);
             };
-            (Some(maps), Vec::new())
+            Some(maps)
         }
-        Corpus::Bands { .. } => {
-            let sources = a
-                .scanned
-                .iter()
-                .map(|(path, _)| std::fs::File::open(path).map_err(io(path)))
-                .collect::<Result<Vec<_>, _>>()?;
-            (None, sources)
-        }
+        Corpus::Bands { .. } => None,
     };
     let probe: Vec<u16> = maps.as_ref().map_or_else(Vec::new, |maps| {
         let srcs: Vec<&[u8]> = (0..a.n_slices).map(|i| maps.block(i, bs)).collect();
-        probe_row(&srcs, &logs, a.first, words)
+        probe_row(
+            &srcs,
+            &logs,
+            a.first + super::ntt::probe_index(a.first, a.rows),
+            words,
+        )
     });
 
     // Volumes laid out up front, exactly as the batched writer lays them
@@ -1066,7 +1074,6 @@ pub(super) fn run(a: &Args) -> Result<Option<Vec<(String, CriticalPatch)>>, Par2
                 slot,
                 &plan,
                 &logs,
-                &sources,
                 readers,
                 c0,
                 w,
@@ -1124,11 +1131,13 @@ pub(super) fn run(a: &Args) -> Result<Option<Vec<(String, CriticalPatch)>>, Par2
             // SAFETY: no worker touches `staging` between the gates.
             let staging: &[u16] =
                 unsafe { std::slice::from_raw_parts(rows.0.add(base), buf_words) };
-            // Row `first` is staging row 0: the fold's answer or nothing.
+            // The probed row (usually the batch's last), staging row
+            // `probe_index` at stride `stride`: the fold's answer or nothing.
             let expect = band_probe
                 .as_deref()
                 .unwrap_or_else(|| &probe[c0 * w..c0 * w + chunk_words]);
-            if staging[..chunk_words] != expect[..chunk_words] {
+            let at = super::ntt::probe_index(a.first, a.rows) * stride;
+            if staging[at..at + chunk_words] != expect[..chunk_words] {
                 tracing::warn!(
                     target: "repair-timing",
                     "create stripe-first: probe row DISAGREES with the fold at stripe {c0} - recomputing every row by the batched path"
@@ -1200,7 +1209,6 @@ pub(super) fn run(a: &Args) -> Result<Option<Vec<(String, CriticalPatch)>>, Par2
     };
     drop(maps);
     drop(band_arena);
-    drop(sources);
     a.control.finish(CreatePhase::Fold);
     for (r, m) in seals.into_iter().enumerate() {
         let digest: [u8; 16] = m.finalize().into();

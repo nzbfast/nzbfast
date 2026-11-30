@@ -39,17 +39,56 @@ pub struct BodyBudget {
 #[derive(Default)]
 pub struct Reserved {
     pub bytes: u64,
+    /// The part of `bytes` held by bodies read before their caller showed
+    /// a credential ([`Hold::preauth`]). Kept to half the pool by
+    /// [`BodyBudget::grow`]; see the bound there.
+    pub preauth_bytes: u64,
     pub(super) next_ticket: u64,
     pub(super) live: std::collections::BTreeSet<u64>,
 }
 
 /// One body's claim on the pool: the bytes it holds and its place in the
 /// queue. Carried by the reader for the length of its read.
+///
+/// `Hold::default()` is a credentialed, full-size body - the shape every
+/// hold had before the 18 Nov 2026 sweep (B102). [`Hold::for_body`] is
+/// what a real read uses.
 #[derive(Default)]
 pub struct Hold {
     pub bytes: u64,
     pub(super) ticket: Option<u64>,
+    /// Read before the caller showed any credential (the /api key-in-body
+    /// shape, `/login`). Such bodies share at most half the pool.
+    pub preauth: bool,
+    /// The body's FIRST reservation, up to [`FIRST_CHUNK_FREE`], never
+    /// waits and takes no ticket. Set by [`Hold::for_body`] for every real
+    /// read; `false` on `Hold::default()`, so the pool's own tests keep
+    /// the plain queue semantics. See [`BodyBudget::grow`].
+    pub first_free: bool,
 }
+
+impl Hold {
+    /// The hold for one body read; `credentialed` as
+    /// [`read_body_capped_hold`] takes it.
+    pub fn for_body(credentialed: bool) -> Hold {
+        Hold {
+            preauth: !credentialed,
+            first_free: true,
+            ..Hold::default()
+        }
+    }
+}
+
+/// How much of every body is read without waiting on the pool (18 Nov
+/// 2026 sweep, B102): one read chunk, so a whole small body - a JSON
+/// settings save, a `/login` form, an NZBGet `/jsonrpc` status poll,
+/// whose cap is a flat 256 MiB but whose body is a hundred bytes - is
+/// never parked behind a stalled upload. Only a body that grows PAST its
+/// first chunk queues. What this may over-reserve is bounded by the HTTP
+/// worker count (each worker reads one body at a time) times this -
+/// 8 MiB - which is the per-worker exposure [`BodyHold`]'s note already
+/// accepts.
+pub const FIRST_CHUNK_FREE: u64 = API_BODY_DEFAULT;
 
 /// How long a blocked holder waits before re-checking. Purely a
 /// belt-and-braces re-read of the predicate now - forward progress comes
@@ -108,20 +147,80 @@ impl BodyBudget {
     /// sweep; `stalled_holders_cannot_ratchet_the_pool_upward` is the
     /// regression test, and it reached 7x the cap in 600 ms against the
     /// old rule.
+    ///
+    /// Two more doors, from the 18 Nov 2026 sweep's B102. The oldest-
+    /// holder rule means everything queues behind the OLDEST body, and an
+    /// uncredentialed client can make that body as slow as tiny_http's
+    /// rate floor allows - an hour. With one or two 256 MiB key-in-body
+    /// uploads holding the pool, every later body read parked here,
+    /// `/login` and 2-byte JSON saves included, until all eight HTTP
+    /// workers were pinned and nothing answered at all. So:
+    ///
+    /// - A body's FIRST chunk ([`Hold::first_free`], up to
+    ///   [`FIRST_CHUNK_FREE`]) never waits and takes no ticket, so a small
+    ///   body is never parked and can never become the finisher others
+    ///   queue behind; a body joins the queue when it grows past it.
+    /// - Uncredentialed bytes ([`Hold::preauth`]) may grow outside the
+    ///   finisher rule only while they stay within HALF the cap, and a
+    ///   credentialed body is charged for at most that half of them, so
+    ///   credentialed callers AS A CLASS always have the other half of the
+    ///   pool - the guarantee `PREAUTH_BODY_READERS` makes for workers,
+    ///   made for memory too. Not every credentialed caller: credentialed
+    ///   bodies that together outgrow their half still queue behind the
+    ///   finisher, and while an uncredentialed body is the finisher that
+    ///   can be a long wait (on the 64 MiB pool, a credentialed upload
+    ///   over 32 MiB during such a stall). That is the large-upload
+    ///   stall this pool has always accepted; what it may no longer do
+    ///   is park a body that never grows past its first chunk. Two
+    ///   honest key-in-body uploads also share half the pool rather than
+    ///   all of it now - a delay, never a deadlock. On a keyless install
+    ///   every caller is credentialed and only the first-chunk door
+    ///   applies.
+    ///
+    /// The bound is unchanged in kind: at most `cap`, plus ONE body past
+    /// it (the finisher, by its own per-request cap), plus the free first
+    /// chunks (at most [`FIRST_CHUNK_FREE`] per HTTP worker). A non-finisher
+    /// preauth body grows only while the total stays within `cap` AND the
+    /// preauth share within `cap / 2`; a non-finisher credentialed body
+    /// only while its class plus `min(preauth, cap / 2)` stays within
+    /// `cap`. So past the cap the preauth share is the one finisher's
+    /// growth on top of at most `cap / 2`, and the credentialed share is
+    /// at most the other `cap / 2`: `cap` plus one per-request cap.
     pub fn grow(&self, h: &mut Hold, more: u64) {
         let mut cur = self.cur.lock_ok();
-        // Join the queue on first contact, so arrival order is the order
-        // bodies started reading rather than the order they blocked.
+        if h.first_free && h.bytes == 0 && h.ticket.is_none() && more <= FIRST_CHUNK_FREE {
+            cur.bytes += more;
+            if h.preauth {
+                cur.preauth_bytes += more;
+            }
+            h.bytes += more;
+            return;
+        }
+        // Join the queue on first contact past the free first chunk (or on
+        // the first grow at all, for a hold without one), so ticket order
+        // is the order bodies started needing the pool rather than the
+        // order they blocked.
         let ticket = *h.ticket.get_or_insert_with(|| {
             let t = cur.next_ticket;
             cur.next_ticket += 1;
             cur.live.insert(t);
             t
         });
+        let half = self.cap / 2;
         loop {
             let others = cur.bytes - h.bytes;
-            // Sole reader, or it fits: the ordinary cases.
-            if others == 0 || cur.bytes + more <= self.cap {
+            // Sole reader: the ordinary case on a small box.
+            if others == 0 {
+                break;
+            }
+            // It fits, within its class's share.
+            let fits = if h.preauth {
+                cur.bytes + more <= self.cap && cur.preauth_bytes + more <= half
+            } else {
+                let credentialed = cur.bytes - cur.preauth_bytes;
+                credentialed + more + cur.preauth_bytes.min(half) <= self.cap
+            };
+            if fits {
                 break;
             }
             // The designated finisher. Only ever one body, and only while
@@ -132,15 +231,27 @@ impl BodyBudget {
             cur = self.cv.wait_timeout(cur, self.wait).unwrap().0;
         }
         cur.bytes += more;
+        if h.preauth {
+            cur.preauth_bytes += more;
+        }
         h.bytes += more;
     }
 
     pub fn release(&self, h: Hold) {
-        let Some(ticket) = h.ticket else { return };
+        // A hold that never grew past its free first chunk carries bytes
+        // and no ticket, so the bytes decide.
+        if h.ticket.is_none() && h.bytes == 0 {
+            return;
+        }
         {
             let mut cur = self.cur.lock_ok();
             cur.bytes -= h.bytes;
-            cur.live.remove(&ticket);
+            if h.preauth {
+                cur.preauth_bytes -= h.bytes;
+            }
+            if let Some(ticket) = h.ticket {
+                cur.live.remove(&ticket);
+            }
         }
         // Always: dropping out of `live` can promote a new finisher even
         // when this body held nothing.
@@ -163,11 +274,17 @@ impl BodyBudget {
 /// those [`API_BODY_DEFAULT`] rather than the ceiling, so it is ~1 MiB
 /// per worker; the modes that can hold the ceiling open through dispatch
 /// (addfile, wall_art) already did so through the old form path.
-pub struct BodyHold(Option<Hold>);
+pub struct BodyHold(Option<Hold>, &'static BodyBudget);
+impl BodyHold {
+    /// The bytes this claim holds against the pool, for the tests.
+    pub fn reserved(&self) -> u64 {
+        self.0.as_ref().map_or(0, |h| h.bytes)
+    }
+}
 impl Drop for BodyHold {
     fn drop(&mut self) {
         if let Some(h) = self.0.take() {
-            body_budget().release(h);
+            self.1.release(h);
         }
     }
 }
@@ -227,10 +344,30 @@ pub fn api_body_cap(mode: &str) -> u64 {
 /// tiny_http hands us the raw reader and nothing upstream bounds it. A
 /// body that hits the cap comes back truncated and fails its parse,
 /// which surfaces as the normal bad-request error for that endpoint.
-pub fn read_body_capped_hold(r: impl std::io::Read, cap: u64) -> (Vec<u8>, BodyHold) {
+///
+/// `credentialed` says whether the caller showed a credential BEFORE the
+/// body (a key in the query, a signed-in session, a keyless install, or a
+/// handler that authorized first). An uncredentialed body shares half the
+/// pool at most; see [`BodyBudget::grow`].
+pub fn read_body_capped_hold(
+    r: impl std::io::Read,
+    cap: u64,
+    credentialed: bool,
+) -> (Vec<u8>, BodyHold) {
+    read_body_capped_hold_in(body_budget(), r, cap, credentialed)
+}
+
+/// [`read_body_capped_hold`] against a given pool, for the tests (the
+/// guard releases into the pool it was taken from).
+#[doc(hidden)]
+pub fn read_body_capped_hold_in(
+    budget: &'static BodyBudget,
+    r: impl std::io::Read,
+    cap: u64,
+    credentialed: bool,
+) -> (Vec<u8>, BodyHold) {
     use std::io::Read as _;
-    let budget = body_budget();
-    let mut hold = Hold::default();
+    let mut hold = Hold::for_body(credentialed);
     let mut raw = Vec::new();
     let mut r = r.take(cap);
     // Chunked so the reservation tracks the body as it arrives instead
@@ -239,16 +376,23 @@ pub fn read_body_capped_hold(r: impl std::io::Read, cap: u64) -> (Vec<u8>, BodyH
     // bounded by one doubling and not worth modelling).
     const CHUNK: u64 = 1 << 20;
     loop {
-        budget.grow(&mut hold, CHUNK);
+        // Never reserve more than the read can still take (B102): a
+        // 4 KiB `/login` used to reserve a whole MiB, and one more chunk
+        // past a body that had already reached its cap.
+        let want = CHUNK.min(cap - raw.len() as u64);
+        if want == 0 {
+            break;
+        }
+        budget.grow(&mut hold, want);
         // Error handling matches the pre-budget behavior: a broken read
         // returns whatever arrived (the parsers judge it).
-        match (&mut r).take(CHUNK).read_to_end(&mut raw) {
-            Ok(n) if n as u64 == CHUNK => continue,
+        match (&mut r).take(want).read_to_end(&mut raw) {
+            Ok(n) if n as u64 == want => continue,
             _ => break,
         }
     }
     // `r.take(cap)` is what bounds the one body the pool may let past its
     // cap: the designated finisher can over-run by its own per-request
     // limit and no more.
-    (raw, BodyHold(Some(hold)))
+    (raw, BodyHold(Some(hold), budget))
 }

@@ -110,17 +110,11 @@ const INDEXED: &[(&str, &str)] = &[
             AND title_key NOT IN (SELECT key FROM wall_hidden)
           LIMIT 8000",
     ),
+    // The call site's own constant, not a copy: a copy here drifted from
+    // nothing yet, but it is the one place a fix could land on one side.
     (
         "prune_stale_partials selection",
-        "SELECT id FROM releases
-          WHERE id > ?1 AND id <= ?2
-            AND junk >= 50 AND first_posted > 0 AND first_posted < ?3
-            AND first_seen > 0 AND first_seen < ?3
-            AND title_key NOT IN (SELECT key FROM wall_hidden)
-            AND EXISTS (SELECT 1 FROM files f
-                        WHERE f.release_id = releases.id
-                          AND (CASE WHEN f.nsegs > 0 THEN f.nsegs
-                                               ELSE seg_count(f.segments) END) < f.total_parts)",
+        crate::index::maintenance::PRUNE_STALE_PARTIALS_SQL,
     ),
     // The header-encryption stats, all four. `idx_rel_enc` is partial on
     // `enc_class>0` and three of these did not repeat it, so each was a
@@ -442,6 +436,62 @@ fn the_stale_partial_reaper_walks_the_rowid_stride() {
         walks_the_stride,
         "the reaper no longer walks by rowid, so its cursor and its slice \
          bound nothing - one entry can walk the whole table again: {p}"
+    );
+}
+
+/// ...and the empty-database plan above is not the plan the daemon gets.
+/// `deep_stats` runs `analyze_index_deep` over every index, which fills
+/// `sqlite_stat4` for `idx_rel_seen` and `idx_rel_posted` - and a rowid
+/// primary key has no histogram at all. With one, the planner prices a
+/// narrow `first_seen < cutoff` band as cheaper than the unhistogrammed
+/// rowid range and drives the reaper from the time index: every stride
+/// then walks the whole band, and the ids come back in `first_seen`
+/// order, so a deadline stop parks the cursor past ids it never reached
+/// (19 Nov 2026 sweep N-IDX-02). Reproduced here on a populated table
+/// with real statistics, and asserted on the ACTUAL statement the
+/// reaper prepares, not a copy of it.
+#[test]
+fn the_stale_partial_reaper_keeps_the_rowid_stride_under_stat4() {
+    let d = dir("stride-stat4");
+    let ix = Index::open(&d.join("index.db")).unwrap();
+    // 20 k releases, a 2% band of them old (`first_seen` small) and the
+    // rest recent: the shape of an index a week into its backfill.
+    ix.db
+        .execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 20000)
+             INSERT INTO releases(id, stem, poster, grp, first_posted, first_seen)
+             SELECT i, 'stem' || i, 'p', 'g',
+                    CASE WHEN i % 50 = 0 THEN 100 + i ELSE 1000000 + i END,
+                    CASE WHEN i % 50 = 0 THEN 100 + i ELSE 1000000 + i END
+               FROM n;",
+        )
+        .unwrap();
+    ix.db.execute_batch("ANALYZE").unwrap();
+    ix.analyze_index_deep("idx_rel_seen").unwrap();
+    ix.analyze_index_deep("idx_rel_posted").unwrap();
+    let mut stmt = ix
+        .db
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            crate::index::maintenance::PRUNE_STALE_PARTIALS_SQL
+        ))
+        .unwrap();
+    let p: Vec<String> = stmt
+        .query_map(rusqlite::params![0i64, 8000i64, 5000i64], |r| {
+            r.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let p = p.join(" | ");
+    drop(stmt);
+    crate::index::testutil::teardown(&d, ix);
+    assert!(
+        p.contains("SEARCH releases USING INTEGER PRIMARY KEY")
+            && !p.contains("idx_rel_seen")
+            && !p.contains("idx_rel_posted")
+            && !p.contains("TEMP B-TREE"),
+        "with stat4 histograms the reaper left its rowid stride: {p}"
     );
 }
 

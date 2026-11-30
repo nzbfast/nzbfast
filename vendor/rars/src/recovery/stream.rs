@@ -189,10 +189,24 @@ const SCAN_WINDOW: usize = 64 * 1024;
 /// Fixed part of a `{RB}` inline recovery chunk header.
 const CHUNK_FIXED_HEADER: u64 = 0x48;
 
-/// Ceiling on `{RB}` chunks retained from one scan. The format allows a u16
-/// recovery count; real plans stay at or under 200. Each retained location
-/// is small, but the cap keeps a hostile file from growing the list.
+/// Floor of the ceiling on `{RB}` chunks retained from one scan. A set
+/// holds one record per (recovery shard, 64 KiB group), NOT one per shard,
+/// so real WinRAR geometry passes 4096 whenever size_GiB x percent > 25 -
+/// an 8.4 GiB volume at the default 3% - and the scan used to stop there,
+/// keeping only the lowest-numbered shards (nzbfast-local, sweep 18 Nov
+/// 2026 B166). The live ceiling is the first record's own plan,
+/// `recovery_shards x groups`, never below this floor and never above what
+/// the span can physically hold; `hash_budget` still bounds what a hostile
+/// plan can make the scan hash. Smaller under test so a small fixture can
+/// cross it.
+#[cfg(not(test))]
 const MAX_CHUNKS: usize = 4096;
+#[cfg(test)]
+const MAX_CHUNKS: usize = 8;
+
+/// Bound on records x groups that a scan may hand the grouping step - see
+/// where `max_chunks` is raised (review of B166).
+const GROUPING_WORK: u64 = 1 << 28;
 
 /// A byte source addressed by absolute range.
 ///
@@ -405,6 +419,7 @@ pub fn scan_inline_recovery_chunks_in(
 
     let mut window = vec![0u8; SCAN_WINDOW];
     let mut offset = range.start;
+    let mut max_chunks = MAX_CHUNKS;
     'scan: while offset + 4 <= source_len {
         // Clamp in u64 BEFORE narrowing, here and in every window loop
         // below: on a 32-bit target a remaining span that is a multiple of
@@ -420,7 +435,7 @@ pub fn scan_inline_recovery_chunks_in(
         let mut cursor = 0usize;
         let mut accepted_end = None;
         while let Some(relative) = find_marker(&window[cursor..len]) {
-            if hashed > hash_budget || chunks.len() >= MAX_CHUNKS {
+            if hashed > hash_budget || chunks.len() >= max_chunks {
                 // Hostile framing, not a real (even badly damaged) archive.
                 // Stop with whatever verified so far; the caller reports an
                 // unrepairable volume instead of burning hours.
@@ -434,6 +449,27 @@ pub fn scan_inline_recovery_chunks_in(
                     // grounds to reject a record here. Coherence is settled
                     // per group below, once each record's position is known.
                     accepted_end = Some(chunk.parity.end);
+                    let groups = if chunks.is_empty() {
+                        rar5::recovery_group_count(chunk.plan).ok()
+                    } else {
+                        None
+                    };
+                    if let Some(groups) = groups {
+                        let expected = chunk.plan.recovery_shards.saturating_mul(groups);
+                        let physical =
+                            source_len.saturating_sub(range.start) / CHUNK_FIXED_HEADER;
+                        // Grouping the records afterwards costs about
+                        // records x groups (one O(1) placement per record
+                        // per candidate base shift), so the raise is held
+                        // to `GROUPING_WORK / groups` as well: real
+                        // geometry (24 K records x 4 K groups for a 50 GiB
+                        // volume at 3%) is well inside it, a hostile plan
+                        // with thousands of groups is held near the floor.
+                        let work = GROUPING_WORK / groups.max(1);
+                        max_chunks = usize::try_from(expected.min(physical).min(work))
+                            .unwrap_or(usize::MAX)
+                            .max(MAX_CHUNKS);
+                    }
                     chunks.push(chunk);
                     tables.push(table);
                     break;
@@ -1198,6 +1234,7 @@ fn repair_prefix_streaming_impl(
         &scan.group_states,
     )?;
     let mut all_damaged: Vec<usize> = Vec::new();
+    let mut unverifiable = false;
     for (((group, slots), states), damaged) in groups
         .iter()
         .zip(&by_group)
@@ -1216,11 +1253,20 @@ fn repair_prefix_streaming_impl(
         // two apart - `rarfix` published the destination on it and
         // reported the volume repaired, over a byte-for-byte copy of the
         // broken one, with the member CRCs still wrong.
-        if damaged.is_empty() {
-            // Nothing to do for this group whether or not it has a record.
+        // A group with no CRC table cannot be CHECKED: detection hands it
+        // an empty damaged list whatever its bytes are, so the test below
+        // used to read it as undamaged and the walk could return the
+        // "intact" answer over damage it never looked at (sweep 18 Nov 2026
+        // B168). Remembered, and settled after the loop.
+        if states.is_empty() {
+            unverifiable = true;
             continue;
         }
-        if states.is_empty() || slots.is_empty() {
+        if damaged.is_empty() {
+            // Checked, and nothing to do for this group.
+            continue;
+        }
+        if slots.is_empty() {
             // Damaged, and no usable record to repair it with. That is
             // exactly what the shard arithmetic below says when it is
             // reached with no rows (`rows.len() < damaged.len()`), so it
@@ -1293,6 +1339,13 @@ fn repair_prefix_streaming_impl(
     dest.flush()?;
     all_damaged.sort_unstable();
     all_damaged.dedup();
+    // Nothing rebuilt beside a group nobody could check is not "intact".
+    // Something rebuilt beside one is still published - those shards were
+    // proven and repaired - and the extraction that follows is what
+    // checks the rest.
+    if unverifiable && all_damaged.is_empty() {
+        return Err(RecoveryError::UnverifiableGroup.into());
+    }
     Ok(all_damaged)
 }
 
@@ -1381,6 +1434,21 @@ mod tests {
     }
 
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    /// nzbfast-local, sweep 18 Nov 2026 B166: the scan keeps every record
+    /// the plan declares - recovery_shards x groups - past the fixed floor,
+    /// which under test is 8 so this small fixture crosses it.
+    #[test]
+    fn streaming_scan_keeps_every_record_past_the_fixed_floor() {
+        // Two groups at 10%: 20 recovery shards x 2 groups = 40 records.
+        let (archive, _) = archive_with_recovery(200 * 0x10000 + 8192, 10);
+        let scan = scan_inline_recovery_chunks(&MemorySource(archive), 1 << 20).unwrap();
+        let plan = scan.plan().unwrap();
+        let groups = rar5::recovery_groups(plan).unwrap().len() as u64;
+        let expected = (plan.recovery_shards * groups) as usize;
+        assert!(expected > MAX_CHUNKS, "the fixture must cross the floor");
+        assert_eq!(scan.chunks.len(), expected);
+    }
 
     #[test]
     fn streaming_scan_finds_the_same_chunks_as_the_in_memory_scanner() {
@@ -1798,6 +1866,69 @@ mod tests {
     /// copy of the broken file with the member CRCs still wrong.
     /// (nzbfast-local change, 26 Aug 2026 - re-apply on the next rars
     /// re-sync, see vendor/rars/VENDORING.md.)
+    /// nzbfast-local, sweep 18 Nov 2026 B168: the REAL scanner's shape of
+    /// "no usable record" - every record of a group damaged, so the group
+    /// has no CRC table at all. Detection hands such a group an empty
+    /// damaged list, and the walk returned `Ok(vec![])`, the "intact"
+    /// answer, over damage it never checked. Now that is
+    /// `UnverifiableGroup`; damage in a group that CAN be checked beside
+    /// it is still rebuilt and returned.
+    #[test]
+    fn a_group_with_every_record_lost_is_never_reported_intact() {
+        let prefix_len = 200 * 0x10000 + 8192;
+        let (archive, protected) = archive_with_recovery(prefix_len, 10);
+        let clean = scan_inline_recovery_chunks(&MemorySource(archive.clone()), 1 << 20).unwrap();
+        let plan = clean.plan().unwrap();
+        let groups = rar5::recovery_groups(plan).unwrap();
+        assert!(groups.len() >= 2, "this test is pointless with one group");
+        let by_group = clean.chunks_by_group().unwrap();
+        let last = by_group.len() - 1;
+        let run = |data_hit: usize| {
+            let mut bad = archive.clone();
+            // Every record of the LAST group fails its own check.
+            for &slot in &by_group[last] {
+                let at = clean.chunks[slot].parity.start as usize;
+                bad[at] ^= 0x5a;
+            }
+            assert!(data_hit < protected);
+            bad[data_hit] ^= 0xff;
+            let source = MemorySource(bad);
+            let scan = scan_inline_recovery_chunks(&source, 1 << 20).unwrap();
+            assert!(
+                scan.group_states[last].is_empty(),
+                "the fixture must leave the last group with no table"
+            );
+            let dest_path = temp_path("unverifiable-group");
+            let mut dest = File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&dest_path)
+                .unwrap();
+            let result = repair_prefix_streaming(&source, 0, &scan, &source, &mut dest, 1 << 20);
+            drop(dest);
+            std::fs::remove_file(&dest_path).ok();
+            result
+        };
+        // Damage in the unverifiable group, nothing else to rebuild.
+        let in_last = 5 * plan.group_count as usize + groups[last].offset as usize + 3;
+        let result = run(in_last);
+        assert!(
+            matches!(
+                result,
+                Err(crate::Error::Rar5Recovery(rar5::Error::UnverifiableGroup))
+            ),
+            "expected UnverifiableGroup, got {result:?}"
+        );
+        // Damage in a checkable group: rebuilt, the partial repair stands.
+        let in_first = 5 * plan.group_count as usize + 3;
+        let result = run(in_first);
+        assert!(
+            matches!(&result, Ok(rebuilt) if !rebuilt.is_empty()),
+            "a checkable group's damage is still rebuilt: {result:?}"
+        );
+    }
+
     #[test]
     fn a_damaged_group_with_no_usable_record_is_refused_not_reported_intact() {
         let prefix_len = 200 * 0x10000 + 8192;

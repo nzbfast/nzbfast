@@ -101,6 +101,43 @@ impl Shared {
         }
     }
 
+    /// The body for `id` is in a worker's hands and about to sleep off
+    /// speed-limit debt (20 Nov 2026 sweep pool-nntp-2). The entry stays
+    /// registered through the sleep - it is what keeps the article live
+    /// to `any_live` and to the terminal seals until the outcome is out -
+    /// but it is no longer a straggler, so every dup picker must pass it
+    /// by. A copy issued now is a second full fetch over the user's
+    /// capped line, and it reserves its own slice BEHIND the original's
+    /// on the same virtual clock, so it cannot win.
+    ///
+    /// Spelled as "every server has already been sent at it", which is
+    /// the one test all three pickers (`pick_dup`'s ladder, fan-out and
+    /// speculative arms, and `pick_suspect_dup`) already share, rather
+    /// than a new flag each would have to learn. No gen bump: this
+    /// removes a candidate, it never creates one.
+    pub(super) fn note_body_in_hand(&self, id: &str) {
+        if let Some(inf) = self.inflight.lock_ok().get_mut(id) {
+            inf.dup_servers = u32::MAX;
+        }
+    }
+
+    /// The limiter sleep that followed [`Self::note_body_in_hand`] is
+    /// over: move the entry's dispatch stamp forward by it, so the
+    /// article-time EWMA `deregister_inflight_done` folds - and the hedge
+    /// bound trained on it - measures the wire and not limiter queueing.
+    /// A dup's sleep is never credited: the entry is the ORIGINAL's, and
+    /// the original may still be reading.
+    pub(super) fn credit_limiter_sleep(&self, w: &Work, slept: Duration) {
+        if w.dup || slept.is_zero() {
+            return;
+        }
+        if let Some(inf) = self.inflight.lock_ok().get_mut(&w.id)
+            && let Some(t) = inf.dispatched.checked_add(slept)
+        {
+            inf.dispatched = t.min(Instant::now());
+        }
+    }
+
     pub(super) fn deregister_inflight(&self, w: &Work) {
         if !w.dup {
             self.inflight.lock_ok().remove(&w.id);
@@ -374,7 +411,11 @@ impl Shared {
             {
                 continue;
             }
-            if endgame && inf.tried_430 != 0 {
+            // Refusal evidence only: a retention seed says nothing about
+            // whether the owner has the article, so a seeded dup buys a
+            // copy, not a verdict (B003, see `Shared::refused_430`).
+            let refused = self.refused_430(inf.tried_430, inf.age_days);
+            if endgame && refused != 0 {
                 if inf.server == me {
                     continue;
                 }
@@ -390,7 +431,7 @@ impl Shared {
                 if inf.found != 0 {
                     continue;
                 }
-                let progress = inf.tried_430.count_ones();
+                let progress = refused.count_ones();
                 if best.is_none_or(|(_, _, p, _)| progress > p) {
                     best = Some((id, 0.0, progress, false));
                 }

@@ -466,6 +466,40 @@ pub fn cancel_tail_fetches(d: &Daemon, hit: impl Fn(&str) -> bool) {
     }
 }
 
+/// "When this job began" for the settle manifest's carry-forward (NP-07):
+/// when this RUN first started writing, falling back to when it was
+/// queued only for a job restored mid-run, which has no run stamp. Not
+/// `queued_unix` first: an earlier episode in a shared season folder that
+/// finished after this one was queued then read as this job's work (18
+/// Nov 2026 sweep B125). See `Job::run_began_unix`.
+pub(crate) fn produced_since(j: &Job) -> Option<i64> {
+    j.run_began_unix.or(j.queued_unix)
+}
+
+/// A tail that hands its record back to the QUEUE gives back the
+/// per-job hub registrations its run made, before the record is
+/// runnable again.
+///
+/// `run_tail` stamps `finalizing` into `activity` as soon as the
+/// download resolves, and the engine registered the job's recovery
+/// cancel handle in `tail_cancel` when it began; `park_gen` is what
+/// clears both, and the re-queue arms never reach it. Left behind, a
+/// re-queued row read as a tail still running: a cancel's Undo saw
+/// `cancelled_run_still_holds` and climbed to `<stem>.2` away from the
+/// partials, a delete of the row leaked both entries and made
+/// `/stream/<id>` wait out its admit timeout instead of answering 404
+/// at once, and a queue pause read `tail_phase` as `Moving` and did not
+/// suspend it (Gemini 4 sweep 10 Nov 2026, DT-03).
+///
+/// Called BEFORE the arm flips the record back to `Queued`, so a pick
+/// that lands right after the flip registers its own handles into maps
+/// this call has already finished with.
+pub(crate) fn release_requeued_tail(d: &Daemon, id: &str) {
+    d.hub.activity.lock_ok().remove(id);
+    d.hub.unpack.lock_ok().remove(id);
+    d.hub.tail_cancel.lock_ok().remove(id);
+}
+
 /// Drop the lane's backpressure hold, and only that one.
 ///
 /// `queue_hold` is one slot shared by every reason the runner can
@@ -615,19 +649,23 @@ pub(super) async fn settle_manifest_and_deferred_par2_sweep(
             .map(|v| v.sets())
             .filter(|s: &Vec<_>| !s.is_empty())
     {
-        let (dir, name, sha, done) = {
+        let (dir, name, sha, done, since) = {
             let j = job2.lock_ok();
             (
                 j.out_dir.clone(),
                 j.name.clone(),
                 j.nzb_sha.clone(),
                 j.state == JobState::Completed,
+                produced_since(&j),
             )
         };
         if done {
             let archive = shaper.and_then(|e| e.archive_shape()).is_some();
             let wrote = tokio::task::spawn_blocking(move || {
                 let mut m = crate::manifest::Manifest::from_sets(&sets, &name, &sha, archive);
+                // NP-07: what this job wrote is told apart from what an
+                // earlier job left in a shared folder by when it began.
+                m.set_produced_since(since);
                 m.write_reconciled(&dir)
             })
             .await;
@@ -928,6 +966,7 @@ pub(super) async fn run_tail(d2: Arc<Daemon>, t: PostprocTicket, gen0: (u32, u64
         g.suspended && !g.tombstone
     };
     if was_suspended && res.is_err() {
+        release_requeued_tail(&d2, &tail_id);
         {
             let mut j = job2.lock_ok();
             j.state = JobState::Queued;
@@ -974,6 +1013,7 @@ pub(super) async fn run_tail(d2: Arc<Daemon>, t: PostprocTicket, gen0: (u32, u64
     // that is already dying is precisely the one the user must hear
     // about at promotion, from the run they asked for.
     if insurance && !job2.lock_ok().tombstone {
+        release_requeued_tail(&d2, &tail_id);
         {
             let mut j = job2.lock_ok();
             j.state = JobState::Queued;
@@ -1062,6 +1102,7 @@ pub(super) async fn run_tail(d2: Arc<Daemon>, t: PostprocTicket, gen0: (u32, u64
     if let Some(d) = deferred_repair
         && !job2.lock_ok().tombstone
     {
+        release_requeued_tail(&d2, &tail_id);
         {
             let mut j = job2.lock_ok();
             j.state = JobState::Queued;
@@ -1133,7 +1174,7 @@ pub(super) async fn run_tail(d2: Arc<Daemon>, t: PostprocTicket, gen0: (u32, u64
     }
     // Mid-download disk full: park under the min-free hold
     // instead of failing - see `park_on_full_disk`.
-    if park_on_full_disk(&d2, &job2, res.as_ref().err(), on_disk_bytes).await {
+    if park_on_full_disk(&d2, &job2, res.as_ref().err(), on_disk_bytes, gen0).await {
         return;
     }
     let demoted = {
@@ -1422,6 +1463,45 @@ fn record_failure(j: &mut Job, e: &anyhow::Error, log_mark: u64) {
 
 #[cfg(test)]
 mod tests {
+
+    /// B125 (18 Nov 2026 sweep): the manifest's "when this job began" is
+    /// when the RUN began; the queue time is only the fallback for a run
+    /// restored without its stamp. And a retry starts a new run.
+    #[test]
+    fn the_manifest_dates_a_job_from_its_run_not_its_queueing() {
+        let mut j = crate::job_from_json(&serde_json::json!({
+            "nzo_id": "nzo-since", "name": "Show.S01E02", "nzb_path": "/tmp/x.nzb",
+            "out_dir": "/tmp/o", "state": "Queued", "queued_unix": 1_000,
+        }))
+        .unwrap();
+        assert_eq!(
+            j.run_began_unix, None,
+            "a restored record carries no run stamp"
+        );
+        assert_eq!(
+            produced_since(&j),
+            Some(1_000),
+            "the fallback is the queue time"
+        );
+        j.run_began_unix = Some(5_000);
+        assert_eq!(produced_since(&j), Some(5_000), "the run's own start wins");
+        // The stamp: a fresh run takes now and keeps it; a run resuming
+        // over bytes already on disk takes its queue time.
+        j.run_began_unix = None;
+        j.stamp_run_began();
+        let first = j.run_began_unix.expect("stamped");
+        assert!(first > 1_000, "a fresh run is stamped now");
+        j.stamp_run_began();
+        assert_eq!(j.run_began_unix, Some(first), "kept across a pause");
+        j.run_began_unix = None;
+        j.downloaded_bytes = 4096;
+        j.stamp_run_began();
+        assert_eq!(
+            j.run_began_unix,
+            Some(1_000),
+            "a resumed run reads its queue time"
+        );
+    }
     use super::*;
 
     pub fn with_daemon(name: &str, f: impl FnOnce(&Arc<Daemon>)) {
@@ -1809,6 +1889,78 @@ mod tests {
             "and the tail still files it into history"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// DT-03 (Gemini 4 sweep, 10 Nov 2026): every arm that hands the
+    /// record back to the QUEUE gives back the hub registrations the run
+    /// made. Before the fix a re-queued row kept `finalizing` in
+    /// `activity` and its cancel handle in `tail_cancel`, so it read as a
+    /// tail still running to the Undo, the stream admit and the pause.
+    /// Three of the four arms driven for real; the fourth (the long
+    /// repair deferral) needs a forecast 8,192-block repair to reach and
+    /// takes the same one-line call.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_requeued_tail_leaves_no_hub_registration_behind() {
+        let dir = std::env::temp_dir().join(format!("nzbfast-lane-requeue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let d = crate::testutil::test_daemon(&dir);
+        for arm in ["suspended", "insurance", "diskfull"] {
+            let id = format!("nzo-requeue-{arm}");
+            let out = crate::naming::out_dir(&d).join(format!("Requeue.{arm}"));
+            std::fs::create_dir_all(&out).expect("payload dir");
+            let job = Arc::new(Mutex::new(
+                job_from_json(&json!({
+                    "nzo_id": id,
+                    "name": format!("Requeue.{arm}"),
+                    "nzb_path": dir.join(format!("{arm}.nzb")).to_string_lossy(),
+                    "out_dir": out.to_string_lossy(),
+                    "state": "Queued",
+                }))
+                .expect("job"),
+            ));
+            let gen0 = {
+                let mut j = job.lock_ok();
+                j.state = JobState::Downloading;
+                j.suspended = arm == "suspended";
+                Daemon::record_generation(&j)
+            };
+            d.queue.lock_ok().push_back(job.clone());
+            d.hub
+                .tail_cancel
+                .lock_ok()
+                .insert(id.clone(), Arc::new(crate::repair::SideCancel::new()));
+            let mut ticket = done_ticket(&d, &job);
+            match arm {
+                "suspended" => {
+                    ticket.fetch = tokio::spawn(async { Err(anyhow::anyhow!("paused")) });
+                }
+                "insurance" => ticket.insurance = true,
+                _ => {
+                    d.min_free.store(u64::MAX, Ordering::Relaxed);
+                    ticket.fetch = tokio::spawn(async {
+                        Err(anyhow::anyhow!("out of disk space writing a volume"))
+                    });
+                }
+            }
+            run_tail(d.clone(), ticket, gen0).await;
+            d.min_free.store(0, Ordering::Relaxed);
+            assert_eq!(
+                job.lock_ok().state,
+                JobState::Queued,
+                "{arm}: the fixture's own premise - the arm re-queued the row"
+            );
+            assert!(
+                !d.hub.activity.lock_ok().contains_key(&id),
+                "{arm}: a re-queued row still reads as a tail in `activity`"
+            );
+            assert!(
+                !d.hub.tail_cancel.lock_ok().contains_key(&id),
+                "{arm}: a re-queued row still holds its tail cancel handle"
+            );
+            assert_eq!(d.tail_phase(&id), None, "{arm}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

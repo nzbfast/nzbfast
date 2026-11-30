@@ -266,7 +266,8 @@ impl std::hash::Hash for dyn ClusterKeyRef + '_ {
 /// with the same `(poster, stem)` key.
 #[derive(Default)]
 struct ClusterBucket {
-    /// filename -> (total, parts: number -> (msgid, bytes)).
+    /// The cluster's files: filename -> (total, parts: number ->
+    /// (msgid, bytes)).
     files: ClusterFiles,
     /// Earliest article Date per cluster - the release's upload time.
     posted: Option<i64>,
@@ -461,6 +462,9 @@ fn contradicts(existing: &ExistingFiles, files: &ClusterFiles) -> bool {
         let Some(prev) = existing.get(fname) else {
             continue;
         };
+        if is_session_reread(prev, *total, parts) {
+            continue;
+        }
         if prev.total > 0 && *total > 0 && prev.total != *total {
             return true;
         }
@@ -474,6 +478,45 @@ fn contradicts(existing: &ExistingFiles, files: &ClusterFiles) -> bool {
         }
     }
     false
+}
+
+/// Is this file the SAME lone article the row already holds, read
+/// under the other half of the session-tag ambiguity?
+///
+/// `[05/15] "track05.mp3" yEnc` with no trailing counter is either part
+/// 5 of a 15-part file or file 5 of a 15-file session, and ingest picks
+/// the session reading only when the batch carries the evidence for it
+/// (`session_totals_that_count_files`). That evidence is a property of
+/// which subjects share a BATCH, not of the article, so one article can
+/// be stored as (part 5, total 15) by a window that carried two of the
+/// session's files and re-read as (part 1, total 1) by a later window
+/// that carried five. The totals disagree, and before this test the
+/// total arm of `contradicts` took that disagreement as proof of a
+/// second posting and minted a generation holding the very article the
+/// first row already had - a batch-local inference persisted as proof.
+///
+/// The predicate is narrow on purpose. One segment on each side, the
+/// SAME message-id, and one total exactly 1: a globally unique id under
+/// two totals cannot be two postings, so the only thing that differs is
+/// the inference. A row holding two or more segments has already seen
+/// the filename at two positions, which is the part-counter reading
+/// proven (arm 1 of the session test), and is left to the old verdict.
+fn is_session_reread(
+    prev: &ExistingFile,
+    total: u32,
+    parts: &BTreeMap<u32, (String, u64)>,
+) -> bool {
+    if prev.total == total || (prev.total != 1 && total != 1) {
+        return false;
+    }
+    let [(_, stored, _)] = prev.segs.as_slice() else {
+        return false;
+    };
+    let mut mine = parts.values();
+    match (mine.next(), mine.next()) {
+        (Some((id, _)), None) => norm_msgid(stored) == norm_msgid(id),
+        _ => false,
+    }
 }
 
 /// How many generation-marked siblings of one triple are ever
@@ -695,8 +738,12 @@ enum RowPick {
     Mint(String),
     /// Every candidate is contradicted, the marked namespace is already
     /// at [`MAX_GEN_SIBLINGS`], and no existing row is this batch's exact
-    /// home. Drop the cluster - the articles re-arrive on the next scan
-    /// of this window, exactly like the [`MAX_GEN_PASSES`] overflow.
+    /// home. Drop the cluster, exactly like the [`MAX_GEN_PASSES`]
+    /// overflow. The forward scan does NOT re-read these articles: its
+    /// high-water mark advances past the window whatever ingest dropped,
+    /// so only a second server, gap-fill or a deep rescan can bring them
+    /// back (research/TEEVEE-GENERATION-PASS-DROPS-2026-09-01.md; bug
+    /// sweep 18 Nov 2026, B057).
     Saturated,
 }
 
@@ -842,6 +889,34 @@ fn pick_release_row(
          indexing this posting separately",
         candidates[0].0
     );
+    // Mint is only a brand-new row if the marked value is NOT among the
+    // candidates. Below the cap the window holds every sibling, so a
+    // candidate carrying `marked` is this key's row, already tested and
+    // contradicted above: it shares the lowest part of every file with
+    // this batch and disagrees on a higher one (a reinjected part 2 the
+    // first server never had). Minting `marked` would hit that row
+    // through the caller's `ON CONFLICT ... DO UPDATE` with no prior
+    // files in hand, overwrite its segments with a mix of two postings
+    // and count its aggregates twice (bug sweep 18 Nov 2026, B053).
+    // The saturated branch above already refuses to adopt it; here the
+    // batch still deserves a row of its own, so key it by EVERY id it
+    // carries, which separates the two postings because they differ
+    // somewhere by construction. Only if that too is taken is the
+    // cluster dropped, as the saturated branch would.
+    if candidates.iter().any(|(_, p)| *p == marked) {
+        let every: Vec<&str> = files
+            .values()
+            .flat_map(|(_, parts)| parts.values().map(|(id, _)| id.as_str()))
+            .collect();
+        let wide = format!(
+            "{poster}{POSTER_GEN_MARK}{}",
+            &msgid_set_key(&every)[..GEN_HEX]
+        );
+        if candidates.iter().any(|(_, p)| *p == wide) {
+            return Ok(RowPick::Saturated);
+        }
+        return Ok(RowPick::Mint(wide));
+    }
     // A brand-new row by construction: the marked value did not appear
     // among the candidates, all of which were contradicted.
     Ok(RowPick::Mint(marked))
@@ -943,8 +1018,9 @@ const MAX_GEN_PASSES: u32 = 4;
 ///
 /// [`Index::ingest`]'s generation split resolves a second posting of the
 /// same (file, part) slot WITHIN a batch, under a budget of
-/// `MAX_GEN_PASSES` passes; articles past that budget are dropped and
-/// re-arrive on a later scan. The budget is PER BATCH, so regrouping the
+/// `MAX_GEN_PASSES` passes; articles past that budget are dropped, and
+/// the forward scan does not re-read them (its high-water mark advances
+/// past the window regardless). The budget is PER BATCH, so regrouping the
 /// same header stream changes both how many articles the budget drops
 /// and the `POSTER_GEN_MARK` suffix of any generation row it mints
 /// (that suffix is a digest of the batch's own lowest message-ids, so it
@@ -1325,10 +1401,15 @@ impl Index {
     ///   will not parse, or one whose part exceeds its own total.
     /// * `over_budget` - `gen_depth`, the reinjection surplus a pass
     ///   refuses because the slot already holds more contradicting
-    ///   articles than the remaining generation passes can place. Those
-    ///   articles are NOT lost: they re-arrive on the next scan of that
-    ///   window. Summing them with the first family would be a category
-    ///   error, so nothing here does.
+    ///   articles than the remaining generation passes can place. They
+    ///   are lost to this scan too - the forward scan's high-water mark
+    ///   advances past the window and nothing re-reads it, so only a
+    ///   second server, gap-fill or a deep rescan brings them back (bug
+    ///   sweep 18 Nov 2026, B057). The family is kept apart for its
+    ///   CAUSE, not because the loss differs: measured on teevee they
+    ///   are mostly later generations of a reinjection flood whose first
+    ///   generation the index already holds
+    ///   (research/TEEVEE-GENERATION-PASS-DROPS-2026-09-01.md).
     ///
     /// A KEY THIS DOES NOT KNOW IS REPORTED, NOT DROPPED. The scan is
     /// over the `ingest_drop_` prefix rather than a list of four names,
@@ -2035,6 +2116,15 @@ impl Index {
     /// window rather than a poster, and never the over-reporting (a
     /// release complete on a fiftieth of its bytes) that a false
     /// demotion produces.
+    ///
+    /// That re-clustering was promised here before it worked: the later
+    /// window re-read the stored (n, m) article as (1, 1), the total arm
+    /// of `contradicts` took the disagreement as proof of a second
+    /// posting, and the article was minted into a generation row of its
+    /// own while the stale row stayed incomplete - the stored result
+    /// depended on where the batch boundaries fell. `is_session_reread`
+    /// is what now lets the later window adopt and rewrite the row, in
+    /// either arrival order (bug sweep 30 Nov 2026, lead 8).
     fn session_totals_that_count_files(
         entries: &[OverEntry],
     ) -> std::collections::HashSet<(&str, u32)> {
@@ -2284,6 +2374,26 @@ impl Index {
                 // row, and removed as it is consumed so the merge cannot
                 // read a stale copy on a later iteration.
                 let prev: Option<ExistingFile> = existing.remove(&fname);
+                // One article read under both halves of the session-tag
+                // ambiguity (see `is_session_reread`, which is also why
+                // `pick_release_row` adopted this row). The stored result
+                // must not depend on which reading arrived first, so it
+                // settles on the file-of-session reading whichever side
+                // carried it: total 1, the one article at part 1. That
+                // is the reading the batch with the evidence chose, and
+                // it is what a single batch carrying every subject would
+                // have stored - the WHAT THIS LEAVES UN-DEMOTED note at
+                // `session_totals_that_count_files` relies on a later
+                // window being able to re-cluster exactly this way.
+                let reread = prev
+                    .as_ref()
+                    .is_some_and(|p| is_session_reread(p, total, &parts));
+                let (total, parts) = if reread {
+                    let one = parts.into_values().next().map(|v| (1, v));
+                    (1, one.into_iter().collect::<BTreeMap<_, _>>())
+                } else {
+                    (total, parts)
+                };
                 // The D3 backstop, kept as a second trip-wire rather than
                 // as the mechanism. A file's "(x/y)" total does not change
                 // within one posting, so a disagreement means two
@@ -2295,8 +2405,11 @@ impl Index {
                 // rescan, while unioning two incompatible part sets
                 // satisfies `nsegs >= total_parts` from both at once and
                 // hands the user a "complete" download that extracts to
-                // garbage. Pinned by the D3 regression test.
+                // garbage. Pinned by the D3 regression test. A session
+                // re-read is the one disagreement that is NOT two
+                // postings - the same lone article on both sides.
                 if let Some(prev) = &prev
+                    && !reread
                     && prev.total > 0
                     && total > 0
                     && prev.total != total
@@ -2312,9 +2425,12 @@ impl Index {
                 let mut merged: BTreeMap<u32, (String, u64)> = prev
                     .as_ref()
                     .map(|p| {
+                        // A re-read article keeps its stored byte count
+                        // (the larger one wins in `merge_parts`) but not
+                        // its stored POSITION: it is moving to part 1.
                         p.segs
                             .iter()
-                            .map(|(n, id, b)| (*n, (id.clone(), *b)))
+                            .map(|(n, id, b)| (if reread { 1 } else { *n }, (id.clone(), *b)))
                             .collect()
                     })
                     .unwrap_or_default();
@@ -2561,8 +2677,8 @@ impl Index {
                 target: "index",
                 "{grp}: {} articles dropped over {batches} batch(es) - their (file, part) \
                  slot carries more contradicting articles than {MAX_GEN_PASSES} generation \
-                 passes can place (deepest slot: {} articles); they re-arrive on the next \
-                 scan of this window. {} reposted posting(s) indexed as generation rows, \
+                 passes can place (deepest slot: {} articles); the forward scan will not \
+                 re-read them. {} reposted posting(s) indexed as generation rows, \
                  {} refused at the {MAX_GEN_SIBLINGS}-sibling cap",
                 f.dropped, f.deepest, f.minted, f.capped
             );

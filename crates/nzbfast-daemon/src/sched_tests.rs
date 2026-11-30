@@ -448,38 +448,74 @@ fn a_dst_fall_back_holds_without_replaying_the_week() {
     assert_eq!((next, effects), (mow(6, 1, 59), vec![]));
 }
 
-/// A DST spring forward moves local time an hour ahead of real time. The
-/// skipped local hour never existed, so its rules must not fire - but the
-/// landing minute did, and it arrives with one real minute boundary in a
-/// 30 s tick.
+/// DT-13 (Gemini 4 sweep, 10 Nov 2026): a timezone moved more than eight
+/// hours west is a fall back, larger. The repeated stretch has already
+/// been walked once, so it HOLDS until local time passes the cursor again
+/// and nothing in it fires twice - before the fix it read as a one-minute
+/// `Jump`, rewound the cursor, and replayed the evening's rules.
 #[test]
-fn a_dst_spring_forward_does_not_fire_the_hour_that_never_happened() {
+fn a_timezone_moved_far_west_does_not_replay_the_repeated_hours() {
+    let t: u64 = 1_793_509_200;
+    let (mut last, mut last_utc) = (mow(6, 2, 0), t);
+    // Ten hours west in one 30 s tick: Sunday 02:00 reads Saturday 16:00.
+    let shift = 10 * 60;
+    let mut fired = Vec::new();
+    for step in 1..=(11 * 120) {
+        let now_utc = t + step * 30;
+        let local_min = (mow(6, 2, 0) + WEEK_MINUTES - shift) as u64 + (step * 30) / 60;
+        let now = (local_min % u64::from(WEEK_MINUTES)) as u32;
+        let (next, tick, effects) = sched_step(&nightly(), last, now, last_utc, now_utc);
+        if step == 1 {
+            assert_eq!(tick, Tick::Hold, "the far-west step must hold");
+        }
+        for e in effects {
+            if let SchedEffect::Fire(a) = e {
+                fired.push((now, a));
+            }
+        }
+        last = next;
+        last_utc = now_utc;
+    }
+    assert!(
+        fired.is_empty(),
+        "the 20:00 rules fired a second time in the repeated stretch: {fired:?}"
+    );
+}
+
+/// A DST spring forward moves local time an hour ahead of real time, and
+/// the landing arrives with one real minute boundary in a 30 s tick. The
+/// sixty local minutes on top of it are the skipped hour, which (Q3
+/// ruling, 30 Nov 2026) is owed at the landing rather than dropped.
+#[test]
+fn a_dst_spring_forward_is_a_jump_over_the_skipped_hour() {
     let t = 1_772_953_200;
     // 01:59:45 -> 03:00:15 local, across the UTC boundary at t.
     let tick = classify_tick(mow(6, 1, 59), mow(6, 3, 0), t - 15, t + 15);
-    assert_eq!(tick, Tick::Jump { span: 1 });
+    assert_eq!(
+        tick,
+        Tick::Jump {
+            span: 1,
+            skipped: 60
+        }
+    );
 }
 
-/// One simulated night at the loop's REAL cadence: a tick every 30 s,
-/// local time derived from a UTC clock and an offset that changes at
-/// `switch`. Returns every rule fired, with the local minute it fired at.
-fn drive_night(
+/// Drive the scheduler at the loop's REAL cadence - a tick every 30 s
+/// from `start` to `end` (unix seconds) - with local time computed by
+/// `offset(utc)` seconds east of UTC, so a test names its own timezone
+/// and never reads the box's. Returns what the daemon applied, with the
+/// local minute it applied it at: a `Fire` as its action, a `Reconcile`
+/// as the actions `tasks::spawn_scheduler` turns it into.
+fn drive(
     entries: &[super::SchedEntry],
-    phase: u64,
-    before: i64,
-    after: i64,
+    start: u64,
+    end: u64,
+    offset: impl Fn(u64) -> i64,
 ) -> Vec<(u32, SchedAction)> {
-    // A UTC instant on a minute boundary that reads Sunday 00:30 local;
-    // the offset changes when local time first reads 02:00.
-    let utc0: u64 = 1_772_953_200;
-    let switch = utc0 + 90 * 60;
-    let local = |utc: u64| -> u32 {
-        let off = if utc >= switch { after } else { before } - before;
-        let secs = (utc as i64 - utc0 as i64) + off + i64::from(mow(6, 0, 30)) * 60;
-        ((secs / 60) as u32) % WEEK_MINUTES
-    };
+    let local =
+        |utc: u64| super::localtime::civil_at_offset(utc as i64, offset(utc)).minute_of_week();
     let mut fired = Vec::new();
-    let (mut last_utc, end) = (utc0 + phase, utc0 + 5 * 3600);
+    let mut last_utc = start;
     let mut last = local(last_utc);
     while last_utc < end {
         let now_utc = last_utc + 30;
@@ -488,7 +524,21 @@ fn drive_night(
         for e in effects {
             match e {
                 SchedEffect::Fire(a) => fired.push((now, a)),
-                SchedEffect::Reconcile { .. } => panic!("no reconcile on a DST night: {e:?}"),
+                SchedEffect::Reconcile { paused, limit, .. } => {
+                    if let Some(p) = paused {
+                        fired.push((
+                            now,
+                            if p {
+                                SchedAction::Pause
+                            } else {
+                                SchedAction::Resume
+                            },
+                        ));
+                    }
+                    if let Some(l) = limit {
+                        fired.push((now, SchedAction::SpeedLimit(l)));
+                    }
+                }
             }
         }
         last = next;
@@ -497,12 +547,33 @@ fn drive_night(
     fired
 }
 
+/// One simulated night: local time reads Sunday 00:30 at a UTC minute
+/// boundary, and the offset changes from `before` to `after` when local
+/// time first reads 02:00.
+fn drive_night(
+    entries: &[super::SchedEntry],
+    phase: u64,
+    before: i64,
+    after: i64,
+) -> Vec<(u32, SchedAction)> {
+    // 2026-03-08 07:00 UTC, a Sunday; the base offset puts it at 00:30.
+    let utc0: u64 = 1_772_953_200;
+    // (1970-01-01 was a Thursday, 3 days after a Monday 00:00.)
+    let base = (i64::from(mow(6, 0, 30)) * 60 - 3 * 86_400 - utc0 as i64).rem_euclid(7 * 86_400);
+    let switch = utc0 + 90 * 60;
+    drive(entries, utc0 + phase, utc0 + 5 * 3600, move |utc| {
+        base + if utc >= switch { after } else { before } - before
+    })
+}
+
 /// A15: "pause 23:00, resume 03:00" on the night 02:00 becomes 03:00.
 /// The loop ticks every 30 s, so seconds-over-sixty saw no real time
 /// pass across the jump, reconciled over an empty window, and moved the
 /// cursor past 03:00: the resume never fired and the queue stayed paused
-/// all day. The one-shot at the landing minute must fire too, and the
-/// rule inside the hour that never existed must not.
+/// all day. The one-shot at the landing minute must fire too. The 02:30
+/// pause inside the skipped hour is owed (Q3 ruling) but is overtaken by
+/// the 03:00 resume in the same window, so the reconcile lands resumed
+/// and the queue is never paused for an instant in between.
 #[test]
 fn a_spring_forward_at_the_real_cadence_fires_the_landing_minute_once() {
     let e = parse_schedule(
@@ -601,5 +672,198 @@ fn the_replay_ceiling_is_where_it_says_it_is() {
         Tick::Reconcile {
             span: MAX_REPLAY_MINUTES + 1
         }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Q3 (30 Nov 2026 sweep, owner's ruling): an entry in a skipped local hour
+// fires once when the clock passes it, as the first instant after the gap;
+// a forward clock jump reconciles the standing pause/speed state; a repeated
+// hour never fires anything twice. The zones are modelled by their own
+// published transition instants, so no test reads the box's TZ.
+// ---------------------------------------------------------------------------
+
+const HOUR: u64 = 3600;
+
+/// Europe/London, spring 2026: 01:00 GMT becomes 02:00 BST at
+/// 2026-03-29 01:00 UTC (a Sunday), skipping local 01:00-01:59.
+const LONDON_SPRING: u64 = 1_774_746_000;
+/// Europe/London, autumn 2026: 02:00 BST becomes 01:00 GMT at
+/// 2026-10-25 01:00 UTC, repeating local 01:00-01:59.
+const LONDON_FALL: u64 = 1_792_890_000;
+/// America/New_York, spring 2026: 02:00 EST becomes 03:00 EDT at
+/// 2026-03-08 07:00 UTC, skipping local 02:00-02:59.
+const NEW_YORK_SPRING: u64 = 1_772_953_200;
+/// America/New_York, autumn 2026: 02:00 EDT becomes 01:00 EST at
+/// 2026-11-01 06:00 UTC, repeating local 01:00-01:59.
+const NEW_YORK_FALL: u64 = 1_793_512_800;
+
+fn london(utc: u64) -> i64 {
+    if (LONDON_SPRING..LONDON_FALL).contains(&utc) {
+        3600
+    } else {
+        0
+    }
+}
+
+fn new_york(utc: u64) -> i64 {
+    if (NEW_YORK_SPRING..NEW_YORK_FALL).contains(&utc) {
+        -4 * 3600
+    } else {
+        -5 * 3600
+    }
+}
+
+type Zone = fn(u64) -> i64;
+
+/// The zone models agree with the zone database at every transition:
+/// the second before and the second of each step read as it says.
+#[test]
+fn the_fixed_zone_models_step_where_the_zones_do() {
+    let at = |utc: u64, off: Zone| {
+        let c = super::localtime::civil_at_offset(utc as i64, off(utc));
+        (c.weekday_mon0, c.hour, c.minute)
+    };
+    assert_eq!(at(LONDON_SPRING - 1, london), (6, 0, 59));
+    assert_eq!(at(LONDON_SPRING, london), (6, 2, 0));
+    assert_eq!(at(LONDON_FALL - 1, london), (6, 1, 59));
+    assert_eq!(at(LONDON_FALL, london), (6, 1, 0));
+    assert_eq!(at(NEW_YORK_SPRING - 1, new_york), (6, 1, 59));
+    assert_eq!(at(NEW_YORK_SPRING, new_york), (6, 3, 0));
+    assert_eq!(at(NEW_YORK_FALL - 1, new_york), (6, 1, 59));
+    assert_eq!(at(NEW_YORK_FALL, new_york), (6, 1, 0));
+}
+
+/// The bug as reported: "pause 23:00, resume in the skipped hour". Before
+/// the ruling the resume never fired and the queue stayed paused all day;
+/// it must now fire exactly once, at the landing, and the one-shot beside
+/// it in the skipped hour exactly once too.
+#[test]
+fn a_resume_in_the_skipped_hour_fires_once_at_the_landing() {
+    let cases: [(&str, u64, Zone, u32, &str); 2] = [
+        ("Europe/London", LONDON_SPRING, london, 2, "01:30"),
+        ("America/New_York", NEW_YORK_SPRING, new_york, 3, "02:30"),
+    ];
+    for (zone, switch, off, landing_hour, skipped_at) in cases {
+        let e = parse_schedule(&format!(
+            r#"[
+              {{"days": "all", "time": "23:00", "action": "pause"}},
+              {{"days": "all", "time": "{skipped_at}", "action": "resume"}},
+              {{"days": "all", "time": "{skipped_at}", "action": "quota_reset"}}
+            ]"#
+        ))
+        .unwrap();
+        for phase in [0, 1, 14, 15, 29] {
+            // From after the 23:00 pause to well past the landing.
+            let fired = drive(&e, switch - 2 * HOUR + phase, switch + 3 * HOUR, off);
+            let landing = mow(6, landing_hour, 0);
+            assert_eq!(
+                fired,
+                vec![
+                    (landing, SchedAction::Resume),
+                    (landing, SchedAction::QuotaReset),
+                ],
+                "{zone}, phase {phase}s: the skipped-hour entries must fire once, at the landing"
+            );
+        }
+    }
+}
+
+/// A forward jump reconciles the standing state to what the schedule says
+/// is in force: a pause alone in the skipped hour pauses, and a speed
+/// limit alone in it is applied.
+#[test]
+fn a_spring_forward_reconciles_the_standing_state_over_the_skipped_hour() {
+    let e = parse_schedule(
+        r#"[
+          {"days": "all", "time": "02:10", "action": "speedlimit", "value": "2M"},
+          {"days": "all", "time": "02:40", "action": "pause"}
+        ]"#,
+    )
+    .unwrap();
+    let fired = drive(&e, NEW_YORK_SPRING - 1800, NEW_YORK_SPRING + HOUR, new_york);
+    assert_eq!(
+        fired,
+        vec![
+            (mow(6, 3, 0), SchedAction::Pause),
+            (
+                mow(6, 3, 0),
+                SchedAction::SpeedLimit(parse_size("2M").unwrap())
+            ),
+        ]
+    );
+}
+
+/// Fall back in both zones: every rule in the repeated hour, one-shots
+/// included, fires exactly once.
+#[test]
+fn a_repeated_hour_fires_nothing_twice_in_either_zone() {
+    let e = parse_schedule(
+        r#"[
+          {"days": "all", "time": "01:15", "action": "pause"},
+          {"days": "all", "time": "01:30", "action": "quota_reset"},
+          {"days": "all", "time": "01:45", "action": "resume"}
+        ]"#,
+    )
+    .unwrap();
+    let cases: [(&str, u64, Zone); 2] = [
+        ("Europe/London", LONDON_FALL, london),
+        ("America/New_York", NEW_YORK_FALL, new_york),
+    ];
+    for (zone, switch, off) in cases {
+        for phase in [0, 1, 14, 15, 29] {
+            let fired = drive(&e, switch - 2 * HOUR + phase, switch + 2 * HOUR, off);
+            assert_eq!(
+                fired,
+                vec![
+                    (mow(6, 1, 15), SchedAction::Pause),
+                    (mow(6, 1, 30), SchedAction::QuotaReset),
+                    (mow(6, 1, 45), SchedAction::Resume),
+                ],
+                "{zone}, phase {phase}s"
+            );
+        }
+    }
+}
+
+/// A manual step forward far past the replay ceiling (a timezone moved
+/// ten hours east): the standing state is reconciled, but the one-shots
+/// in the skipped stretch are not replayed, as a suspend does not replay
+/// them. The landing minute's own one-shot still fires.
+#[test]
+fn a_far_east_jump_reconciles_without_replaying_skipped_one_shots() {
+    let e = parse_schedule(
+        r#"[
+          {"days": "all", "time": "04:00", "action": "quota_reset"},
+          {"days": "all", "time": "05:00", "action": "pause"},
+          {"days": "all", "time": "08:00", "action": "resume"},
+          {"days": "all", "time": "11:00", "action": "server_enable", "value": "block.example"}
+        ]"#,
+    )
+    .unwrap();
+    let t: u64 = 1_789_045_200;
+    // Monday 00:59:45 -> 11:00:15 local in one tick, 30 real seconds.
+    let (next, tick, effects) = sched_step(&e, mow(0, 0, 59), mow(0, 11, 0), t - 15, t + 15);
+    assert_eq!(
+        tick,
+        Tick::Jump {
+            span: 1,
+            skipped: 600
+        }
+    );
+    assert_eq!(next, mow(0, 11, 0));
+    assert_eq!(
+        effects,
+        vec![
+            SchedEffect::Reconcile {
+                span: 601,
+                paused: Some(false),
+                limit: None
+            },
+            SchedEffect::Fire(SchedAction::ServerEnable {
+                host: "block.example".into(),
+                on: true
+            }),
+        ]
     );
 }

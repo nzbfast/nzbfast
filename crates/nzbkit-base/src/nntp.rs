@@ -912,6 +912,16 @@ impl<T: AsyncRead + Unpin> AsyncRead for DeflateTransport<T> {
                     flate2::Status::BufError => break,
                     flate2::Status::Ok => {}
                 }
+                // Inflate only what this read can take (NP-18). The
+                // compressed side holds up to a whole `WireBuf` leftover
+                // (256 KiB) after `enable_deflate`, and inflating all of
+                // it before yielding let a maximal-ratio stream allocate
+                // hundreds of MiB here, synchronously, before any
+                // multiline cap downstream saw a byte. Undone input stays
+                // in `cbuf` for the next read.
+                if me.dbuf.len() - me.dpos >= buf.remaining().max(16 * 1024) {
+                    break;
+                }
             }
         }
     }
@@ -1222,6 +1232,15 @@ pub struct Connection {
     /// [`Connection::note_over_progress`]). `None` for every caller that
     /// does not ask, which is all of them but the header scan.
     over_progress: Option<Arc<std::sync::atomic::AtomicU64>>,
+    /// The tokio runtime this session was dialled on, which is the one
+    /// whose I/O driver its socket is registered with for life. When that
+    /// runtime is dropped, every read and write on the socket fails with
+    /// "A Tokio 1.x context was found, but it is being shutdown" from
+    /// whichever runtime asks, so a holder that outlives the runtime -
+    /// the warm pool, fed by `pool::fetch_all_sharded`'s per-shard
+    /// runtimes - has to know where the session came from. `None` only
+    /// for a session built outside any runtime (test fixtures).
+    runtime: Option<tokio::runtime::Id>,
 }
 
 /// Hard bound on the whole connect sequence (DNS + TCP + TLS handshake +
@@ -1340,6 +1359,21 @@ async fn direct_connect(
     direct_connect_opts(host, port, server.bind_ip.as_deref(), server.rcvbuf, fam).await
 }
 
+/// A `bind_ip` setting as the address to bind, in CANONICAL form (NP-11).
+///
+/// The kill switch (`route::addr_is_up`) already canonicalizes, so
+/// `::ffff:10.8.0.2` passes it as the VPN's 10.8.0.2 - and then the raw
+/// IPv6 spelling went on to `order_candidates`, whose family filter
+/// (`is_ipv4() == false`) dropped every A record: an IPv4-only provider
+/// could not be dialled at all, and a dual-stack one only over v6
+/// through the wrong source. Canonical, it is the IPv4 bind it means.
+pub(crate) fn parse_bind_ip(s: &str) -> std::io::Result<std::net::IpAddr> {
+    s.trim()
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.to_canonical())
+        .map_err(|_| std::io::Error::other(format!("bind_ip {s:?} is not an IP address")))
+}
+
 /// As [`direct_connect`] but with no `ServerConfig`, for the TLS probe.
 async fn direct_connect_opts(
     host: &str,
@@ -1348,13 +1382,7 @@ async fn direct_connect_opts(
     rcvbuf: Option<u32>,
     family: AddressFamily,
 ) -> std::io::Result<tokio::net::TcpStream> {
-    let bind =
-        match bind_ip {
-            None => None,
-            Some(s) => Some(s.trim().parse::<std::net::IpAddr>().map_err(|_| {
-                std::io::Error::other(format!("bind_ip {s:?} is not an IP address"))
-            })?),
-        };
+    let bind = bind_ip.map(parse_bind_ip).transpose()?;
     // The kill switch (TODO 358 item 14), BEFORE the lookup: a bind
     // address that is not on an interface that is up refuses the dial by
     // name, and a dead tunnel leaks no DNS query over the bare line.
@@ -1699,11 +1727,14 @@ impl Connection {
             // stops.
             let mut tcp = tcp;
             let mut wire = None;
+            // This connection's own retry with everything, apart from the
+            // per-host memory (B018, below).
+            let mut force_full = false;
             for _ in 0..3 {
                 // Hosts that rejected the AES-128-only offer skip
                 // straight to the full suite list instead of paying a
                 // doomed handshake each time.
-                let full = tls_full_host(&server.host);
+                let full = force_full || tls_full_host(&server.host);
                 match tls_handshake(name.clone(), tcp, !full).await {
                     Ok(Some(w)) => {
                         wire = Some(w);
@@ -1720,10 +1751,22 @@ impl Connection {
                         // that will fail again, but a server supporting
                         // neither AES-128 nor ChaCha would look
                         // identical, and that server must still work.
-                        // Remember the host and retry ONCE with
-                        // everything; a genuine fault surfaces from the
-                        // retry with its own error.
-                        mark_tls_full_host(&server.host);
+                        // Retry ONCE with everything; a genuine fault
+                        // surfaces from the retry with its own error.
+                        //
+                        // Remember the HOST only when the server refused
+                        // the offer itself (B018, 18 Nov 2026 sweep). The
+                        // memory is process-long and insert-only, so
+                        // keying it on any handshake error let one reset
+                        // mid-handshake - a provider restart, an
+                        // accept-then-RST connection limit - unpin the
+                        // suite for that provider until restart, and on a
+                        // soft-AES box that is the per-byte collapse the
+                        // pin exists to prevent.
+                        force_full = true;
+                        if tls::is_suite_refusal(&e) {
+                            mark_tls_full_host(&server.host);
+                        }
                         warn!(
                             target: "tls",
                             "{}: TLS handshake failed on the pinned cipher suite ({e}); \
@@ -1757,6 +1800,7 @@ impl Connection {
             header_gzip: false,
             desynced: false,
             over_progress: None,
+            runtime: tokio::runtime::Handle::try_current().ok().map(|h| h.id()),
         };
 
         let greeting = conn.read_status().await?;
@@ -1784,7 +1828,8 @@ impl Connection {
             });
         }
 
-        if let (Some(user), Some(pass)) = (&server.username, &server.password) {
+        // A username alone asks for a login - see `ServerConfig::login`.
+        if let Some((user, pass)) = server.login() {
             conn.authenticate(user, pass).await?;
         }
 
@@ -1844,9 +1889,40 @@ impl Connection {
     /// Write a command (CRLF appended) and flush.
     pub async fn send(&mut self, cmd: &str) -> Result<(), NntpError> {
         Self::check_cmd(cmd)?;
-        self.wire.write_all(cmd.as_bytes()).await?;
-        self.wire.write_all(b"\r\n").await?;
+        self.write_line(&[cmd.as_bytes()]).await?;
         self.wire.flush().await?;
+        Ok(())
+    }
+
+    /// One command line, CRLF appended, as ONE write.
+    ///
+    /// B020 (18 Nov 2026 sweep): neither wire BUFFERS writes - the plain
+    /// wire forwards each `poll_write` to the socket, and on TLS each call
+    /// is sealed into its own record - so the old two or three
+    /// `write_all`s per command (verb, id, CRLF) were two or three
+    /// syscalls, TCP segments and AEAD records per pipelined BODY, on the
+    /// strength of a buffer that never existed. Assembled on the stack
+    /// for any line RFC 3977 3.1 permits (512 octets), on the heap past
+    /// that. Only a DEFLATE session buffers, and there `flush` is what
+    /// puts the batch on the wire; everywhere else a write is on the wire
+    /// when this returns.
+    async fn write_line(&mut self, parts: &[&[u8]]) -> Result<(), NntpError> {
+        let len = parts.iter().map(|p| p.len()).sum::<usize>() + 2;
+        let mut stack = [0u8; 600];
+        let mut heap = Vec::new();
+        let buf: &mut [u8] = if len <= stack.len() {
+            &mut stack[..len]
+        } else {
+            heap.resize(len, 0);
+            &mut heap
+        };
+        let mut at = 0;
+        for p in parts {
+            buf[at..at + p.len()].copy_from_slice(p);
+            at += p.len();
+        }
+        buf[at..].copy_from_slice(b"\r\n");
+        self.wire.write_all(buf).await?;
         Ok(())
     }
 
@@ -1891,20 +1967,21 @@ impl Connection {
     }
 
     /// Write a command without flushing - for batching pipelined commands.
+    ///
+    /// "Unflushed" means no flush is REQUESTED: on a plain or TLS wire
+    /// the line is on the wire when this returns (see
+    /// `write_line`); only DEFLATE holds it for
+    /// [`flush`](Self::flush).
     pub async fn send_unflushed(&mut self, cmd: &str) -> Result<(), NntpError> {
         Self::check_cmd(cmd)?;
-        self.wire.write_all(cmd.as_bytes()).await?;
-        self.wire.write_all(b"\r\n").await?;
-        Ok(())
+        self.write_line(&[cmd.as_bytes()]).await
     }
 
     /// [`send_unflushed`](Self::send_unflushed) for the verb-plus-one-
     /// argument commands the download path dispatches per article
     /// (`BODY <id>`, `STAT <id>`). `format!`ing those built a fresh
-    /// `String` per article on a reactor thread purely to hand it
-    /// straight to a buffered writer that copies it again; the three
-    /// pieces go in as three `write_all`s instead, which is three
-    /// memcpys into the same buffer and no allocation.
+    /// `String` per article on a reactor thread; the pieces are copied
+    /// into one stack line instead and written once, with no allocation.
     ///
     /// `verb` is a caller-side literal and carries its own trailing
     /// space; `arg` is the untrusted half, so it gets the CR/LF
@@ -1912,17 +1989,17 @@ impl Connection {
     /// whole command line.
     async fn send_arg_unflushed(&mut self, verb: &str, arg: &str) -> Result<(), NntpError> {
         Self::check_cmd(arg)?;
-        self.wire.write_all(verb.as_bytes()).await?;
-        self.wire.write_all(arg.as_bytes()).await?;
-        self.wire.write_all(b"\r\n").await?;
-        Ok(())
+        self.write_line(&[verb.as_bytes(), arg.as_bytes()]).await
     }
 
     /// Flush everything written by the `send_*_unflushed` calls.
     ///
-    /// This is the second half of pipelining: queue the commands, then
-    /// flush once, so a batch costs one round-trip rather than one per
-    /// command.
+    /// The second half of pipelining on a DEFLATE session, which is the
+    /// one wire that buffers writes: there the batch goes out at this
+    /// flush. On a plain or TLS wire every command was already on the
+    /// wire when its `send_*` returned (B020), so here it moves nothing
+    /// a caller depends on; it stays so callers need not know which wire
+    /// they hold.
     pub async fn flush(&mut self) -> Result<(), NntpError> {
         self.wire.flush().await?;
         Ok(())
@@ -2324,6 +2401,8 @@ impl Connection {
             // The COMPRESS upgrade is a new transport around the same
             // socket, so a watcher installed before it keeps watching.
             over_progress: self.over_progress,
+            // Same socket, so the same I/O driver.
+            runtime: self.runtime,
         })
     }
 
@@ -2431,6 +2510,14 @@ impl Connection {
     /// MOVED, never what it is.
     pub fn note_over_progress(&mut self, counter: Arc<std::sync::atomic::AtomicU64>) {
         self.over_progress = Some(counter);
+    }
+
+    /// The runtime whose I/O driver this session's socket is registered
+    /// with (see the field). A session is only usable while that runtime
+    /// is alive, so anything that keeps one past the caller's own
+    /// lifetime asks this first.
+    pub fn runtime_id(&self) -> Option<tokio::runtime::Id> {
+        self.runtime
     }
 
     /// OVER (falling back to XOVER) for an article-number range in the

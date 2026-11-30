@@ -938,6 +938,97 @@ fn a_clicked_switch_on_a_failed_row_repoints_the_spares_it_did_not_pick() {
     });
 }
 
+/// DT-05 (Gemini 4 sweep, 10 Nov 2026): the same switch with BOTH
+/// history writes refused, append and rewrite. Nothing stands in for
+/// the record in its own store then, and the queue save that follows
+/// used to drop the only other durable copy - the original was lost
+/// from both stores. It is carried in the queue store as a finished
+/// row instead, exactly as park carries one.
+#[test]
+fn a_switch_carries_the_original_when_history_refuses_both_writes() {
+    use crate::storecut::{Store, arm_store_cut, disarm};
+
+    with_daemon("altcand-switch-owed", |d| {
+        {
+            let mut q = d.queue.lock_ok();
+            q.push_back(jv(
+                "doomed",
+                "Show.S01E01.2160p-A",
+                serde_json::json!({"health": gone_health(), "dupe_key": "show/s1e1"}),
+            ));
+            q.push_back(jv(
+                "spare",
+                "Show.S01E01.2160p-B",
+                serde_json::json!({
+                    "paused": true, "priority": DUPE_PRIORITY,
+                    "held_for": "doomed", "dupe_key": "show/s1e1",
+                }),
+            ));
+        }
+
+        arm_store_cut(&[Store::HistoryAppend, Store::HistoryRewrite]);
+        assert_eq!(d.alt_switch("doomed", "spare"), None, "the switch is taken");
+        disarm();
+
+        let d2 = restart(d);
+        let back = d2
+            .history
+            .lock_ok()
+            .iter()
+            .chain(d2.queue.lock_ok().iter())
+            .find(|j| j.lock_ok().nzo_id == "doomed")
+            .map(|j| j.lock_ok().state);
+        assert_eq!(
+            back,
+            Some(JobState::Failed),
+            "the replaced record was lost from BOTH stores, or came back as \
+             something other than the failure it was filed as"
+        );
+    });
+}
+
+/// DT-05: a queued row the prefetch sidecar is fetching is running in
+/// all but its state word. Switching it filed it Failed while the
+/// prefetch went on writing into its folder.
+#[tokio::test]
+async fn a_switch_is_refused_on_a_row_the_prefetch_is_fetching() {
+    with_daemon("altcand-switch-sidecar", |d| {
+        {
+            let mut q = d.queue.lock_ok();
+            q.push_back(jv(
+                "doomed",
+                "Show.S01E01.2160p-A",
+                serde_json::json!({"health": gone_health(), "dupe_key": "show/s1e1"}),
+            ));
+            q.push_back(jv(
+                "spare",
+                "Show.S01E01.2160p-B",
+                serde_json::json!({
+                    "paused": true, "priority": DUPE_PRIORITY,
+                    "held_for": "doomed", "dupe_key": "show/s1e1",
+                }),
+            ));
+        }
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        *d.sidecar.lock_ok() = Some(crate::sidecar::Sidecar {
+            nzo_id: "doomed".into(),
+            hub: Arc::new(crate::StreamHub::default()),
+            progress: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            rate_win: Mutex::new(std::collections::VecDeque::new()),
+            cancelled: cancelled.clone(),
+            task: tokio::spawn(async {}),
+            borrowed: false,
+        });
+        assert!(
+            d.alt_switch("doomed", "spare").is_some(),
+            "the switch was taken"
+        );
+        assert_eq!(d.queue.lock_ok().len(), 2, "nothing moved on a refusal");
+        assert!(d.history.lock_ok().is_empty());
+        *d.sidecar.lock_ok() = None;
+    });
+}
+
 /// The same switch, on a `history.jsonl` this daemon cannot append to -
 /// left 0444, or owned by a uid it no longer runs as after one
 /// `sudo nzbfast`. `queue.json` goes through `persist::write_atomic` and

@@ -146,6 +146,9 @@ pub struct StreamCreate {
     fold_tx: Option<SyncSender<Arc<Window>>>,
     chain: Option<JoinHandle<Md5>>,
     fold: Option<JoinHandle<Result<Folded, Par2GenError>>>,
+    /// Set by `Drop` so a fold thread parked on the CALLER's paused gate
+    /// gives up instead of holding the drop's join forever (F15).
+    abort: Arc<std::sync::atomic::AtomicBool>,
     /// This create's claim on the process's create budget, held until it
     /// is finished or dropped, exactly as a file create holds one.
     _admission: CreateAdmission,
@@ -157,7 +160,11 @@ impl StreamCreate {
     /// only way a stream can build them. Ask before [`StreamCreate::new`]
     /// and create from the finished file when this says no.
     pub fn fits(block_size: u64, rows: usize) -> bool {
-        held_bytes(block_size, rows, WINDOW_BYTES) <= accum_budget()
+        // What a create admitted NOW is handed, not the idle budget: the
+        // two differ by every create already live, and `new` binds on the
+        // former, so a second queue job read "fits", spent its source
+        // pre-read, and was then refused (Gemini 4 sweep PF-07).
+        held_bytes(block_size, rows, WINDOW_BYTES) <= super::accum_bytes_for_next_create()
     }
 
     /// Start a streamed create of one member, `name` (the name its
@@ -253,9 +260,20 @@ impl StreamCreate {
             .map_err(io(dir))?;
         let (fold_tx, fold_rx) = sync_channel::<Arc<Window>>(WINDOWS_IN_FLIGHT);
         let fold_control = control.clone();
+        let abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fold_abort = abort.clone();
         let fold = std::thread::Builder::new()
             .name("par2-stream-fold".into())
-            .spawn(move || fold_loop(fold_rx, bs, max_recovery, first_exponent, fold_control))
+            .spawn(move || {
+                fold_loop(
+                    fold_rx,
+                    bs,
+                    max_recovery,
+                    first_exponent,
+                    fold_control,
+                    &fold_abort,
+                )
+            })
             .map_err(io(dir))?;
         Ok(StreamCreate {
             dir: dir.to_path_buf(),
@@ -276,6 +294,7 @@ impl StreamCreate {
             fold_tx: Some(fold_tx),
             chain: Some(chain),
             fold: Some(fold),
+            abort,
             _admission: admission,
         })
     }
@@ -338,10 +357,21 @@ impl StreamCreate {
         // way: any failure removes what this run wrote, and the index is
         // renamed into place only once the volumes are down
         // (`control::CreateTrail`).
-        let trail = CreateTrail::new(plan.no_clobber).staging(&format!("{}.par2", self.base));
+        //
+        // Re-create rules included (N-PAR-05 / F47, 19 Nov 2026 sweeps):
+        // `recreating` stages every name on an overwrite of an existing
+        // set, so a killed run leaves only hidden temps beside the old
+        // set (M18), and arms the sweep of the previous generation's
+        // volumes this run does not replace (M03), reported through the
+        // control as the file create reports it.
+        let trail = CreateTrail::new(plan.no_clobber)
+            .staging(&format!("{}.par2", self.base))
+            .recreating(&self.dir, &self.base);
         let _unwind = trail.unlink_on_unwind();
         let r = self.finish_body(recovery_blocks, plan, comment, &trail);
-        trail.settle(&self.dir, r)
+        let r = trail.settle(&self.dir, r);
+        self.control.set_stale_volumes(trail.swept());
+        r
     }
 
     fn finish_body(
@@ -414,8 +444,17 @@ impl StreamCreate {
             plan.first_exponent,
             recovery_blocks,
             plan.naming,
+            plan.volumes,
         );
         trail.probe_replaceable(&self.dir, std::iter::once(&index).chain(&volumes))?;
+        // The generation rule, BEFORE the index is written: here and not
+        // after the volumes, because an index-only finish returns just
+        // below and must still arm the sweep (and an extension must
+        // refuse before it overwrites anything). The critical block is
+        // already final in a stream, so one call covers what the file
+        // create splits into `refuse_foreign_extension` and
+        // `settle_generation`.
+        trail.settle_generation(&self.dir, &index, plan.first_exponent, set_id, &critical)?;
         write_member(trail, &self.dir, &index, &critical)?;
         let mut names = vec![index];
         if recovery_blocks == 0 {
@@ -543,7 +582,14 @@ impl Drop for StreamCreate {
     /// A stream dropped unfinished - the producer failed, or was called
     /// off - stops both threads and waits for them, so nothing outlives
     /// it. It has written nothing: the set is written only by `finish`.
+    ///
+    /// A fold thread parked on a PAUSED gate is told to give up first
+    /// (F15, 19 Nov 2026 parfast sweep): the join used to wait for a
+    /// resume that a single-threaded caller could never send, holding
+    /// the create's admission the whole time. The gate is the caller's
+    /// and stays as it was - paused, not cancelled.
     fn drop(&mut self) {
+        self.abort.store(true, std::sync::atomic::Ordering::Release);
         self.chain_tx = None;
         self.fold_tx = None;
         self.filling = None;
@@ -586,6 +632,7 @@ fn fold_loop(
     rows: usize,
     first_exponent: usize,
     control: CreateControl,
+    abort: &std::sync::atomic::AtomicBool,
 ) -> Result<Folded, Par2GenError> {
     let logs = crate::par2repair::input_base_logs(MAX_INPUT_SLICES)
         .map_err(|e| Par2GenError::Other(e.to_string()))?;
@@ -594,8 +641,8 @@ fn fold_loop(
     for w in rx {
         // Between two windows with nothing held but the window itself: a
         // park site and the cancel's grain, as the file create's fold
-        // windows are.
-        control.gate()?;
+        // windows are. Abortable by the stream's own drop (F15).
+        control.gate_unless(abort)?;
         let bytes = w.bytes();
         let srcs: Vec<&[u8]> = (0..w.slices)
             .map(|k| &bytes[k * bs..(k + 1) * bs])

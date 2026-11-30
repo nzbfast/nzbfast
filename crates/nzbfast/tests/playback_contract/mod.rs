@@ -220,6 +220,111 @@ async fn playback_contract_answers_readiness_and_scoped_tokens() {
         // Enqueue re-arms the drain latch, so a queue holding work says
         // so even though this one is paused and nothing is moving.
         assert_eq!(v["queue_idle"], false, "{body}");
+
+        // 30 Nov 2026 sweep Q2: with a dashboard login configured,
+        // `/stream` refuses a caller with no credential - and the URL
+        // this contract hands out must STILL play, because it carries
+        // the job's token. That second half is the one a player sees:
+        // a gate that closed the door on the handoff would break every
+        // phone and every .strm on a login install.
+        for (name, value) in [("web_username", "owner"), ("web_password", "correct%20horse")] {
+            let r = http(
+                port,
+                &format!("/api?mode=config&name={name}&value={value}&apikey=sekrit&output=json"),
+                Some(("application/json", b"")),
+            );
+            assert!(r.contains("\"status\":true"), "setting {name}: {r}");
+        }
+        let r = raw(
+            port,
+            format!("GET /stream/{path} HTTP/1.1\r\nHost: x\r\nRange: bytes=0-99\r\nConnection: close\r\n\r\n").as_bytes(),
+        );
+        let head = String::from_utf8_lossy(&r).to_string();
+        assert!(
+            head.starts_with("HTTP/1.1 206"),
+            "the token stopped playing once a login was set: {head}"
+        );
+        let bare = path.split_once('?').map_or(path, |(p, _)| p);
+        let r = raw(
+            port,
+            format!("GET /stream/{bare} HTTP/1.1\r\nHost: x\r\nRange: bytes=0-99\r\nConnection: close\r\n\r\n").as_bytes(),
+        );
+        let head = String::from_utf8_lossy(&r).to_string();
+        assert!(
+            head.starts_with("HTTP/1.1 401") && head.contains("this daemon has a sign-in"),
+            "no credential was not refused by the sign-in gate: {head}"
+        );
+
+        // ...and the EMPTY-id playlist ("whatever is downloading now")
+        // must not hand a player the bare `/stream` that gate refuses:
+        // the player has no credential, so it would get a 401 and, past
+        // ten of them, the limiter's 429. On a login install it carries
+        // the active job's token instead, and never the key.
+        //
+        // Through the REAL router, under every spelling a client types:
+        // `/m3u/` and `/m3u` both reach the empty-id arm. The router
+        // trims one trailing slash before matching, which once made both
+        // a flat 404 and left `/m3u//` the only way in (final pre-release
+        // test, 30 Nov 2026), so `m3u_target`'s login arm was dead code
+        // to every real client. Negative controls on each spelling: no
+        // credential is refused, and so is a JOB token, which names a
+        // job this playlist is not - minting stays full key or session.
+        // Five refusals, plus the two above, stay under the limiter's
+        // ten, so every one of them reads as a 401 and not a 429.
+        let job_tok = tv["token"].as_str().unwrap_or("nope").to_string();
+        let get = |target: &str| {
+            let r = raw(
+                port,
+                format!("GET {target} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes(),
+            );
+            String::from_utf8_lossy(&r).to_string()
+        };
+        for spelling in ["/m3u/", "/m3u", "/m3u//"] {
+            let head = get(spelling);
+            assert!(
+                head.starts_with("HTTP/1.1 401"),
+                "GET {spelling} with no credential was not refused: {head}"
+            );
+            let m3u = get(&format!("{spelling}?apikey=sekrit"));
+            assert!(
+                m3u.starts_with("HTTP/1.1 200"),
+                "GET {spelling} did not reach the empty-id playlist: {m3u}"
+            );
+            assert!(
+                m3u.contains(&format!("/stream/{nzo}?t=")) && !m3u.contains("sekrit"),
+                "GET {spelling} handed out the wrong URL on a login install: {m3u}"
+            );
+        }
+        for spelling in ["/m3u/", "/m3u"] {
+            let head = get(&format!("{spelling}?t={job_tok}"));
+            assert!(
+                head.starts_with("HTTP/1.1 401"),
+                "a job token opened the empty-id playlist at {spelling}: {head}"
+            );
+        }
+        let m3u = get("/m3u/?apikey=sekrit");
+        assert!(m3u.starts_with("HTTP/1.1 200"), "{m3u}");
+        assert!(!m3u.contains("sekrit"), "the playlist leaked the key: {m3u}");
+        let line = m3u
+            .lines()
+            .find(|l| l.contains("/stream"))
+            .unwrap_or_else(|| panic!("no stream line: {m3u}"))
+            .trim()
+            .to_string();
+        assert!(
+            line.contains(&format!("/stream/{nzo}?t=")),
+            "the empty-id playlist handed out an untokened URL on a login install: {line}"
+        );
+        let played = line.split_once("/stream/").map(|(_, p)| p).unwrap();
+        let r = raw(
+            port,
+            format!("GET /stream/{played} HTTP/1.1\r\nHost: x\r\nRange: bytes=0-99\r\nConnection: close\r\n\r\n").as_bytes(),
+        );
+        let head = String::from_utf8_lossy(&r).to_string();
+        assert!(
+            head.starts_with("HTTP/1.1 206"),
+            "the empty-id playlist's URL did not play under a login: {head}"
+        );
     })
     .await
     .unwrap();

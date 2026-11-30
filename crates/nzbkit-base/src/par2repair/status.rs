@@ -468,8 +468,9 @@ pub struct FileRepair {
     /// cannot stand in for and the reason this one exists (X-8,
     /// 31 Aug 2026).
     ///
-    /// The repair resolves a destination as
-    /// `join_out_name(dir, &sanitize_out_name(&d.name))` and then
+    /// The repair resolves a destination as `disk::member_path(dir,
+    /// name, policy)` (the sanitized rule on every door but the CLI's,
+    /// `par2repair/names.rs`) and then
     /// DISAMBIGUATES it where two descriptors would otherwise share a
     /// file: the second becomes `<name>.dup-<first 6 bytes of file_id>`
     /// (see the claim loop in `par2repair.rs`). So a caller that

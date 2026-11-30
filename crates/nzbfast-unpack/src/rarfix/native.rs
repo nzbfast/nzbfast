@@ -171,6 +171,19 @@ fn unpack_pass(
 
     let staging = ExtractStaging::new(dir)?;
     let stage_dir = staging.path().to_path_buf();
+    // RAR5 file-copy and hard-link entries, which the engine skips: they
+    // are written below from the members they name, and a set that names
+    // something it never extracts is refused HERE, before a byte is
+    // written or a volume eaten. Empty for a set without one, and then
+    // nothing further below runs for it.
+    let links = super::redirect::link_entries(archives);
+    super::redirect::precheck(&stage_dir, archives, &links)?;
+    let resumed_srcs: Vec<PathBuf> = if links.is_empty() {
+        Vec::new()
+    } else {
+        resume.values().map(|(p, _, _)| p.clone()).collect()
+    };
+    let link_budget = (!links.is_empty()).then(|| (budget.clone(), written.clone()));
     // The vendored extractor drops each entry writer AFTER deciding
     // success on the decoded bytes, and BufWriter's Drop swallows its
     // flush error - so an ENOSPC/EIO on the final buffered tail would
@@ -239,6 +252,9 @@ fn unpack_pass(
             failed: entry_flush_err.clone(),
         }) as Box<dyn std::io::Write>)
     };
+    // The volumes the eating pass actually deleted, reserved at publish
+    // time: see `ExtractStaging::publish_into_reserving` (B120).
+    let mut eaten_paths: Vec<PathBuf> = Vec::new();
     if eating {
         // TODO 101: and the row says so too. Set HERE as well as in the
         // tail that armed the mode, and the two are not redundant: the
@@ -284,6 +300,7 @@ fn unpack_pass(
             match std::fs::remove_file(path) {
                 Ok(()) => {
                     eaten += 1;
+                    eaten_paths.push(path.clone());
                     eaten_any.store(true, std::sync::atomic::Ordering::Relaxed);
                     bytes = bytes.saturating_add(size);
                     // TODO 101: the queue row's unpack line reads this,
@@ -308,7 +325,11 @@ fn unpack_pass(
         };
         let result = rars::extract_volumes_to_with_progress(
             archives,
-            rars::ArchiveReadOptions::with_optional_password(password.map(str::as_bytes)),
+            // The budgeted options, not bare ones: the parse above used
+            // them, but the RAR5 window cap and execution policy are read
+            // by the DECODE, so a bare set here let an untrusted header
+            // size the dictionary ring outside the budget (VC-S1).
+            nzbkit::mem::rar_read_options(password.map(str::as_bytes)),
             open,
             consumed,
         );
@@ -322,7 +343,11 @@ fn unpack_pass(
         finish_resumed(&resumed_opened, result.is_ok());
         result.map_err(|e| anyhow::anyhow!("{e}"))?;
     } else {
-        let result = rars::extract_volumes_to(archives, password.map(str::as_bytes), open);
+        let result = rars::extract_volumes_to_with_options(
+            archives,
+            nzbkit::mem::rar_read_options(password.map(str::as_bytes)),
+            open,
+        );
         finish_resumed(&resumed_opened, result.is_ok());
         result.map_err(|e| anyhow::anyhow!("{e}"))?;
     }
@@ -335,7 +360,22 @@ fn unpack_pass(
         crate::resumeout::discard(&resumed_opened.lock_ok());
         anyhow::bail!("extracted file could not be fully written to disk: {e}");
     }
-    staging.publish_into(dir)
+    if let Some((budget, written)) = &link_budget
+        && let Err(e) = super::redirect::materialise(
+            staging.path(),
+            dir,
+            &links,
+            &resumed_srcs,
+            budget,
+            written,
+        )
+    {
+        // The same answer as a short write above: the set did not
+        // extract, so nothing it touched is handed on as finished.
+        crate::resumeout::discard(&resumed_opened.lock_ok());
+        return Err(e);
+    }
+    staging.publish_into_reserving(dir, &eaten_paths)
 }
 
 /// Hand the resumed files to the ledger through their mutex - the

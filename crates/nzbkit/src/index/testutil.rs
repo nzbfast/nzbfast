@@ -9,6 +9,31 @@ use super::*;
 /// per-call time bound.
 pub(super) const WALK: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Make the next outermost COMMIT on `ix` fail without rolling itself
+/// back: a deferred foreign-key violation, planted by a temp trigger on
+/// `table` firing on `event` (`INSERT` / `UPDATE`). That is the stranded
+/// state a full disk or a busy RELEASE produces - the savepoint stays
+/// live and the connection is left inside a transaction - and unlike a
+/// commit-hook refusal it is deterministic. [`clear_commit_failure`]
+/// undoes it. The B055 regression in `seed_tests.rs` uses the same trap.
+pub(super) fn fail_commits_on(ix: &Index, event: &str, table: &str) {
+    ix.db
+        .execute_batch(&format!(
+            "PRAGMA foreign_keys=ON;
+             CREATE TEMP TABLE IF NOT EXISTS fk_p(id INTEGER PRIMARY KEY);
+             CREATE TEMP TABLE IF NOT EXISTS fk_c(pid INTEGER REFERENCES fk_p(id)
+                                   DEFERRABLE INITIALLY DEFERRED);
+             CREATE TEMP TRIGGER fk_t AFTER {event} ON main.{table}
+             BEGIN INSERT INTO fk_c VALUES(999); END;"
+        ))
+        .unwrap();
+}
+
+/// Undo [`fail_commits_on`].
+pub(super) fn clear_commit_failure(ix: &Index) {
+    ix.db.execute_batch("DROP TRIGGER fk_t").unwrap();
+}
+
 /// Tear a fixture down, closing the index BEFORE removing its directory.
 ///
 /// Taking `ix` by value is the whole point: it makes the close
@@ -88,8 +113,11 @@ pub(super) fn dated_entry(subject: &str, id: &str, posted: i64) -> OverEntry {
 ///   nothing and - because every one of these folds writes its cursor
 ///   only after a whole window survives its merge loop - leaves the
 ///   fixture untouched. Free to sample, so sampled five times. The
-///   MEDIAN sets the admission floor (a slice takes its first merge
-///   only while `budget - read >= read`) and starts the probe; the
+///   MEDIAN sets the admission floor and starts the probe (until
+///   19 Nov 2026 a slice took its first merge only while `budget - read
+///   >= read`; since N-IDX-01 the read no longer spends the first-unit
+///   guarantee, so any non-zero budget takes one merge and the floor
+///   bounds the SECOND, which is what the slice under test needs); the
 ///   cheapest is what gets subtracted below so the subtraction cannot
 ///   eat the merge it is isolating.
 /// * `fold`: one merge's own cost, from the first escalating probe

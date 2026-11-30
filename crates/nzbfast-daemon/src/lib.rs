@@ -586,8 +586,10 @@ pub struct ServeOpts {
 }
 
 // `parse_size` moved to `crate::sizes` (TODO 276 item 3); re-exported
-// here so every `serve` caller still spells it `parse_size`.
-pub use crate::sizes::parse_size;
+// here so every `serve` caller still spells it `parse_size`. Its byte
+// twin rides along for the CLI flags that are a quantity of bytes, not a
+// rate (`--min-free`, `--quota`, `--mem-limit`, the article sizes).
+pub use crate::sizes::{parse_byte_size, parse_size};
 
 pub fn epoch_secs() -> u64 {
     std::time::SystemTime::now()

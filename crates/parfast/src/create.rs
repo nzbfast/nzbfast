@@ -31,7 +31,7 @@
 //! tests are where they were, and `tools/conformance/run.py` is the
 //! proof the CLI is unchanged.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use nzbkit::par2gen::{self, Member};
 
@@ -74,6 +74,17 @@ pub fn run(opts: &Options, sink: &mut Sink) -> u8 {
 /// create's phases and can stop it. See [`CreateWatch`].
 pub fn run_watched(opts: &Options, sink: &mut Sink, watch: &dyn CreateWatch) -> u8 {
     sink.set_level(opts.level);
+    // The reference's one non-fatal argument notice, on stderr at every
+    // level (it prints it while reading the switch, before anything
+    // else). Mythos sweep M41, measured on par2cmdline 1.3.0 and Turbo
+    // 1.5.0 alike.
+    if let Some(Redundancy::Percent(p)) = opts.redundancy
+        && p > 100
+    {
+        sink.err(&format!(
+            "WARNING: Creating recovery file(s) with {p}% redundancy."
+        ));
+    }
     let Some(par2) = opts.archive.clone().or_else(|| opts.par2.clone()) else {
         sink.err("You must specify a Recovery file.");
         return crate::EXIT_INVALID_ARGS;
@@ -86,13 +97,29 @@ pub fn run_watched(opts: &Options, sink: &mut Sink, watch: &dyn CreateWatch) -> 
     // exit 0 said it had worked. The reference refuses it outright.
     // See `cli::refuse_wildcard_set_name` for both lines, the exit
     // code, and why the check is posix-only.
-    if let Some(code) = crate::cli::refuse_wildcard_set_name(&par2, sink) {
+    // `literal_set_name` is a library caller's real path (B190).
+    if !opts.literal_set_name
+        && let Some(code) = crate::cli::refuse_wildcard_set_name(&par2, sink)
+    {
         return code;
     }
-    let dir = par2
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    // A NAME ENDING IN A SEPARATOR NAMES A DIRECTORY, as par2cmdline's
+    // `SetParFilename` reads it: `outdir/` is a set inside `outdir` with
+    // an empty base. `Path::parent` drops the trailing slash and answered
+    // `.` with a base of `outdir`, so `c outdir/ a.bin` wrote
+    // `./outdir.par2` beside the directory, at exit 0 (19 Nov 2026 sweep
+    // F26). The empty base is then refused below.
+    let names_dir = par2
+        .as_os_str()
+        .to_str()
+        .is_some_and(|s| s.ends_with('/') || s.ends_with(std::path::MAIN_SEPARATOR));
+    let dir = if names_dir {
+        par2.clone()
+    } else {
+        par2.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+    };
     // The suffix comes off case-INSENSITIVELY, the way `-a`
     // (`cli::with_par2_suffix`) and verify's `set_stem` already read it.
     // A case-sensitive `strip_suffix(".par2")` kept the whole name as
@@ -101,12 +128,24 @@ pub fn run_watched(opts: &Options, sink: &mut Sink, watch: &dyn CreateWatch) -> 
     // created the file the user named. The reference keeps the index
     // name it was given.
     let base = match par2.file_name().and_then(|s| s.to_str()) {
+        _ if names_dir => String::new(),
         Some(n) => strip_par2_suffix(n).to_string(),
         None => {
             sink.err("You must specify a Recovery file.");
             return crate::EXIT_INVALID_ARGS;
         }
     };
+    // AN EMPTY BASE IS REFUSED HERE, at exit 3 and before a line of the
+    // header: `c .par2 a.bin` (and `c outdir/ a.bin`, above) strips to
+    // `""`, which the engine refuses only after the header and every
+    // `Opening:` line were printed, at exit 6 (19 Nov 2026 sweep F25).
+    // par2cmdline writes `.par2` and `.vol0+1.par2` there; matching that
+    // needs the engine to accept an empty base, which it deliberately
+    // does not, so the honest answer is the early refusal.
+    if base.is_empty() {
+        sink.err("The recovery file name has no base name: name the set, for example out.par2.");
+        return crate::EXIT_INVALID_ARGS;
+    }
 
     // On create the bare arguments are all MEMBERS once `-a` named the
     // set, so the one that would otherwise have been the set name is a
@@ -120,10 +159,31 @@ pub fn run_watched(opts: &Options, sink: &mut Sink, watch: &dyn CreateWatch) -> 
     // its own source, while `parfast c Movie Movie` skipped a source the
     // create never touches (sweep, Create CLI B1).
     let index = dir.join(format!("{base}.par2"));
-    let members = match collect(opts, &dir, &base, &index, sink) {
+    let mut members = match collect(opts, &dir, &base, &index, sink) {
         Ok(m) => m,
         Err(code) => return code,
     };
+    // THE SINGLE-SOURCE SHORTHAND: `c a.bin` (or `c -a a.bin`) with no
+    // other usable source protects `a.bin` itself as `a.bin.par2`. That is
+    // the reference's rule (`CheckValuesAndSetDefaults`, identical in
+    // par2cmdline 1.3.0 and Turbo 1.5.0): when no source survives the
+    // file checks and the recovery-file name does NOT end in `.par2`, a
+    // non-empty file under that name is the one source. parfast refused
+    // it as "You must specify a list of files" (Mythos sweep M41, A-F5).
+    // `base` is already the whole name, so the index is `a.bin.par2`.
+    if members.is_empty()
+        && !base_is_suffixed(&par2)
+        && std::fs::metadata(&par2).is_ok_and(|m| m.is_file() && m.len() > 0)
+    {
+        let mut alone = opts.clone();
+        alone.archive = Some(par2.clone());
+        alone.par2 = Some(par2.clone());
+        alone.files.clear();
+        members = match collect(&alone, &dir, &base, &index, sink) {
+            Ok(m) => m,
+            Err(code) => return code,
+        };
+    }
     if members.is_empty() {
         sink.err("You must specify a list of files when creating.");
         return crate::EXIT_INVALID_ARGS;
@@ -133,22 +193,107 @@ pub fn run_watched(opts: &Options, sink: &mut Sink, watch: &dyn CreateWatch) -> 
         .iter()
         .map(|m| std::fs::metadata(&m.path).map(|md| md.len()).unwrap_or(0))
         .collect();
+    // An EXPLICIT `-b` below the member count is impossible - every
+    // non-empty member costs a slice from its own offset zero - and the
+    // reference refuses it with this line at exit 3, writing nothing. It
+    // used to be searched to the whole payload and written as some other
+    // block count (18 Nov parfast sweep finding 15). Only the switch is
+    // refused: the default count is a goal (see `default_block_size`).
+    let nonempty = lengths.iter().filter(|&&l| l > 0).count();
+    if let Some(count) = opts.block_count
+        && count < nonempty as u64
+    {
+        sink.err(&format!(
+            "Block count ({count}) cannot be smaller than the number of files({nonempty})."
+        ));
+        return crate::EXIT_INVALID_ARGS;
+    }
+    // THE ENGINE'S TWO SHAPE CEILINGS, refused HERE at exit 3, before the
+    // header: past them the engine refused only after the header and
+    // every `Opening:` line were printed, at exit 6 (19 Nov 2026 sweep
+    // F43). The figures are the engine's own constants.
+    if members.len() > par2gen::MAX_INPUT_SLICES {
+        sink.err(&format!(
+            "Too many source files ({} > {}).",
+            members.len(),
+            par2gen::MAX_INPUT_SLICES
+        ));
+        return crate::EXIT_INVALID_ARGS;
+    }
+    if let Some(s) = opts.block_size
+        && s > par2gen::MAX_CREATE_BLOCK_SIZE
+    {
+        sink.err(&format!(
+            "Block size {s} is too large: the PAR2 limit is {}.",
+            par2gen::MAX_CREATE_BLOCK_SIZE
+        ));
+        return crate::EXIT_INVALID_ARGS;
+    }
     let (block_size, raised_from) = block_size(opts, &lengths);
     // Say so when we moved the user's own choice. Silently writing a set at a
     // size they did not ask for is worse than the refusal it replaces.
+    //
+    // On STDERR, at every level. It was a `Level::Normal` stdout line, so
+    // `-q` - the level SABnzbd-style callers run at - wrote a set at a size
+    // nobody asked for and said nothing, which is exactly the silence the
+    // sentence above calls worse than a refusal; and the reference REFUSES
+    // here (`Too many source blocks (N > 32768).`, exit 3) at every level
+    // (Mythos sweep M45, A-N2). stderr rather than an unfiltered stdout
+    // line because the reference has no such stdout line for a parser to
+    // meet: this is a diagnosis about the request, like `sink.err`'s
+    // other lines.
     if let Some(was) = raised_from {
-        sink.line(
-            Level::Normal,
-            &format!(
-                "Block size raised from {was} to {block_size}: at {was} this payload \
-                 needs {} slices and the PAR2 limit is {}.",
-                slice_total(&lengths, was),
-                par2gen::MAX_INPUT_SLICES,
-            ),
-        );
+        sink.err(&format!(
+            "Block size raised from {was} to {block_size}: at {was} this payload \
+             needs {} slices and the PAR2 limit is {}.",
+            slice_total(&lengths, was),
+            par2gen::MAX_INPUT_SLICES,
+        ));
     }
     let blocks = slice_total(&lengths, block_size);
-    let recovery = recovery_blocks(opts, blocks, block_size);
+    let largest = lengths.iter().copied().max().unwrap_or(0);
+    // `-r0` (or a zero size, `-rk0`) with no `-c` is the reference's
+    // refusal, not an index-only set: its recovery-count step has neither
+    // a percentage nor a size to work from. An index-only set is `-c0`,
+    // which stays accepted (Mythos sweep M41).
+    if opts.recovery_count.is_none()
+        && matches!(
+            opts.redundancy,
+            Some(Redundancy::Percent(0) | Redundancy::TargetBytes(0))
+        )
+    {
+        sink.err("Redundancy and Redundancysize not set.");
+        return crate::EXIT_INVALID_ARGS;
+    }
+    let recovery = recovery_blocks_for(opts, blocks, block_size, Some(largest));
+
+    // AN OUT-OF-RANGE COUNT IS REFUSED HERE, AT EXIT 3, BEFORE ANYTHING
+    // IS LAID OUT (Mythos sweep M38). The header below asks
+    // `par2gen::plan_files` for the volume list, which pushes one entry
+    // per volume, so a count only the ENGINE refused was laid out in full
+    // first: `--volume-blocks=1 -c2000000` built 280 MB of plan and then
+    // failed at exit 6 after the header, and a count near `u64::MAX` grew
+    // without bound. `-c` and `-f` past 32768 are refused by the parser
+    // now; a percentage or a recovery SIZE can still resolve this high,
+    // so the range is checked on the resolved count. The first two lines
+    // and their order are the reference's (`ComputeRecoveryBlockCount`,
+    // par2cmdline 1.3.0 and Turbo 1.5.0); the third is parfast's own
+    // tighter ceiling (`par2gen::check_recovery_count` says why), which
+    // used to answer at exit 6 from inside the create.
+    if recovery > 65536 {
+        sink.err("Too many recovery blocks requested.");
+        return crate::EXIT_INVALID_ARGS;
+    }
+    // `spec_exponent_end` is the engine's own statement of that range
+    // (the last exponent past 65535), so the two cannot disagree.
+    if par2gen::spec_exponent_end(as_count(opts.first_block), Some(as_count(recovery))).is_some() {
+        sink.err("First recovery block number is too high.");
+        return crate::EXIT_INVALID_ARGS;
+    }
+    if let Err(e) = par2gen::check_recovery_count(recovery) {
+        sink.err(&format!("Failed to create the recovery set: {e}"));
+        return crate::EXIT_INVALID_ARGS;
+    }
 
     // `-n` asking for more volumes than there are recovery blocks is a
     // refusal on the reference, not a clamp: exit 3 with one line on
@@ -160,7 +305,22 @@ pub fn run_watched(opts: &Options, sink: &mut Sink, watch: &dyn CreateWatch) -> 
         return crate::EXIT_INVALID_ARGS;
     }
 
-    print_header(opts, sink, block_size, members.len(), blocks, recovery);
+    // ONE plan, and the header counts the volumes in it. The header used
+    // to recompute the count from the switches alone, which never saw the
+    // per-volume ceiling `-l` and `--volume-blocks` give the writer, so
+    // `c -s1024 -c20 -l` over two 1 KiB files announced 5 recovery files
+    // and wrote 20 (18 Nov parfast sweep finding 17). `plan_files` is the
+    // engine's own layout over the same plan the create below is handed.
+    let plan = create_plan(opts, recovery, largest, block_size);
+    let planned: Vec<(String, u64)> = members
+        .iter()
+        .zip(&lengths)
+        .map(|(m, &l)| (m.name.clone(), l))
+        .collect();
+    let files = par2gen::plan_files(&planned, &base, block_size, as_count(recovery), plan);
+    let volumes = files.len().saturating_sub(1) as u64;
+    say_when_the_cap_moved_the_count(opts, sink, recovery, block_size, &files);
+    print_header(sink, block_size, members.len(), blocks, recovery, volumes);
     for m in &members {
         // THE CONSOLE LINE IS PLATFORM-SPELLED AND THE STORED NAME IS
         // NOT, and par2cmdline makes the same split: it prints the name
@@ -178,6 +338,11 @@ pub fn run_watched(opts: &Options, sink: &mut Sink, watch: &dyn CreateWatch) -> 
         );
     }
 
+    // Fetched ONCE, here: the engine clones it into its own workers, and
+    // a watch that answered differently on a second call would be two
+    // controls for one create. Bound rather than passed inline because
+    // the `Ok` arm reads back what the commit swept through it.
+    let control = watch.control();
     // The COUNT, never a percentage: par2cmdline's switches select an
     // exact number of recovery blocks and the volume split follows it,
     // so a round trip through a percentage moves every file name.
@@ -187,21 +352,13 @@ pub fn run_watched(opts: &Options, sink: &mut Sink, watch: &dyn CreateWatch) -> 
         &base,
         (block_size > 0).then_some(block_size),
         as_count(recovery),
-        create_plan(
-            opts,
-            recovery,
-            lengths.iter().copied().max().unwrap_or(0),
-            block_size,
-        ),
+        plan,
         // `--comment`. The engine refuses a comment it would not be able
         // to read back, and that refusal arrives here as the ordinary
         // create error below - one line on stderr and exit 3's sibling,
         // rather than a set written with the comment silently dropped.
         opts.comment.as_deref(),
-        // Fetched ONCE, here: the engine clones it into its own
-        // workers, and a watch that answered differently on a second
-        // call would be two controls for one create.
-        &watch.control(),
+        &control,
     );
     watch.settled();
     match created {
@@ -220,6 +377,7 @@ pub fn run_watched(opts: &Options, sink: &mut Sink, watch: &dyn CreateWatch) -> 
             );
             sink.line(Level::Normal, "Writing recovery packets");
             sink.line(Level::Normal, "Writing verification packets");
+            say_what_the_commit_swept(sink, &control.stale_volumes());
             sink.line(Level::Terse, "Done");
             crate::EXIT_SUCCESS
         }
@@ -234,6 +392,88 @@ pub fn run_watched(opts: &Options, sink: &mut Sink, watch: &dyn CreateWatch) -> 
             crate::EXIT_FILE_IO_ERROR
         }
     }
+}
+
+/// One line per earlier volume an overwriting re-create found disagreeing
+/// with the set it had just committed (Mythos sweep M03; the rule is
+/// `par2gen::stale`'s module doc, decision D2): a volume of the same base
+/// and set id whose file descriptions describe content that has since
+/// changed, which would otherwise sit beside the new set and make it
+/// unverifiable. The engine prints nothing and reports each through
+/// `CreateControl::stale_volumes`; this is where the user is told.
+///
+/// A removed file is a RESULT line (`Level::Terse`, like `Opening:` and
+/// `Done`): the create deleted a file in the user's directory and must
+/// say so at every level a result is shown. A removal that FAILED is a
+/// diagnosis on stderr, naming the file and the error, because that file
+/// is still there and still poisons the set - the create succeeded, so
+/// the exit code cannot carry it.
+fn say_what_the_commit_swept(sink: &mut Sink, swept: &[par2gen::StaleVolume]) {
+    for v in swept {
+        match &v.error {
+            None => sink.line(
+                Level::Terse,
+                &format!(
+                    "Removed earlier recovery file {}: it describes content that has since \
+                     changed",
+                    v.name
+                ),
+            ),
+            Some(e) => sink.err(&format!(
+                "Could not remove earlier recovery file {}, which describes content that has \
+                 since changed and will make the new set fail to verify: {e}",
+                v.name
+            )),
+        }
+    }
+}
+
+/// One stderr line when the volume COUNT `-n` or `-u` asked for is not
+/// the count the layout will write (Mythos sweep M42, A-F10 / F-F6).
+///
+/// The engine caps how many recovery slices one volume may carry at what
+/// its accumulators can hold in memory, and THE CAP OUTRANKS THE PLAN
+/// (`par2gen::volume_layout`): a volume that would not fit is split.
+/// That is deliberate - the alternative is an allocation failure - but it
+/// was silent, so `-m256 -s64M -c8 -n1` wrote two files where the
+/// reference writes one, the header announced two, and nothing said that
+/// `-n1` had been overridden or why. The same command could write
+/// different file names on a box with less memory. `--volume-blocks`, the
+/// other ceiling, is named when it is the tighter one.
+///
+/// Only `-n` and `-u` ask for a COUNT; the default exponential split, `-l`
+/// and `--volume-blocks` ask for a shape and no count, so a cap that
+/// reshapes them breaks no promise and this says nothing. On stderr,
+/// which no `-q` silences, because the header that would otherwise carry
+/// the news is gone at `-q`.
+fn say_when_the_cap_moved_the_count(
+    opts: &Options,
+    sink: &mut Sink,
+    recovery: u64,
+    block_size: u64,
+    files: &[par2gen::PlannedFile],
+) {
+    if opts.recovery_files.is_none() && !opts.uniform {
+        return;
+    }
+    let asked = recovery_file_count(opts, recovery);
+    let written = files.len().saturating_sub(1) as u64;
+    if written == asked {
+        return;
+    }
+    let cap = files.iter().map(|f| f.blocks).max().unwrap_or(0);
+    let why = match opts.volume_blocks {
+        Some(v) if v as usize <= cap => format!("--volume-blocks={v}"),
+        _ => "the memory limit (raise it with -m)".to_string(),
+    };
+    let switch = match opts.recovery_files {
+        Some(n) => format!("-n{n}"),
+        None => "-u".to_string(),
+    };
+    sink.err(&format!(
+        "Writing {written} recovery files where {switch} asks for {asked}: one file can hold \
+         at most {cap} recovery blocks of {block_size} bytes under {why}."
+    ));
 }
 
 /// Is `path` one of the files THIS create is about to write - the index
@@ -289,14 +529,55 @@ fn is_own_output(path: &Path, par2: Option<&Path>, base: &str) -> bool {
         })
         .map(|(staged, _)| staged);
     let lower = staged_for.unwrap_or(lower.as_str());
-    // `<base>.vol...par2`, either spelling of the volume numbers - the
+    // `<base>.volNN+MM.par2`, either spelling of the volume numbers - the
     // engine's fixed widths or the reference's. Case-insensitively,
     // because the index name is matched that way too
     // (`strip_par2_suffix`). A staging leftover of the INDEX counts too.
+    //
+    // THE NUMBERS ARE PART OF THE TEST. A bare `<base>.vol*.par2` prefix
+    // match took `arc.volunteer.par2` - an ordinary file a user named on
+    // the command line - as this set's own volume, skipped it with a
+    // line, and the set then verified clean with that file deleted
+    // (18 Nov parfast sweep finding 03). Only the grammar every writer
+    // actually emits is an output name: `vol` + digits + a separator +
+    // digits, where the separator is `+` (par2cmdline's
+    // `vol<first>+<count>`) OR `-` (the spec's `vol<first>-<last>`, which
+    // this binary's own `--std-naming` writes). Accepting `+` alone made a
+    // `--std-naming` re-create over `*` take the previous run's volumes
+    // as members and then overwrite them under the same names, so the
+    // new set described files it had just replaced and verified as
+    // damaged; a default re-create took leftover `-`-named volumes in as
+    // members too (Mythos sweep M08).
     let prefix = format!("{}.vol", base.to_ascii_lowercase());
     let index_name = format!("{}.par2", base.to_ascii_lowercase());
-    let is_volume = lower.starts_with(&prefix) && lower.ends_with(".par2");
-    if !(is_volume || (staged_for.is_some() && lower == index_name)) {
+    let is_volume = lower
+        .strip_prefix(&prefix)
+        .and_then(|r| r.strip_suffix(".par2"))
+        .and_then(|r| r.split_once(['+', '-']))
+        .is_some_and(|(first, count)| {
+            [first, count]
+                .iter()
+                .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        });
+    // A TRUNCATED staging leftover. Since the Mythos sweep's M39 a staging
+    // name that would pass `NAME_MAX` stages under the first part of the
+    // name it stands for, cut at a character boundary and marked `~`
+    // (`par2gen::control::staging_name`: `.<prefix>~.<pid>-<n>.tmp`), so
+    // the full name is no longer there to match. Such a leftover is this
+    // set's when the kept part (case-insensitively, like the rest) could
+    // only have come from one of its names: a prefix of the index name,
+    // which also covers a cut inside `<base>` itself, or a volume name
+    // under `<base>.vol`. An empty kept part names nothing.
+    let truncated_own = staged_for
+        .and_then(|s| s.strip_suffix('~'))
+        .filter(|kept| !kept.is_empty())
+        .is_some_and(|kept| {
+            // `prefix.starts_with(kept)` is a cut INSIDE `.vol`
+            // (`<base>.v~`, `<base>.vo~`), which neither other test
+            // reaches (19 Nov 2026 sweep F44).
+            index_name.starts_with(kept) || kept.starts_with(&prefix) || prefix.starts_with(kept)
+        });
+    if !(is_volume || truncated_own || (staged_for.is_some() && lower == index_name)) {
         return false;
     }
     // ...and IN THE DIRECTORY the set is written to. A volume name is
@@ -392,7 +673,10 @@ fn collect(
     out_par2: &Path,
     sink: &mut Sink,
 ) -> Result<Vec<Member>, u8> {
-    let mut named: Vec<PathBuf> = Vec::new();
+    // Each path carries whether the user TYPED it (`true`) or the `-R`
+    // walk found it (`false`): the read-back rule below treats the two
+    // differently.
+    let mut named: Vec<(PathBuf, bool)> = Vec::new();
     // Under `-a` the first bare argument is a MEMBER, not the set name,
     // so it takes the SOURCE refusal below and not
     // `refuse_wildcard_set_name` - which `run` has already applied to
@@ -466,15 +750,20 @@ fn collect(
             if dot_named(f) {
                 continue;
             }
-            walk(f, &mut named);
+            let mut found = Vec::new();
+            walk(f, &mut found);
+            named.extend(found.into_iter().map(|p| (p, false)));
         } else {
-            named.push(f.clone());
+            named.push((f.clone(), true));
         }
     }
-    named.sort();
-    named.dedup();
+    // Sorted by path with TYPED first, so the dedup keeps the typed copy
+    // of a path that was both typed and walked.
+    named.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    named.dedup_by(|a, b| a.0 == b.0);
     let mut out = Vec::new();
-    for path in named {
+    let mut unreadable = 0usize;
+    for (path, typed) in named {
         let Ok(md) = std::fs::metadata(&path) else {
             continue;
         };
@@ -495,26 +784,27 @@ fn collect(
         // refusal is therefore made where the stored name is derived,
         // below, by a component-wise strip against the recovery file's
         // directory rather than through `within` (sweep A6, 9 Nov 2026).
+        //
+        // Both this notice and the 0-byte one below go out through
+        // `Sink::always`, unfiltered by `-q -q`, because the reference
+        // prints them with a bare `std::cout` at every level: a file the
+        // user named is not in the set, and `-q -q` was the one level at
+        // which nothing said so (Mythos sweep M45, A-N1).
         if let Some(bp) = &opts.basepath
             && !within(bp, &path)
+            && resolved_rel(bp, &path).is_none()
         {
-            sink.line(
-                Level::Terse,
-                &format!(
-                    "Ignoring out of basepath source file: {}",
-                    canonical_pathname(&path).display()
-                ),
-            );
+            sink.always(&format!(
+                "Ignoring out of basepath source file: {}",
+                canonical_pathname(&path).display()
+            ));
             continue;
         }
         if md.len() == 0 {
-            sink.line(
-                Level::Terse,
-                &format!(
-                    "Skipping 0 byte file: {}",
-                    canonical_pathname(&path).display()
-                ),
-            );
+            sink.always(&format!(
+                "Skipping 0 byte file: {}",
+                canonical_pathname(&path).display()
+            ));
             continue;
         }
         // A file this create is about to WRITE is not a file it can
@@ -574,12 +864,34 @@ fn collect(
         // disagree.
         let cpath = canonical_pathname(&path);
         let rel = match opts.basepath.as_deref() {
-            Some(bp) => cpath
+            // A path under NEITHER is ignored, as the no-`-B` arm below
+            // ignores one, and so is a strip that still climbs out
+            // (`sub/../../x`, which an absolute spelling keeps because
+            // `canonical_pathname` returns it untouched). `within` is a
+            // SUBSTRING test on purpose (the reference's own), so it can
+            // accept a file no strip places - `/private/tmp/job/a.bin`
+            // under `-B /tmp/job` - and the raw-path fallback that used
+            // to follow stored that as `//private/tmp/job/a.bin` at exit
+            // 0 (Gemini 4 sweep PF-04).
+            Some(bp) => match cpath
                 .strip_prefix(canonical_pathname(bp))
                 .ok()
                 .map(Path::to_path_buf)
+                .or_else(|| resolved_rel(bp, &path))
                 .or_else(|| path.strip_prefix(dir).ok().map(Path::to_path_buf))
-                .unwrap_or_else(|| path.clone()),
+                .filter(|r| {
+                    r.components()
+                        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+                }) {
+                Some(r) => r.to_path_buf(),
+                None => {
+                    sink.always(&format!(
+                        "Ignoring out of basepath source file: {}",
+                        cpath.display()
+                    ));
+                    continue;
+                }
+            },
             // NO `-B`: THE DEFAULT BASEPATH IS THE RECOVERY FILE'S OWN
             // DIRECTORY, and a source outside it is IGNORED with the same
             // line the explicit arm prints - par2cmdline's rule, measured
@@ -601,16 +913,74 @@ fn collect(
             None => match default_basepath_rel(&path, dir) {
                 Some(r) => r,
                 None => {
-                    sink.line(
-                        Level::Terse,
-                        &format!("Ignoring out of basepath source file: {}", cpath.display()),
-                    );
+                    sink.always(&format!(
+                        "Ignoring out of basepath source file: {}",
+                        cpath.display()
+                    ));
                     continue;
                 }
             },
         };
         let name = spec_member_name(&rel);
+        // A NAME THAT DOES NOT READ BACK IS A MEMBER NOBODY CAN FIND (18
+        // Nov parfast sweep finding 05). The test is verify's OWN lookup,
+        // `nzbkit::disk::member_out_name` under the CLI's declared policy
+        // (`verify::Loaded::data_path`, and the engine's CLI doors the
+        // same), so create refuses exactly the names verify cannot find
+        // and no others. Until the Mythos sweep's M01 (18 Nov 2026) that
+        // lookup was the downloader's sanitizer, which maps a leading dot
+        // to `_`, so every dot-file failed here; now a name reads back
+        // whenever it is a safe relative path this platform can hold, and
+        // what is left is the residue no rule can place: a control or
+        // format character (a zero-width joiner is kept), a path deeper
+        // than the depth cap, an overlong component, and on Windows a
+        // trailing dot or space or a device name. The name is compared
+        // WHOLE: for a name with a separator the function answers the
+        // `/`-joined path, so this is a per-component test.
+        //
+        // TYPED, it is refused before anything is written: the user asked
+        // for that file by name, and protecting the rest quietly would
+        // leave them believing it is covered. FOUND BY `-R`, it is skipped
+        // and NOT protected, and the total is said again after the walk.
+        // Both lines go to stderr through `sink.err`, which no `-q` level
+        // filters (M10, sweep `A-F2`): on stdout at `Terse` they vanished
+        // at `-q -q`, and a run that left files out read exactly like one
+        // that did not, at exit 0.
+        let read_back = nzbkit::disk::member_out_name(&name, nzbkit::disk::NamePolicy::Declared);
+        if read_back != name {
+            if typed {
+                sink.err(&format!(
+                    "Cannot protect {name}: verify and repair would look for it as {read_back}, \
+                     so the set could never find it. Rename it or leave it out."
+                ));
+                return Err(crate::EXIT_INVALID_ARGS);
+            }
+            sink.err(&format!(
+                "Skipping {name}, NOT protected: verify and repair would look for it as \
+                 {read_back}, so the set could never find it."
+            ));
+            unreadable += 1;
+            continue;
+        }
+        // The same file named twice (`a.bin ./a.bin`) is ONE member. The
+        // dedup above compares raw arguments, so the two spellings both
+        // got here and `check_create_inputs` refused the create over a
+        // name collision with itself (Gemini 4 sweep PF-09). Only the
+        // same NAME and the same FILE collapse: two different files
+        // under one name are still the refusal they always were.
+        if out
+            .iter()
+            .any(|m: &Member| m.name == name && same_file(&m.path, &path))
+        {
+            continue;
+        }
         out.push(Member { name, path });
+    }
+    if unreadable > 0 {
+        sink.err(&format!(
+            "{unreadable} file(s) skipped and NOT protected: their names cannot be found \
+             again by verify or repair."
+        ));
     }
     Ok(out)
 }
@@ -647,7 +1017,26 @@ fn collect(
 /// An EMPTY result is never an answer: it would be a nameless member.
 fn default_basepath_rel(path: &Path, dir: &Path) -> Option<PathBuf> {
     let keep = |r: &Path| (!r.as_os_str().is_empty()).then(|| r.to_path_buf());
-    if let Some(r) = path.strip_prefix(dir).ok().and_then(keep) {
+    // A lexical strip that still carries a `..` (`sub/../a.bin`) is not a
+    // name; the disk answers below place it (Gemini 4 sweep PF-04).
+    // `dir` is `.` whenever the set is written to the working
+    // directory, and `Path::strip_prefix(".")` refuses every plain
+    // relative path (`linkdir/a.bin` has no leading `.` component), so
+    // they all fell to the canonicalizing step below, which follows a
+    // directory symlink: an external-target `linkdir` was ignored as out
+    // of basepath and an internal one stored under its target's name
+    // (19 Nov 2026 sweep F22). A relative path IS relative to `.`.
+    let here = dir.components().all(|c| matches!(c, Component::CurDir));
+    if let Some(r) = path
+        .strip_prefix(dir)
+        .ok()
+        .or_else(|| (here && path.is_relative()).then_some(path))
+        .filter(|r| {
+            r.components()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+        })
+        .and_then(keep)
+    {
         return Some(r);
     }
     if path.to_str().is_none() {
@@ -674,6 +1063,15 @@ fn default_basepath_rel(path: &Path, dir: &Path) -> Option<PathBuf> {
             .ok()
             .and_then(keep),
     }
+}
+
+/// Does the recovery-file name the user gave end in `.par2`, in any case?
+/// The single-source shorthand in [`run_watched`] applies only when it
+/// does not.
+fn base_is_suffixed(par2: &Path) -> bool {
+    par2.file_name()
+        .and_then(|n| n.to_str())
+        .is_none_or(|n| strip_par2_suffix(n).len() != n.len())
 }
 
 /// `<name>.par2` with the extension off, whatever case it was spelled
@@ -971,34 +1369,75 @@ fn collapse_unix(path: &str) -> String {
 /// it. Lexical only: no disk is touched and no symlink is followed.
 fn windows_full_path(raw: &str) -> PathBuf {
     let unified = raw.replace('/', "\\");
-    let (prefix, rest) = split_windows_root(&unified);
-    let prefix = match prefix {
-        Some(p) => p,
-        None => {
-            let Ok(cwd) = std::env::current_dir() else {
-                return PathBuf::from(unified);
-            };
-            let cwd = cwd.to_string_lossy().replace('/', "\\");
-            // A cwd read back through the OS can carry the
-            // extended-length prefix; the reference's string never does.
-            let cwd = cwd.strip_prefix(r"\\?\UNC\").map_or_else(
-                || cwd.strip_prefix(r"\\?\").unwrap_or(&cwd).to_string(),
-                |u| format!(r"\\{u}"),
-            );
-            let joined = if rest.is_empty() {
-                cwd
-            } else {
-                format!("{}\\{}", cwd.trim_end_matches('\\'), rest)
-            };
-            let (p, r) = split_windows_root(&joined);
-            return assemble_windows(p.unwrap_or_default(), &r);
-        }
+    if let (Some(prefix), rest) = split_windows_root(&unified) {
+        return assemble_windows(prefix, &rest);
+    }
+    let Ok(cwd) = std::env::current_dir() else {
+        return PathBuf::from(unified);
     };
-    assemble_windows(prefix, &rest)
+    windows_full_path_in(&unified, &cwd.to_string_lossy())
 }
 
-/// Split off `C:\`, `\\server\share\` or a bare `\`, leaving the rest.
-/// `None` means the path is relative and needs the cwd.
+/// [`windows_full_path`] for a path [`split_windows_root`] found no root
+/// on, against the working directory `cwd` - split out so the cwd-relative
+/// forms are testable on a host whose own cwd is not a Windows path.
+///
+/// THREE SHAPES need the cwd, and until the Mythos sweep (M43, A-F11, by
+/// reading) only the first was resolved the way `GetFullPathNameW`
+/// resolves it; the other two were joined onto the whole cwd:
+///
+/// * `dir\file` - relative: onto the cwd.
+/// * `\dir\file` - ROOT-relative: onto the cwd's ROOT (`C:\`, or the UNC
+///   share), so `\data\x.bin` from `C:\work` is `C:\data\x.bin`, never
+///   `C:\work\data\x.bin`.
+/// * `D:name` - DRIVE-relative: onto that drive's own cwd. Windows keeps
+///   one per drive, which no portable API reads, so this uses the cwd
+///   itself when it is on that drive and the drive's root otherwise -
+///   the answer `GetFullPathNameW` gives for a drive the process has not
+///   changed directory on. `C:x` used to come out as `C:\cwd\C:x`.
+///
+/// The wrong string only ever reached the `canonical_pathname` consumers -
+/// the skip and own-file display lines, `within` and the `-B` strip - so
+/// `-B C:\data` with `\data\x.bin` ignored the file as out of basepath.
+fn windows_full_path_in(unified: &str, cwd: &str) -> PathBuf {
+    let cwd = cwd.replace('/', "\\");
+    // A cwd read back through the OS can carry the
+    // extended-length prefix; the reference's string never does.
+    let cwd = cwd.strip_prefix(r"\\?\UNC\").map_or_else(
+        || cwd.strip_prefix(r"\\?\").unwrap_or(&cwd).to_string(),
+        |u| format!(r"\\{u}"),
+    );
+    let b = unified.as_bytes();
+    // `\dir\file`: the UNC form `\\` was taken by `split_windows_root`,
+    // so a leading `\` here is a single one.
+    if let Some(tail) = unified.strip_prefix('\\') {
+        let (root, _) = split_windows_root(&cwd);
+        return assemble_windows(root.unwrap_or_default(), tail);
+    }
+    // `D:name` (a drive letter, a colon, and no `\` after it - that form
+    // was taken as rooted above).
+    if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+        let tail = &unified[2..];
+        let same_drive = cwd
+            .get(..2)
+            .is_some_and(|d| d.eq_ignore_ascii_case(&unified[..2]));
+        if !same_drive {
+            return assemble_windows(format!("{}\\", &unified[..2]), tail);
+        }
+        return windows_full_path_in(tail, &cwd);
+    }
+    let joined = if unified.is_empty() {
+        cwd
+    } else {
+        format!("{}\\{}", cwd.trim_end_matches('\\'), unified)
+    };
+    let (p, r) = split_windows_root(&joined);
+    assemble_windows(p.unwrap_or_default(), &r)
+}
+
+/// Split off `C:\` or `\\server\share\`, leaving the rest. `None` means
+/// the path needs the cwd: relative, root-relative (`\dir`) or
+/// drive-relative (`C:dir`) - see [`windows_full_path_in`] for all three.
 fn split_windows_root(s: &str) -> (Option<String>, String) {
     let b = s.as_bytes();
     if let Some(unc) = s.strip_prefix(r"\\") {
@@ -1037,6 +1476,37 @@ fn assemble_windows(root: String, rest: &str) -> PathBuf {
         root.replace_range(..first.len_utf8(), &upper);
     }
     PathBuf::from(format!("{}{}", root, parts.join("\\")))
+}
+
+/// The member's place below an ABSOLUTE `-B`, with both sides RESOLVED:
+/// the basepath through `fs::canonicalize`, the member through its
+/// parent's (its own name kept, so a member that is a symlink is stored
+/// as itself, as `default_basepath_rel` stores it). `None` for a
+/// relative `-B`, which stays the reference's lexical test (`within`'s
+/// `-B.` quirk), and for anything that does not strip to a plain
+/// relative name.
+///
+/// Why it exists: `canonical_pathname` resolves no symlink, so one
+/// directory spelt through an alias on one side and not the other
+/// (macOS `/tmp` -> `/private/tmp`, `/var` -> `/private/var`) never
+/// agreed. The desktop app passes an absolute `-B` and absolute members
+/// and hit exactly that: a base picked as `/tmp/job` over members the
+/// file picker returned as `/private/tmp/job/...` was refused (19 Nov
+/// 2026 parfast sweep F31, part 2).
+fn resolved_rel(base: &Path, path: &Path) -> Option<PathBuf> {
+    if !base.is_absolute() {
+        return None;
+    }
+    let b = std::fs::canonicalize(base).ok()?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let p = std::fs::canonicalize(parent).ok()?.join(path.file_name()?);
+    let rel = p.strip_prefix(&b).ok()?;
+    rel.components()
+        .all(|c| matches!(c, Component::Normal(_)))
+        .then(|| rel.to_path_buf())
 }
 
 /// Is `path` under `base`?
@@ -1099,14 +1569,48 @@ pub fn block_size(opts: &Options, lengths: &[u64]) -> (u64, Option<u64>) {
         // loudly as over its block-size ceiling. (par2cmdline 1.2.0
         // refuses the switch itself: `Invalid block size option`.)
         s.checked_next_multiple_of(4).unwrap_or(u64::MAX - 3).max(4)
-    } else {
-        let count = opts.block_count.unwrap_or(help::DEFAULT_BLOCK_COUNT).max(1);
-        let total: u64 = lengths.iter().sum();
-        let bs = total.div_ceil(count).next_multiple_of(4).max(4);
+    } else if let Some(count) = opts.block_count {
+        let count = count.max(1);
+        let total = payload_total(lengths);
+        let bs = total
+            .div_ceil(count)
+            .checked_next_multiple_of(4)
+            .unwrap_or(u64::MAX - 3)
+            .max(4);
         first_size_within(lengths, bs, total.max(4), count)
+    } else {
+        default_block_size(lengths)
     };
     let legal = legal_block_size(lengths, asked);
     (legal, (legal != asked).then_some(asked))
+}
+
+/// The block size neither `-s` nor `-b` asked for: the payload divided
+/// by the reference's default block COUNT, rounded up to a multiple of
+/// 4, and NO search.
+///
+/// The default count is a GOAL, not a ceiling, and that is the
+/// reference's own behaviour rather than a relaxation of it. Measured
+/// against par2cmdline 1.3.0 on 18 Nov 2026: 2,001 two-byte files get a
+/// 4-byte block (2,001 slices), 2,001 files of 140,000 bytes get
+/// 140,072 (2,001 slices), and 1,999 of 140,000 get 139,932 and 3,998
+/// slices - where an explicit `-b2000` over the same 1,999 files
+/// searches and answers 140,000. So only `-b` is a search.
+///
+/// Running the default through `-b`'s search was finding 04 of the 18
+/// Nov parfast sweep: past 2,000 non-empty members no size can meet a
+/// 2,000-slice target (each member costs a slice from its own offset
+/// zero), so the search ran out at the WHOLE PAYLOAD, 280,140,000 bytes
+/// for the second case above, and the create then refused itself as
+/// over the engine's block-size ceiling. The spec's slice cap still
+/// holds: [`legal_block_size`] raises this exactly as it raises `-s`.
+fn default_block_size(lengths: &[u64]) -> u64 {
+    let total = payload_total(lengths);
+    total
+        .div_ceil(help::DEFAULT_BLOCK_COUNT)
+        .checked_next_multiple_of(4)
+        .unwrap_or(u64::MAX - 3)
+        .max(4)
 }
 
 /// Raise a slice size until the set is legal, and never past that.
@@ -1157,7 +1661,7 @@ pub fn legal_block_size(lengths: &[u64], asked: u64) -> u64 {
     // non-empty members every member still costs a slice - so 40,000 small
     // files at a 4-byte request walked `total / 4` steps of 40,000 sums
     // each, on the GUI preview's thread (sweep A29).
-    let total: u64 = lengths.iter().sum();
+    let total = payload_total(lengths);
     let step = asked.max(4);
     // The largest multiple whose size does not pass the payload, which is
     // where the scan stopped; `step * hi` cannot overflow under that bound.
@@ -1177,7 +1681,11 @@ pub fn legal_block_size(lengths: &[u64], asked: u64) -> u64 {
     // No multiple fits under the ceiling before the payload itself does, so
     // fall back to the finest legal size. Reachable only for a pathological
     // request; a set of one slice per member always satisfies the cap.
-    let bs = (total / cap).next_multiple_of(4).max(step).max(4);
+    let bs = (total / cap)
+        .checked_next_multiple_of(4)
+        .unwrap_or(u64::MAX - 3)
+        .max(step)
+        .max(4);
     first_size_within(lengths, bs, total.max(4), cap)
 }
 
@@ -1240,25 +1748,118 @@ pub fn slice_total(lengths: &[u64], bs: u64) -> u64 {
     if bs == 0 {
         return u64::MAX;
     }
-    lengths.iter().map(|&l| l.div_ceil(bs)).sum()
+    lengths
+        .iter()
+        .fold(0u64, |acc, &l| acc.saturating_add(l.div_ceil(bs)))
+}
+
+/// The payload's total length, SATURATING. These are `pub` and the GUI's
+/// planner calls them with whatever lengths it holds, so a plain `sum`
+/// panicked a debug build and wrapped a release one to a small,
+/// plausible and wrong figure (19 Nov 2026 sweep F45). A payload that
+/// saturates is one no block size can carry, which the engine refuses.
+fn payload_total(lengths: &[u64]) -> u64 {
+    lengths.iter().fold(0u64, |acc, &l| acc.saturating_add(l))
 }
 
 /// `-c` wins outright; `-r` is a percentage of the block count or a
 /// target size in bytes; neither means the reference's default
 /// percentage.
+///
+/// The largest member is unknown here, which only `-l` together with a
+/// byte target needs (see [`recovery_blocks_for`]); without it that one
+/// combination is priced as the default volume scheme.
 pub fn recovery_blocks(opts: &Options, blocks: u64, block_size: u64) -> u64 {
+    recovery_blocks_for(opts, blocks, block_size, None)
+}
+
+/// [`recovery_blocks`] knowing the largest member's length, which is
+/// what `-l` sizes its volume count by. `run` calls this one.
+pub fn recovery_blocks_for(
+    opts: &Options,
+    blocks: u64,
+    block_size: u64,
+    largest_member: Option<u64>,
+) -> u64 {
     if let Some(c) = opts.recovery_count {
         return c;
     }
     match opts.redundancy {
         Some(Redundancy::Percent(p)) => percent_blocks(blocks, u64::from(p)),
-        // `-r<c><n>` asks for a SIZE of recovery data. No captured row
-        // exercises it (the sweep's `-r` value is a bare `1`), so this
-        // is the reading the manual gives and is listed as such in the
-        // chip's sign-off rather than claimed as measured.
-        Some(Redundancy::TargetBytes(b)) if block_size > 0 => b.div_ceil(block_size),
-        Some(Redundancy::TargetBytes(_)) => 0,
+        Some(Redundancy::TargetBytes(b)) => {
+            target_bytes_blocks(opts, b, blocks, block_size, largest_member)
+        }
         None => percent_blocks(blocks, u64::from(help::DEFAULT_REDUNDANCY_PCT)),
+    }
+}
+
+/// `-r<k|m|g><n>`: how many recovery blocks fit a SIZE of recovery data,
+/// by the reference's own accounting.
+///
+/// MEASURED, and the reading this replaced was not: it divided the target
+/// by the block size and rounded UP, so two 1 KiB members at `-s128
+/// -rk16` got 128 blocks where par2cmdline 1.3.0 and Turbo 1.5.0 write
+/// 72, and `-s4096 -rk1` got one where both write none (18 Nov parfast
+/// sweep finding 16). The reference charges each recovery file the
+/// critical packets it repeats - 21 bytes a source block - and each
+/// recovery block its packet header, 70 bytes past the block itself. It
+/// needs the FILE count to price that, and the file count follows the
+/// block count, so it first estimates the blocks as if there were 15
+/// files, counts the files that estimate would split into, and prices
+/// the target again over that count. Both steps round DOWN, and an
+/// overhead larger than the target answers ONE block rather than none
+/// (so `-s4 -rk1` over 512 source blocks writes 1), while a target that
+/// covers the overhead but not one packet answers zero. Checked against
+/// par2cmdline 1.3.0 over 5 block sizes x 7 targets x 5 volume schemes
+/// on two payload shapes with no divergence.
+fn target_bytes_blocks(
+    opts: &Options,
+    target: u64,
+    sources: u64,
+    block_size: u64,
+    largest_member: Option<u64>,
+) -> u64 {
+    if block_size == 0 {
+        return 0;
+    }
+    let per_file = sources.saturating_mul(21);
+    let packet = block_size.saturating_add(70);
+    let fit = |files: u64| -> u64 {
+        let overhead = files.saturating_mul(per_file);
+        if overhead > target {
+            1
+        } else {
+            (target - overhead) / packet
+        }
+    };
+    let files = match opts.recovery_files {
+        Some(n) => u64::from(n),
+        None => reference_file_count(opts, fit(15), block_size, largest_member),
+    };
+    fit(files)
+}
+
+/// The reference's recovery-file count for a block count, as its byte
+/// target pricing uses it: the bit length of the count for the variable
+/// and uniform schemes, and for `-l` whole files of the largest member's
+/// block count with the remainder split exponentially.
+fn reference_file_count(
+    opts: &Options,
+    blocks: u64,
+    block_size: u64,
+    largest_member: Option<u64>,
+) -> u64 {
+    let bit_length = |n: u64| u64::from(u64::BITS - n.leading_zeros());
+    if blocks == 0 {
+        return 0;
+    }
+    match largest_member {
+        Some(largest) if opts.limit && block_size > 0 => {
+            let per = largest.div_ceil(block_size).max(1);
+            let whole = (blocks / per).saturating_sub(1);
+            whole + bit_length(blocks - whole * per)
+        }
+        _ => bit_length(blocks),
     }
 }
 
@@ -1285,12 +1886,12 @@ pub fn percent_blocks(blocks: u64, pct: u64) -> u64 {
 
 /// The set summary the reference prints before it opens anything.
 fn print_header(
-    opts: &Options,
     sink: &mut Sink,
     block_size: u64,
     files: usize,
     blocks: u64,
     recovery: u64,
+    volumes: u64,
 ) {
     if !sink.shows(Level::Normal) {
         return;
@@ -1299,13 +1900,7 @@ fn print_header(
     sink.line(Level::Normal, &format!("Source file count: {files}"));
     sink.line(Level::Normal, &format!("Source block count: {blocks}"));
     sink.line(Level::Normal, &format!("Recovery block count: {recovery}"));
-    sink.line(
-        Level::Normal,
-        &format!(
-            "Recovery file count: {}",
-            recovery_file_count(opts, recovery)
-        ),
-    );
+    sink.line(Level::Normal, &format!("Recovery file count: {volumes}"));
     sink.line(Level::Normal, "");
 }
 
@@ -1353,9 +1948,9 @@ pub fn create_plan(
         // The ceiling on one volume, in slices. TWO switches can set
         // one and both are ceilings - see `volume_ceiling`.
         .with_max_blocks_per_volume(volume_ceiling(opts, largest_member, block_size))
-        // `--no-clobber`. OFF unless asked, because the reference
-        // overwrites and this is a drop-in - see `cli::Options::
-        // no_clobber`. This is the one translation point, so the Create
+        // `--no-clobber`. OFF unless asked: parfast overwrites where the
+        // reference refuses, a stated divergence whose reason is at
+        // `cli::Options::no_clobber`. This is the one translation point, so the Create
         // pane's preview reaches it too and cannot describe a create
         // under a different write policy from the one that runs.
         .with_no_clobber(opts.no_clobber)
@@ -1368,6 +1963,18 @@ pub fn create_plan(
         .with_naming(par2gen::VolumeNaming::Reference {
             std_naming: opts.std_naming,
         });
+    // `-l` is the reference's LIMITED SCHEME, not the exponential split
+    // capped: whole volumes of the largest member's block count at the
+    // top of the exponent range and the exponential remainder below
+    // (`par2gen::VolumePlan::Limited`). Capping the default split there
+    // instead wrote other names and sometimes another count (Mythos sweep
+    // M40). The parser refuses `-l` beside `-u` or `-n`, so this decides
+    // the plan alone; the ceiling above still splits a volume only when
+    // `--volume-blocks` or memory is tighter.
+    if opts.limit && block_size > 0 {
+        let per = as_count(largest_member.div_ceil(block_size).max(1));
+        return base.with_volumes(par2gen::VolumePlan::Limited(per));
+    }
     // Neither switch given is the exponential default, and it must stay
     // literally that call: `Even` over the same COUNT is a different
     // split (1+2+4+8+5 against 4+4+4+4+4), so routing the default
@@ -1405,9 +2012,17 @@ pub fn create_plan(
 /// `parfast_session::planner::preview` reaches it through
 /// [`create_plan`], and so does [`run`].
 pub fn volume_ceiling(opts: &Options, largest_member: u64, block_size: u64) -> Option<usize> {
+    // The largest member's block count ROUNDED UP, which is the
+    // reference's `-l` bound (`ComputeRecoveryFileCount` and
+    // `InitialiseOutputFiles`, par2cmdline 1.3.0 and Turbo 1.5.0 alike:
+    // `(largestfilesize + blocksize-1) / blocksize`) and the rule
+    // `reference_file_count` already used for the byte-target pricing.
+    // It was a FLOOR here, so a largest member of 5 bytes at block size 4
+    // capped every volume at 1 block where the reference allows 2, and
+    // `-c127 -l` wrote 127 files against its 64 (Mythos sweep M40, A-F4).
     let from_limit = opts
         .limit
-        .then(|| as_count((largest_member / block_size.max(1)).max(1)))
+        .then(|| as_count(largest_member.div_ceil(block_size.max(1)).max(1)))
         .filter(|_| block_size > 0);
     let explicit = opts
         .volume_blocks
@@ -2116,7 +2731,9 @@ mod tests {
     /// number outright, which is the one the reference cannot spell.
     #[test]
     fn the_tighter_of_the_two_volume_ceilings_wins() {
-        // One 200,000-byte member at 2,048 is 97 blocks of `-l`.
+        // One 200,000-byte member at 2,048 is 98 blocks of `-l`: 97.7
+        // ROUNDED UP, the reference's bound (it was a floor, 97, until the
+        // Mythos sweep's M40).
         let with = |limit: bool, explicit: Option<u64>| {
             let o = Options {
                 limit,
@@ -2126,10 +2743,10 @@ mod tests {
             volume_ceiling(&o, 200_000, 2_048)
         };
         assert_eq!(with(false, None), None, "neither switch caps anything");
-        assert_eq!(with(true, None), Some(97), "-l alone");
+        assert_eq!(with(true, None), Some(98), "-l alone");
         assert_eq!(with(false, Some(5)), Some(5), "--volume-blocks alone");
         assert_eq!(with(true, Some(5)), Some(5), "the explicit one is tighter");
-        assert_eq!(with(true, Some(500)), Some(97), "-l is tighter");
+        assert_eq!(with(true, Some(500)), Some(98), "-l is tighter");
         // A zero ceiling would ask for volumes that carry nothing; it is
         // raised to one rather than refused, and the CLI refuses it at
         // the parse anyway.
@@ -2277,6 +2894,40 @@ mod tests {
         }
     }
 
+    /// Mythos sweep M43 (A-F11): a ROOT-relative `\dir\file` resolves onto
+    /// the cwd's root and a DRIVE-relative `D:name` onto that drive, the
+    /// way `GetFullPathNameW` resolves them, where both used to be joined
+    /// onto the whole cwd. Host-testable because the cwd is a parameter.
+    #[test]
+    fn root_and_drive_relative_windows_paths_resolve_as_get_full_path_name_does() {
+        let cwd = r"C:\work\sub";
+        let at = |raw: &str| windows_full_path_in(raw, cwd);
+        // The control: a plain relative path joins the cwd.
+        assert_eq!(at(r"data\x.bin"), PathBuf::from(r"C:\work\sub\data\x.bin"));
+        // Root-relative: the cwd's drive root, not the cwd.
+        assert_eq!(at(r"\data\x.bin"), PathBuf::from(r"C:\data\x.bin"));
+        assert_eq!(at(r"\data\..\x.bin"), PathBuf::from(r"C:\x.bin"));
+        // ...and on a UNC cwd, the share.
+        assert_eq!(
+            windows_full_path_in(r"\data\x.bin", r"\\server\share\work"),
+            PathBuf::from(r"\\server\share\data\x.bin")
+        );
+        // Drive-relative on the cwd's own drive: the cwd.
+        assert_eq!(at("C:x.bin"), PathBuf::from(r"C:\work\sub\x.bin"));
+        assert_eq!(at("c:x.bin"), PathBuf::from(r"C:\work\sub\x.bin"));
+        assert_eq!(at("C:"), PathBuf::from(r"C:\work\sub"));
+        // On another drive: that drive's root.
+        assert_eq!(at("D:x.bin"), PathBuf::from(r"D:\x.bin"));
+        assert_eq!(at(r"d:dir\x.bin"), PathBuf::from(r"D:\dir\x.bin"));
+        // `within`'s consumer case from the finding: `-B C:\data` holds
+        // `\data\x.bin` once the two canonicalise alike.
+        assert!(
+            at(r"\data\x.bin")
+                .to_string_lossy()
+                .contains(&format!("{}\\", windows_full_path(r"C:\data").display()))
+        );
+    }
+
     #[test]
     fn a_unc_root_is_kept_whole() {
         assert_eq!(
@@ -2354,6 +3005,93 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Only the real volume grammar, `<base>.volNN+MM.par2`, is the set's
+    /// own output. `arc.volunteer.par2` beside the index is an ordinary
+    /// source the user named, and skipping it left the set verifying
+    /// clean with that file deleted (18 Nov parfast sweep finding 03).
+    #[test]
+    fn only_the_numeric_volume_grammar_is_the_sets_own_output() {
+        let dir = std::env::temp_dir().join(format!(
+            "parfast-volume-grammar-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let index = dir.join("arc.par2");
+        for n in [
+            "arc.vol0+1.par2",
+            "arc.vol00+01.par2",
+            "arc.vol127+128.par2",
+            "ARC.VOL1+2.PAR2",
+            ".arc.vol0+1.par2.4242-0.tmp",
+            // `--std-naming`'s spelling, `vol<first>-<last>` (Mythos
+            // sweep M08): this binary writes it, so it is output too.
+            "arc.vol0-0.par2",
+            "arc.vol3-6.par2",
+            "ARC.VOL07-12.PAR2",
+            ".arc.vol1-2.par2.4242-0.tmp",
+        ] {
+            assert!(is_own_output(&dir.join(n), Some(&index), "arc"), "{n}");
+        }
+        for n in [
+            "arc.volunteer.par2",
+            "arc.vol.par2",
+            "arc.vol+1.par2",
+            "arc.vol1+.par2",
+            "arc.vol1+2x.par2",
+            "arc.vol-1.par2",
+            "arc.vol1-.par2",
+            "arc.vol1-2x.par2",
+            "arc.vol1+2-3.par2",
+            "arc.vol1+2.par2.bak",
+            ".arc.volunteer.par2.4242-0.tmp",
+        ] {
+            assert!(!is_own_output(&dir.join(n), Some(&index), "arc"), "{n}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F44 (19 Nov 2026 sweep): a staging name truncated INSIDE `.vol`
+    /// (`<base>.v~`, `<base>.vo~`) is this set's leftover too.
+    #[test]
+    fn a_staging_leftover_cut_inside_vol_is_the_sets_own_output() {
+        let dir = std::env::temp_dir().join(format!(
+            "parfast-trunc-vol-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let index = dir.join("arc.par2");
+        for n in [
+            ".arc.v~.4242-0.tmp",
+            ".arc.vo~.4242-0.tmp",
+            ".arc.vol~.4242-0.tmp",
+        ] {
+            assert!(is_own_output(&dir.join(n), Some(&index), "arc"), "{n}");
+        }
+        assert!(!is_own_output(
+            &dir.join(".arc.x~.4242-0.tmp"),
+            Some(&index),
+            "arc"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F45 (19 Nov 2026 sweep): the `pub` sizing functions saturate on
+    /// absurd lengths rather than overflowing.
+    #[test]
+    fn the_sizing_functions_saturate_on_huge_lengths() {
+        let big = [7_000_000_000_000_000_000u64; 3];
+        let b1 = Options {
+            block_count: Some(1),
+            ..Default::default()
+        };
+        let _ = block_size(&b1, &[u64::MAX - 2]);
+        let _ = block_size(&Options::default(), &big);
+        let _ = legal_block_size(&big, 500_000_000_000_000);
+        assert_eq!(slice_total(&[u64::MAX, u64::MAX], 1), u64::MAX);
+    }
+
     /// A temp directory with one 30 KB source in it, for the
     /// no-clobber arms below, plus the `Options` a plain
     /// `parfast c -s2048 -c1 set.par2 a.bin` parses to.
@@ -2424,12 +3162,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// THE CONTROL ARM. par2cmdline overwrites and parfast is a
-    /// drop-in, so a bare `parfast c` over an existing set still
-    /// replaces it - index, engine name and final name alike. A change
-    /// to the default would be a divergence the conformance table
-    /// cannot see, because no captured row re-runs a create over its
-    /// own output.
+    /// THE CONTROL ARM. A bare `parfast c` over an existing set still
+    /// replaces it - index, engine name and final name alike. That is a
+    /// STATED DIVERGENCE, not the reference's behaviour: par2cmdline
+    /// 1.3.0 and Turbo 1.5.0 both refuse a create over an existing set
+    /// (exit 3 with the index present, exit 6 with only volumes; measured
+    /// 18 Nov 2026, Mythos sweep M03, which found this comment claiming
+    /// the opposite). parfast overwrites because re-creating a set is
+    /// ordinary use for its own callers and the engine stages the
+    /// replacement - the reason is at `cli::Options::no_clobber`. A
+    /// change to the default would break those callers, and the
+    /// conformance table cannot see it either way, because no captured
+    /// row re-runs a create over its own output.
     #[test]
     fn the_default_create_still_overwrites_an_existing_set() {
         let (dir, opts) = one_member_create("clobber-default");
@@ -2654,6 +3398,103 @@ mod sweep_nov_tests {
         assert_eq!(
             member_names(&dir.join("out.par2")),
             vec!["dirA/a.bin".to_string(), "dirB/b.bin".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Gemini 4 sweep PF-09: one file under two spellings is one member,
+    /// not a refused create.
+    #[test]
+    fn one_file_named_twice_is_one_member() {
+        let dir = scratch("pf09");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.bin"), vec![3u8; 4096]).unwrap();
+        // `Path` equality already folds an interior `.`, so the second
+        // spelling has to differ by more than that to reach the defect.
+        let opts = Options {
+            par2: Some(dir.join("set.par2")),
+            files: vec![dir.join("a.bin"), dir.join("sub").join("..").join("a.bin")],
+            block_size: Some(512),
+            recovery_count: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(run(&opts, &mut Sink::buffered()), crate::EXIT_SUCCESS);
+        assert_eq!(
+            member_names(&dir.join("set.par2")),
+            vec!["a.bin".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 19 Nov 2026 parfast sweep F31 part 2: one directory, spelt
+    /// through a symlinked alias on one side only (macOS `/tmp` ->
+    /// `/private/tmp`). An absolute `-B` and its members agree once both
+    /// are resolved, in either direction, and the stored name is the
+    /// member's place below the base.
+    #[cfg(unix)]
+    #[test]
+    fn an_absolute_basepath_and_its_members_agree_through_an_alias() {
+        let dir = scratch("f31-alias");
+        let real = std::fs::canonicalize(&dir).unwrap().join("real");
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        std::fs::write(real.join("sub").join("a.bin"), vec![3u8; 4096]).unwrap();
+        let alias = dir.join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        for (tag, base, member) in [
+            ("alias-base", alias.clone(), real.join("sub").join("a.bin")),
+            ("real-base", real.clone(), alias.join("sub").join("a.bin")),
+        ] {
+            let out = real.join(format!("{tag}.par2"));
+            let mut sink = Sink::buffered();
+            let opts = Options {
+                par2: Some(out.clone()),
+                files: vec![member],
+                basepath: Some(base),
+                block_size: Some(512),
+                recovery_count: Some(1),
+                ..Default::default()
+            };
+            let code = run(&opts, &mut sink);
+            let (o, e) = sink.take();
+            assert_eq!(code, crate::EXIT_SUCCESS, "{tag}:\n{o}{e}");
+            assert_eq!(member_names(&out), vec!["sub/a.bin".to_string()], "{tag}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Gemini 4 sweep PF-04: `within` is the reference's SUBSTRING test,
+    /// so under `-B` it accepts a path that strips to a name climbing out
+    /// of the basepath (here `../outer/a.bin`, spelt through the basepath
+    /// so the substring is there). That name used to be stored at exit 0;
+    /// it is ignored with the reference's line, as the no-`-B` arm does.
+    #[test]
+    fn a_basepath_source_that_strips_to_a_climbing_name_is_ignored() {
+        let dir = scratch("pf04");
+        let job = dir.join("job");
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::create_dir_all(dir.join("outer")).unwrap();
+        std::fs::write(dir.join("outer").join("a.bin"), vec![1u8; 4096]).unwrap();
+        std::fs::write(job.join("b.bin"), vec![2u8; 4096]).unwrap();
+        let climbing = job.join("..").join("outer").join("a.bin");
+
+        let mut sink = Sink::buffered();
+        let opts = Options {
+            par2: Some(job.join("set.par2")),
+            files: vec![climbing, job.join("b.bin")],
+            basepath: Some(job.clone()),
+            block_size: Some(512),
+            recovery_count: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(run(&opts, &mut sink), crate::EXIT_SUCCESS);
+        let (out, _) = sink.take();
+        assert!(
+            out.contains("Ignoring out of basepath source file"),
+            "{out}"
+        );
+        assert_eq!(
+            member_names(&job.join("set.par2")),
+            vec!["b.bin".to_string()]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2925,8 +3766,16 @@ mod sweep_nov_tests {
         );
     }
 
-    /// A14 through the command: `-f` at the top of `u64` is refused by
-    /// the engine's exponent check and writes no set.
+    /// A14 through the command: `-f` at the top of `u64` is refused and
+    /// writes no set.
+    ///
+    /// Refused BEFORE the header since the Mythos sweep (M38), at exit 3
+    /// with the reference's own line, where it used to reach the engine's
+    /// exponent check ("run past the PAR2 limit", exit 6) after the
+    /// header had laid the volumes out - which is where `-f<u64 max>`
+    /// overflowed in a debug build. The parser refuses `-f` past 32768
+    /// outright, so only an `Options` built by hand (as here, or by a
+    /// host) reaches this check at all.
     #[test]
     fn a_first_block_at_the_top_of_u64_writes_nothing() {
         let dir = scratch("a14");
@@ -2940,9 +3789,13 @@ mod sweep_nov_tests {
             first_block: u64::MAX,
             ..Default::default()
         };
-        assert_ne!(run(&opts, &mut sink), crate::EXIT_SUCCESS);
-        let (_, err) = sink.take();
-        assert!(err.contains("run past the PAR2 limit"), "{err}");
+        assert_eq!(run(&opts, &mut sink), crate::EXIT_INVALID_ARGS);
+        let (out, err) = sink.take();
+        assert_eq!(err, "First recovery block number is too high.\n");
+        assert!(
+            !out.contains("Recovery file count"),
+            "header printed: {out}"
+        );
         let vols: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .flatten()
@@ -2952,3 +3805,91 @@ mod sweep_nov_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// The 18 Nov 2026 parfast sweep's create-side sizing findings (04 and
+/// 16), as pure arithmetic over the measured par2cmdline 1.3.0 answers.
+#[cfg(test)]
+mod sweep_18nov_sizing_tests {
+    use super::*;
+
+    /// The default block count is a GOAL. Every row is par2cmdline
+    /// 1.3.0's own answer, measured 18 Nov 2026: past 2,000 members the
+    /// size is still the payload over 2,000, and NOT the payload itself.
+    #[test]
+    fn the_default_block_count_is_a_goal_at_the_2000_member_boundary() {
+        let opts = Options::default();
+        for (members, each, want) in [
+            (2000usize, 2u64, 4u64),
+            (2001, 2, 4),
+            (2001, 1, 4),
+            (2001, 100, 104),
+            (2500, 100, 128),
+            (1999, 140_000, 139_932),
+            (2001, 140_000, 140_072),
+            (3000, 140_000, 210_000),
+            (4000, 1000, 2000),
+        ] {
+            let lengths = vec![each; members];
+            let (bs, raised) = block_size(&opts, &lengths);
+            assert_eq!(bs, want, "{members} x {each}");
+            assert_eq!(raised, None, "{members} x {each}");
+        }
+        // Mixed sizes: 1,001 two-byte and 1,000 one-thousand-byte files.
+        let mixed: Vec<u64> = (0..2001)
+            .map(|i| if i % 2 == 0 { 2 } else { 1000 })
+            .collect();
+        assert_eq!(block_size(&opts, &mixed).0, 504);
+    }
+
+    /// An EXPLICIT `-b` is still a search, as the reference's is: the
+    /// same 1,999 files that default to 139,932 answer 140,000 at
+    /// `-b2000`, and the two-member `-b64` row keeps its 896.
+    #[test]
+    fn an_explicit_block_count_is_still_searched() {
+        let opts = Options {
+            block_count: Some(2000),
+            ..Default::default()
+        };
+        assert_eq!(block_size(&opts, &vec![140_000; 1999]).0, 140_000);
+        let opts = Options {
+            block_count: Some(64),
+            ..Default::default()
+        };
+        assert_eq!(block_size(&opts, &[40_000, 17_000]).0, 896);
+    }
+
+    /// `-r<k><n>` by the reference's accounting. Every row was measured
+    /// against par2cmdline 1.3.0 over two 1 KiB members on 18 Nov 2026,
+    /// and `(source blocks, block size, KiB, want)`.
+    #[test]
+    fn a_byte_target_prices_packet_and_file_overhead_like_the_reference() {
+        for (sources, bs, kib, want) in [
+            (16u64, 128u64, 16u64, 72u64),
+            (16, 128, 1, 3),
+            (16, 128, 2, 8),
+            (2, 4096, 1, 0),
+            (512, 4, 1, 1),
+            (512, 4, 8, 1),
+            (512, 4, 12, 20),
+            (512, 4, 16, 76),
+            (512, 4, 32, 297),
+            (64, 32, 2, 6),
+            (64, 32, 24, 161),
+            (128, 16, 3, 4),
+        ] {
+            let opts = Options {
+                block_size: Some(bs),
+                redundancy: Some(Redundancy::TargetBytes(kib * 1024)),
+                ..Default::default()
+            };
+            assert_eq!(
+                recovery_blocks_for(&opts, sources, bs, Some(1024)),
+                want,
+                "-s{bs} -rk{kib} over {sources} source blocks"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod mythos_tests;

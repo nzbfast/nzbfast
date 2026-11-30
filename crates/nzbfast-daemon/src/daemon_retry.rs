@@ -141,7 +141,7 @@ impl Daemon {
             return;
         }
         let secs = move_retry_delay(base, j.move_attempts);
-        j.auto_retry_at = Some(unix_now() as u64 + secs);
+        j.auto_retry_at = Some(super::daemon_park::retry_deadline(unix_now() as u64, secs));
         j.auto_retry_why = Some("move".to_string());
     }
 
@@ -209,7 +209,12 @@ impl Daemon {
         tokio::task::spawn_blocking(move || {
             let _claim = claim;
             info!(target: "move", "{id2}: retrying the move to the completed folder");
-            let (moved, split, failed) = d.relocate_completed(&out_dir, &cat, None);
+            // B087: a sibling's move may already have carried this filed
+            // job's episode along with the shared season folder.
+            let (moved, split, failed) = match d.carried_by_a_sibling(&job2, &out_dir, &cat) {
+                Some(dest) => (Some(dest), None, None),
+                None => d.relocate_completed(&out_dir, &cat, None),
+            };
             let mut j = job2.lock_ok();
             j.move_failed = failed.unwrap_or_default();
             j.move_split = match &split {
@@ -250,7 +255,45 @@ impl Daemon {
         self.redrive_move(nzo_id)
     }
 
+    /// Re-queue a history record to run again. A COMPLETED record is
+    /// refused: retry is what SAB's `mode=retry` and the dashboard's
+    /// Retry mean, and both mean "run the failed job again". A finished
+    /// job's payload is whole on disk in the folder the retry would aim
+    /// the re-download at, and with the record out of history the
+    /// record-only claim reads that folder as Free - so accepting it
+    /// spent a full re-fetch writing over a verified result, flipped an
+    /// *arr's completed id back to queued, and if the re-run failed left
+    /// a Failed row naming the good payload for `failed_delete_files` to
+    /// remove (20 Nov 2026 sweep, daemon-state-2). [`Self::redownload`]
+    /// is the deliberate "download it again" door, and places a
+    /// completed record fresh instead of in place.
     pub fn retry(&self, nzo_id: &str) -> bool {
+        self.retry_checked(nzo_id).is_ok()
+    }
+
+    /// [`Self::retry`], saying why on a refusal, for a caller that has
+    /// somewhere to put the reason.
+    pub fn retry_checked(&self, nzo_id: &str) -> Result<(), &'static str> {
+        self.retry_inner(nzo_id, false)
+    }
+
+    /// Download a history record again, a COMPLETED one included - the
+    /// NZBGet `HistoryRedownload` meaning. A completed record is never
+    /// re-run in place: it takes the fresh-placement branch below, the
+    /// claim a re-add asks for, so the re-download goes to a directory of
+    /// its own. The previous result is left in place, untouched, and NO
+    /// replace is recorded: the record leaves history before the claim is
+    /// asked, so its old folder is named by nobody and reads as Occupied
+    /// (files no record owns), never Payload, and `choose_out_dir` climbs
+    /// to `.2` with `replaces = None`. Taking the old folder over after
+    /// verify would mean naming it in `replaces` by hand; that was
+    /// deliberately not done, because a mover-relocated record's `out_dir`
+    /// is the library folder, which a re-download must never delete.
+    pub fn redownload(&self, nzo_id: &str) -> bool {
+        self.retry_inner(nzo_id, true).is_ok()
+    }
+
+    fn retry_inner(&self, nzo_id: &str, completed_ok: bool) -> Result<(), &'static str> {
         // Same transaction as `enqueue`: this picks an output directory
         // by the same claim rule and republishes the job into the queue,
         // so it must not interleave with an add (or another retry)
@@ -281,10 +324,10 @@ impl Daemon {
         // directory the move was emptying.
         if self.moving.lock_ok().contains(nzo_id) {
             info!(target: "retry", "{nzo_id}: refused - its files are being moved right now");
-            return false;
+            return Err("its files are being moved right now");
         }
         let Some(pos) = h.iter().position(|j| j.lock_ok().nzo_id == nzo_id) else {
-            return false;
+            return Err("no such job in history");
         };
         // A password unlock is finalizing this record right now - it is
         // extracting/renaming/moving under `out_dir` and will write the
@@ -296,7 +339,13 @@ impl Daemon {
         // committed second sees the other.
         if h[pos].lock_ok().finalizing {
             info!(target: "retry", "{nzo_id}: refused - an unlock is finalizing it right now");
-            return false;
+            return Err("an unlock is finalizing it right now");
+        }
+        // Under the same hold, so the record stays exactly where it is.
+        let was_completed = h[pos].lock_ok().state == JobState::Completed;
+        if was_completed && !completed_ok {
+            info!(target: "retry", "{nzo_id}: refused - it completed; retry re-runs failed jobs");
+            return Err("this job completed - retry re-runs failed jobs only");
         }
         // Q2's other direction: from this removal until `commit_to_queue`'s
         // save lands, the record's only durable copy is its history.jsonl
@@ -385,7 +434,10 @@ impl Daemon {
             && !self
                 .move_dest_root(&category)
                 .is_some_and(|(root, _)| cur.starts_with(&root));
-        if filed || taken || stale {
+        // A completed record reaching here came through `redownload`:
+        // its own folder holds the verified result, so it is placed
+        // fresh, never re-run in place over it.
+        if filed || taken || stale || was_completed {
             // The claim a FRESH placement asks for, and this is one: the
             // record left history above and every candidate below is a
             // directory it is moving TO, never the one it is leaving. A
@@ -414,6 +466,8 @@ impl Daemon {
                     "was filed into"
                 } else if taken {
                     "another job now owns"
+                } else if was_completed {
+                    "completed into"
                 } else {
                     "targeted a download folder that is no longer configured:"
                 },
@@ -469,6 +523,20 @@ impl Daemon {
             // postproc_secs - a retry parked by preflight or give-up
             // never reaches the tail that rewrites the last one.
             j.clear_attempt_verdicts();
+            // The locked verdict goes with the run too (18 Nov 2026
+            // sweep B093). Left set, a re-run that fails for an
+            // unrelated reason - missing articles, a removed folder -
+            // never reaches the finalize write-back that clears it, so
+            // the new Failed row still reads as locked: the password
+            // control instead of Retry, kept out of "clear failed",
+            // its files kept on delete. The same leak the demote arm
+            // had (see `locked_failure_probe`). If the archive is
+            // still locked, finalize raises the flag again; the
+            // password the user supplied stays in `password`.
+            j.password_required = false;
+            // A retry is a new run, so its manifest's "when this job
+            // began" is its own first pick (B125).
+            j.run_began_unix = None;
             // M5: a row an NZBGet delete verb filed here carries the
             // delete's mark, and the queued-prefetch shape keeps its
             // tombstone too (the sidecar tail may still land an Ok).
@@ -567,6 +635,143 @@ impl Daemon {
         // it, shared with the library-stream activation that moves a
         // record the same way.
         self.commit_to_queue(nzo_id, seq, moveseq::Requeue::Retry);
-        true
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{jv, with_daemon};
+
+    /// 20 Nov 2026 sweep daemon-state-2: retry is "run the FAILED job
+    /// again". A completed record's payload is whole in the very folder a
+    /// retry would aim the re-download at, so the dashboard's bulk Retry
+    /// over a select-all (or a raw `mode=retry`) must leave it exactly
+    /// where it is, in history, still Completed.
+    #[test]
+    fn retry_refuses_a_completed_record_and_leaves_it_in_history() {
+        with_daemon("retry-completed", |d| {
+            let dir = crate::naming::out_dir(d).join("Done.Release.2024");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("done.mkv"), b"verified payload").unwrap();
+            d.history.lock_ok().push(jv(
+                "SABnzbd_nzo_done",
+                "Done.Release.2024",
+                serde_json::json!({"out_dir": dir.to_string_lossy(), "state": "Completed"}),
+            ));
+
+            assert_eq!(
+                d.retry_checked("SABnzbd_nzo_done"),
+                Err("this job completed - retry re-runs failed jobs only")
+            );
+            assert!(!d.retry("SABnzbd_nzo_done"));
+            assert!(d.queue.lock_ok().is_empty(), "nothing was re-queued");
+            let h = d.history.lock_ok();
+            assert_eq!(h.len(), 1, "the record stays in history");
+            let g = h[0].lock_ok();
+            assert_eq!(g.state, JobState::Completed);
+            assert_eq!(g.retries, 0);
+            assert_eq!(g.out_dir, dir);
+        });
+    }
+
+    /// The deliberate door: `redownload` (NZBGet's HistoryRedownload
+    /// meaning) runs a completed record again, but never in place over
+    /// its verified payload - it is placed fresh in a climbed sibling
+    /// directory, and the previous result is left untouched with no
+    /// replace recorded (see the doc on `redownload`).
+    #[test]
+    fn redownload_of_a_completed_record_is_placed_fresh() {
+        with_daemon("redownload-completed", |d| {
+            let dir = crate::naming::out_dir(d).join("Again.Release.2024");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("done.mkv"), b"verified payload").unwrap();
+            d.history.lock_ok().push(jv(
+                "SABnzbd_nzo_again",
+                "Again.Release.2024",
+                serde_json::json!({"out_dir": dir.to_string_lossy(), "state": "Completed"}),
+            ));
+
+            assert!(d.redownload("SABnzbd_nzo_again"));
+            let q = d.queue.lock_ok();
+            let job = q
+                .iter()
+                .find(|j| j.lock_ok().nzo_id == "SABnzbd_nzo_again")
+                .expect("re-queued")
+                .clone();
+            let g = job.lock_ok();
+            assert_eq!(g.state, JobState::Queued);
+            assert_ne!(g.out_dir, dir, "never re-run in place over the payload");
+            assert_eq!(
+                g.out_dir.parent(),
+                dir.parent(),
+                "placed beside the old result, not elsewhere"
+            );
+            assert_eq!(
+                g.replaces, None,
+                "no takeover of the old folder is recorded"
+            );
+            assert_eq!(g.downloaded_bytes, 0);
+            assert!(
+                std::fs::read(dir.join("done.mkv")).is_ok(),
+                "the previous result is untouched"
+            );
+        });
+    }
+
+    /// A failed record is still retryable, in place: the guard is about
+    /// Completed only.
+    #[test]
+    fn retry_checked_still_accepts_a_failed_record() {
+        with_daemon("retry-failed-ok", |d| {
+            let dir = crate::naming::out_dir(d).join("Failed.Release.2024");
+            d.history.lock_ok().push(jv(
+                "SABnzbd_nzo_failed",
+                "Failed.Release.2024",
+                serde_json::json!({"out_dir": dir.to_string_lossy(), "state": "Failed"}),
+            ));
+            assert_eq!(d.retry_checked("SABnzbd_nzo_failed"), Ok(()));
+            assert_eq!(
+                d.retry_checked("SABnzbd_nzo_nope"),
+                Err("no such job in history")
+            );
+        });
+    }
+
+    /// 20 Nov 2026 sweep daemon-state-5: `auto_retry_mins` saturates to
+    /// u64::MAX seconds, and the move ladder's `now + secs` overflowed
+    /// (a panic here, a deadline in the PAST in release).
+    #[test]
+    fn a_huge_auto_retry_setting_arms_a_future_move_deadline() {
+        with_daemon("retry-huge-move", |d| {
+            d.auto_retry_secs.store(u64::MAX, Ordering::Relaxed);
+            let job = jv(
+                "SABnzbd_nzo_mv",
+                "Mv.Release",
+                serde_json::json!({"state": "Completed"}),
+            );
+            let mut j = job.lock_ok();
+            j.move_failed = "EACCES".into();
+            let now = unix_now() as u64;
+            d.settle_move_attempt(&mut j);
+            let at = j.auto_retry_at.expect("armed");
+            assert!(
+                at > now,
+                "the deadline wrapped into the past: {at} <= {now}"
+            );
+            assert!(at <= now + super::super::daemon_park::AUTO_RETRY_DELAY_CAP_SECS + 5);
+        });
+    }
+
+    #[test]
+    fn retry_deadline_never_wraps() {
+        use super::super::daemon_park::{AUTO_RETRY_DELAY_CAP_SECS, retry_deadline};
+        assert_eq!(retry_deadline(100, 60), 160);
+        assert_eq!(
+            retry_deadline(100, u64::MAX),
+            100 + AUTO_RETRY_DELAY_CAP_SECS
+        );
+        assert_eq!(retry_deadline(u64::MAX - 1, 60), u64::MAX);
     }
 }

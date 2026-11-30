@@ -238,10 +238,15 @@ pub struct WarmReserve {
     /// (`ConnBudget::key` is host, port and user - the collapse the
     /// memory topic `nzbfast-same-host-account-identity` records)
     /// collapse to one entry here too. Since `HostLease::set_spares` is
-    /// a LEVEL, that means such a pair holds the LAST row's ask rather
-    /// than the sum of the two, which is the conservative answer and the
-    /// right one: there is one account and one cap, so there is one
-    /// reserve.
+    /// a LEVEL, such a pair holds ONE ask rather than the sum of the two,
+    /// which is the conservative answer and the right one: there is one
+    /// account and one cap, so there is one reserve. That ask is the
+    /// LARGEST any of the rows makes, resolved before any row touches the
+    /// lease, and only that row dials (NP-03). Letting each row set the
+    /// level in turn meant a later row asking nothing (disabled, metered,
+    /// pooling off) zeroed the spares AFTER the earlier row had queued
+    /// its dials, so every tick dialled authenticated sessions only to
+    /// QUIT them on arrival while the status reported the floor held.
     held: std::sync::Mutex<HashMap<String, Arc<HostLease>>>,
     status: std::sync::Mutex<Vec<ReserveStatus>>,
     dialled: AtomicU64,
@@ -325,35 +330,26 @@ impl WarmReserve {
         let mut status = Vec::with_capacity(servers.len());
         let mut keep: HashMap<String, Arc<HostLease>> = HashMap::new();
         let mut to_dial: Vec<(ServerConfig, Arc<HostLease>, usize)> = Vec::new();
-        for s in &servers {
-            let (mut want, mut note) = request_for(s);
-            // Both of these leave `configured` alone and zero the ask, so
-            // the shortfall is reported rather than looking like a server
-            // that never asked for anything.
-            if want > 0 && !accepting {
-                want = 0;
-                note = ReserveNote::PoolClosed;
+        // Each row's own ask first, then ONE owner per account: the row
+        // asking the most (the first of equals). See `held` for why.
+        let asks: Vec<(usize, ReserveNote)> =
+            servers.iter().map(|s| self.ask_for(s, accepting)).collect();
+        let mut owner: HashMap<String, usize> = HashMap::new();
+        for (i, s) in servers.iter().enumerate() {
+            let at = owner.entry(ConnBudget::key(s)).or_insert(i);
+            if asks[i].0 > asks[*at].0 {
+                *at = i;
             }
-            // Stand down with the release policy rather than against it.
-            // `after: None` is the install that is its account's only
-            // consumer (a NAS, a seedbox), which never releases and where
-            // a standing reserve costs nobody anything - so it never
-            // stands down either.
-            //
-            // This server's OWN clock, like this server's own timeout.
-            // The stand-down exists to stop the dialler refilling what
-            // the release just handed back, and the release is decided
-            // per account, so a pool-wide reading here stood a reserve
-            // down because a DIFFERENT account was idle and kept one
-            // dialling because a different account was busy.
-            if want > 0
-                && let Some(after) = s.idle_release_policy().after
-                && self.warm.idle_for_server(s) >= after
-            {
-                want = 0;
-                note = ReserveNote::Released;
-            }
+        }
+        // The owner's (effective, parked), which every row of the account
+        // reports - one account, one reserve.
+        let mut settled: HashMap<String, (usize, usize)> = HashMap::new();
+        for (i, s) in servers.iter().enumerate() {
             let key = ConnBudget::key(s);
+            if owner.get(&key) != Some(&i) {
+                continue;
+            }
+            let want = asks[i].0;
             // BORROW the lease wherever one exists, and state a cap only
             // for an account no job has reached yet. `ConnBudget::lease`
             // RE-POINTS the cap to the caller's own figure, and the
@@ -385,9 +381,6 @@ impl WarmReserve {
             if let Some(l) = lease.as_ref().filter(|_| effective > 0) {
                 keep.insert(key.clone(), l.clone());
             }
-            if want > 0 && effective < want {
-                note = ReserveNote::AccountAtCap;
-            }
             let parked = match effective > 0 {
                 true => self.warm.parked_for(s).await,
                 // Nothing to compare a floor against, and a map lock per
@@ -399,6 +392,15 @@ impl WarmReserve {
             if let (Some(l), true) = (lease, short > 0) {
                 to_dial.push((s.clone(), l, short));
             }
+            settled.insert(key, (effective, parked));
+        }
+        for (s, (want, note)) in servers.iter().zip(asks) {
+            let key = ConnBudget::key(s);
+            let (effective, parked) = settled.get(&key).copied().unwrap_or((0, 0));
+            let note = match want > 0 && effective < want {
+                true => ReserveNote::AccountAtCap,
+                false => note,
+            };
             status.push(ReserveStatus {
                 host: s.host.clone(),
                 key,
@@ -426,6 +428,40 @@ impl WarmReserve {
         for (s, lease, n) in to_dial {
             self.fill(&s, &lease, n).await;
         }
+    }
+
+    /// One row's own ask, before accounts are merged: the configured
+    /// request, zeroed (with the reason) while the pool is closed or the
+    /// server's own release policy has it stood down.
+    fn ask_for(&self, s: &ServerConfig, accepting: bool) -> (usize, ReserveNote) {
+        let (mut want, mut note) = request_for(s);
+        // Both of these leave `configured` alone and zero the ask, so
+        // the shortfall is reported rather than looking like a server
+        // that never asked for anything.
+        if want > 0 && !accepting {
+            want = 0;
+            note = ReserveNote::PoolClosed;
+        }
+        // Stand down with the release policy rather than against it.
+        // `after: None` is the install that is its account's only
+        // consumer (a NAS, a seedbox), which never releases and where
+        // a standing reserve costs nobody anything - so it never
+        // stands down either.
+        //
+        // This server's OWN clock, like this server's own timeout.
+        // The stand-down exists to stop the dialler refilling what
+        // the release just handed back, and the release is decided
+        // per account, so a pool-wide reading here stood a reserve
+        // down because a DIFFERENT account was idle and kept one
+        // dialling because a different account was busy.
+        if want > 0
+            && let Some(after) = s.idle_release_policy().after
+            && self.warm.idle_for_server(s) >= after
+        {
+            want = 0;
+            note = ReserveNote::Released;
+        }
+        (want, note)
     }
 
     /// Dial `n` sessions for one server and park them.

@@ -148,6 +148,9 @@ struct ChecksumsView: View {
                                                     missing: Fmt.count(result.missing)),
                             tone: result.mismatch + result.missing == 0 ? .good : .bad,
                             busy: model.isBusy)
+                    } else if let ended = model.endedText {
+                        // A job with no result says how it ended (M55).
+                        StatusPill(text: ended, tone: model.endedFailed ? .bad : .neutral)
                     }
                     Button(S.checksumsVerifyAgain) { app.startChecksumVerify() }
                         .disabled(model.isBusy)
@@ -173,9 +176,10 @@ struct ChecksumsView: View {
                     .foregroundStyle(T.textTertiary)
                     .padding(.top, T.spacingXs)
                 } else {
-                    Table(model.entries) {
-                        TableColumn(S.commonName) { Text($0.name) }
-                        TableColumn(S.checksumsExpected) { entry in
+                    Table(model.entryRows) {
+                        TableColumn(S.commonName) { Text($0.entry.name) }
+                        TableColumn(S.checksumsExpected) { row in
+                            let entry = row.entry
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(entry.expected)
                                     .font(.system(size: 11, design: .monospaced))
@@ -196,7 +200,8 @@ struct ChecksumsView: View {
                             }
                         }
                         .width(min: 120, ideal: 260)
-                        TableColumn(S.commonStatus) { entry in
+                        TableColumn(S.commonStatus) { row in
+                            let entry = row.entry
                             HStack(spacing: 5) {
                                 Image(systemName: symbol(entry.status))
                                     .foregroundStyle(colour(entry.status))
@@ -208,6 +213,11 @@ struct ChecksumsView: View {
                     }
                     .tableStyle(.inset)
                     .frame(height: min(460, max(120, CGFloat(model.entries.count) * 30 + 44)))
+                    if let more = model.omittedText {
+                        Text(more)
+                            .font(.system(size: 11))
+                            .foregroundStyle(T.textTertiary)
+                    }
                 }
             }
         }

@@ -242,8 +242,10 @@ fn demoted_volume_ladder(
                 );
                 *all_good &= reextract_failed.is_none();
             }
-            // TODO 211's last rung - see the twin below.
-            Err(_) if rescue_split_after_failed_unpack(out_dir, password) => {}
+            // TODO 211's last rung - see the twin below. `Err(None)`
+            // only: a named reason is a bomb verdict about the DISK, and
+            // a join would write the container again (EE-13).
+            Err(None) if rescue_split_after_failed_unpack(out_dir, password) => {}
             Err(why) => {
                 *all_good = false;
                 // A refusal that named its own reason keeps it. Only the
@@ -281,7 +283,7 @@ fn demoted_volume_ladder(
             // extracting the result is the rung below the fallback. It
             // refuses everything that is not exactly that shape, and a
             // refusal leaves the volumes untouched for the arms above.
-            Err(_) if rescue_split_after_failed_unpack(out_dir, password) => {}
+            Err(None) if rescue_split_after_failed_unpack(out_dir, password) => {}
             Err(why) => {
                 *all_good = false;
                 // Same rule as the twin above.
@@ -796,7 +798,20 @@ pub(super) fn unpack_tail(
 /// (the crash journal's records keep pointing at these files until
 /// then, so a kill mid-run still resumes from them), and only when
 /// the slot did not adopt that exact file as its plain writer.
+///
 /// Split out of `unpack_tail` (TODO 106), body verbatim.
+///
+/// BOTH IDENTITY TESTS FOLD CASE, and "owned" is ANY slot's live path
+/// (Gemini 4 sweep EE-02, 10 Nov 2026), the same two rules
+/// `drop_orphaned_slot_files` below has carried since 9 Nov. The
+/// existence test asks the FILESYSTEM, which on the default macOS and
+/// Windows volumes is case-insensitive, while the identity tests compared
+/// strings exactly: a resume that journaled `movie.mkv` and a run that
+/// then claimed `Movie.mkv` (the preclaim folds, so it adopted the same
+/// inode) found the seed "not owned", `p.exists()` answered yes for the
+/// slot's own file, and the job's only payload was unlinked at rc=0.
+/// Folding can only make the pass skip more, which is the safe direction:
+/// a stale source it leaves is the state before this pass existed.
 fn drop_replayed_sources(
     extractor: &Arc<nzbkit::extract::Extractor>,
     slots: &[Arc<FileSlot>],
@@ -804,6 +819,11 @@ fn drop_replayed_sources(
     ex_report: &nzbkit::extract::ExtractReport,
     out_dir: &Path,
 ) {
+    let owned: std::collections::HashSet<String> = extractor
+        .slot_paths()
+        .into_iter()
+        .map(|p| p.to_string_lossy().to_lowercase())
+        .collect();
     for seed in &restored.seeds {
         // Recovery volumes were never replayed; their files belong to
         // the ordinary end-of-job PAR2 cleanup, not to this pass.
@@ -816,11 +836,18 @@ fn drop_replayed_sources(
         // same door (review sweep 3 Aug H3): identity by path string
         // alone once deleted the only output of the job while
         // reporting it green.
-        if ex_report.extracted.iter().any(|(n, _)| n == &seed.name) {
+        let folded = seed.name.to_lowercase();
+        if ex_report
+            .extracted
+            .iter()
+            .any(|(n, _)| n.to_lowercase() == folded)
+        {
             continue;
         }
         let p = out_dir.join(&seed.name);
-        if extractor.slot_path(seed.slot).as_deref() != Some(p.as_path()) && p.exists() {
+        // `owned` holds the seed's own slot's live path too: the file a
+        // slot adopted as its plain writer is never a stale source.
+        if !owned.contains(&p.to_string_lossy().to_lowercase()) && p.exists() {
             let _ = std::fs::remove_file(&p);
         }
     }
@@ -928,6 +955,26 @@ fn drop_orphaned_slot_files(
     let staging = crate::smart::trash_staging_dir(out_dir);
     for s in slots {
         if s.is_par2() {
+            continue;
+        }
+        // B084 (18 Nov 2026 sweep): a slot that delivered NOTHING this
+        // run - every article refused, given up or decoded bad - can have
+        // left nothing at its posted name, so whatever sits there is not
+        // its leaving. It is the file a DISK-side repair rebuilt for it
+        // (the set-less fallback, the late-set residual and chain tiers,
+        // the native pass), and none of those registers a writer, so
+        // `owned` cannot see it: the sweep removed a member parity had
+        // just recreated and the job reported Completed without it. A
+        // resumed slot's journal-completed articles come off `remaining`,
+        // never onto these counters, so the 30 Aug orphan this sweep
+        // exists for (a volume an earlier attempt materialized) is still
+        // swept. Skipping can only make the sweep do less.
+        let lost = s
+            .missing
+            .load(Ordering::Relaxed)
+            .saturating_add(s.abandoned.load(Ordering::Relaxed))
+            .saturating_add(s.errors.load(Ordering::Relaxed));
+        if lost >= s.total_segments {
             continue;
         }
         let name = nzbkit::disk::sanitize_out_name(&s.hint);
@@ -1361,7 +1408,13 @@ pub(super) fn finish_job(
         // have healed, so the download really is done - but "done" and
         // "everything arrived" are different claims and only one of them
         // is true.
-        let kept = drop_spared_metadata(out_dir, &census.incomplete_spared, slots, extractor);
+        let kept = drop_spared_metadata(
+            out_dir,
+            &census.incomplete_spared,
+            slots,
+            extractor,
+            extracted,
+        );
         if !kept.is_empty() {
             // The delete IS the safety of the spare (see the fn doc):
             // a holed .nfo looks exactly like a real .nfo, and going
@@ -2383,7 +2436,7 @@ mod tests {
         // Never-created directory: an empty list must return before any IO.
         let d = tdir("spared-empty");
         let ex = nzbkit::extract::Extractor::new(&d, 0, true);
-        drop_spared_metadata(Path::new("/nonexistent/nzbfast-test"), &[], &[], &ex);
+        drop_spared_metadata(Path::new("/nonexistent/nzbfast-test"), &[], &[], &ex, &[]);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -2399,6 +2452,7 @@ mod tests {
             &["a.nfo".to_string(), "never-written.nfo".to_string()],
             &[],
             &ex,
+            &[],
         );
         assert!(
             !d.join("a.nfo").exists(),
@@ -2421,7 +2475,7 @@ mod tests {
         std::fs::write(d.join("a.nfo"), b"partial").unwrap();
         let ex = nzbkit::extract::Extractor::new(&d, 0, true);
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let kept = drop_spared_metadata(&d, &["a.nfo".to_string()], &[], &ex);
+        let kept = drop_spared_metadata(&d, &["a.nfo".to_string()], &[], &ex, &[]);
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(kept, vec!["a.nfo".to_string()]);
         let _ = std::fs::remove_dir_all(&d);
@@ -2445,11 +2499,83 @@ mod tests {
         assert!(written.exists());
         let mut s = census_slot(false, 1);
         Arc::get_mut(&mut s).unwrap().hint = "Movie.nfo".to_string();
-        let kept = drop_spared_metadata(&d, &["Movie.nfo".to_string()], &[s], &ex);
+        let kept = drop_spared_metadata(&d, &["Movie.nfo".to_string()], &[s], &ex, &[]);
         assert!(kept.is_empty(), "{kept:?}");
         assert!(
             !written.exists(),
             "the holed partial under its yEnc name must be removed, not left looking real"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Gemini 4 sweep EE-02: the replayed-source sweep folds case, as the
+    /// orphan sweep below does. On a case-insensitive volume (the macOS
+    /// and Windows default) a seed journaled as `movie.mkv` EXISTS the
+    /// moment the resumed run writes `Movie.mkv`, so an exact string
+    /// compare removed a slot's own payload and an extraction output that
+    /// differed from a seed only by case. On a case-sensitive volume the
+    /// lowercase joins simply do not exist and the test passes either way.
+    #[test]
+    fn the_replayed_source_sweep_never_removes_a_file_that_differs_only_by_case() {
+        let d = tdir("replayed-case");
+        let ex = Arc::new(nzbkit::extract::Extractor::new(&d, 2, true));
+        ex.anchor();
+        // Slot 0 adopted the restored file and owns it under another case.
+        feed_volume(&ex, 0, "Movie.mkv", &[1u8; 5_000]);
+        // An extraction output that a seed matches but for case.
+        std::fs::write(d.join("Extra.mkv"), b"extracted").unwrap();
+        let seed = |slot: usize, name: &str| nzbkit::journal::SlotSeed {
+            slot,
+            name: name.to_string(),
+            size: 5_000,
+            spans: Vec::new(),
+            sources: Vec::new(),
+            article_ids: Vec::new(),
+        };
+        let restored = nzbkit::journal::Restored {
+            seeds: vec![seed(0, "movie.mkv"), seed(1, "extra.mkv")],
+            ..Default::default()
+        };
+        let report = nzbkit::extract::ExtractReport {
+            extracted: vec![("Extra.mkv".to_string(), 9)],
+            fallbacks: Vec::new(),
+            extracted_bytes: 9,
+            decrypted: Vec::new(),
+            resume_outputs: Vec::new(),
+        };
+        let slots = [census_slot(false, 0), census_slot(false, 0)];
+        drop_replayed_sources(&ex, &slots, &restored, &report, &d);
+        assert!(
+            d.join("Movie.mkv").exists(),
+            "a slot's own payload must survive a seed that differs only by case"
+        );
+        assert!(
+            d.join("Extra.mkv").exists(),
+            "an extraction output must survive a seed that differs only by case"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Gemini 4 sweep EE-01: the deleter's own last check. A slot spared
+    /// under its subject `02.nfo` whose live file is `extra.mkv` (a
+    /// verified PAR2 rename, or its yEnc name) is payload; the file must
+    /// survive and the name come back as KEPT, so the job fails rather
+    /// than completing with its payload unlinked.
+    #[test]
+    fn a_spared_subject_whose_file_is_payload_is_never_unlinked() {
+        let d = tdir("spared-payload");
+        let ex = Arc::new(nzbkit::extract::Extractor::new(&d, 1, true));
+        ex.anchor();
+        ex.write(0, "extra.mkv", 20_000, 0, &[b'v'; 10_000])
+            .unwrap();
+        let written = ex.slot_path(0).expect("the slot owns its file");
+        let mut s = census_slot(false, 1);
+        Arc::get_mut(&mut s).unwrap().hint = "02.nfo".to_string();
+        let kept = drop_spared_metadata(&d, &["02.nfo".to_string()], &[s], &ex, &[]);
+        assert_eq!(kept, ["02.nfo"]);
+        assert!(
+            written.exists(),
+            "payload must never be unlinked as metadata"
         );
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -2495,6 +2621,102 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// B083: a spared slot with no writer never claimed its subject name,
+    /// so the file at that name can be somebody else's. An in-stream
+    /// extraction output there, or a second slot of the same subject that
+    /// arrived whole and owns it, must survive; the name still counts as
+    /// gone. Control: the same bare file owned by nobody is the spared
+    /// slot's partial and is removed (issue #23's behaviour).
+    /// NEGATIVE CONTROL, run: without the `someone_elses` guard both
+    /// owned files are unlinked.
+    #[test]
+    fn a_spared_name_never_unlinks_a_file_somebody_else_owns() {
+        // (a) an extraction output at the spared subject's name.
+        let d = tdir("spared-extracted");
+        std::fs::write(d.join("release.nfo"), b"from the rar").unwrap();
+        let ex = Arc::new(nzbkit::extract::Extractor::new(&d, 1, true));
+        ex.anchor();
+        let mut s = census_slot(false, 1);
+        Arc::get_mut(&mut s).unwrap().hint = "release.nfo".to_string();
+        let kept = drop_spared_metadata(
+            &d,
+            &["release.nfo".to_string()],
+            std::slice::from_ref(&s),
+            &ex,
+            &["release.nfo".to_string()],
+        );
+        assert!(kept.is_empty(), "{kept:?}");
+        assert!(
+            d.join("release.nfo").exists(),
+            "the extracted release.nfo was unlinked as the spared partial"
+        );
+        // Control: owned by nobody, it IS the partial.
+        let kept = drop_spared_metadata(&d, &["release.nfo".to_string()], &[s], &ex, &[]);
+        assert!(kept.is_empty());
+        assert!(
+            !d.join("release.nfo").exists(),
+            "an unowned partial is still removed"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+
+        // (b) copy A arrived whole and owns the name; copy B is wholly lost.
+        let d = tdir("spared-dup-subject");
+        let ex = Arc::new(nzbkit::extract::Extractor::new(&d, 2, true));
+        ex.anchor();
+        ex.write(0, "release.nfo", 5, 0, b"whole").unwrap();
+        let owned = ex.slot_path(0).expect("copy A owns its file");
+        let mut a = census_slot(false, 0);
+        Arc::get_mut(&mut a).unwrap().hint = "release.nfo".to_string();
+        let mut b = census_slot(false, 1);
+        Arc::get_mut(&mut b).unwrap().hint = "release.nfo".to_string();
+        let kept = drop_spared_metadata(&d, &["release.nfo".to_string()], &[a, b], &ex, &[]);
+        assert!(kept.is_empty(), "{kept:?}");
+        assert!(
+            owned.exists(),
+            "copy A's complete file was unlinked for copy B"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// B084: a wholly-lost slot has no writer, so a member a DISK-side
+    /// repair rebuilt at its posted name is owned by nobody - and the
+    /// sweep removed it beside an in-stream extraction. A slot that
+    /// delivered nothing this run cannot have left anything there.
+    /// The control row is the 30 Aug shape the sweep exists for: a slot
+    /// whose articles DID arrive, no writer, a stale file at its name -
+    /// still swept.
+    /// NEGATIVE CONTROL, run: without the `lost >= total_segments` skip
+    /// the rebuilt `extras.mkv` is removed.
+    #[test]
+    fn the_orphan_sweep_spares_a_member_rebuilt_for_a_wholly_lost_slot() {
+        let d = tdir("orphan-rebuilt");
+        let ex = Arc::new(nzbkit::extract::Extractor::new(&d, 2, true));
+        ex.anchor();
+        std::fs::write(d.join("extras.mkv"), b"rebuilt from parity").unwrap();
+        std::fs::write(d.join("stale.r00"), b"an earlier attempt's volume").unwrap();
+        let mut lost = census_slot(false, 1);
+        Arc::get_mut(&mut lost).unwrap().hint = "extras.mkv".to_string();
+        let mut stale = census_slot(false, 0);
+        Arc::get_mut(&mut stale).unwrap().hint = "stale.r00".to_string();
+        let report = nzbkit::extract::ExtractReport {
+            extracted: vec![("movie.mkv".to_string(), 9)],
+            fallbacks: Vec::new(),
+            extracted_bytes: 9,
+            decrypted: Vec::new(),
+            resume_outputs: Vec::new(),
+        };
+        drop_orphaned_slot_files(&ex, &[lost, stale], &report, &d);
+        assert!(
+            d.join("extras.mkv").exists(),
+            "a member rebuilt for a slot that delivered nothing must survive the sweep"
+        );
+        assert!(
+            !d.join("stale.r00").exists(),
+            "the orphan of an earlier attempt is still swept"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// A traversal name is neutered by sanitize_out_name (the flatten
     /// fallback): the file the raw join would have hit, OUTSIDE the
     /// output dir, survives.
@@ -2505,7 +2727,7 @@ mod tests {
         std::fs::create_dir_all(&out).unwrap();
         std::fs::write(parent.join("evil.nfo"), b"keep me").unwrap();
         let ex = nzbkit::extract::Extractor::new(&out, 0, true);
-        drop_spared_metadata(&out, &["../evil.nfo".to_string()], &[], &ex);
+        drop_spared_metadata(&out, &["../evil.nfo".to_string()], &[], &ex, &[]);
         assert!(
             parent.join("evil.nfo").exists(),
             "sanitize_out_name must keep the delete inside the output dir"

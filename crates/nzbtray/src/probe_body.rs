@@ -266,9 +266,11 @@ pub fn bundled_version() -> Option<EngineVersion> {
     EngineVersion::parse(env!("CARGO_PKG_VERSION"), env!("NZBTRAY_BETA"))
 }
 
-/// The version an AUTHENTICATED `mode=version` body reports. None on
-/// a refusal (we hold no key for that daemon - another data dir's
-/// install, not ours to restart) or anything else unreadable.
+/// The version a `mode=version` body reports. None on a refusal (a
+/// keyed daemon we sent no key to) or anything else unreadable. A
+/// readable version says nothing about WHOSE engine answered - a
+/// keyless engine answers anyone - so whether it may be restarted is
+/// [`Verdict::may_stop_for_upgrade`]'s question, not this one's.
 pub fn body_version(body: &str) -> Option<EngineVersion> {
     let v = serde_json::from_str::<Value>(body).ok()?;
     EngineVersion::parse(
@@ -583,6 +585,87 @@ impl Verdict {
     /// provider password (review sweep 10 Aug M10).
     pub fn proves_identity(self) -> bool {
         self == Verdict::Proven
+    }
+
+    /// §98: may the tray STOP this listener to replace it with its own
+    /// newer bundled engine?
+    ///
+    /// Only a listener that proved it holds the per-start token in THIS
+    /// data dir's `runtime.json`, which is to say this install's own
+    /// engine. `attachable` is the wrong question: `Adopted` is any
+    /// nzbfast-shaped reply with no `runtime.json` naming its port, and
+    /// a keyless console `nzbfast serve` from another data dir answers
+    /// `mode=version` and `mode=shutdown` without a key, so the upgrade
+    /// arm used to shut a stranger's older engine down and start this
+    /// install's in its place (30 Nov 2026 sweep Q6). Nothing real is
+    /// lost by the narrowing: every engine since the 30 Jul 2026
+    /// handshake writes the token that makes its own tray see it
+    /// `Proven`, keyed or not, and an older one holds the key the daemon
+    /// mints on first run unless the user removed it, so the keyless
+    /// shutdown sent to an unproven engine was refused anyway.
+    pub fn may_stop_for_upgrade(self) -> bool {
+        self == Verdict::Proven
+    }
+}
+
+/// Does the tray's argv (program name skipped) carry a flag this tray
+/// does not know? Anything starting `-` or `/` other than `--open` and
+/// `--quit`, compared on the raw bytes so a non-Unicode argument is
+/// judged rather than panicked on (18 Nov 2026 sweep B148).
+pub fn has_unknown_flag(argv: &[std::ffi::OsString]) -> bool {
+    argv.iter().any(|a| {
+        let flaggy = matches!(a.as_encoded_bytes().first(), Some(b'-' | b'/'));
+        flaggy
+            && !["--open", "--quit"]
+                .iter()
+                .any(|k| a.eq_ignore_ascii_case(k))
+    })
+}
+
+/// The `nzblnk:` links in the tray's argv (program name skipped). A link
+/// that is not Unicode is dropped: it cannot be one a browser handed over,
+/// since those are percent-encoded.
+pub fn nzblnk_args(argv: &[std::ffi::OsString]) -> Vec<String> {
+    argv.iter()
+        .filter(|a| {
+            let b = a.as_encoded_bytes();
+            b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"nzblnk:")
+        })
+        .filter_map(|a| a.to_str().map(str::to_owned))
+        .collect()
+}
+
+/// One poll of the wait after the tray spawns its own engine: what the
+/// spawn-wait loop in `app::ensure_daemon` does with it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SpawnPoll {
+    /// The child exited: the spawn failed, whatever answers the port.
+    Died,
+    /// The child is up and proved it holds this start's token: attach,
+    /// with the key.
+    Attach,
+    /// Something nzbfast-shaped answered but proved nothing. Keep
+    /// polling; at the deadline a still-living child is attached
+    /// KEYLESS.
+    Unproven,
+    /// Nothing usable yet.
+    Waiting,
+}
+
+/// 18 Nov 2026 sweep B139: the loop used to attach to any attachable
+/// answer and then force the identity latch on, reasoning that the
+/// spawn itself established who answered. It does not - a child that
+/// lost the bind and exited has already written the key file, and a
+/// squatter then answers in the nzbfast shape - so liveness is checked
+/// first and only a PROVEN answer is an attach.
+pub fn spawn_poll(child_exited: bool, verdict: Verdict) -> SpawnPoll {
+    if child_exited {
+        return SpawnPoll::Died;
+    }
+    match verdict {
+        Verdict::Proven => SpawnPoll::Attach,
+        Verdict::Adopted => SpawnPoll::Unproven,
+        _ => SpawnPoll::Waiting,
     }
 }
 
@@ -1101,6 +1184,19 @@ pub fn limit_menu(q: &Value, bits: bool) -> Vec<LimitRow> {
     rows
 }
 
+/// Did a mutating API call (pause, resume, a config set) SUCCEED?
+///
+/// A reply arriving is not the answer: the engine refuses with HTTP 200
+/// and `{"status":false,...}` (a busy setter, a rejected value, a
+/// refused credential), and the tray read any reply as success - so the
+/// pause item flipped its own idea of the state over a refusal, and
+/// `set_limit` went on to set a ceiling after failing to turn the
+/// governor off, which then overwrote it a second later (Gemini4 sweep
+/// AIU-28d). Only an explicit `"status": true` counts.
+pub fn api_succeeded(reply: Option<&Value>) -> bool {
+    reply.and_then(|v| v.get("status")).and_then(Value::as_bool) == Some(true)
+}
+
 /// The `mode=config` calls one pick asks for, in the order they must
 /// be made. Empty for [`LimitPick::Live`], which is not a pick.
 pub fn limit_calls(pick: LimitPick) -> Vec<(&'static str, String)> {
@@ -1145,6 +1241,65 @@ pub fn wide_capped(s: &str, cap: usize) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
+
+    /// B148: argv classification works on the raw OS strings, so a
+    /// non-Unicode argument is judged, not panicked on.
+    #[test]
+    fn argv_with_a_non_unicode_path_is_classified_not_panicked_on() {
+        use super::{has_unknown_flag, nzblnk_args};
+        use std::ffi::OsString;
+        let os = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();
+        assert!(!has_unknown_flag(&os(&[
+            "--open",
+            "--QUIT",
+            r"C:\a.nzb",
+            "nzblnk:?t=x"
+        ])));
+        assert!(has_unknown_flag(&os(&["--version"])));
+        assert!(has_unknown_flag(&os(&["/S"])));
+        assert_eq!(
+            nzblnk_args(&os(&["x.nzb", "NZBLNK:?t=a", "nzblnk:?t=b"])),
+            vec!["NZBLNK:?t=a".to_string(), "nzblnk:?t=b".to_string()]
+        );
+        // The B148 input: an argument that is not valid Unicode (a lone
+        // surrogate on Windows, a stray byte here). `std::env::args`
+        // panicked on exactly this; the classifiers must just answer.
+        #[cfg(unix)]
+        let odd = {
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(vec![b'a', 0xff, b'.', b'n', b'z', b'b'])
+        };
+        #[cfg(windows)]
+        let odd = {
+            use std::os::windows::ffi::OsStringExt;
+            OsString::from_wide(&[0x61, 0xD800, 0x2E, 0x6E, 0x7A, 0x62])
+        };
+        assert!(odd.to_str().is_none(), "fixture premise: not Unicode");
+        let argv = vec![odd.clone(), OsString::from("--open")];
+        assert!(!has_unknown_flag(&argv));
+        assert!(nzblnk_args(&argv).is_empty());
+    }
+
+    /// B139: a dead child is a failed spawn whatever answers, and an
+    /// unproven nzbfast-shaped answer is never an attach with the key.
+    #[test]
+    fn the_spawn_wait_trusts_only_a_living_proven_child() {
+        use super::{SpawnPoll, Verdict, spawn_poll};
+        for v in [
+            Verdict::Proven,
+            Verdict::Adopted,
+            Verdict::Stranger,
+            Verdict::Silent,
+            Verdict::Free,
+        ] {
+            assert_eq!(spawn_poll(true, v), SpawnPoll::Died, "{v:?}");
+        }
+        assert_eq!(spawn_poll(false, Verdict::Proven), SpawnPoll::Attach);
+        assert_eq!(spawn_poll(false, Verdict::Adopted), SpawnPoll::Unproven);
+        for v in [Verdict::Stranger, Verdict::Silent, Verdict::Free] {
+            assert_eq!(spawn_poll(false, v), SpawnPoll::Waiting, "{v:?}");
+        }
+    }
     use super::{
         EngineVersion, apikey, body_version, bundled_version, dash_url, find_bytes, is_nzbfast,
         keyed_url, proof_minted_for_tests, query_value, stored_key, unique_boundary,
@@ -2163,6 +2318,35 @@ mod tests {
         assert!(!Verdict::Adopted.proves_identity());
     }
 
+    /// 30 Nov 2026 sweep Q6: the §98 upgrade arm may stop only an
+    /// engine that PROVED it is this install's. A keyless console
+    /// `serve` from another data dir answers `mode=version` with its
+    /// version and no proof, and with no runtime.json here naming its
+    /// port that classifies `Adopted` - attachable, and before the fix
+    /// also shut down and replaced whenever it was older than the tray.
+    #[test]
+    fn only_a_proven_engine_is_stopped_for_an_upgrade() {
+        use super::{Verdict, classify};
+        // The keyless stranger: readable version, attachable, not ours.
+        let adopted = classify(true, Some(LEGACY_BODY), None, NONCE);
+        assert_eq!(adopted, Verdict::Adopted);
+        assert!(adopted.attachable(), "fixture premise: the arm is reached");
+        assert!(
+            super::body_version(LEGACY_BODY).is_some(),
+            "fixture premise: its version reads, so only the gate stops it"
+        );
+        assert!(!adopted.may_stop_for_upgrade());
+        // This install's own older engine: holds the token, so Proven.
+        let own = classify(true, Some(&proven_body(TOKEN, NONCE)), Some(TOKEN), NONCE);
+        assert_eq!(own, Verdict::Proven);
+        assert!(own.may_stop_for_upgrade());
+        // Nothing that is not attachable reaches the arm, and none of it
+        // may be stopped either.
+        for v in [Verdict::Stranger, Verdict::Silent, Verdict::Free] {
+            assert!(!v.may_stop_for_upgrade(), "{v:?}");
+        }
+    }
+
     /// A real daemon's reply, and the two things that must move with it.
     #[test]
     fn a_daemon_holding_the_token_classifies_as_proven() {
@@ -2324,5 +2508,19 @@ mod tests {
         // already been reported and the key is already off the wire.
         w.record(Verdict::Stranger);
         assert_eq!(w.gap(), ListenerWatch::GAP);
+    }
+
+    #[test]
+    fn only_an_explicit_true_status_is_a_success() {
+        use serde_json::json;
+        assert!(super::api_succeeded(Some(&json!({"status": true}))));
+        assert!(!super::api_succeeded(Some(
+            &json!({"status": false, "error": "busy"})
+        )));
+        assert!(!super::api_succeeded(Some(
+            &json!({"error": "API Key Required"})
+        )));
+        assert!(!super::api_succeeded(Some(&json!({"status": "true"}))));
+        assert!(!super::api_succeeded(None));
     }
 }

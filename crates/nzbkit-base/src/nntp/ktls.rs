@@ -171,9 +171,10 @@ impl KtlsWire {
     /// what to do next. Until it is consumed, nothing behind it can be
     /// read.
     ///
-    /// `scratch` is the caller's own read buffer, borrowed and then
-    /// discarded: a control record's contents are never application
-    /// data, so nothing here is ever handed upward.
+    /// `scratch` is a buffer of this function's caller's choosing that
+    /// is then discarded: a control record's contents are never
+    /// application data, so nothing here is ever handed upward. It must
+    /// hold a WHOLE record ([`CONTROL_SCRATCH`]) - see that constant.
     fn take_control_record(&mut self, scratch: &mut [u8]) -> std::io::Result<ControlRecord> {
         // A union with the header, not a byte array: `CMSG_FIRSTHDR`
         // casts this buffer to a `cmsghdr`, so it has to carry that
@@ -264,6 +265,12 @@ impl KtlsWire {
     }
 }
 
+/// One whole TLS record's plaintext: 2^14 bytes is the protocol's
+/// ceiling (RFC 8446 5.1), plus headroom for the content-type byte and
+/// padding a peer may leave in. A control record must be consumed in
+/// ONE `recvmsg`, so the buffer has to hold the largest one.
+const CONTROL_SCRATCH: usize = 16 * 1024 + 256;
+
 /// What a consumed control record means for the read that hit it.
 enum ControlRecord {
     /// Ignorable; read again.
@@ -294,7 +301,17 @@ impl AsyncRead for KtlsWire {
             std::task::Poll::Ready(Err(e)) if e.raw_os_error() == Some(libc::EIO) => {
                 // Not a failure: the kernel is holding a record it will
                 // not hand over as data, and says so with EIO.
-                match me.take_control_record(buf.initialize_unfilled()) {
+                // Its own buffer, not the caller's unfilled tail
+                // (NP-21): that tail can be as small as
+                // `DIRECT_MIN_SPARE`, and a TLS 1.3 NewSessionTicket can
+                // exceed it - the record was then only partly consumed,
+                // and the next read took the unconsumed tail as a fresh
+                // record whose first byte decided its type. A tail byte
+                // of 0x18 read as KeyUpdate, which ends the connection
+                // and disables kTLS for the whole process. Rare path:
+                // control records arrive at connection start.
+                let mut scratch = vec![0u8; CONTROL_SCRATCH];
+                match me.take_control_record(&mut scratch) {
                     Ok(ControlRecord::Skip) => {
                         // The record is consumed; whatever is behind it
                         // may be readable right now, so try again

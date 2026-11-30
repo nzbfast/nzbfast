@@ -206,8 +206,10 @@ namespace RapidYenc {
 #   include <sys/auxv.h>
 #   if defined(__FreeBSD__) || defined(__OpenBSD__)
 static unsigned long getauxval(unsigned long cap) {
-	unsigned long ret;
-	elf_aux_info(cap, &ret, sizeof(ret));
+	// nzbfast: zero-initialised and checked (VENDOR.txt, Gemini4 sweep VC-21).
+	unsigned long ret = 0;
+	if(elf_aux_info(cap, &ret, sizeof(ret)) != 0)
+		ret = 0;
 	return ret;
 }
 #   endif

@@ -375,6 +375,8 @@ struct DeclaredCost {
     /// Sum of every PPMd coder's props-declared memSize -
     /// `Ppmd7Decoder::new` allocates it up front, independent of any
     /// output bound, so it needs its own cap ([`SEVENZ_PPMD_MEM_MAX`]).
+    /// Every LZMA1 coder's literal tables are summed in here too: the
+    /// same kind of eager, props-declared allocation (`CoderMem::lit`).
     ppmd_mem: u64,
     /// Sum of every LZMA1/LZMA2 coder's props-declared dictionary size.
     /// `LzDecoder::ensure_capacity` allocates the match window whole,
@@ -402,7 +404,8 @@ enum ScannedCoder {
 struct BlockDecl {
     /// Summed LZMA1/LZMA2 props-declared dictionary sizes.
     dict_size: u64,
-    /// Summed PPMd props-declared memSizes.
+    /// Summed PPMd props-declared memSizes, plus every LZMA1 coder's
+    /// literal tables (`CoderMem::lit`).
     ppmd_mem: u64,
     /// The largest SINGLE coder window declared on this chain (an
     /// LZMA/LZMA2 dictionary or a PPMd memSize). The sums above say what
@@ -450,6 +453,15 @@ struct StreamsDecl {
 struct CoderMem {
     /// A PPMd memSize.
     ppmd: u64,
+    /// An LZMA1 decoder's literal tables, which `LzmaReader` allocates
+    /// whole when it is built: `0x300` two-byte probabilities for each of
+    /// `1 << (lc + lp)` contexts, 6 MiB at props 44 (lc 8, lp 4). Charged
+    /// with the PPMd memSize, under the same cap, because both are eager
+    /// allocations the props alone declare - and NOT with the dictionary,
+    /// where 12 KiB on an ordinary 64 MiB preset would tip it over the
+    /// content floor. LZMA2 caps lc + lp at 4 (24 KiB) and is left
+    /// uncharged. (19 Nov 2026 Neon sweep, N-UNP-27.)
+    lit: u64,
     /// An LZMA1/LZMA2 dictionary.
     dict: u64,
     /// The classified shape, when the props make it one of the two the
@@ -460,6 +472,7 @@ struct CoderMem {
 fn coder_declared_mem(id: &[u8], p: &[u8]) -> Option<CoderMem> {
     let mut m = CoderMem {
         ppmd: 0,
+        lit: 0,
         dict: 0,
         kind: None,
     };
@@ -475,6 +488,10 @@ fn coder_declared_mem(id: &[u8], p: &[u8]) -> Option<CoderMem> {
     if id == SEVENZ_ID_LZMA1 && p.len() >= 5 {
         let dict = u32::from_le_bytes([p[1], p[2], p[3], p[4]]);
         m.dict = dict as u64;
+        // A props byte above 224 is costed as the most a valid one can
+        // cost, never as nothing - the same reasoning as the LZMA2 arm
+        // below (A9). The rule lives in `zip::lzma1_literal_bytes`.
+        m.lit = crate::zip::lzma1_literal_bytes(p[0]);
         m.kind = Some(ScannedCoder::Lzma1 { props: p[0], dict });
     }
     // LZMA2 props: ONE byte, and the dictionary it names grows
@@ -607,7 +624,7 @@ fn streams_info_declared(s: &mut Scan) -> Option<StreamsDecl> {
                     aes_props = Some(s.b[props_at..s.i].to_vec());
                 }
                 let m = coder_declared_mem(id, &s.b[props_at..s.i])?;
-                ppmd_mem = ppmd_mem.saturating_add(m.ppmd);
+                ppmd_mem = ppmd_mem.saturating_add(m.ppmd).saturating_add(m.lit);
                 dict_size = dict_size.saturating_add(m.dict);
                 max_coder = max_coder.max(m.ppmd).max(m.dict);
                 if let Some(k) = m.kind {
@@ -1302,7 +1319,7 @@ pub fn sevenz_archive_content_bomb(
             let Some(m) = coder_declared_mem(c.encoder_method_id(), c.properties()) else {
                 continue;
             };
-            ppmd_mem = ppmd_mem.saturating_add(m.ppmd);
+            ppmd_mem = ppmd_mem.saturating_add(m.ppmd).saturating_add(m.lit);
             dict_size = dict_size.saturating_add(m.dict);
             max_coder = max_coder.max(m.ppmd).max(m.dict);
         }
@@ -1867,6 +1884,135 @@ mod tests {
         assert!(format!("{err}").contains("twice"), "{err}");
     }
 
+    /// `ArchiveReader::for_each_entries` honours the closure's stop across
+    /// blocks (vendor/sevenz-rust2 README-nzbfast.md item 11, Mythos B173).
+    /// Tested here for the reason item 2 gives. NEGATIVE CONTROL, run: with
+    /// the block loop discarding the answer again, the stopping walk reads
+    /// both blocks.
+    #[test]
+    fn sevenz_walk_stops_across_blocks_when_the_closure_says_so() {
+        let mut w = sevenz_rust2::ArchiveWriter::new(std::io::Cursor::new(Vec::new())).unwrap();
+        for (name, body) in [
+            ("a.bin", &b"first entry"[..]),
+            ("b.bin", &b"second entry"[..]),
+        ] {
+            w.push_archive_entry(sevenz_rust2::ArchiveEntry::new_file(name), Some(body))
+                .unwrap();
+        }
+        let arc = w.finish().unwrap().into_inner();
+        let walk = |stop: bool| {
+            let mut r = sevenz_rust2::ArchiveReader::new(
+                std::io::Cursor::new(arc.clone()),
+                sevenz_rust2::Password::empty(),
+            )
+            .unwrap();
+            assert_eq!(
+                r.archive().blocks.len(),
+                2,
+                "the shape under test is one block per entry"
+            );
+            let mut seen = Vec::new();
+            r.for_each_entries(|e, rd| {
+                std::io::copy(rd, &mut std::io::sink())?;
+                seen.push(e.name().to_string());
+                Ok(!stop)
+            })
+            .unwrap();
+            seen
+        };
+        assert_eq!(
+            walk(false),
+            ["a.bin", "b.bin"],
+            "control: a walk that never stops sees both"
+        );
+        assert_eq!(
+            walk(true),
+            ["a.bin"],
+            "a stop after the first entry must end the walk"
+        );
+    }
+
+    /// 18 Nov 2026 sweep, B172: a folder of N chained one-in/one-out
+    /// coders nests N boxed decoders, and their recursive drop overflows
+    /// the 7z chase thread's stack at N ~ 10^5. The parse now refuses more
+    /// than 64 coders per folder, 7-Zip's own limit (vendor/sevenz-rust2
+    /// README-nzbfast.md item 10). Tested here for the reason item 2 gives.
+    #[test]
+    fn sevenz_parse_refuses_more_than_64_coders_in_a_folder() {
+        // The streams info of one folder of `n` coders (n < 128, so every
+        // count is a one-byte varint): coder k+1 reads coder k's output,
+        // coder 0 reads the one zero-length pack stream. `tail` is the
+        // last coder's bytes (Delta `01 03` by default).
+        let streams = |n: u8, tail: &[u8]| {
+            let mut s = vec![
+                0x06, 0x00, 0x01, // kPackInfo: pack_pos=0, one pack stream
+                0x09, 0x00, 0x00, // kSize 0; kEnd
+                0x07, 0x0B, 0x01, 0x00, // kUnpackInfo, kFolder, 1 block, internal
+                n,
+            ];
+            for _ in 0..n - 1 {
+                s.extend_from_slice(&[0x01, 0x03]); // Delta, no props
+            }
+            s.extend_from_slice(tail);
+            for k in 0..n - 1 {
+                s.extend_from_slice(&[k + 1, k]); // bind pair: in k+1 <- out k
+            }
+            s.push(0x0C); // kCodersUnpackSize
+            s.extend(std::iter::repeat_n(0x00, n as usize));
+            s.extend_from_slice(&[0x00, 0x00]); // kEnd (unpack info, streams info)
+            s
+        };
+        let wrap = |header: Vec<u8>| {
+            let mut a = Vec::new();
+            a.extend_from_slice(SEVENZ_MAGIC);
+            a.extend_from_slice(&[0x00, 0x04, 0, 0, 0, 0]);
+            a.extend_from_slice(&0u64.to_le_bytes()); // header_off: no pack bytes
+            a.extend_from_slice(&(header.len() as u64).to_le_bytes());
+            a.extend_from_slice(&crc32fast::hash(&header).to_le_bytes());
+            let crc = crc32fast::hash(&a[12..32]);
+            a[8..12].copy_from_slice(&crc.to_le_bytes());
+            a.extend_from_slice(&header);
+            a
+        };
+        let plain = |n: u8| {
+            let mut h = vec![0x01, 0x04]; // kHeader, kMainStreamsInfo
+            h.extend(streams(n, &[0x01, 0x03]));
+            h.push(0x00); // kEnd (header)
+            wrap(h)
+        };
+        let read = |bytes: Vec<u8>| {
+            sevenz_rust2::Archive::read(
+                &mut io::Cursor::new(bytes),
+                &sevenz_rust2::Password::default(),
+            )
+        };
+        // Positive control: 64 chained coders is a well-formed folder and
+        // still opens, so the builder is sound and the cap is what refuses.
+        assert!(read(plain(64)).is_ok(), "{:?}", read(plain(64)).err());
+        let err = read(plain(65)).expect_err("65 coders must not parse");
+        assert!(format!("{err}").contains("too many coders"), "{err}");
+        let err = read(plain(100)).expect_err("100 coders must not parse");
+        assert!(format!("{err}").contains("too many coders"), "{err}");
+
+        // The encoded-header door: the chain ends in an AES coder and no
+        // password is given. Uncapped, `read_encoded_header` builds the
+        // whole chain before AES refuses with PasswordRequired (and the
+        // drop is where the stack goes); capped, the parse refuses first.
+        let aes = [0x24, 0x06, 0xF1, 0x07, 0x01, 0x02, 0x00, 0x00];
+        let encoded = |n: u8| {
+            let mut h = vec![0x17]; // kEncodedHeader
+            h.extend(streams(n, &aes));
+            wrap(h)
+        };
+        // Positive control for this door: at 64 the chain is parsed and
+        // refused only by the decode (AES with no password), so the bytes
+        // reach `read_encoded_header` and the 65 below is the cap's.
+        let err = read(encoded(64)).expect_err("no password, no header");
+        assert!(!format!("{err}").contains("too many coders"), "{err}");
+        let err = read(encoded(65)).expect_err("a 65-coder header folder must not parse");
+        assert!(format!("{err}").contains("too many coders"), "{err}");
+    }
+
     /// 9 Nov 2026 sweep, A9: a packed header of two LZMA2 blocks, block
     /// 0 at props 40 (a 4 GiB window, which the library decodes) and
     /// block 1 at props 41 (which the library would refuse, but never
@@ -1935,7 +2081,15 @@ mod tests {
         assert_eq!(window[0], K_ENCODED_HEADER);
         let declared = encoded_header_declared_cost(window).expect("scan the real window");
         assert!(declared.unpack > 0 && declared.unpack <= SEVENZ_END_MAX);
-        assert_eq!(declared.ppmd_mem, 0, "writer headers are LZMA, not PPMd");
+        // Writer headers are LZMA1 at props 0x5D (lc 3, lp 0), not PPMd:
+        // what lands in the eager-allocation sum is that one coder's
+        // literal tables, 0x300 two-byte probabilities times 2^3
+        // (N-UNP-27), and nothing else.
+        assert_eq!(
+            declared.ppmd_mem,
+            (2 * 0x300) << 3,
+            "writer headers are LZMA, not PPMd"
+        );
         let entries = sevenz_tail_names(&head, &tail).unwrap();
         assert_eq!(pick_media_name(&entries).as_deref(), Some(NAME));
     }
@@ -3063,5 +3217,329 @@ mod tests {
         let (name, key) = pick_rar_media_name(&head).unwrap();
         assert_eq!(name, NAME);
         assert_eq!(key, None, "no size, no key - the caller must fall back");
+    }
+
+    // ---- 19 Nov 2026 Neon sweep, slice S6: the vendored 7z reader's
+    // stream-map and allocation fixes (vendor/sevenz-rust2
+    // README-nzbfast.md items 12-15). sevenz-rust2 is not a workspace
+    // member, so its own `#[cfg(test)]` never runs; these are the
+    // regression tests. ----
+
+    const K_SUB_STREAMS_INFO_7Z: u8 = 0x08;
+    const K_NUM_UNPACK_STREAM_7Z: u8 = 0x0D;
+    const K_FILES_INFO_7Z: u8 = 0x05;
+    const K_NAME_7Z: u8 = 0x11;
+
+    /// A NON-SOLID Copy-coder archive: one block per entry of `blocks`,
+    /// each block's CRC stored in kUnpackInfo when `folder_crcs`. `sub`
+    /// is the whole kSubStreamsInfo section INCLUDING its id byte, or
+    /// empty to omit the section; `names` are the kFilesInfo entries,
+    /// all streamed. Returns the sealed container.
+    fn copy_7z(blocks: &[&[u8]], folder_crcs: bool, sub: &[u8], names: &[&str]) -> Vec<u8> {
+        let mut h = vec![K_HEADER, K_MAIN_STREAMS_INFO, K_PACK_INFO];
+        write_num(&mut h, 0); // pack_pos
+        write_num(&mut h, blocks.len() as u64);
+        h.push(K_SIZE);
+        for b in blocks {
+            write_num(&mut h, b.len() as u64);
+        }
+        h.push(K_END);
+        h.extend_from_slice(&[K_UNPACK_INFO, K_FOLDER]);
+        write_num(&mut h, blocks.len() as u64);
+        h.push(0); // inline
+        for _ in blocks {
+            h.extend_from_slice(&[0x01, 0x01, 0x00]); // one coder: Copy
+        }
+        h.push(K_CODERS_UNPACK_SIZE);
+        for b in blocks {
+            write_num(&mut h, b.len() as u64);
+        }
+        if folder_crcs {
+            h.push(K_CRC);
+            h.push(1); // all defined
+            for b in blocks {
+                h.extend_from_slice(&crc32fast::hash(b).to_le_bytes());
+            }
+        }
+        h.push(K_END); // unpack info
+        h.extend_from_slice(sub);
+        h.push(K_END); // streams info
+        h.push(K_FILES_INFO_7Z);
+        write_num(&mut h, names.len() as u64);
+        let mut blob = Vec::new();
+        for n in names {
+            blob.extend(format!("{n}\0").encode_utf16().flat_map(u16::to_le_bytes));
+        }
+        h.push(K_NAME_7Z);
+        write_num(&mut h, 1 + blob.len() as u64);
+        h.push(0); // inline
+        h.extend_from_slice(&blob);
+        h.push(K_END); // files-info property list
+        h.push(K_END); // header
+        let pack: Vec<u8> = blocks.concat();
+        seal_disk(&pack, &h)
+    }
+
+    fn open_7z(archive: Vec<u8>) -> Result<sevenz_rust2::Archive, sevenz_rust2::Error> {
+        sevenz_rust2::Archive::read(
+            &mut io::Cursor::new(archive),
+            &sevenz_rust2::Password::empty(),
+        )
+    }
+
+    fn extract_all_7z(archive: Vec<u8>) -> Result<Vec<(String, Vec<u8>)>, sevenz_rust2::Error> {
+        let mut r = sevenz_rust2::ArchiveReader::new(
+            io::Cursor::new(archive),
+            sevenz_rust2::Password::empty(),
+        )?;
+        let mut seen = Vec::new();
+        r.for_each_entries(|e, rd| {
+            let mut data = Vec::new();
+            io::Read::read_to_end(rd, &mut data)?;
+            seen.push((e.name().to_string(), data));
+            Ok(true)
+        })?;
+        Ok(seen)
+    }
+
+    /// N-UNP-25 (P1): a valid non-solid archive keeps its CRCs in
+    /// kUnpackInfo and writes an empty kSubStreamsInfo (nothing left to
+    /// declare there). The folder-CRC copy into the per-file view sat
+    /// inside `if nid == K_CRC`, so every file came out `has_crc = false`
+    /// and the one-pass direct mapper (`sevenz_map`) shipped the bytes
+    /// with no CRC check at all, while password unlock read the archive
+    /// as unverifiable. NEGATIVE CONTROL, run: with the copy back inside
+    /// the `K_CRC` arm, `has_crc` reads false on both files.
+    #[test]
+    fn folder_crcs_reach_the_files_when_substreams_declare_no_crc() {
+        let a: &[u8] = b"first block";
+        let b: &[u8] = b"second block!";
+        let arch = open_7z(copy_7z(
+            &[a, b],
+            true,
+            &[K_SUB_STREAMS_INFO_7Z, K_END],
+            &["a.bin", "b.bin"],
+        ))
+        .expect("a spec-conforming archive opens");
+        for (f, data) in arch.files.iter().zip([a, b]) {
+            assert!(f.has_crc, "{} lost its folder CRC", f.name);
+            assert_eq!(f.crc, crc32fast::hash(data) as u64, "{}", f.name);
+            assert_eq!(f.size, data.len() as u64, "{}", f.name);
+        }
+    }
+
+    /// N-UNP-25's sibling: kSubStreamsInfo is OPTIONAL (7-Zip's reader
+    /// defaults it to one sub-stream per folder, sized and CRC'd by the
+    /// folder), and the vendored reader refused such an archive outright
+    /// ("streams but no subStreamsInfo"). It must open, carry the folder
+    /// CRCs, extract byte-exact, and still refuse a corrupted payload.
+    /// NEGATIVE CONTROL, run: without the synthesised default the open
+    /// fails.
+    #[test]
+    fn an_archive_without_substreams_info_opens_with_its_folder_crcs() {
+        let a: &[u8] = b"alpha payload";
+        let b: &[u8] = b"beta";
+        let built = copy_7z(&[a, b], true, &[], &["a.bin", "b.bin"]);
+        let arch = open_7z(built.clone()).expect("kSubStreamsInfo is optional");
+        assert!(arch.files.iter().all(|f| f.has_crc));
+        assert_eq!(arch.files[1].size, b.len() as u64);
+        let mut got = extract_all_7z(built.clone()).expect("extracts");
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                ("a.bin".to_string(), a.to_vec()),
+                ("b.bin".to_string(), b.to_vec()),
+            ]
+        );
+        // Flip one payload byte (pack starts right after the 32-byte
+        // signature header): the folder CRC must catch it.
+        let mut bad = built;
+        bad[32] ^= 0xFF;
+        assert!(
+            extract_all_7z(bad).is_err(),
+            "a corrupted member must not extract clean"
+        );
+    }
+
+    /// N-UNP-24: a block declaring two sub-streams with kSize omitted.
+    /// The size loop advanced by one instead of two, shifting every later
+    /// block's size onto the wrong file and leaving the last at 0 bytes.
+    /// 7-Zip refuses this header; so must we. NEGATIVE CONTROL, run:
+    /// without the check the archive opens with sizes [26, 0].
+    #[test]
+    fn substreams_without_their_sizes_are_refused() {
+        let a: &[u8] = b"0123456789abcdef0123456789";
+        let mut sub = vec![K_SUB_STREAMS_INFO_7Z, K_NUM_UNPACK_STREAM_7Z];
+        write_num(&mut sub, 2);
+        sub.push(K_END); // no kSize
+        let err = open_7z(copy_7z(&[a], true, &sub, &["x", "y"]))
+            .expect_err("two sub-streams need a kSize");
+        assert!(err.to_string().contains("kSize"), "{err}");
+    }
+
+    /// N-UNP-23: two one-file blocks but a files list naming only one
+    /// streamed file. The trailing block kept `block_first_file_index ==
+    /// 0` and extraction wrote `files[0]` a second time from block 1's
+    /// payload, overwriting the first. NEGATIVE CONTROL, run: without the
+    /// check the archive opens and yields `a.bin` twice.
+    #[test]
+    fn fewer_streamed_files_than_substreams_is_refused() {
+        let built = copy_7z(
+            &[b"real bytes", b"overwriting!"],
+            true,
+            &[K_SUB_STREAMS_INFO_7Z, K_END],
+            &["a.bin"],
+        );
+        let err = open_7z(built).expect_err("a sub-stream with no file is malformed");
+        assert!(err.to_string().contains("fewer streamed files"), "{err}");
+    }
+
+    /// N-UNP-26: counts are bounded by what the header's bytes could
+    /// carry, not by its raw length, and nothing is reserved on the
+    /// strength of a count alone. A block costs at least three header
+    /// bytes (a coder count, a coder flags byte, an unpack size), a file
+    /// at least two (its name's terminator), and 7-Zip refuses a folder
+    /// with more than 64 streams. Each declaration below fits the old
+    /// `<= header length` bound and is refused BY NAME now; before, the
+    /// blocks case reserved `count * 136` bytes up front and then failed
+    /// on a short read, and the files case allocated `count * 96` and
+    /// opened. NEGATIVE CONTROL, run: with the old bounds none of the
+    /// three messages match.
+    #[test]
+    fn counts_beyond_what_the_header_can_carry_are_refused_by_name() {
+        // Padding via kArchiveProperties gives the header a large length
+        // (and so a large old bound) without declaring anything.
+        let pad = |body: &[u8]| -> Vec<u8> {
+            let mut h = vec![K_HEADER, K_ARCHIVE_PROPERTIES, 0x19];
+            write_num(&mut h, 60_000);
+            h.extend(std::iter::repeat_n(0u8, 60_000));
+            h.push(K_END); // archive properties
+            h.extend_from_slice(body);
+            h
+        };
+        let read = |h: Vec<u8>| {
+            open_7z(seal_disk(&[], &h))
+                .map(|_| ())
+                .unwrap_err()
+                .to_string()
+        };
+
+        let mut blocks = vec![K_MAIN_STREAMS_INFO, K_UNPACK_INFO, K_FOLDER];
+        write_num(&mut blocks, 40_000); // > 60 KB / 3, < 60 KB
+        let msg = read(pad(&blocks));
+        assert!(msg.contains("num blocks"), "{msg}");
+
+        let mut files = vec![K_FILES_INFO_7Z];
+        write_num(&mut files, 40_000); // > 60 KB / 2, < 60 KB
+        files.extend_from_slice(&[0x0E, 0x00, K_END, K_END]);
+        let msg = read(pad(&files));
+        assert!(msg.contains("num files"), "{msg}");
+
+        let mut coder = vec![
+            K_MAIN_STREAMS_INFO,
+            K_UNPACK_INFO,
+            K_FOLDER,
+            0x01,
+            0x00,
+            0x01,
+        ];
+        coder.push(0x11); // id size 1, NOT simple
+        coder.push(0x21);
+        write_num(&mut coder, 1); // in streams
+        write_num(&mut coder, 20_000); // out streams
+        let msg = read(pad(&coder));
+        assert!(msg.contains("streams in folder"), "{msg}");
+    }
+
+    /// The streams-info body for one block chaining `coders` LZMA1 coders,
+    /// each with `props` and a `dict`-byte dictionary, one pack stream of
+    /// `declared_pack` bytes, every coder declaring `declared_unpack`.
+    fn lzma1_chain_streams(
+        coders: usize,
+        props: u8,
+        dict: u32,
+        declared_pack: u64,
+        declared_unpack: u64,
+    ) -> Vec<u8> {
+        let mut h = vec![K_PACK_INFO];
+        write_num(&mut h, 0); // pack_pos
+        write_num(&mut h, 1); // one pack stream
+        h.push(K_SIZE);
+        write_num(&mut h, declared_pack);
+        h.push(K_END);
+        h.extend_from_slice(&[K_UNPACK_INFO, K_FOLDER]);
+        write_num(&mut h, 1); // one block
+        h.push(0); // inline
+        write_num(&mut h, coders as u64);
+        for _ in 0..coders {
+            h.push(0x20 | SEVENZ_ID_LZMA1.len() as u8);
+            h.extend_from_slice(&SEVENZ_ID_LZMA1);
+            write_num(&mut h, 5);
+            h.push(props);
+            h.extend_from_slice(&dict.to_le_bytes());
+        }
+        for i in 1..coders as u64 {
+            write_num(&mut h, i); // in index
+            write_num(&mut h, i - 1); // out index
+        }
+        h.push(K_CODERS_UNPACK_SIZE);
+        for _ in 0..coders {
+            write_num(&mut h, declared_unpack);
+        }
+        h.push(K_END); // unpack info
+        h.push(K_END); // streams info
+        h
+    }
+
+    /// N-UNP-27: an LZMA1 decoder allocates its literal tables whole when
+    /// it is built - `0x300` two-byte probabilities per `1 << (lc + lp)`
+    /// contexts, 6 MiB at props 44 (lc 8, lp 4) - and the gates charged
+    /// only the dictionary. 64 chained LZMA1 coders at props 44 and a
+    /// 4 KiB dictionary declared 256 KiB, passed both the packed-header
+    /// gate and the content gate, and allocated 384 MiB. The control
+    /// rows are the shapes real writers emit (props 0x5D, lc 3 lp 0: a
+    /// 12 KiB table), which must keep passing. NEGATIVE CONTROL, run:
+    /// without the literal charge both bomb assertions fail.
+    #[test]
+    fn lzma1_literal_tables_are_charged_by_both_gates() {
+        let bomb = lzma1_chain_streams(64, 44, 4096, 64, 4096);
+        let mut window = vec![K_ENCODED_HEADER];
+        window.extend_from_slice(&bomb);
+        assert!(
+            encoded_header_bomb(&window),
+            "64 x 6 MiB of literal tables behind a packed header"
+        );
+        let mut content = vec![K_HEADER, K_MAIN_STREAMS_INFO];
+        content.extend_from_slice(&bomb);
+        content.push(K_END); // header
+        let mut f = io::Cursor::new(seal_disk(&[0u8; 64], &content));
+        assert!(
+            sevenz_disk_declared_bomb(&mut f).is_some(),
+            "64 x 6 MiB of literal tables in a content folder"
+        );
+
+        // Controls: one ordinary LZMA1 coder, as `7z a -m0=lzma` writes it.
+        let ok = lzma1_chain_streams(1, 0x5D, 1 << 20, 64, 4096);
+        let mut window = vec![K_ENCODED_HEADER];
+        window.extend_from_slice(&ok);
+        assert!(!encoded_header_bomb(&window));
+        let mut content = vec![K_HEADER, K_MAIN_STREAMS_INFO];
+        content.extend_from_slice(&ok);
+        content.push(K_END);
+        let mut f = io::Cursor::new(seal_disk(&[0u8; 64], &content));
+        assert_eq!(sevenz_disk_declared_bomb(&mut f), None);
+        // ...and at the 64 MiB dictionary an ultra preset uses, the
+        // literal table must not tip the floor over.
+        let ultra = lzma1_chain_streams(1, 0x5D, 64 << 20, 64, 4096);
+        let mut content = vec![K_HEADER, K_MAIN_STREAMS_INFO];
+        content.extend_from_slice(&ultra);
+        content.push(K_END);
+        let mut f = io::Cursor::new(seal_disk(&[0u8; 64], &content));
+        assert_eq!(sevenz_disk_declared_bomb(&mut f), None);
+        // A props byte the library refuses (> 224) is charged the most a
+        // valid one can cost, never waved through (the A9 trap).
+        let m = coder_declared_mem(&SEVENZ_ID_LZMA1, &[225, 0, 16, 0, 0]).unwrap();
+        assert!(m.lit >= 6 << 20, "{}", m.lit);
     }
 }

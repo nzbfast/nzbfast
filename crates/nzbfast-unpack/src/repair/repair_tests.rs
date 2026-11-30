@@ -778,6 +778,50 @@ fn extract_nested_seeds_preexisting_subdir_archives() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// B114 (sweep 18 Nov 2026): an offline `extract` (depth 0) seeds its
+/// recursion with the user's own pre-existing subfolders, and the
+/// spent-intermediate sweep ran there on the premise that anything below
+/// depth 0 was ours. It hard-deleted `CD1/a.rar`, its same-stem `.par2`,
+/// and an obfuscated set beside it. The control: the daemon enters at
+/// depth 1 over a directory it downloaded, and still sweeps.
+#[test]
+fn extract_nested_keeps_the_users_own_subfolder_archives_offline() {
+    let store = |name: &'static [u8], data: &[u8]| -> Vec<u8> {
+        rf::stored_archive(&[Member::bare(name, data)])
+    };
+    let d1: Vec<u8> = (0..80_000u32).map(|i| (i as u8).wrapping_mul(31)).collect();
+    let d3: Vec<u8> = (0..50_000u32).map(|i| (i as u8).wrapping_mul(7)).collect();
+    let lay = |dir: &std::path::Path| {
+        std::fs::create_dir_all(dir.join("CD1")).unwrap();
+        std::fs::create_dir_all(dir.join("CD3")).unwrap();
+        std::fs::write(dir.join("CD1/a.rar"), store(b"a.bin", &d1)).unwrap();
+        std::fs::write(dir.join("CD1/a.par2"), b"recovery").unwrap();
+        // Obfuscated: an extensionless hash name carrying `Rar!` magic.
+        std::fs::write(dir.join("CD3/9f2c4e1a7b3d5f60"), store(b"c.bin", &d3)).unwrap();
+    };
+    // Offline: the user's files, every one kept.
+    let dir = reex_dir("presub-keep");
+    lay(&dir);
+    assert!(extract_nested(&dir, None, 0).unwrap().produced());
+    assert_eq!(std::fs::read(dir.join("CD1/a.bin")).unwrap(), d1);
+    assert_eq!(std::fs::read(dir.join("CD3/c.bin")).unwrap(), d3);
+    for kept in ["CD1/a.rar", "CD1/a.par2", "CD3/9f2c4e1a7b3d5f60"] {
+        assert!(dir.join(kept).exists(), "{kept} is the user's own file");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    // Control: entered below the user's set, the same layout is spent.
+    let dir = reex_dir("presub-spend");
+    lay(&dir);
+    assert!(extract_nested(&dir, None, 1).unwrap().produced());
+    assert_eq!(std::fs::read(dir.join("CD1/a.bin")).unwrap(), d1);
+    assert!(
+        !dir.join("CD1/a.rar").exists(),
+        "a downloaded intermediate is swept"
+    );
+    assert!(!dir.join("CD1/a.par2").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn reextract_dir_sorts_volumes_and_cleans_up() {
     let dir = reex_dir("ok");
@@ -1128,6 +1172,42 @@ fn duplicate_member_names_are_never_resumed() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// N-UNP-04's zip sibling (19 Nov 2026 sweep): the zip arm hands
+/// `plan_pass` only its SINGLETON buckets, so two entries sharing one
+/// output file never reached the clear, and a forfeited partial left at
+/// that name made the disambiguating publish shunt the real payload to
+/// a second name beside it. The clear now reaches colliding buckets too.
+#[test]
+fn a_zip_entry_pair_sharing_a_target_still_clears_the_stale_partial() {
+    use nzbkit::zip::fixtures::{Spec, zip_of};
+    let dir = reex_dir("zip-collide-clear");
+    let staging = dir.join("stage");
+    std::fs::create_dir_all(&staging).unwrap();
+    let zip = dir.join("set.zip");
+    std::fs::write(
+        &zip,
+        zip_of(&[
+            Spec::deflated("dup.bin", &[1u8; 5000]),
+            Spec::deflated("dup.bin", &[2u8; 5000]),
+        ]),
+    )
+    .unwrap();
+    let partial = dir.join("dup.bin");
+    std::fs::write(&partial, vec![1u8; 100]).unwrap();
+    let _arm = crate::resumeout::ResumeArm::new(&[nzbkit::extract::ResumeOutput {
+        member: "dup.bin".to_string(),
+        path: partial.clone(),
+        len: 100,
+        crc32: 0,
+    }]);
+    crate::rarfix::extract_one_zip(&staging, &dir, &[zip], None).unwrap();
+    assert!(
+        !partial.exists(),
+        "the forfeited partial at a colliding target must be cleared before the pass"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The two guards that send a member down the ordinary byte-zero route.
 ///
 /// A partial whose length has MOVED since the extractor cut it is no
@@ -1380,6 +1460,58 @@ fn rar_member_named_like_first_volume_leaves_it_intact() {
     );
     assert_eq!(std::fs::read(dir.join("x.r00")).unwrap(), vols[1]);
     // The member is still delivered, under a disambiguated name.
+    assert_eq!(std::fs::read(dir.join("extracted-1-x.rar")).unwrap(), total);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Sweep 18 Nov 2026 B120: under the volume-eating unpack (TODO 101)
+/// each source volume is deleted as the decoder finishes with it, so by
+/// publish time a member named like a volume found its path FREE and
+/// took it - and every caller then swept the volume list it had read, by
+/// path, deleting the member. Both routes: the resumed re-extract
+/// (`reextract_dir`'s native shortcut) and the ladder plus the caller's
+/// `remove_spent_volumes(&outcome.spent)`. The member must survive under
+/// the disambiguated name it gets without eating; the control without
+/// the arm shows that name is the ordinary one.
+#[test]
+fn an_eaten_volume_s_path_is_never_handed_to_a_member() {
+    let total: Vec<u8> = (0..300_000u32)
+        .map(|i| (i as u8).wrapping_mul(37).wrapping_add(5))
+        .collect();
+    let vols = reex_vols_named(&total, "x.rar");
+    let lay = |tag: &str| {
+        let dir = reex_dir(tag);
+        std::fs::write(dir.join("x.rar"), &vols[0]).unwrap();
+        std::fs::write(dir.join("x.r00"), &vols[1]).unwrap();
+        dir
+    };
+    for route in ["resumed", "ladder"] {
+        let dir = lay(&format!("b120-{route}"));
+        {
+            let _arm = crate::eatvol::EatArm::new(true);
+            if route == "resumed" {
+                assert!(reextract_dir(&dir, None).unwrap(), "{route}");
+            } else {
+                let outcome = crate::rarfix::try_unrar_outcome(&dir, None)
+                    .unwrap_or_else(|e| panic!("{route}: {e:?}"));
+                crate::rarfix::remove_spent_volumes(&outcome.spent);
+            }
+        }
+        assert!(
+            !dir.join("x.r00").exists(),
+            "{route}: the volumes were eaten"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("extracted-1-x.rar")).ok().as_deref(),
+            Some(&total[..]),
+            "{route}: the member named like its volume survives"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    // Control: without eating, the same member already lands at that name.
+    let dir = lay("b120-control");
+    let outcome = crate::rarfix::try_unrar_outcome(&dir, None).unwrap();
+    crate::rarfix::remove_spent_volumes(&outcome.spent);
     assert_eq!(std::fs::read(dir.join("extracted-1-x.rar")).unwrap(), total);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -2288,7 +2420,7 @@ fn fragments_with_nothing_extracted_beside_them_still_fail() {
     let obf = crate::unpack::collect_obfuscated_rar_volumes(&dir).unwrap();
     assert_eq!(obf.len(), 1, "the fragment must be collected by magic");
 
-    let report = crate::unpack::extract_obfuscated_rar(&dir, &obf, None, 1);
+    let report = crate::unpack::extract_obfuscated_rar(&dir, &obf, None, true, None);
     assert!(
         !report.strays.is_empty() && !report.produced && !report.failed,
         "expected a stray-only verdict, got {report:?}"
@@ -2330,7 +2462,7 @@ fn a_memberless_recovery_volume_does_not_forgive_a_lone_fragment() {
         "the .rev-shaped recovery volume was collected as a payload volume"
     );
 
-    let report = crate::unpack::extract_obfuscated_rar(&dir, &obf, None, 1);
+    let report = crate::unpack::extract_obfuscated_rar(&dir, &obf, None, true, None);
     assert!(
         !report.produced && !report.failed && report.strays.len() == 1,
         "expected a stray-only verdict, got {report:?}"

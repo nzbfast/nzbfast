@@ -1321,7 +1321,10 @@ fn judge_repaired_job<'a>(
     // rebuilt from parity, whose interval map is legitimately
     // empty, never reaches here), for a reconciled deferral, and
     // for every mapped or chased shape that holds less than it
-    // declares - `slot_uncovered` answers None for those.
+    // declares - `slot_uncovered` answers None for those. Since the
+    // 20 Nov 2026 sweep (engine-1) the census DOES send a mapped or
+    // chased slot here when the NZB listing itself skips a part, which
+    // is a real hole rather than a shape holding less than it declares.
     // Only the hints [`merge_sparse_slots`] could NOT resolve to a single
     // slot are still owed a merge here; everything else has already been
     // through the reconciliation as a pair.
@@ -1775,44 +1778,48 @@ pub(super) async fn run_set_repair(
             // leftover list, so `judge` cannot see it from this side.
             // Only the vouched-and-still-packed case reaches the arm
             // below.
-            all_good = match reextract_dir_outcome(out_dir, password)? {
-                Ok(outcome) => {
-                    use crate::rarfix::vouch::{
-                        VouchVerdict, failure_sentence, judge, main_payload_sentence,
-                    };
-                    match judge(&outcome.packed, Some(set_names), outcome.largest_produced) {
-                        VouchVerdict::Failed { names, reason } => {
-                            // A group's own refusal outranks the
-                            // sentence, exactly as it does in
-                            // `settle_leftovers`: a bomb verdict is
-                            // about the DISK, and the sentence blames
-                            // the archive.
-                            reextract_failed =
-                                Some(unpack_failure(reason, &failure_sentence(&names)));
-                            false
+            // Off the scheduler core (19 Nov 2026 sweep N-ENG-05 sibling):
+            // the permit is already held, and minutes of synchronous
+            // extraction must not run on a runtime worker.
+            all_good =
+                match crate::lanegate::off_worker(|| reextract_dir_outcome(out_dir, password))? {
+                    Ok(outcome) => {
+                        use crate::rarfix::vouch::{
+                            VouchVerdict, failure_sentence, judge, main_payload_sentence,
+                        };
+                        match judge(&outcome.packed, Some(set_names), outcome.largest_produced) {
+                            VouchVerdict::Failed { names, reason } => {
+                                // A group's own refusal outranks the
+                                // sentence, exactly as it does in
+                                // `settle_leftovers`: a bomb verdict is
+                                // about the DISK, and the sentence blames
+                                // the archive.
+                                reextract_failed =
+                                    Some(unpack_failure(reason, &failure_sentence(&names)));
+                                false
+                            }
+                            // G2 (TODO 358): an unvouched leftover larger
+                            // than what unpacked is the main payload.
+                            VouchVerdict::MainPayload { names, reason } => {
+                                reextract_failed =
+                                    Some(unpack_failure(reason, &main_payload_sentence(&names)));
+                                false
+                            }
+                            // Item 15's names are NOT carried out of this
+                            // arm: it has no owner handle, so a repaired
+                            // job's extras are logged by the ladder's
+                            // leftovers warning only.
+                            VouchVerdict::Tolerated(_) | VouchVerdict::Locked(_) => true,
                         }
-                        // G2 (TODO 358): an unvouched leftover larger
-                        // than what unpacked is the main payload.
-                        VouchVerdict::MainPayload { names, reason } => {
-                            reextract_failed =
-                                Some(unpack_failure(reason, &main_payload_sentence(&names)));
-                            false
-                        }
-                        // Item 15's names are NOT carried out of this
-                        // arm: it has no owner handle, so a repaired
-                        // job's extras are logged by the ladder's
-                        // leftovers warning only.
-                        VouchVerdict::Tolerated(_) | VouchVerdict::Locked(_) => true,
                     }
-                }
-                Err(why) => {
-                    reextract_failed = Some(unpack_failure(
-                        why,
-                        "PAR2 repair succeeded but re-extraction failed",
-                    ));
-                    false
-                }
-            };
+                    Err(why) => {
+                        reextract_failed = Some(unpack_failure(
+                            why,
+                            "PAR2 repair succeeded but re-extraction failed",
+                        ));
+                        false
+                    }
+                };
         } else {
             all_good = repaired;
             if !all_good {

@@ -111,6 +111,31 @@ impl RateLimit {
     /// nonetheless wrong; pricing each charge when it is charged removes
     /// the need for either.
     pub async fn throttle(&self, n: u64) {
+        self.throttle_until(n, || false).await;
+    }
+
+    /// [`Self::throttle`] that stops early once `stop()` answers true,
+    /// and gives the unslept part of its own reservation BACK to the
+    /// virtual clock when it does - or when its future is dropped, as a
+    /// worker task aborted at `EXIT_GRACE` drops it (19 Nov 2026 sweep
+    /// N-ENG-06).
+    ///
+    /// The refund is the half that matters, and it is not optional. The
+    /// limiter is shared by every job on the daemon (`StreamHub.rate`),
+    /// and a charge advances the shared clock BEFORE its owner sleeps, so
+    /// 25 workers on 750 KB articles at 50 KB/s put `next` 375 s ahead.
+    /// Merely waking the sleepers on a cancel, pause or defer left that
+    /// debt standing: the next job's first charge priced from `next` and
+    /// sat at 0 B/s for six minutes, long enough to trip the stall
+    /// watchdog. Each early leaver returns at most its OWN slice
+    /// (`n / cap`), never the queue time it spent behind other workers,
+    /// so a single leaver cannot hand back somebody else's reservation.
+    /// Nothing is returned across a cap change: `set` restarted the clock
+    /// already, and the old reservation no longer exists on it.
+    ///
+    /// `stop` is polled once a slice, a quarter of a second, so a
+    /// stopping worker is out well inside any grace a caller allows.
+    pub async fn throttle_until(&self, n: u64, stop: impl Fn() -> bool) {
         // Unlocked fast path for the unlimited case; the authoritative
         // cap and generation are re-read under the lock (F-11).
         if self.bytes_per_sec.load(Ordering::Relaxed) == 0 || n == 0 {
@@ -124,7 +149,7 @@ impl RateLimit {
                 released.wait();
             }
         }
-        let (deadline, generation) = {
+        let (deadline, generation, slice) = {
             let mut next = self.next.lock_ok();
             let cap = self.bytes_per_sec.load(Ordering::Relaxed);
             if cap == 0 {
@@ -136,18 +161,58 @@ impl RateLimit {
             // clock left behind in the past resumes from now, not from
             // where it stopped.
             let start = (*next).max(now);
-            *next = start + Duration::from_secs_f64(n as f64 / cap as f64);
-            (*next, generation)
+            let slice = Duration::from_secs_f64(n as f64 / cap as f64);
+            *next = start + slice;
+            (*next, generation, slice)
         };
-        // Sliced rather than one long sleep so that a live cap change is
-        // noticed within a second even when the reservation is minutes
-        // long (a very low cap against a large article).
+        let mut held = Reservation {
+            rl: self,
+            deadline,
+            slice,
+            generation,
+            settled: false,
+        };
+        // Sliced rather than one long sleep so that a live cap change and
+        // a stop are noticed promptly even when the reservation is
+        // minutes long (a very low cap against a large article).
         loop {
             let now = Instant::now();
             if now >= deadline || self.generation.load(Ordering::Relaxed) != generation {
+                held.settled = true;
                 return;
             }
-            tokio::time::sleep((deadline - now).min(Duration::from_secs(1))).await;
+            if stop() {
+                // `held` drops here and refunds.
+                return;
+            }
+            tokio::time::sleep((deadline - now).min(Duration::from_millis(250))).await;
         }
+    }
+}
+
+/// One worker's charge on the virtual clock, refunded on drop unless it
+/// was slept off or a cap change superseded it. See
+/// [`RateLimit::throttle_until`].
+struct Reservation<'a> {
+    rl: &'a RateLimit,
+    deadline: Instant,
+    /// The reservation's own length, the most it may hand back.
+    slice: Duration,
+    generation: u64,
+    settled: bool,
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let mut next = self.rl.next.lock_ok();
+        if self.rl.generation.load(Ordering::Relaxed) != self.generation {
+            return;
+        }
+        let now = Instant::now();
+        let unslept = self.deadline.saturating_duration_since(now).min(self.slice);
+        *next = next.checked_sub(unslept).unwrap_or(now).max(now);
     }
 }

@@ -27,7 +27,7 @@ public sealed class ProgressViewModel : Observable
     {
         _core = core;
         PauseCommand = new Command(TogglePause, () => CanPause);
-        CancelCommand = new Command(Cancel, () => IsActive);
+        CancelCommand = new Command(Cancel, () => CanCancel);
     }
 
     public Command PauseCommand { get; }
@@ -112,6 +112,14 @@ public sealed class ProgressViewModel : Observable
     public bool IsActive => _job?.IsActive == true;
 
     /// <summary>
+    /// Whether the job can still be cancelled: any unfinished job, Queued included.
+    /// pf_job_cancel takes a queued job off at once, and Pause already offered
+    /// itself for one, so a queued job could be paused and never cancelled
+    /// (N-APP-15, F36).
+    /// </summary>
+    public bool CanCancel => _job is { IsFinished: false };
+
+    /// <summary>
     /// Whether Pause can actually reach this job RIGHT NOW.
     /// </summary>
     /// <remarks>
@@ -153,13 +161,22 @@ public sealed class ProgressViewModel : Observable
     /// a per-app hard-code, are in
     /// the maintainer notes.
     /// </para>
+    /// <para>
+    /// QUEUED AND PAUSED ALWAYS QUALIFY. A queued job is held by Pause since the
+    /// 18 Nov 2026 Mythos sweep (the core reads it <c>paused</c> at once and does not
+    /// start it), and this gate's own create arm named Queued but sat behind
+    /// <see cref="IsActive"/>, which is Running or Paused, so it could never be
+    /// reached. And a job reading Paused must be resumable whatever the fold can do:
+    /// a create held while queued under an engine without <c>pause_in_fold</c> showed
+    /// Resume disabled, a job the sheet could stop and never start again.
+    /// </para>
     /// </remarks>
     public bool CanPause =>
-        IsActive
+        (IsActive || _job?.State == JobState.Queued)
         && _core.Capabilities.Pause
         && (_core.Capabilities.PauseInFold
             || _job?.Kind is not JobKind.Create
-            || _job.State == JobState.Queued);
+            || _job.State is JobState.Queued or JobState.Paused);
 
     /// <summary>Why Pause is unavailable, for the tooltip, or null when it is available.</summary>
     /// <remarks>
@@ -248,6 +265,9 @@ public sealed class ProgressViewModel : Observable
         _jobId = jobId;
         _job = null;
         _highWater = 0;
+        // The box is per JOB: a previous job's "off" must not silence this one
+        // (Gemini 4 sweep PF-19).
+        _notify = true;
         Rates.Reset();
         IsOpen = true;
         RaiseEverything();
@@ -272,7 +292,14 @@ public sealed class ProgressViewModel : Observable
             return;
         }
 
-        var wasActive = _job?.IsActive ?? _job is null;
+        // "Not yet finished", and NOT "active": it was `_job?.IsActive`, which is
+        // Running or Paused only, so a job this sheet last saw QUEUED and next saw
+        // Done (a small job queued behind another, started and ended inside one
+        // coalesced pump) never raised Finished - no auto-close, and no toast
+        // either, since the background notifier skips the job the sheet has open
+        // (18 Nov 2026 Mythos sweep, M60). The first snapshot after Open counts
+        // as unfinished, as it always did.
+        var wasUnfinished = _job is not { IsFinished: true };
         _job = job;
         _highWater = Math.Max(_highWater, job.Progress);
 
@@ -295,7 +322,7 @@ public sealed class ProgressViewModel : Observable
 
         RaiseEverything();
 
-        if (wasActive && job.IsFinished)
+        if (wasUnfinished && job.IsFinished)
         {
             Finished?.Invoke(job);
         }
@@ -350,10 +377,10 @@ public sealed class ProgressViewModel : Observable
         RaiseAll(nameof(IsOpen), nameof(JobId), nameof(Kind), nameof(Title), nameof(Progress),
             nameof(IsIndeterminate), nameof(StatusLine), nameof(ElapsedText), nameof(RemainingText),
             nameof(RateText), nameof(PercentText), nameof(Log), nameof(Warnings), nameof(HasWarnings),
-            nameof(WarningsText), nameof(IsPaused), nameof(IsActive),
+            nameof(WarningsText), nameof(IsPaused), nameof(IsActive), nameof(CanCancel),
             nameof(CanPause), nameof(PauseText), nameof(LowPriority),
             nameof(PauseUnavailableReason), nameof(ProgressIsUnmeasured), nameof(ExitCode),
-            nameof(Rates), nameof(ShowRateTrend), nameof(RateTrendText));
+            nameof(Rates), nameof(ShowRateTrend), nameof(RateTrendText), nameof(Notify));
         PauseCommand.Refresh();
         CancelCommand.Refresh();
     }

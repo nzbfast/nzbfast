@@ -1252,6 +1252,16 @@ let urlKey = '';
 // means whatever posts most often: daily TV, talk shows, long-running
 // anime, foreign-language soaps. Choosing Movies is a preference, not a
 // one-off gesture.
+// B184: `stubs` holds the cards openCard makes for a key the loaded
+// pages do not have (a strip card, a person-sheet tile, the list view's
+// info button). They used to be pushed into `cards`, which is also the
+// paging cursor - offset=cards.length - so every off-page open skipped
+// one title further down the wall and stopped the scroll one card early.
+// cardByKey is the one lookup for a key; the stub wins, exactly as it did
+// when it sat first in `cards`, so the open sheet keeps the object it
+// holds by reference.
+const stubs = new Map();
+function cardByKey(k){ return k==null ? undefined : (stubs.get(k) || cards.find(x=>x.key===k)); }
 let cards = [], tab = localStorage.nzbfastWallCat || '', sortBy = localStorage.nzbfastWallSort || 'latest', hasTmdb = false, openKey = null, openSeq = 0;
 // 'year' became 'aired' (same ordering, now to the day where a provider
 // gave us one). Migrate rather than leaving the select blank on the
@@ -1393,6 +1403,14 @@ let keyPrompt = null, keyResolve = null;
 // Incorrect, so a daemon that GAINED a key - the regenerate lockout -
 // rendered an empty wall without ever asking.
 function authFail(j){ return !!j && (j.error === 'API Key Incorrect' || j.error === 'API Key Required'); }
+// A keyless install whose dashboard login is switched on answers "Login
+// Required" (AIU-01): there is no key to ask for, so the way in is the
+// sign-in form, never the key prompt. True when it has sent us there.
+function signInIfAsked(j){
+  if(!(j && j.error === 'Login Required')) return false;
+  location.assign('/login');
+  return true;
+}
 function keyNotice(on){
   const el = document.getElementById('keynotice');
   if (!el) return;
@@ -1528,6 +1546,7 @@ async function api(mode, extra, authKey){
   let j;
   try { j = await r.json(); }
   catch(e){ return {status:false, error:'HTTP '+r.status}; }
+  if (authKey == null && signInIfAsked(j)) return j;
   if (authFail(j) && authKey == null){
     // The key moved on while this was in flight, or the dashboard tab
     // re-paired into the shared localStorage: retry under what the
@@ -1616,7 +1635,7 @@ document.addEventListener('error', e=>{
   if(holder){
     const card=img.closest('.card');
     const k=card&&card.dataset.key;
-    const c=k?cards.find(x=>x.key===k):null;
+    const c=k?cardByKey(k):null;
     const title=fixCase((c&&c.title)
       || (card&&card.querySelector('.cap .ttl')?.textContent)
       || document.querySelector('#sheet h2')?.childNodes[0]?.textContent?.trim() || '');
@@ -2949,6 +2968,9 @@ async function toggleExp(k){
       // the parent's release count, which counts releases the
       // completeness filter is excluding on purpose.
       `&limit=${(relLimit.get(k)||REL_PAGE)+1}`);
+      // AIU-25: a refused read is not "no releases" - caching its empty
+      // list kept the row showing nothing until the filter changed.
+      if(!j || j.status===false) throw new Error(j&&j.error);
       relCache.set(ck, j.results||[]);
       capMap(relCache,REL_CACHE_MAX,relCacheKeep);
     }catch(e){
@@ -2985,11 +3007,29 @@ async function groupFetch(seq){
       `<tr><td colspan="8" class="dim">${t('status.daemonDown','daemon unreachable')}</td></tr>`;
   }
 }
-async function browseFetch(){
+// `opts.bg`: a background refresh (the 45 s timer, the tab coming back
+// into view, an automatic arrivals catch-up) rather than something the
+// user did. It refreshes the local rows only and keeps the external rows
+// already on screen, pin and all: re-asking every indexer on a timer
+// spent ~80 metered API hits an hour per indexer while a search sat in
+// the box, and once a hits_per_day budget ran out it replaced the
+// results being read with an empty "budget reached" answer (18 Nov 2026
+// sweep, B178). Everything the user drives - typing, scope, sort, a page
+// turn - is a foreground call and asks the indexers as before.
+// Foreground fetches still waiting on the daemon. A background tick
+// never supersedes one (B178 review): it would bump `lseq`, so the user's
+// answer - indexer hits already spent on it, a "Search my indexers" pin
+// waiting to be spent by it - would be thrown away and the tick would
+// paint the previous query's external rows over the new local ones.
+let lfgPending=0;
+async function browseFetch(opts){
+  const bg=!!(opts&&opts.bg);
+  if(bg && lfgPending>0) return;
   // Never drop a request (a dropped page-turn desyncs lpage from the
   // table); instead let only the LATEST response render, so a slow
   // earlier reply can't overwrite a newer page.
   const seq=++lseq;
+  if(!bg) lfgPending++;
   try{
     const q=document.getElementById('q').value.trim();
     const sort=document.getElementById('lsort').value;
@@ -3013,7 +3053,7 @@ async function browseFetch(){
     // External search needs a query (an empty q would burn API-hit
     // budgets browsing) and is unpaged - it renders on the first page.
     const wantLocal=scope!=='idx';
-    const wantExt=scope!=='mine' && !!q && lpage===0 && !extPinned;
+    const wantExt=!bg && scope!=='mine' && !!q && lpage===0 && !extPinned;
     const kindMap={movie:'movie',tv:'tv',other:'other'};
     const [j,xj]=await Promise.all([
       wantLocal
@@ -3030,12 +3070,22 @@ async function browseFetch(){
     if(seq!==lseq) return;
     // A failed local page renders nothing, so it cannot render the
     // pinned rows either - spend the pin here rather than leave it for
-    // an unrelated later search to inherit.
-    if(j.error){ dropExt(); toast(tErr(j.error), true); return; }
+    // an unrelated later search to inherit. A background tick renders
+    // nothing either, but leaves what is on screen - external rows and
+    // pin included - exactly as it was (B178).
+    if(j.error){ if(!bg) dropExt(); toast(tErr(j.error), true); return; }
     if(wantLocal) updateCats(j.cats);
     ltotal=j.total||0;
     lrows=j.results||[];
     spotRows=[];   // leaving the Spots scope clears its page
+    if(bg){
+      // Keep the external rows, their notes, which groups are open and
+      // the pin exactly as they were: a background tick neither asked the
+      // indexers nor spends the pin "Search my indexers" set, which
+      // belongs to the next search the user runs.
+      renderList(lrows);
+      return;
+    }
     if(extPinned){
       // Keep the pinned results exactly as they were; the pin is spent.
       extPinned=false;
@@ -3061,9 +3111,13 @@ async function browseFetch(){
     renderList(lrows);
   }catch(e){
     if(seq!==lseq) return;
-    dropExt();
+    // A background tick that hits a daemon blip keeps the external rows
+    // and pin for the next tick to paint back (B178).
+    if(!bg) dropExt();
     document.getElementById('lbody').innerHTML=
       `<tr><td colspan="8" class="dim">${t('status.daemonDown','daemon unreachable')}</td></tr>`;
+  }finally{
+    if(!bg) lfgPending--;
   }
 }
 // Availability cell: the checked-the-articles answer to other indexers'
@@ -3496,16 +3550,25 @@ document.getElementById('selClear').addEventListener('click',()=>{
 });
 // Bulk queue reuses the per-row endpoint (index_get, High priority),
 // one call per release - same path, same protections.
+// `held` counts the rows the daemon parked as paused duplicates (the
+// addfile contract, read the same way the dashboard's upload does):
+// "{n} releases queued" over a held row is the silent hold askDupe
+// exists to prevent on the single click (sweep front-misc-3, 20 Nov
+// 2026). THIS IS ONLY THE PAGE HALF: as of 20 Nov 2026 the daemon's
+// index_get (m_index_get in crates/nzbfast-api/src/api/index.rs) does
+// NOT send `held` yet, so `held` stays 0 here and the finding stays open
+// until index_get returns it the way addfile does. An answer without the
+// field counts as not held.
 document.getElementById('selQueue').addEventListener('click',async e=>{
   const btn=e.target, ids=[...lsel];
   if(!ids.length) return;
   btn.disabled=true;
-  let ok=0, fail=0;
+  let ok=0, fail=0, held=0;
   try{
     for(const id of ids){
       try{
         const j=await api('index_get',`&id=${id}&priority=1`);
-        if(j.status) ok++; else fail++;
+        if(j.status){ ok++; held+=(j.held||[]).length; } else fail++;
       }catch(err){ fail++; }
     }
   } finally { btn.disabled=false; }
@@ -3515,7 +3578,8 @@ document.getElementById('selQueue').addEventListener('click',async e=>{
   // queue read "0 releases queued · 12 failed" in the ordinary tier with
   // no refuse sound, which is the shape of a click that worked.
   toast(tn('wall.sel.queued',ok,'{n} release queued','{n} releases queued')
-    +(fail?' · '+tn('wall.sel.fail',fail,'{n} failed','{n} failed'):''), fail>0&&ok===0);
+    +(fail?' · '+tn('wall.sel.fail',fail,'{n} failed','{n} failed'):'')
+    +(held?' · '+tn('toast.addedHeldSome',held,'{n} of them is held as a duplicate.','{n} of them are held as duplicates.'):''), fail>0&&ok===0);
   lsel.clear();
   document.querySelectorAll('#lbody [data-sel]').forEach(c=>{ c.checked=false; });
   updateSelBar();
@@ -3589,9 +3653,18 @@ function epGridHtml(c){
 // ☆ Watch from a card sheet: merge into the daemon's watchlist. With a
 // season, an existing item's scope widens instead of duplicating.
 async function watchThis(season){
-  const c=cards.find(x=>x.key===openKey); if(!c) return;
+  const c=cardByKey(openKey); if(!c) return;
   const cfg=await api('get_config');
-  const list=((cfg.config||{}).nzbfast||{}).watchlist||[];
+  // AIU-22: api() never throws - a blip, a 502 or a cancelled key prompt
+  // comes back as {status:false}. Reading that as "no watchlist" and
+  // posting [w] REPLACED the whole saved watchlist with this one title.
+  // Only a read that actually carries the config may be edited and
+  // written back.
+  if(!cfg || cfg.status===false || !cfg.config || !cfg.config.nzbfast){
+    toast(t('wall.failed','Failed: {err}',{err:tErr(cfg&&cfg.error)||t('wall.unknown','unknown')}), true);
+    return;
+  }
+  const list=cfg.config.nzbfast.watchlist||[];
   const norm=s=>String(s||'').toLowerCase().replace(/[^a-z0-9]+/g,' ').trim();
   const kind=c.kind||'movie';
   const ex=list.find(w=>w.kind===kind&&norm(w.title)===norm(c.title));
@@ -3634,12 +3707,12 @@ async function openCard(k){
   // (or openKey, which the grab/hide/watch actions key off) after card B
   // was clicked, and must not re-open a sheet the user already closed.
   const seq=++openSeq;
-  let c=cards.find(x=>x.key===k);
+  let c=cardByKey(k);
   if(!c){
     const custom=k.match(/^c:([^:]+):/);
     c={key:k, kind:k.startsWith('t:')?'tv':custom?custom[1]:'movie', title:'', year:0,
             genres:'', overview:'', rating:0, actors:'', poster:'', poster_full:'',
-            backdrop:'', releases:null, votes:0}; cards.push(c);
+            backdrop:'', releases:null, votes:0}; stubs.set(k,c);
     // The stub used to stay blank beyond a title scraped from the
     // release list: a strip card outside the loaded page opened a sheet
     // with no art, no synopsis, no rating - while the card-scoped wall2
@@ -3903,7 +3976,7 @@ async function rarName(id,btn){
 // cache dropped or it repaints the row exactly as it was.
 function rarRefresh(){
   if(openKey){
-    const c=cards.find(x=>x.key===openKey);
+    const c=cardByKey(openKey);
     if(c) c.releases=null;
     openCard(openKey);
     return;
@@ -4004,19 +4077,20 @@ async function sessGrabAll(btn){
   const ids=sessRows.filter(r=>r.complete).map(r=>r.id);
   if(!ids.length) return;
   btn.disabled=true;
-  let ok=0, fail=0;
+  let ok=0, fail=0, held=0;
   try{
     for(const id of ids){
       try{
         const j=await api('index_get',`&id=${id}&priority=1`);
-        if(j.status) ok++; else fail++;
+        if(j.status){ ok++; held+=(j.held||[]).length; } else fail++;
       }catch(err){ fail++; }
     }
   } finally { btn.disabled=false; }
   // Same rule as `selQueue` above, and it has to be spelled out twice
   // because these are two aggregators over one endpoint.
   toast(tn('wall.sel.queued',ok,'{n} release queued','{n} releases queued')
-    +(fail?' · '+tn('wall.sel.fail',fail,'{n} failed','{n} failed'):''), fail>0&&ok===0);
+    +(fail?' · '+tn('wall.sel.fail',fail,'{n} failed','{n} failed'):'')
+    +(held?' · '+tn('toast.addedHeldSome',held,'{n} of them is held as a duplicate.','{n} of them are held as duplicates.'):''), fail>0&&ok===0);
 }
 
 // The card to come back to when a person page was opened from one.
@@ -4092,8 +4166,14 @@ async function loadFilmography(id, btn){
   btn.disabled=true;
   const old=btn.textContent;
   btn.textContent=t('wall.busy.fetching','Fetching…');
+  // B186: person_more is slow (TVmaze, Wikidata), and #filmo is a global
+  // id - so an answer landing after the user had moved on to another
+  // person painted this person's credits into THAT sheet. Every sheet
+  // change bumps openSeq; a stale answer is dropped.
+  const seq=openSeq;
   try{
     const j=await api('person_more',`&value=${encodeURIComponent(id)}`);
+    if(seq!==openSeq || !btn.isConnected) return;
     const box=document.getElementById('filmo');
     if(!box) return;
     // Only what the index does NOT already have: the halves above
@@ -4155,6 +4235,7 @@ async function apiPost(mode, body){
   let j;
   try { j=await r.json(); }
   catch(e){ return {status:false, error:'HTTP '+r.status}; }
+  if(signInIfAsked(j)) return j;
   if(authFail(j)){
     // Same stale-refusal rules as api().
     if (sessionLapsed(hdrs)) return apiPost(mode, body);
@@ -4166,7 +4247,7 @@ async function apiPost(mode, body){
   return j;
 }
 function fixToggle(){
-  const c=cards.find(x=>x.key===openKey); if(!c) return;
+  const c=cardByKey(openKey); if(!c) return;
   const p=document.getElementById('fixpanel');
   const opening=p.style.display==='none';
   p.style.display=opening?'':'none';
@@ -4426,6 +4507,10 @@ async function wallFetch(reset){
         return;
       }
       wsig=sig; cards=page;
+      // A reset drops the stubs, as replacing `cards` always did; the
+      // openCard(openKey) below makes the open sheet's again if the new
+      // page does not carry its real card.
+      stubs.clear();
       render();
       renderStrips();
     } else {
@@ -4559,7 +4644,7 @@ function notInterested(){ if(openKey) hideKey(openKey); }
 // YouTube in a new tab and let the user pick. Works for every title,
 // including the ones no metadata provider has ever heard of.
 function findTrailer(){
-  const c=cards.find(x=>x.key===openKey); if(!c) return;
+  const c=cardByKey(openKey); if(!c) return;
   // Prefer the enriched title; an unmatched card only has its stem, and
   // a stem full of dots and tags searches badly, so tidy it first.
   const name=c.title||String(c.stem||'').replace(/[._]+/g,' ').trim();
@@ -4578,7 +4663,7 @@ function findTrailer(){
 // search is the difference between the film and every release whose
 // name happens to contain those words.
 async function askIndexers(btn){
-  const c=cards.find(x=>x.key===openKey); if(!c) return;
+  const c=cardByKey(openKey); if(!c) return;
   const name=c.title||String(c.stem||'').replace(/[._]+/g,' ').trim();
   if(!name) return;
   if(btn) btn.disabled=true;
@@ -4633,7 +4718,9 @@ function updateHidChip(){
 async function loadHidCount(){
   // The chip is the only entrance to the filter editor, so it goes up
   // even when the count could not be fetched - it just says "Filters".
-  try{ const j=await api('wall_hidden'); hidCount=(j.hidden||[]).length; }catch(e){}
+  // A refused read (busy index) keeps the last count rather than
+  // claiming nothing is hidden (AIU-25).
+  try{ const j=await api('wall_hidden'); if(j.status!==false) hidCount=(j.hidden||[]).length; }catch(e){}
   updateHidChip();
 }
 // Learning loop: the daemon watches what you hide; when a pattern
@@ -4682,8 +4769,16 @@ async function openHidden(){
   // latest-open-wins seq (a card fetch in flight must not clobber it).
   const seq=++openSeq;
   openKey=null;
-  const [hj,rj]=await Promise.all([api('wall_hidden'),api('wall_rules')]);
+  const hj=await api('wall_hidden');
+  const rj=await api('wall_rules');
   if(seq!==openSeq) return;
+  // AIU-25: a refused read (busy index, unreachable daemon) is not
+  // "Nothing hidden" / "No filters yet" - say it failed instead.
+  if(hj.status===false || rj.status===false){
+    const bad=hj.status===false?hj:rj;
+    toast(t('wall.failed','Failed: {err}',{err:tErr(bad.error)||t('wall.unknown','unknown')}), true);
+    return;
+  }
   const hid=hj.hidden||[], rules=rj.rules||[];
   hidCount=hid.length; updateHidChip();
   const fieldName=f=>({lang:t('wall.rule.lang','Language'),word:t('wall.rule.word','Word'),
@@ -5196,6 +5291,17 @@ function renderPill(){
 function showArrivals(explicit){
   if(explicit===undefined) explicit=true;
   if(!pendNew) return;
+  // An automatic catch-up while a search the user ran is still in flight
+  // would be a background fetch that `browseFetch` skips (B178) - and
+  // that search may predate these arrivals. Leave them pending, pill
+  // shown, for the next tick rather than consume them unshown.
+  if(!explicit && view==='releases' && lfgPending>0){ renderPill(); return; }
+  // B185: nor may it move someone reading page 2 or later of the release
+  // list back to page 1 - the catch-up below resets lpage. scrollY<400 is
+  // no protection there: the pager sits under the table, and a short page
+  // puts it inside that band. The pill stays up; clicking it is explicit
+  // and does jump to the new rows.
+  if(!explicit && view==='releases' && lpage>0){ renderPill(); return; }
   freshKeys=new Set(pendKeys);
   tipMark=pendLatest||tipMark;
   pendNew=0; pendKeys=[]; renderPill();
@@ -5217,7 +5323,15 @@ function showArrivals(explicit){
     document.getElementById('sort').value=sortBy;
     renderAffNote();
   }
-  if(view==='releases'){ lpage=0; browseFetch(); }
+  // An automatic catch-up is a background refresh (B178): new LOCAL
+  // arrivals are the point, and the indexers were not asked anything.
+  // Except from a later page: the page turn there threw the external rows
+  // away (they ride page 1 only), so landing back on page 1 has none to
+  // keep and asks again, once - the next catch-up is on page 1.
+  if(view==='releases'){
+    const firstPage=lpage===0;
+    lpage=0; browseFetch({bg:!explicit && firstPage});
+  }
   else { wsig=''; refresh(); }
   // Only jump the viewport when they asked. An automatic catch-up at the
   // top has nowhere to scroll to anyway.
@@ -5297,7 +5411,8 @@ initArrivals();
 if(view==='releases') setView(view); else refresh();
 renderAffNote();
 function periodicRefresh(){
-  if(view==='releases'){ browseFetch(); return; }
+  // Background: the local rows only, never the external indexers (B178).
+  if(view==='releases'){ browseFetch({bg:true}); return; }
   // The periodic refresh replaces the window with page 1 - correct at
   // the top (fresh posts land there), a scroll-position wipe when the
   // user is 10 pages deep or reading a sheet. Skip it then; the next

@@ -232,7 +232,7 @@ fn a_holed_deferred_volume_is_bought_back_before_the_late_pass_reads_it() {
     // 2. The fix's decision.
     let holed = [(VOL_FILE_INDEX, vols[0].clone())];
     assert_eq!(
-        super::holed_deferred_volumes(&dir, &[], &holed, false),
+        super::holed_deferred_volumes(&dir, &[], &holed, false, &Default::default()),
         vec![VOL_FILE_INDEX],
         "the late-set pass is about to repair a set off a volume the \
          in-stream cancel left holed, and nothing asked for the cancelled \
@@ -271,7 +271,7 @@ fn a_job_that_does_not_need_the_deferred_parity_does_not_buy_it() {
     // Door 1: the download is COMPLETE. Nothing is outstanding, so the
     // pass has nothing to rebuild and the saving stands.
     assert!(
-        super::holed_deferred_volumes(&dir, &[], &holed, true).is_empty(),
+        super::holed_deferred_volumes(&dir, &[], &holed, true, &Default::default()).is_empty(),
         "a complete download re-bought parity it had deliberately \
          cancelled - this is the bandwidth saving issue #14 exists for, \
          and the fix must not fire on the healthy path"
@@ -291,7 +291,7 @@ fn a_job_that_does_not_need_the_deferred_parity_does_not_buy_it() {
          not the door being tested"
     );
     assert!(
-        super::holed_deferred_volumes(&dir, &active, &holed, false).is_empty(),
+        super::holed_deferred_volumes(&dir, &active, &holed, false, &Default::default()).is_empty(),
         "a volume of an ACTIVE set was put on the late pass's fetch list - \
          the exact-fit path owns that set's parity and this is a second \
          buyer for the same bytes"
@@ -303,7 +303,14 @@ fn a_job_that_does_not_need_the_deferred_parity_does_not_buy_it() {
     let notpar2 = dir.join("payload.bin");
     std::fs::write(&notpar2, payload(50_000, 99)).unwrap();
     assert!(
-        super::holed_deferred_volumes(&dir, &[], &[(VOL_FILE_INDEX, notpar2)], false).is_empty(),
+        super::holed_deferred_volumes(
+            &dir,
+            &[],
+            &[(VOL_FILE_INDEX, notpar2)],
+            false,
+            &Default::default()
+        )
+        .is_empty(),
         "a file carrying no recovery set id was fetched as a recovery volume"
     );
 
@@ -311,9 +318,39 @@ fn a_job_that_does_not_need_the_deferred_parity_does_not_buy_it() {
     // left to do and its remaining parity is worth nothing to this job.
     std::fs::write(dir.join("Charlie.Three.bin"), payload(MEMBER_LEN, 41)).unwrap();
     assert!(
-        super::holed_deferred_volumes(&dir, &[], &holed, false).is_empty(),
+        super::holed_deferred_volumes(&dir, &[], &holed, false, &Default::default()).is_empty(),
         "parity was bought for a set every one of whose members is already \
          on disk at its declared length"
+    );
+}
+
+/// B086 (18 Nov 2026 sweep): door 4's "whole" is a LENGTH test, and a
+/// member short a MIDDLE article sits on disk at its full declared length
+/// with a zero hole. The download knows that slot is short, so the member
+/// has work and its holed volume is bought back.
+/// The control is the W4-01B shape door 4 keeps: the same full-length,
+/// wrong-bytes member with NO short slot buys nothing.
+/// NEGATIVE CONTROL, run: without the `short_names` arm the marked row
+/// answers `[]`.
+#[test]
+fn a_full_length_member_the_download_knows_is_short_still_has_work() {
+    let (dir, _scratch) = scratch("midhole");
+    let (member, want, vols) = wholly_missing_set(&dir, "Charlie.Three.bin", 41);
+    hole_the_tail(&vols[0]);
+    let mut holed_member = want.clone();
+    holed_member[BLOCK as usize..2 * BLOCK as usize].fill(0);
+    std::fs::write(&member, &holed_member).unwrap();
+    let holed = [(VOL_FILE_INDEX, vols[0].clone())];
+    let short: std::collections::HashSet<String> = ["charlie.three.bin".to_string()].into();
+    assert_eq!(
+        super::holed_deferred_volumes(&dir, &[], &holed, false, &short),
+        vec![VOL_FILE_INDEX],
+        "a member the download knows lost an article was read as whole by its \
+         length, and the cancelled parity was never bought back"
+    );
+    assert!(
+        super::holed_deferred_volumes(&dir, &[], &holed, false, &Default::default()).is_empty(),
+        "a full-length member with no short slot must still buy nothing (W4-01B)"
     );
 }
 
@@ -332,8 +369,14 @@ fn nothing_is_bought_for_a_pass_that_will_not_run() {
     hole_the_tail(&vols[0]);
 
     assert!(
-        super::holed_deferred_volumes(&dir, &[], &[(VOL_FILE_INDEX, vols[0].clone())], false)
-            .is_empty(),
+        super::holed_deferred_volumes(
+            &dir,
+            &[],
+            &[(VOL_FILE_INDEX, vols[0].clone())],
+            false,
+            &Default::default()
+        )
+        .is_empty(),
         "parity was fetched for a late-set pass that returns on \
          `has_unclaimed` before its first census - the door is asked here \
          rather than copied so the two can never disagree"

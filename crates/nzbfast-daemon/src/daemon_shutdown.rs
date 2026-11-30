@@ -506,11 +506,15 @@ pub fn timed_pause(d: &Arc<Daemon>, mins: u64, graceful: bool) {
     // Raise the flag and invalidate any pending auto-resume in one step
     // (see `set_paused_cancel_timer`); `arm_pause_timer` below re-arms
     // its own deadline under the same lock for the mins > 0 case.
-    let was_paused = take_pause_cancel_timer(d);
     // Every caller of this is a person or a client acting for one - the
     // scheduler pauses through `apply_action`, which claims the pause
-    // for itself.
+    // for itself. Claimed BEFORE the flag moves: the flag's writer
+    // announces the edge, and `queue.paused` reads the source as it
+    // goes out - claimed after, it named the previous pause's owner
+    // (Gemini 4 sweep 10 Nov 2026, DT-14). Harmless on a queue already
+    // paused, which announces nothing.
     *d.pause_source.lock_ok() = "user";
+    let was_paused = take_pause_cancel_timer(d);
     // M23e: also stop the transfer that's in flight, not just new jobs.
     d.suspend_active(graceful);
     // Marker on the transition only; a re-sent pause of a paused queue
@@ -1481,6 +1485,37 @@ mod pause_edge_tests {
             .expect("the pause is on the ring");
         assert_eq!(e["source"], "user");
         assert_eq!(e["schema_version"], 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// DT-14 (Gemini 4 sweep, 10 Nov 2026): `queue.paused` names the
+    /// mechanism that paused THIS time. Each door claimed the pause after
+    /// the flag's writer had already announced it, so the event carried
+    /// the previous pause's owner.
+    #[test]
+    fn the_pause_event_names_who_paused_this_time() {
+        let dir = std::env::temp_dir().join(format!("nzbfast-pausesrc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let d = crate::testutil::test_daemon(&dir);
+        let sources = |d: &Arc<Daemon>| -> Vec<String> {
+            d.life_since(0)
+                .0
+                .iter()
+                .filter(|e| e["kind"] == "queue.paused")
+                .filter_map(|e| e["source"].as_str().map(str::to_string))
+                .collect()
+        };
+
+        crate::sched::apply_action(&d, crate::sched::SchedAction::Pause);
+        // A client's resume, which claims nothing: the stale owner the
+        // next pause must not inherit is still "schedule".
+        set_paused_cancel_timer(&d, false);
+        timed_pause(&d, 0, true);
+        set_paused_cancel_timer(&d, false);
+        crate::sched::apply_action(&d, crate::sched::SchedAction::Pause);
+        assert_eq!(sources(&d), ["schedule", "user", "schedule"]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

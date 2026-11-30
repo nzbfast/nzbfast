@@ -881,9 +881,16 @@ pub(crate) struct Placed {
 /// The balloon defence is not in this function and never was: a hostile
 /// poster declares a CONSISTENT huge range for free (pinned accepted by
 /// `impossible_part_geometry_is_rejected_on_both_paths`). The bound is
-/// `clamp_to_declared_size` in the engine's workers, which cuts any part at
-/// the NZB's posted bytes, so an inferred range gains an attacker nothing a
-/// declared one did not already have.
+/// `clamp_to_declared_size` in the engine's workers, which cuts a part at
+/// a ceiling taken from the NZB's posted bytes: the posted bytes
+/// themselves when the article's `size=` is missing or contradicted by its
+/// own range, and `POSTED_BYTES_SLACK` (2x) times them when the range is
+/// consistent - so an inferred range gains an attacker nothing a declared
+/// one did not already have. This said "cuts any part at the NZB's posted
+/// bytes" until 30 Nov 2026, which was false for the consistent shape: that
+/// arm trusted the article's own `size=` with no NZB bound at all, so the
+/// consistent terabyte range above was written a terabyte into the file;
+/// only an NZB that declares no bytes now leaves a part unbounded by it.
 ///
 /// `strict` is [`Gates::len_waived`]: when the trailer's length was set aside
 /// because the range stands in for it, the range must hold exactly or
@@ -1374,7 +1381,8 @@ mod tests {
     /// was one - the test above accepts a CONSISTENT range a terabyte in,
     /// which a hostile poster writes as easily as an inconsistent one - and
     /// the bound that actually holds a part inside its file is the engine's
-    /// `clamp_to_declared_size` (the NZB's posted bytes). Meanwhile the
+    /// `clamp_to_declared_size` (a ceiling from the NZB's posted bytes,
+    /// which reaches the consistent shape too since 30 Nov 2026). Meanwhile the
     /// refusal cost an honest-but-sloppy poster a PAR2 block per article,
     /// and other clients decode the shape. So the
     /// article is placed where its `begin` says - the only field placement

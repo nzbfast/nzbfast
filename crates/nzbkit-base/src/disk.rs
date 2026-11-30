@@ -630,6 +630,25 @@ pub struct FileWriter {
     /// range as `(offset, len)`, so the refusal can name the bytes rather
     /// than just assert that some disagreed.
     conflict: std::sync::Mutex<Option<(u64, u64)>>,
+    /// A coalescing-run write that failed at a door with no caller to
+    /// hand the error to (sweep 30 Nov 2026, item 28): the flush inside
+    /// `prefix_hash`, `gate_enter` and `note_repaired`. Those runs are
+    /// retired whatever the write did, so without this the next close
+    /// door found nothing staged and answered Ok over bytes that never
+    /// landed - an ENOSPC, or the decompression-bomb budget tripping,
+    /// read as a clean file with a coverage hole. The FIRST error is
+    /// kept and handed out once, by the next [`FileWriter::flush_stage`]
+    /// at a write or close door (`write_at`, `write_article_at`, `sync`,
+    /// `sync_plain`, `park`, `release`, `flush_staged`), whose caller is
+    /// the job's own write path. The read doors (`read_at`, `open_read`,
+    /// `try_open_read`) and `note_covered` go through
+    /// [`FileWriter::flush_stage_sticky`] instead: they fail too, but
+    /// leave the error kept, because a `/stream` probe answers
+    /// `open_read().ok()?` and would otherwise consume it before the
+    /// job's close door ever saw it. `deferred_flush_failed` is its
+    /// lock-free fast path.
+    deferred_flush_err: std::sync::Mutex<Option<io::Error>>,
+    deferred_flush_failed: AtomicBool,
     /// Makes an article write's coverage peek atomic with its own pwrite -
     /// see [`FileWriter::write_article_at`]. Without it two decode threads
     /// delivering the two halves of an overlapping pair both peek an empty
@@ -1095,6 +1114,8 @@ impl FileWriter {
             budget: None,
             charged: AtomicU64::new(0),
             conflict: std::sync::Mutex::new(None),
+            deferred_flush_err: std::sync::Mutex::new(None),
+            deferred_flush_failed: AtomicBool::new(false),
             article_gate: std::sync::Mutex::new(ArticleGate {
                 inflight: Vec::new(),
             }),
@@ -1293,7 +1314,7 @@ impl FileWriter {
         // the window on took
         // `e2e_chaseresume::a_forfeited_7z_chase_resumes_its_member_on_disk`
         // red with "the 7z arm wrote no ledger".
-        let _ = self.flush_stage();
+        self.flush_stage_deferred();
         let g = self.prefix.as_ref()?.lock_ok();
         if g.poisoned {
             return None;
@@ -1438,6 +1459,17 @@ impl FileWriter {
             self.staged.store(st.held(), Ordering::Relaxed);
             (out, held)
         };
+        // NP-10: a neighbour may be parked in `gate_enter` on THIS span,
+        // having found nothing staged to flush when it looked - our
+        // entry was registered before our bytes reached the stage. Wake
+        // it so it flushes what is staged now, instead of sleeping out
+        // the 30 s deadline and then staging an overlapping span. The
+        // gate is taken (and dropped) first so the wake cannot fall
+        // between its `staged` check and its wait.
+        if held {
+            drop(self.article_gate.lock_ok());
+            self.article_cv.notify_all();
+        }
         let mut flushed = self.flush_runs(run);
         // COMPLETION. A file whose last article has just arrived is
         // about to be read by name - by settle's read-back, by the
@@ -1517,7 +1549,7 @@ impl FileWriter {
     /// strikes its entries) and looks again; only a genuinely in-flight
     /// `pwrite` is waited for.
     fn gate_enter(&self, offset: u64, end: u64) -> Vec<(u64, u64)> {
-        let mut may_flush = self.stage.is_some();
+        let may_flush = self.stage.is_some();
         let mut gate = self.article_gate.lock_ok();
         // Bounded, like every wait in this workspace: a writer that
         // died with its thread has struck its span on the way out,
@@ -1526,10 +1558,15 @@ impl FileWriter {
         // coverage peek is what it always was before the gate.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while gate.inflight.iter().any(|&(s, e)| s < end && offset < e) {
-            if may_flush {
-                may_flush = false;
+            // Whenever something is STAGED, not just on the first
+            // look (NP-10): the overlapping writer registers its entry
+            // before its bytes reach the stage, so the first look can
+            // find nothing to flush and the run appear only once this
+            // thread is waiting. `write_article_at` wakes the gate after
+            // staging, and this re-check is what that wake is for.
+            if may_flush && self.staged.load(Ordering::Acquire) > 0 {
                 drop(gate);
-                let _ = self.flush_stage();
+                self.flush_stage_deferred();
                 gate = self.article_gate.lock_ok();
                 continue;
             }
@@ -1592,6 +1629,28 @@ impl FileWriter {
     /// load when there is nothing staged, which is the whole of the
     /// no-coalescing case.
     pub(crate) fn flush_stage(&self) -> io::Result<()> {
+        // The open runs go out first either way; a kept error from an
+        // earlier deferred door then wins the answer, being the older.
+        let r = self.flush_stage_runs();
+        if self.deferred_flush_failed.load(Ordering::Acquire) {
+            // Flag and slot move together under the slot's lock, so a
+            // deferred door failing concurrently cannot be left with a
+            // kept error and a lowered flag.
+            let mut kept = self.deferred_flush_err.lock_ok();
+            self.deferred_flush_failed.store(false, Ordering::Release);
+            if let Some(e) = kept.take() {
+                return Err(e);
+            }
+        }
+        r
+    }
+
+    /// The body of [`FileWriter::flush_stage`] without the hand-out of a
+    /// kept error. The deferred door calls this, never `flush_stage`: a
+    /// door that consumed the kept error and put it straight back would
+    /// write nothing, and `gate_enter` loops on "something is still
+    /// staged", so it would spin until the 30 s deadline.
+    fn flush_stage_runs(&self) -> io::Result<()> {
         let Some(stage) = &self.stage else {
             return Ok(());
         };
@@ -1613,6 +1672,44 @@ impl FileWriter {
             r = r.and(self.flush_run_locked(run));
         }
         r
+    }
+
+    /// [`FileWriter::flush_stage`] at a door that has no caller to
+    /// report to: a failure is KEPT for the next door that does, rather
+    /// than dropped (see the `deferred_flush_err` field).
+    fn flush_stage_deferred(&self) {
+        if let Err(e) = self.flush_stage_runs() {
+            self.keep_flush_err(e);
+        }
+    }
+
+    fn keep_flush_err(&self, e: io::Error) {
+        let mut kept = self.deferred_flush_err.lock_ok();
+        kept.get_or_insert(e);
+        self.deferred_flush_failed.store(true, Ordering::Release);
+    }
+
+    /// [`FileWriter::flush_stage`] for a door whose caller may DROP the
+    /// error - the read doors, which a `/stream` or preview probe calls
+    /// as `open_read().ok()?`. It fails exactly where `flush_stage`
+    /// would, but never CLEARS a kept error: the answer it returns is a
+    /// copy, and the original stays for the next write or close door.
+    /// A run this door itself fails to land is retired like any other,
+    /// so that error is kept too rather than handed only to a caller
+    /// that may discard it. No cost when nothing failed: the flag is the
+    /// only thing read.
+    fn flush_stage_sticky(&self) -> io::Result<()> {
+        if let Err(e) = self.flush_stage_runs() {
+            let copy = io::Error::new(e.kind(), e.to_string());
+            self.keep_flush_err(e);
+            return Err(copy);
+        }
+        if self.deferred_flush_failed.load(Ordering::Acquire)
+            && let Some(e) = self.deferred_flush_err.lock_ok().as_ref()
+        {
+            return Err(io::Error::new(e.kind(), e.to_string()));
+        }
+        Ok(())
     }
 
     /// Put this writer's open run on disk NOW.
@@ -1642,13 +1739,23 @@ impl FileWriter {
         // (harmlessly, into a file about to be unlinked) rather than
         // landing after the descriptor closes.
         let _g = self.flush_lock.lock_ok();
-        let mut st = stage.lock_ok();
-        for run in st.take_all() {
-            let (s, e) = (run.start, run.end());
-            drop(run);
-            st.landed(s, e);
+        let mut spans = Vec::new();
+        {
+            let mut st = stage.lock_ok();
+            for run in st.take_all() {
+                let (s, e) = (run.start, run.end());
+                drop(run);
+                st.landed(s, e);
+                spans.push((s, e));
+            }
+            self.staged.store(st.held(), Ordering::Relaxed);
         }
-        self.staged.store(st.held(), Ordering::Relaxed);
+        // A staged article keeps its gate entry until its run is
+        // WRITTEN, and a discarded run is never written - so strike the
+        // entries here, as `flush_runs` does, or they leak (NP-10).
+        for (s, e) in spans {
+            self.gate_leave_range(s, e);
+        }
     }
 
     /// One run, one `pwrite`. The gate entries the run carries are
@@ -1980,7 +2087,7 @@ impl FileWriter {
         // A staged byte is not on disk, so a read that would land on one
         // writes the run out first (see [`stage`]).
         if self.stage_overlaps(offset, offset + buf.len() as u64) {
-            self.flush_stage()?;
+            self.flush_stage_sticky()?;
         }
         read_exact_at(self.handle()?.as_ref().unwrap(), buf, offset)
     }
@@ -2250,16 +2357,6 @@ impl FileWriter {
         Ok(())
     }
 
-    /// Open this file for READING at its current path, taking a custody
-    /// lease for the handle's whole life (sweep 8, M4).
-    ///
-    /// Every by-path live reader goes through here: the lease is what
-    /// makes an external repair able to see, and on Windows revoke, the
-    /// handles standing in its way. Waits out an in-progress repair
-    /// (bounded by `REPAIR_ADMIT_WAIT`) rather than failing
-    /// immediately - par2cmdline on a repairable set is seconds, and a
-    /// player that seeks into one should get its bytes, not a 410.
-    ///
     /// The extractor has DISOWNED this output: the file has been
     /// unlinked and no byte will ever be written through this writer
     /// again. Sticky, and set by every path that takes a writer out of
@@ -2358,12 +2455,27 @@ impl FileWriter {
         self.current_path()
     }
 
+    /// Open this file for READING at its current path, taking a custody
+    /// lease for the handle's whole life (sweep 8, M4).
+    ///
+    /// Every by-path live reader goes through here: the lease is what
+    /// makes an external repair able to see, and on Windows revoke, the
+    /// handles standing in its way. Waits out an in-progress repair
+    /// (bounded by `REPAIR_ADMIT_WAIT`) rather than failing
+    /// immediately - par2cmdline on a repairable set is seconds, and a
+    /// player that seeks into one should get its bytes, not a 410.
+    ///
     /// Opens [`current_path`], never `path`: a verified-name publish
     /// renames the file under the live writer, and the creation name is
     /// ENOENT from that moment (sweep 8, M6).
     ///
+    /// It does NOT refuse an [`abandon`]ed writer: the open succeeds on
+    /// whatever the current path names, and a reader learns of the
+    /// abandon by polling [`is_abandoned`], as the live readers do.
+    ///
     /// [`current_path`]: FileWriter::current_path
-    /// [`park`]: FileWriter::park
+    /// [`abandon`]: FileWriter::abandon
+    /// [`is_abandoned`]: FileWriter::is_abandoned
     pub fn open_read(&self) -> io::Result<(File, ReadLease)> {
         self.open_read_admit(REPAIR_ADMIT_WAIT)
     }
@@ -2386,8 +2498,9 @@ impl FileWriter {
 
     fn open_read_admit(&self, admit: std::time::Duration) -> io::Result<(File, ReadLease)> {
         // The caller gets a raw descriptor and reads the INODE, not this
-        // writer, so nothing downstream can flush for it.
-        self.flush_stage()?;
+        // writer, so nothing downstream can flush for it. Sticky: a
+        // probe that drops this error must not take it from the job.
+        self.flush_stage_sticky()?;
         {
             let mut g = self.custody.st.lock_ok();
             let deadline = std::time::Instant::now() + admit;
@@ -2563,7 +2676,7 @@ impl FileWriter {
         // An external tool's bytes are already on disk; a staged run
         // over the same range would land on top of them.
         if self.stage_overlaps(offset, offset + len) {
-            let _ = self.flush_stage();
+            self.flush_stage_deferred();
         }
         let fresh = self.merge_span(offset, len);
         self.covered.fetch_add(fresh, Ordering::Relaxed);
@@ -2587,7 +2700,7 @@ impl FileWriter {
         // same bytes, which is harmless, but publishing coverage for a
         // range whose staged copy has not landed is not.
         if self.stage_overlaps(offset, offset + len) {
-            self.flush_stage()?;
+            self.flush_stage_sticky()?;
         }
         let fresh = self.merge_span(offset, len);
         self.covered.fetch_add(fresh, Ordering::Relaxed);
@@ -2818,7 +2931,7 @@ pub(crate) use identity::Identity;
 pub use identity::{case_insensitive_dir, file_object_id, is_redundant_link, same_file_object};
 
 mod cowcopy;
-pub use cowcopy::copy_file_cow;
+pub use cowcopy::{copy_file_cow, copy_file_streaming};
 
 // The SECOND route from a path to its block device, for the filesystems
 // that have no `st_dev` to index `/sys/dev/block` with - see
@@ -2858,6 +2971,12 @@ pub use relpath::{
     relpath_within_total, rename_out_under, resolve_out_root, sanitize_filename_capped,
     sanitize_filename_capped_for, sanitize_out_name, sanitize_out_name_for, sanitize_relpath_for,
 };
+
+// Where a member NAME lands, under the downloader's sanitized policy or
+// the CLI's declared one - the one resolver both share (M01, 18 Nov
+// 2026). The module header says why there are two.
+mod membername;
+pub use membername::{NamePolicy, member_out_name, member_out_name_for, member_path};
 
 /// Mark one of our own bookkeeping files or dirs as hidden.
 ///

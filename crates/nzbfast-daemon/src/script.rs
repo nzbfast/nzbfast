@@ -154,15 +154,49 @@ pub fn run_capped_sieve(
 ///    fix warrants (the same reasoning as the kill path below).
 ///  - The same script when the deadline expires. `Child::kill` signals
 ///    the direct child alone, so on unix the child is given its own
-///    process group and the whole group is signalled. Windows keeps the
-///    single-process kill (a job object is the equivalent, and is a
-///    bigger change than this fix warrants).
+///    process group and the whole group is signalled. Windows kills the
+///    process TREE with `taskkill /T /F` and then the child itself (a
+///    job object would be the equivalent, and is a bigger change): with
+///    confinement on, the direct child is the `--nzbfast-confine` helper
+///    and the script its grandchild, and the script policy does not tie
+///    the job's lifetime to the helper, so the bare kill left the script
+///    running past its deadline while the log said "killed" (18 Nov 2026
+///    sweep B200).
 fn run_capped_inner(
     cmd: std::process::Command,
     secs: u64,
     mode: StdoutMode,
 ) -> std::io::Result<(Option<std::process::ExitStatus>, String, String)> {
     run_capped_core(cmd, secs, mode, std::time::Duration::ZERO)
+}
+
+/// The Windows arm of the deadline kill: the whole tree under `child`,
+/// then `child` itself (B200). `taskkill` by its System32 path, not by a
+/// PATH lookup, and with no console window, since the daemon usually has
+/// none. Safe to name the pid: `try_wait` has just returned `None`, so it
+/// has not been reaped and cannot have been recycled.
+#[cfg(windows)]
+fn kill_tree_windows(child: &mut std::process::Child) {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let taskkill = std::env::var_os("SystemRoot")
+        .map(|r| {
+            std::path::PathBuf::from(r)
+                .join("System32")
+                .join("taskkill.exe")
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from("taskkill.exe"));
+    // sandbox-seam-gate: the OS's own taskkill, by its System32 path, run by
+    // the daemon to END a script it already started - it must reach the
+    // script's process tree, which is exactly what a confined child could not.
+    let _ = std::process::Command::new(taskkill)
+        .args(["/T", "/F", "/PID", &child.id().to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    let _ = child.kill();
 }
 
 /// How long the reap waits for a finished script's drains to reach EOF
@@ -297,7 +331,9 @@ fn run_capped_core(
                     let _ = child.kill();
                 }
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            kill_tree_windows(&mut child);
+            #[cfg(not(any(unix, windows)))]
             let _ = child.kill();
             let _ = child.wait();
             break None;
@@ -711,14 +747,42 @@ impl Daemon {
             warn!(target: "script", "{} for {nzo_id}: {m}", script.display());
         }
         if let Some(d) = cmds.final_dir.or(cmds.directory) {
-            info!(
-                target: "script",
-                "{} for {nzo_id}: final dir is now {d} - later scripts in the \
-                 chain see it as NZBPP_FINALDIR",
-                script.display()
+            let config_dirs: Vec<PathBuf> = [&self.settings_path, &self.cfg_path]
+                .iter()
+                .filter_map(|p| p.parent().map(std::path::Path::to_path_buf))
+                .collect();
+            let home = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from);
+            let own = script_writable(self, &[]);
+            let verdict = judge_chain_dir(
+                std::path::Path::new(&d),
+                home.as_deref(),
+                &config_dirs,
+                &own,
             );
-            final_dir.clone_from(&d);
-            directory.clone_from(&d);
+            if let Err(why) = verdict {
+                // DT-08 (Gemini 4 sweep, 10 Nov 2026): the directory is
+                // handed to the NEXT link's sandbox as writable, so a
+                // link could name `$HOME`, `/` or the daemon's own config
+                // folder and grant every later script exactly the writes
+                // confinement exists to refuse.
+                warn!(
+                    target: "script",
+                    "{} for {nzo_id}: ignored [NZB] FINALDIR/DIRECTORY={d} - {why}; \
+                     later scripts in the chain keep the previous directory",
+                    script.display()
+                );
+            } else {
+                info!(
+                    target: "script",
+                    "{} for {nzo_id}: final dir is now {d} - later scripts in the \
+                     chain see it as NZBPP_FINALDIR",
+                    script.display()
+                );
+                final_dir.clone_from(&d);
+                directory.clone_from(&d);
+            }
         }
         for (k, v) in cmds.params {
             // Last writer wins, as NZBGet's parameter list does: a
@@ -745,6 +809,103 @@ impl Daemon {
             );
         }
     }
+}
+
+/// [`chain_dir_refusal`] as the chain applies it: judged twice, as
+/// printed AND as it will be GRANTED (18 Nov 2026 sweep B201). `Ok`
+/// carries the resolved spelling for a caller that wants it; the chain
+/// itself hands later links the spelling the script printed, because a
+/// canonical path is `\\?\C:\...` on Windows and a physical mount path
+/// on a NAS, and later links' path mappings expect what was printed.
+///
+/// `Policy::script` canonicalises every writable path before it reaches
+/// the sandbox profile, so a lexical check alone let link 1 plant
+/// `<job dir>/x -> ~/.ssh` (the job dir is writable to it, and anything
+/// under `own` passes) or, on a case-insensitive volume, print
+/// `~/library/LaunchAgents` - and the next link was granted exactly the
+/// directory the refusal exists to keep out. The resolved check runs
+/// against resolved bases, so `/var` against `/private/var` cannot
+/// refuse a legitimate path. NOT closed: `Policy::script` resolves again
+/// at each spawn, so a background survivor of one link could still swap
+/// the last component for a symlink before the next link starts.
+pub(super) fn judge_chain_dir(
+    raw: &std::path::Path,
+    home: Option<&std::path::Path>,
+    config_dirs: &[PathBuf],
+    own: &[PathBuf],
+) -> Result<PathBuf, &'static str> {
+    if let Some(why) = chain_dir_refusal(raw, home, config_dirs, own) {
+        return Err(why);
+    }
+    let r = crate::sandbox::resolve;
+    let granted = r(raw);
+    let home_r = home.map(r);
+    let config_r: Vec<PathBuf> = config_dirs.iter().map(|c| r(c)).collect();
+    let own_r: Vec<PathBuf> = own.iter().map(|o| r(o)).collect();
+    match chain_dir_refusal(&granted, home_r.as_deref(), &config_r, &own_r) {
+        Some(why) => Err(why),
+        None => Ok(granted),
+    }
+}
+
+/// Why a chain link's `[NZB] FINALDIR=`/`DIRECTORY=` may not become the
+/// directory later links are told about - and are granted writes to
+/// under confinement - or `None` when it may.
+///
+/// A DENY list, not an allow list, and that is the judgement
+/// `sandbox::Policy::script` makes: a library filer moves the payload
+/// to a media tree the daemon has never heard of, and the next link has
+/// to be able to write there. What is refused is the set no payload
+/// belongs in and every persistence trick does: a relative or `..`
+/// path, the filesystem root, the home directory or anything above it,
+/// a dot-directory or `Library` straight under home (`~/.config`,
+/// `~/.ssh`, `~/Library/LaunchAgents`), and the daemon's own config
+/// folder, inside it or above it.
+///
+/// Anything at or under a directory the daemon already lets every script
+/// write (`own`: the download root, the move destinations, the watch
+/// folder) passes first, so a download root that happens to sit inside
+/// the config folder - a container's `/config/downloads` - is not refused
+/// for where it lives.
+pub(super) fn chain_dir_refusal(
+    p: &std::path::Path,
+    home: Option<&std::path::Path>,
+    config_dirs: &[PathBuf],
+    own: &[PathBuf],
+) -> Option<&'static str> {
+    use std::path::Component;
+    if !p.is_absolute() {
+        return Some("not an absolute path");
+    }
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Some("it climbs out with ..");
+    }
+    if own.iter().any(|o| o.parent().is_some() && p.starts_with(o)) {
+        return None;
+    }
+    if p.parent().is_none() {
+        return Some("it is the filesystem root");
+    }
+    if let Some(home) = home.filter(|h| !h.as_os_str().is_empty()) {
+        if home.starts_with(p) {
+            return Some("it is the home folder or above it");
+        }
+        if let Ok(rest) = p.strip_prefix(home)
+            && let Some(Component::Normal(first)) = rest.components().next()
+        {
+            let first = first.to_string_lossy();
+            if first.starts_with('.') || first == "Library" {
+                return Some("it is a settings folder under home");
+            }
+        }
+    }
+    if config_dirs
+        .iter()
+        .any(|c| !c.as_os_str().is_empty() && (c.starts_with(p) || p.starts_with(c)))
+    {
+        return Some("it is the daemon's own settings folder");
+    }
+    None
 }
 
 /// How much JSON [`Daemon::sab_files`] will build. Well under the 128

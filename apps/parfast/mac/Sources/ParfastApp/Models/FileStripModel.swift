@@ -110,11 +110,12 @@ struct FileStripModel: Equatable {
     ///     type's own note: passing the table's filtered rows here is the one way
     ///     to make this chart lie.
     ///
-    /// Keyed by name rather than positional, because the table sorts and filters
+    /// Keyed by row id rather than positional, because the table sorts and filters
     /// its rows and a positional array would have to be re-indexed at the call
     /// site - which is the same offset arithmetic this type exists to keep in one
-    /// place. `SurveyFile.id` is the name already, so the table's row identity and
-    /// this key are the same thing.
+    /// place. `SurveyFile.id` is the table's row identity, so the two are the same
+    /// thing. It is the member's SLOT, not its name: two members may share a name,
+    /// and keyed by name the second strip overwrote the first (PF-14).
     static func build(setStates: [BlockState],
                       files: [SurveyFile]) -> [String: FileStripModel] {
         guard !files.isEmpty, !setStates.isEmpty else { return [:] }
@@ -132,7 +133,7 @@ struct FileStripModel: Equatable {
             // An extra file owns no source blocks and must still appear in the
             // table, so it gets NO strip rather than an empty one.
             guard blocks > 0 else { continue }
-            strips[file.name] = cut(setStates, offset: offset, blocks: blocks,
+            strips[file.id] = cut(setStates, offset: offset, blocks: blocks,
                                     ok: max(0, file.blocks_ok))
             offset += blocks
         }

@@ -74,13 +74,19 @@ pub struct Knobs {
 /// A create's pairing shape, or `None` for anything that can never pair:
 /// another job kind, a create over no file or several, a `-f` create (the
 /// fused route is written for exponent 0 only), or a spec the planner
-/// refuses. This reads the filesystem (the source's length), so a caller
-/// holding a lock the host's polls also take must not call it under that
-/// lock.
+/// refuses. This WALKS the sources (a full expansion, then the planner's
+/// preview, which expands again), so a caller holding a lock the host's
+/// polls also take must not call it under that lock, and the scheduler
+/// asks only when the answer can matter (`queue::start_due`).
 pub fn shape_of(spec: &JobSpec, settings: &Settings) -> Option<PairShape> {
     let JobSpec::Create { create } = spec else {
         return None;
     };
+    #[cfg(test)]
+    SHAPE_READS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(create.output.clone());
     if create.first_recovery_block != 0 {
         return None;
     }
@@ -101,17 +107,39 @@ pub fn shape_of(spec: &JobSpec, settings: &Settings) -> Option<PairShape> {
     let [only] = expanded.members.as_slice() else {
         return None;
     };
-    let preview = planner::preview(create).ok()?;
+    let preview = planner::preview_under(create, settings).ok()?;
     Some(PairShape {
         length: only.length,
         block_size: preview.block_size,
         recovery_blocks: preview.recovery_blocks,
         knobs: Knobs {
-            threads: create.perf.threads.or(settings.performance.threads),
-            memory_mb: create.perf.memory_mb.or(settings.performance.memory_mb),
+            threads: crate::runner::knob(create.perf.threads, settings.performance.threads),
+            memory_mb: crate::runner::knob(create.perf.memory_mb, settings.performance.memory_mb),
             fast_solver: settings.performance.fast_solver,
         },
     })
+}
+
+/// Every create output [`shape_of`] walked for, in this process, so a
+/// test can count the walks of ITS create (the lib runs in one process).
+#[cfg(test)]
+pub(crate) static SHAPE_READS: std::sync::Mutex<Vec<std::path::PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Whether `spec` COULD have a pairing shape, from its spec and one stat,
+/// without walking anything: a create of one source that is an ordinary
+/// file, at exponent 0. [`shape_of`] walks the sources (a folder of 200,000
+/// files included) to find out, and the scheduler asks it every 100 ms
+/// while a create waits; when every slot is taken a create can start only
+/// by pairing, so this is asked first (Mythos sweep review of G-F7: the
+/// first fix bailed only when nothing running could pair, and a running
+/// single-file create always can).
+pub fn could_pair(spec: &JobSpec) -> bool {
+    let JobSpec::Create { create } = spec else {
+        return false;
+    };
+    create.first_recovery_block == 0
+        && matches!(create.sources.as_slice(), [only] if std::fs::metadata(&only.path).is_ok_and(|m| m.is_file()))
 }
 
 /// The machine as the scheduler reads it at the moment of deciding.
@@ -388,7 +416,13 @@ mod tests {
         let mut s = Settings::default();
         s.performance.threads = Some(6);
         s.performance.fast_solver = true;
-        let got = shape_of(&JobSpec::Create { create: one }, &s).expect("shape");
+        let got = shape_of(
+            &JobSpec::Create {
+                create: one.clone(),
+            },
+            &s,
+        )
+        .expect("shape");
         assert_eq!(
             got.knobs,
             Knobs {
@@ -396,6 +430,42 @@ mod tests {
                 memory_mb: None,
                 fast_solver: true
             }
+        );
+        // A job's `Some(0)` is Auto, so the Settings pane's figure stands
+        // (19 Nov 2026 sweeps N-APP-06 / F32): it used to shadow the 6 and
+        // then read as Auto, and a `Some(0)` in Settings to differ from
+        // `None` for two identical Auto creates.
+        let mut zero = one.clone();
+        zero.perf.threads = Some(0);
+        zero.perf.memory_mb = Some(0);
+        let got = shape_of(
+            &JobSpec::Create {
+                create: zero.clone(),
+            },
+            &s,
+        )
+        .expect("shape");
+        assert_eq!(got.knobs.threads, Some(6));
+        let mut auto = Settings::default();
+        auto.performance.threads = Some(0);
+        auto.performance.memory_mb = Some(0);
+        let a = shape_of(&JobSpec::Create { create: zero }, &auto).expect("shape");
+        let b = shape_of(
+            &JobSpec::Create {
+                create: one.clone(),
+            },
+            &Settings::default(),
+        )
+        .expect("shape");
+        assert_eq!(a.knobs, b.knobs, "two Auto creates have one shape");
+        // And the preview's memory budget is the Settings pane's 512 MiB.
+        let mut capped = Settings::default();
+        capped.performance.memory_mb = Some(512);
+        let mut asks_auto = one.clone();
+        asks_auto.perf.memory_mb = Some(0);
+        assert_eq!(
+            planner::job_budget_total(&asks_auto, &capped),
+            nzbkit::mem::MemBudget::with_total(512 << 20).total
         );
         let _ = std::fs::remove_dir_all(&d);
     }

@@ -176,7 +176,9 @@ pub fn write_rev_volumes(
 
         let mut offset = 0u64;
         while offset < shard_len {
-            let take = window.min((shard_len - offset) as usize);
+            // Clamp in u64 BEFORE narrowing, as below at `crc_range`
+            // (nzbfast-local change, 10 Nov 2026, Gemini4 sweep VC-07).
+            let take = (shard_len - offset).min(window as u64) as usize;
             for row in &mut parity {
                 row[..take].fill(0);
             }
@@ -295,7 +297,8 @@ pub fn data_volume_matches(path: &Path, slot: &crate::rar50::Rev5DataVolume) -> 
     let mut buf = vec![0u8; 256 * 1024];
     let mut offset = 0u64;
     while offset < slot.file_size {
-        let take = buf.len().min((slot.file_size - offset) as usize);
+        // Clamp in u64 BEFORE narrowing (VC-07; see above).
+        let take = (slot.file_size - offset).min(buf.len() as u64) as usize;
         if source.read_at(offset, &mut buf[..take]).is_err() {
             return false;
         }

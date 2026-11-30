@@ -37,7 +37,7 @@ final class VerifyModel: ObservableObject {
     /// Block index the pointer is over, for the hover readout.
     @Published var hoverCell: BlockMapHover?
 
-    /// Each member's own slice of the block map, keyed by file name (chart (c) of
+    /// Each member's own slice of the block map, keyed by row id (chart (c) of
     /// the 12 Sep 2026 prettiness review section 4). Empty when the survey's block
     /// totals do not reconcile with the strip, which is `FileStripModel`'s refusal
     /// arm and leaves every row with the `29 / 32` figure it had before this
@@ -49,7 +49,8 @@ final class VerifyModel: ObservableObject {
     /// table draws would slide every surviving strip onto another file's blocks
     /// and draw a confident picture of the wrong file. A dictionary rather than an
     /// array is what makes that mistake unavailable at the call site - the table
-    /// looks a row up BY NAME, so no index survives the filter to be got wrong.
+    /// looks a row up BY ITS ID (the slot; a name can repeat, PF-14), so no index
+    /// survives the filter to be got wrong.
     @Published private(set) var strips: [String: FileStripModel] = [:]
 
     /// The survey the strips were cut from, so a settled table at ten snapshots a
@@ -85,6 +86,11 @@ final class VerifyModel: ObservableObject {
     }
 
     func setTarget(_ path: String) {
+        // "Scan another folder" picks belong to the set they were added for.
+        // Kept across a switch, set A's folders were scanned for set B and
+        // every set after it (19 Nov 2026 sweep, F38). Reopening the SAME set
+        // keeps them.
+        if path != par2Path { extraDirs = [] }
         par2Path = path
         excluded = []
         autoRepairPending = false
@@ -179,6 +185,41 @@ final class VerifyModel: ObservableObject {
         case .hashing: return S.verifyFileHashing
         case .pending: return S.verifyFilePending
         }
+    }
+
+    // MARK: - The table's selection, resolved
+
+    /// The rows a table selection names. The selection holds row IDS - a
+    /// slot-backed row's id is `#<slot>`, because two members may share a name
+    /// (PF-14) - and the context menu treated those ids as file names: Reveal
+    /// built `<folder>/#0` and Rename looked for a member literally called `#0`
+    /// (18 Nov 2026 sweep, 19). Slotless mock rows fall back to their name,
+    /// which is what hid it. Every consumer resolves through here instead.
+    static func files(selected ids: Set<String>, in survey: Survey?) -> [SurveyFile] {
+        guard let survey else { return [] }
+        return survey.files.filter { ids.contains($0.id) }
+    }
+
+    /// Where Reveal should point for one row: the file actually on disk, which
+    /// for a misnamed member is the name it was found under.
+    static func revealPath(for file: SurveyFile, in survey: Survey) -> String {
+        let onDisk = file.found_as ?? file.name
+        if onDisk.hasPrefix("/") { return onDisk }
+        return (survey.folder as NSString).appendingPathComponent(onDisk)
+    }
+
+    /// The path Reveal opens for this selection, or nil when it names no row.
+    func revealPath(selected ids: Set<String>) -> String? {
+        guard let survey,
+              let file = Self.files(selected: ids, in: survey)
+                .min(by: { ($0.slot ?? Int.max, $0.name) < ($1.slot ?? Int.max, $1.name) })
+        else { return nil }
+        return Self.revealPath(for: file, in: survey)
+    }
+
+    /// Whether Rename applies: some selected ROW is misnamed.
+    func canRename(selected ids: Set<String>) -> Bool {
+        Self.files(selected: ids, in: survey).contains { $0.status == .misnamed }
     }
 
     func toggleExcluded(_ names: some Collection<String>) {

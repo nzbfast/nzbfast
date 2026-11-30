@@ -885,6 +885,14 @@ pub fn is_moderation(subject: &str) -> bool {
 /// the stored high-water mark (keyed `spots:<group>` so it never collides
 /// with a release-index scan of the same group; `server_host` is the host
 /// `conn` talks to - article numbers are per server, A8).
+///
+/// A stored mark above the server's `high` (a renumbered spool) is read
+/// here as "up to date" and nothing is scanned; the caller resets such a
+/// mark first, with the same rule the release scanner uses but a spot
+/// group's much smaller slack - a mark more than 10,000 articles above
+/// `high` is re-seeded (`nzbfast-meta`'s `reset_stale_spot_mark` and
+/// `SPOT_STALE_MARK_SLACK`, bug sweep 20 Nov 2026, indexer-2). This
+/// crate cannot see that rule, so it does not repeat it.
 pub async fn scan_spots(
     conn: &mut Connection,
     ix: &mut Index,
@@ -907,11 +915,21 @@ pub async fn scan_spots(
         backfill_floor
     };
     let mut sum = SpotScanSummary::default();
+    // The FIRST forward scan records where it started, deepen on or off,
+    // so the deepening leg's floor never has to be recomputed from
+    // whatever the backfill setting says later (B064, below). Written
+    // with the first chunk's high mark, so a scan that dies before
+    // reading anything leaves neither.
+    let mut seed_low = mark == 0 && ix.low_water(&mark_key, server_host) == 0;
     while low <= g.high {
         let hi = low.saturating_add(OVER_CHUNK - 1).min(g.high);
         let entries = conn.over(low, hi).await?;
         ingest_over(ix, &entries, &mut sum)?;
         ix.set_high_water(&mark_key, server_host, hi)?;
+        if seed_low {
+            ix.set_low_water(&mark_key, server_host, backfill_floor)?;
+            seed_low = false;
+        }
         if hi >= g.high {
             break;
         }
@@ -932,13 +950,20 @@ pub async fn scan_spots(
     if deepen == 0 {
         return Ok(sum);
     }
-    // An install that scanned before this existed has no low-water mark.
-    // Seeding it at today's backfill floor re-reads a band we already
-    // hold (insert_spot is ON CONFLICT DO NOTHING, so that costs OVER
-    // traffic once and nothing else) and, because `g.high` only ever
-    // rises, that floor is at or above the one the first backfill used
-    // - so the walk down passes through it and no band is skipped.
+    // A mark with no low-water mark is a group whose first scan predates
+    // the seed above (an install from before the deepen leg, or a scan
+    // with deepen off before this fix). Where that scan started is not
+    // recorded anywhere, so the floor is the forward mark itself: the
+    // walk down re-reads the band the forward leg already holds
+    // (insert_spot is ON CONFLICT DO NOTHING, so that costs OVER traffic
+    // once and nothing else) and cannot skip any of it. It used to seed
+    // at TODAY's backfill floor on the argument that `g.high` only rises
+    // - which forgot the backfill can rise too: raise spot_backfill past
+    // the group's growth and the band between the new floor and the
+    // first scan's start was never read by either leg, silently (bug
+    // sweep 18 Nov 2026, B064).
     let floor = match ix.low_water(&mark_key, server_host) {
+        0 if mark > 0 => mark.saturating_add(1).min(g.high.saturating_add(1)),
         0 => backfill_floor,
         n => n,
     };
@@ -1877,6 +1902,61 @@ mod tests {
 
         conn.quit().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The deepening floor is where the first scan STARTED, not today's
+    /// backfill floor. Raising spot_backfill after a scan with deepen off
+    /// used to seed the walk below a band neither leg ever read - here
+    /// articles 2 and 3 (bug sweep 18 Nov 2026, B064). A mark left with
+    /// no low-water mark by an older scan walks down from the mark.
+    #[tokio::test]
+    async fn a_raised_backfill_cannot_skip_a_band_of_spot_history() {
+        let key = test_key();
+        let overview: Vec<OverRow> = (1..=6u64)
+            .map(|n| {
+                let title = format!("Band Release {n}");
+                let s = make_spot_for(&key, &title, 7, &format!("<band{n}@spot.net>"));
+                OverRow {
+                    number: n,
+                    subject: title,
+                    from: s.from,
+                    message_id: s.msgid,
+                    bytes: 500,
+                }
+            })
+            .collect();
+        let srv =
+            MockServer::start_full(HashMap::new(), HashMap::new(), overview, Chaos::default())
+                .await;
+        let (mut conn, _) = Connection::connect(&srv.server_config()).await.unwrap();
+        for legacy in [false, true] {
+            let dir = std::env::temp_dir()
+                .join(format!("nzbfast-spotband-{legacy}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut ix = Index::open(&dir.join("index.db")).unwrap();
+            scan_spots(&mut conn, &mut ix, "free.pt", "mock", 2, 0)
+                .await
+                .unwrap();
+            assert_eq!(ix.spot_stats().unwrap(), 3);
+            if legacy {
+                ix.set_low_water("spots:free.pt", "mock", 0).unwrap();
+            } else {
+                assert_eq!(ix.low_water("spots:free.pt", "mock"), 4);
+            }
+            let sum = scan_spots(&mut conn, &mut ix, "free.pt", "mock", 4, 6)
+                .await
+                .unwrap();
+            assert_eq!(
+                ix.spot_stats().unwrap(),
+                6,
+                "legacy={legacy}: a band of history was skipped"
+            );
+            assert_eq!(sum.depth_left, 0);
+            drop(ix);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        conn.quit().await;
     }
 
     /// A verified From and Subject copied onto a FRESH article is not

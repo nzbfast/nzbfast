@@ -125,11 +125,30 @@ impl Sink {
         self.line(Level::Terse, line);
     }
 
+    /// A STDOUT line that no `-q` silences.
+    ///
+    /// For the notices par2cmdline itself prints whatever the noise
+    /// level, because they say that something the user named is NOT in
+    /// the set: its `CheckValuesAndSetDefaults` writes `Skipping 0 byte
+    /// file:` and `Ignoring out of basepath source file:` with a bare
+    /// `std::cout`, so `par2 c -q -q` still prints them (measured on
+    /// 1.3.0 and Turbo 1.5.0, Mythos sweep M45). They are stdout and not
+    /// [`Sink::err`] because that is where the reference puts them and a
+    /// caller parsing its stdout looks there.
+    pub fn always(&mut self, line: &str) {
+        self.emit(line);
+    }
+
     /// A line at an explicit level.
     pub fn line(&mut self, level: Level, line: &str) {
         if !self.shows(level) {
             return;
         }
+        self.emit(line);
+    }
+
+    /// Write one stdout line, past the ladder.
+    fn emit(&mut self, line: &str) {
         if let Some(tap) = self.tap.as_mut() {
             tap(line, false);
             return;

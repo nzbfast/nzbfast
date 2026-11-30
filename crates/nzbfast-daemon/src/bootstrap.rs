@@ -1073,6 +1073,29 @@ pub fn redeem_handoff_from(
     })
 }
 
+/// Could a `POST /handoff` from `peer` redeem anything right now? A
+/// loopback peer, and a slot holding a token still inside its TTL - the
+/// two conditions `redeem_handoff_from` refuses on before it looks at the
+/// token. Asked BEFORE the body is read (DT-28), so a request that is
+/// refused whatever it carries never costs a worker its body read. A
+/// spent token still counts as live: its second presentation is the
+/// `Replay` that rotates the key.
+pub fn handoff_worth_reading(peer: Option<std::net::SocketAddr>) -> bool {
+    handoff_worth_reading_in(&HANDOFF, peer)
+}
+
+/// [`handoff_worth_reading`] against a given slot, for the tests.
+pub fn handoff_worth_reading_in(
+    slot: &Mutex<Option<Handoff>>,
+    peer: Option<std::net::SocketAddr>,
+) -> bool {
+    peer.is_some_and(|p| p.ip().to_canonical().is_loopback())
+        && slot
+            .lock_ok()
+            .as_ref()
+            .is_some_and(|h| h.born.elapsed() <= HANDOFF_TTL)
+}
+
 /// The exact command line [`open_dashboard`] spawns.
 ///
 /// Split out from the spawn, and given the key rather than a token, so a
@@ -1132,6 +1155,19 @@ pub fn route_handoff(mut req: tiny_http::Request, d: &Arc<Daemon>) {
     use std::io::Read as _;
     if req.method() != &tiny_http::Method::Post {
         let _ = req.respond(tiny_http::Response::from_string("").with_status_code(405));
+        return;
+    }
+    // DT-28: refused BEFORE the body is read when no token could be
+    // redeemed anyway - a peer off the box, or a run with no live
+    // handoff (every run but the first). The read used to come first,
+    // so any host that could reach a `--bind 0.0.0.0` daemon held a
+    // worker for the body's whole grace period with a request that was
+    // always going to be refused.
+    if !handoff_worth_reading(req.remote_addr().copied()) {
+        let _ = d.note_auth_failure(peer_ip(&req), "handoff");
+        let _ = req.respond(
+            json_resp(json!({"status": false, "error": "API Key Required"})).with_status_code(403),
+        );
         return;
     }
     // A token is 48 hex characters. The cap is what stops an unauthorized
@@ -1251,6 +1287,16 @@ pub fn open_dashboard(port: u16, tls: bool, key: Option<String>) {
 /// Overlay dashboard-saved settings (settings.json) onto the launch
 /// flags: a value once changed in the UI wins on every later launch,
 /// until its key is deleted from the file.
+/// A stored `quota_period` as the ledger reads it: `d`, `w` or `m`, or
+/// `None` to keep the launch default.
+fn saved_quota_period(v: &str) -> Option<char> {
+    v.trim()
+        .chars()
+        .next()
+        .map(|c| c.to_ascii_lowercase())
+        .filter(|c| matches!(c, 'd' | 'w' | 'm'))
+}
+
 pub fn apply_saved_settings(opts: &mut ServeOpts, path: &std::path::Path) {
     let saved = load_settings(path);
     // `fast_final_check` defaults ON as of 15 Sep 2026, matching
@@ -1330,14 +1376,18 @@ pub fn apply_saved_settings(opts: &mut ServeOpts, path: &std::path::Path) {
         // value clears, and a one-script value is a plain path.
         opts.script = opt_path(v);
     }
+    // The setters' own ranges, applied to the stored value too: a
+    // hand-edited settings.json is not validated anywhere else, and a
+    // bare `as usize` wraps a large u64 on a 32-bit target (Gemini 4
+    // sweep 10 Nov 2026, DT-18).
     if let Some(v) = n("connections") {
-        opts.connections = (v as usize).max(1);
+        opts.connections = v.clamp(1, 999) as usize;
     }
     if let Some(v) = n("window") {
-        opts.window = (v as usize).max(1);
+        opts.window = v.clamp(1, 64) as usize;
     }
     if let Some(v) = n("decoders") {
-        opts.decoders = (v as usize).max(1);
+        opts.decoders = v.clamp(1, 128) as usize;
     }
     if let Some(v) = b("fast_verify") {
         opts.fast_verify = v;
@@ -1381,7 +1431,11 @@ pub fn apply_saved_settings(opts: &mut ServeOpts, path: &std::path::Path) {
     if let Some(v) = n("quota") {
         opts.quota = (v > 0).then_some(v);
     }
-    if let Some(v) = s("quota_period").and_then(|v| v.chars().next()) {
+    // Lower-cased and checked, the way the setter takes it: a `"M"`
+    // hand-written into settings.json fell through the ledger's
+    // `_ =>` arm and reset the quota DAILY (Gemini 4 sweep 10 Nov 2026,
+    // DT-17).
+    if let Some(v) = s("quota_period").and_then(saved_quota_period) {
         opts.quota_period = v;
     }
     if let Some(v) = n("speedlimit") {
@@ -1464,6 +1518,18 @@ mod update_settings_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// DT-17 (Gemini 4 sweep, 10 Nov 2026): a period stored in capitals
+    /// keeps its meaning, and one that is not a period keeps the default
+    /// rather than becoming a daily reset.
+    #[test]
+    fn a_stored_quota_period_is_read_as_the_setter_takes_it() {
+        assert_eq!(saved_quota_period("M"), Some('m'));
+        assert_eq!(saved_quota_period("Weekly"), Some('w'));
+        assert_eq!(saved_quota_period(" d"), Some('d'));
+        assert_eq!(saved_quota_period("x"), None);
+        assert_eq!(saved_quota_period(""), None);
     }
 
     /// A16: a settings.json that is valid JSON but not an object loaded

@@ -1991,6 +1991,91 @@ fn every_read_back_door_sees_staged_bytes() {
     );
 }
 
+/// A run that fails to land at a door with no caller to tell (the flush
+/// inside `prefix_hash`, `gate_enter`, `note_repaired`) is KEPT and handed
+/// to the next door that has one (sweep 30 Nov 2026, item 28). Before,
+/// the run was retired, nothing was left staged, and `sync` answered Ok
+/// over it. The failure here is the extraction bomb budget tripping
+/// inside the deferred flush, which is exactly the error that must abort
+/// the job and was the one being dropped.
+#[test]
+fn a_deferred_flush_failure_reaches_the_next_close_door() {
+    // The window's charge is a PROCESS gauge, and `cargo test --lib`
+    // runs this whole crate in one process (CONTRIBUTING.md's one-process
+    // oracle): every FileWriter-level staging test takes this guard so
+    // no two of them can have runs open at the same instant, which is
+    // what `staged_bytes_are_charged_to_the_gauge_and_released` reads.
+    let _gauge = crate::memgauge::one_gauge_test_at_a_time();
+
+    let dir = stage_dir("coalesce-deferred-err");
+    let budget = std::sync::Arc::new(WriteBudget::new(2));
+    // Declared larger than what is written so the completion rule stays
+    // out of it, and held busy so the last-one-out flush does too: the
+    // run is still open when `prefix_hash` is asked.
+    let w = FileWriter::create(&dir.join("bomb.bin"), 1 << 20)
+        .unwrap()
+        .coalescing(true)
+        .with_budget(budget)
+        .with_prefix_hash();
+    let busy = w.hold_busy();
+    w.write_article_at(0, b"abcd")
+        .expect("staged, so nothing is charged yet");
+    assert_eq!(w.staged_bytes(), 4, "the run is open");
+    // The door with no caller to tell: its flush trips the budget.
+    let _ = w.prefix_hash();
+    assert_eq!(w.staged_bytes(), 0, "the failed run was retired");
+    drop(busy);
+    let err = w
+        .sync()
+        .expect_err("the failed run must reach the next close door");
+    assert_eq!(
+        err.kind(),
+        io::ErrorKind::StorageFull,
+        "the kept error is the budget's own: {err}"
+    );
+    // Handed out ONCE: the door that reported it has consumed it.
+    w.sync()
+        .expect("a kept error is reported once, not forever");
+}
+
+/// The kept error is STICKY across the read doors (review of sweep 30
+/// Nov 2026 item 28). A `/stream` or preview probe opens the in-progress
+/// file as `open_read().ok()?`, so a read door that handed the kept
+/// error out and cleared it would lose it before the job's own close
+/// door looked. The read doors fail, and the close door still reports.
+#[test]
+fn a_deferred_flush_failure_survives_a_read_door_that_drops_it() {
+    let _gauge = crate::memgauge::one_gauge_test_at_a_time();
+
+    let dir = stage_dir("coalesce-deferred-sticky");
+    let budget = std::sync::Arc::new(WriteBudget::new(2));
+    let w = FileWriter::create(&dir.join("bomb.bin"), 1 << 20)
+        .unwrap()
+        .coalescing(true)
+        .with_budget(budget)
+        .with_prefix_hash();
+    let busy = w.hold_busy();
+    w.write_article_at(0, b"abcd")
+        .expect("staged, so nothing is charged yet");
+    let _ = w.prefix_hash();
+    assert_eq!(w.staged_bytes(), 0, "the failed run was retired");
+    // The probe's shape: the read door's answer is thrown away.
+    let probe = w.try_open_read();
+    assert!(probe.is_err(), "a read door over a lost run fails too");
+    let _ = probe.ok();
+    drop(busy);
+    let err = w
+        .sync()
+        .expect_err("a read door must not consume the kept error");
+    assert_eq!(
+        err.kind(),
+        io::ErrorKind::StorageFull,
+        "the close door gets the budget's own error: {err}"
+    );
+    w.sync()
+        .expect("the close door that reported it has consumed it");
+}
+
 /// A writer that is simply DROPPED - a slot torn down on an error path -
 /// still lands its run; a writer that was ABANDONED throws it away,
 /// because the file it belongs to has been unlinked.
@@ -2034,6 +2119,12 @@ fn drop_lands_the_run_and_abandon_close_throws_it_away() {
         w.writes(),
         0,
         "an unlinked file's run is the one run this module discards"
+    );
+    // NP-10: a discarded run is never written, so its articles' gate
+    // entries are struck here or they leak.
+    assert!(
+        w.article_gate.lock_ok().inflight.is_empty(),
+        "discarding a run strikes its articles' in-flight entries"
     );
 }
 

@@ -186,6 +186,14 @@ pub(crate) async fn reclassify_pending_rows(
     db: &std::path::Path,
     cats: &[nzbkit::categories::CustomCategory],
 ) {
+    // The gate every other maintenance leg of the pass takes: an index
+    // that is switched off or wiped must not be re-created by a raw
+    // `Index::open` here, and a whole-table sweep must not start under a
+    // running download (Gemini 4 sweep 10 Nov 2026, DT-25). The pending
+    // flag stays raised, so the sweep runs on the first pass that may.
+    if !daemon2.db_maintenance_ok() {
+        return;
+    }
     if daemon2.reclassify_pending.swap(false, Ordering::Relaxed) {
         let cats2 = cats.to_vec();
         let db2 = db.to_path_buf();

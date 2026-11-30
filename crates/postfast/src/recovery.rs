@@ -343,6 +343,10 @@ pub fn build(profile: &Profile, sources: &[SourceFile]) -> Result<Recovered, Rec
     }
     let base = base_name(sources, &primary);
     let mut files = create(&stage, sources, &primary, &base, profile)?;
+    // The PRIMARY set's files, which are the only ones `hostile_names`
+    // patches: every set below is over other members and carries no
+    // FileDesc for a primary one (Mythos 18 Nov sweep B156).
+    let primary_files = files.len();
     if !second.is_empty() {
         // A DISTINCT base, or the two sets would write over each
         // other's index in the same directory and the post would carry
@@ -376,7 +380,7 @@ pub fn build(profile: &Profile, sources: &[SourceFile]) -> Result<Recovered, Rec
         files.extend(create_outer_set(profile, &files, &base)?);
     }
 
-    let renamed = apply_hostile_names(profile, sources, &primary, &mut files)?;
+    let renamed = apply_hostile_names(profile, sources, &primary, &mut files, primary_files)?;
 
     // P10: the DECOY, last of all. After `apply_hostile_names` because
     // that patch walks every file of the set rewriting FileDesc packets
@@ -856,7 +860,12 @@ pub(crate) fn create(
         // any volumes. Read off the name rather than off the position
         // so a second set in the same list cannot be misread, and so a
         // reader of a failing expectation can see WHY a file is parity.
-        let parity = n.contains(".vol");
+        // By EXACT match against the one index name par2gen writes
+        // (`{base}.par2`), not by a ".vol" substring: a base that itself
+        // carries ".vol" (`Show.vol2`) made the index read as a volume,
+        // where the client's own classifier calls it an index (Mythos 18
+        // Nov sweep B152).
+        let parity = n != format!("{base}.par2");
         out.push(RecoveryFile {
             name: n,
             bytes,
@@ -911,7 +920,11 @@ pub(crate) fn set_over_one_file(
 }
 
 /// P6: patch each `hostile_names` entry over the FileDesc of the
-/// covered member at the same position, in every file of the set.
+/// covered member at the same position, in every file of the PRIMARY
+/// set - `files[..primary]`. The rest of `files` (a second set, a
+/// foreign set, an outer set) is read only for the name-collision
+/// check: those sets are over other members and carry no FileDesc for
+/// a primary one.
 ///
 /// Returns the (source index, patched name) pairs so the expectation
 /// can be derived from them.
@@ -920,6 +933,7 @@ fn apply_hostile_names(
     sources: &[SourceFile],
     members: &[usize],
     files: &mut [RecoveryFile],
+    primary: usize,
 ) -> Result<Vec<(usize, String)>, RecoveryError> {
     let hostile = &profile.recovery.hostile_names;
     if hostile.is_empty() {
@@ -932,14 +946,25 @@ fn apply_hostile_names(
         });
     }
     let mut out = Vec::with_capacity(hostile.len());
+    let set_names: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
     for (pos, name) in hostile.iter().enumerate() {
         check_expressible(name, sources, hostile)?;
+        // ...and the set's own files: a member renamed to `movie.par2`
+        // lands on the index's name in the download directory (Gemini 4
+        // sweep PF-26).
+        if set_names.iter().any(|n| n == name) {
+            return Err(RecoveryError::HostileNameNotExpressible {
+                name: name.clone(),
+                why: "is the name of one of the recovery set's own files, so the member and \
+                      that file land on one path",
+            });
+        }
         let idx = members[pos];
-        for f in files.iter_mut() {
+        for f in files[..primary].iter_mut() {
             // A member may be absent from a file only if a future
             // selection stops repeating critical packets; today every
-            // file of every set carries every FileDesc, so a miss is a
-            // real failure and `rename_filedesc` reports it.
+            // file of THIS set carries every FileDesc of its members, so
+            // a miss is a real failure and `rename_filedesc` reports it.
             par2patch::rename_filedesc(&mut f.bytes, &sources[idx].rel, name)?;
         }
         out.push((idx, name.clone()));
@@ -1444,6 +1469,90 @@ mod tests {
         assert_eq!(r.files.len(), 1);
         assert!(r.files[0].decoy);
         assert!(r.covered.is_empty(), "no set covers anything here");
+    }
+
+    /// Mythos 18 Nov sweep B152: the parity flag was read as
+    /// `name.contains(".vol")`, so a base that itself carried ".vol"
+    /// (`Show.vol2.mkv` gives the base `Show.vol2`) flagged the INDEX as
+    /// a volume. The client's own classifier (`nzbkit::nzb`'s
+    /// `par2_vol_suffix`) calls `Show.vol2.par2` an index, so a layout
+    /// that disagreed graded a correct client red.
+    #[test]
+    fn a_base_name_carrying_vol_does_not_make_the_index_parity() {
+        let (_, r) = built(
+            "{ name = \"Show.vol2.mkv\", bytes = 65536 }",
+            "[recovery]\nkind = \"par2\"\nredundancy_pct = 0\n",
+        );
+        assert_eq!(names_of(&r), vec!["Show.vol2.par2"]);
+        assert!(!r.files[0].parity, "the index carries no recovery slices");
+
+        let (_, r) = built(
+            "{ name = \"Show.vol2.mkv\", bytes = 65536 }",
+            "[recovery]\nkind = \"par2\"\nredundancy_pct = 20\n",
+        );
+        assert_eq!(r.files[0].name, "Show.vol2.par2");
+        assert!(!r.files[0].parity, "{:?}", names_of(&r));
+        assert_eq!(r.files.iter().filter(|f| !f.parity).count(), 1);
+        assert!(
+            r.files[1..]
+                .iter()
+                .all(|f| f.parity && f.name.starts_with("Show.vol2.vol")),
+            "{:?}",
+            names_of(&r)
+        );
+    }
+
+    /// Mythos 18 Nov sweep B156: `hostile_names` beside a SECOND set
+    /// patched every file of every set, so the first `-b` file - which
+    /// carries no FileDesc for a primary member - failed the build with
+    /// a false "no FileDesc is named" refusal. The patch is the primary
+    /// set's; the second set is left exactly as the creator wrote it.
+    #[test]
+    fn hostile_names_beside_a_second_set_patch_only_the_primary_set() {
+        let files = "{ name = \"a-long-member-name.bin\", bytes = 32768 }, \
+                     { name = \"b.bin\", bytes = 8192 }";
+        let set = "[recovery]\nkind = \"par2\"\nredundancy_pct = 20\n\
+                   covers = [\"a-long-member-name.bin\"]\nsecond_covers = [\"b.bin\"]\n";
+        let (_, clean) = built(files, set);
+        let (_, r) = built(files, &format!("{set}hostile_names = [\"sub/a.bin\"]\n"));
+        assert_eq!(r.renamed, vec![(0, "sub/a.bin".to_string())]);
+        assert_eq!(r.files.len(), clean.files.len());
+        for (f, c) in r.files.iter().zip(&clean.files) {
+            let set = nzbkit::par2::Par2Set::parse(&[&f.bytes]).expect("parses");
+            if set.files.iter().any(|x| x.name == "b.bin") {
+                assert_eq!(f.bytes, c.bytes, "{} was patched", f.name);
+            } else {
+                assert!(
+                    set.files.iter().any(|x| x.name == "sub/a.bin"),
+                    "{} was not patched",
+                    f.name
+                );
+            }
+        }
+    }
+
+    /// B156's twin: the same patch beside a FOREIGN set, whose files
+    /// describe phantom members and carry no primary FileDesc either.
+    #[test]
+    fn hostile_names_beside_a_phantom_set_patch_only_the_primary_set() {
+        let files = "{ name = \"a-long-member-name.bin\", bytes = 32768 }";
+        let set = "[recovery]\nkind = \"par2\"\nredundancy_pct = 20\n\
+                   phantom_covers = [{ name = \"Ghost.bin\", bytes = 40000 }]\n";
+        let (_, clean) = built(files, set);
+        let (_, r) = built(files, &format!("{set}hostile_names = [\"sub/a.bin\"]\n"));
+        assert_eq!(r.renamed, vec![(0, "sub/a.bin".to_string())]);
+        for (f, c) in r.files.iter().zip(&clean.files) {
+            let set = nzbkit::par2::Par2Set::parse(&[&f.bytes]).expect("parses");
+            if set.files.iter().any(|x| x.name == "Ghost.bin") {
+                assert_eq!(f.bytes, c.bytes, "{} was patched", f.name);
+            } else {
+                assert!(
+                    set.files.iter().any(|x| x.name == "sub/a.bin"),
+                    "{}",
+                    f.name
+                );
+            }
+        }
     }
 
     /// A decoy shorter than the genuine head it carries is refused with

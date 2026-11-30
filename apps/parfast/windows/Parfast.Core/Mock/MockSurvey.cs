@@ -183,16 +183,29 @@ public static class MockSurvey
         return runs;
     }
 
+    /// <summary>The longest strip <see cref="Decode"/> expands: the core's STRIP_CAP.</summary>
+    public const long MaxDecodedBlocks = 1L << 20;
+
     /// <summary>The inverse, used by the block map control and by the tests.</summary>
     public static BlockState[] Decode(IReadOnlyList<int[]> runs)
     {
-        var total = 0;
+        // A long, and refused past the core's own strip cap: a run's length is
+        // wire data, and an int sum threw OverflowException (or wrapped) while a
+        // large one allocated one entry per block (Gemini 4 sweep PF-12). The core
+        // sends no strip longer than this (API.md, Survey item 4); past it, draw
+        // nothing.
+        long total = 0;
         foreach (var run in runs)
         {
             if (run.Length >= 2 && run[1] > 0)
             {
                 total += run[1];
             }
+        }
+
+        if (total > MaxDecodedBlocks)
+        {
+            return [];
         }
 
         var states = new BlockState[total];

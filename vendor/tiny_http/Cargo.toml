@@ -26,6 +26,12 @@ log = "0.4.4"
 # makes a provider choice here wrong for every caller that chose the other.
 rustls = { version = "0.23", optional = true, default-features = false, features = ["std", "tls12"] }
 
+[dev-dependencies]
+# Patch 25's tests build a real ServerConfig, which needs a provider. A
+# dev-dependency only, so the no-provider rule above still holds for every
+# build a caller links; ring is already in the lockfile via the workspace.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+
 [features]
 default = []
 # Real since patch 13 (see VENDORING.md): the daemon's opt-in native HTTPS

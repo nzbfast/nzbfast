@@ -222,7 +222,7 @@ struct RootView: View {
                 } label: {
                     Label(S.createActionCreate, systemImage: "plus.square.on.square")
                 }
-                .disabled(app.create.sources.isEmpty)
+                .disabled(app.create.sources.isEmpty || app.create.planRefusal != nil)
             case .posting:
                 Button {
                     app.startPosting()
@@ -238,6 +238,9 @@ struct RootView: View {
                     Label(app.checksums.subMode == .create ? S.checksumsCreate : S.checksumsVerifyAgain,
                           systemImage: "number.square")
                 }
+                .disabled(app.checksums.subMode == .create
+                          ? app.checksums.sources.isEmpty
+                          : (app.checksums.file.isEmpty || app.checksums.isBusy))
             case .queue:
                 Button {
                     app.setQueuePaused(!app.queue.paused)

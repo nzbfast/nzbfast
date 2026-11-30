@@ -72,6 +72,13 @@ impl BoxWriter {
     /// anything the input can cause.
     pub fn close(&mut self) {
         let at = self.stack.pop().expect("close without open");
+        // A box past 4 GiB cannot be written in this 32-bit size field.
+        // Nothing reaches one: a fragment is capped by bytes AND by
+        // sample count (`FRAG_MAX_BYTES`, `SAMPLE_COST` in session.rs,
+        // EE-14), which keeps every `moof`, `trun` and `mdat` below
+        // 128 MiB. Asserted so a mux change that lifts those caps fails
+        // here in tests rather than wrapping a size in the field.
+        debug_assert!(u32::try_from(self.buf.len() - at).is_ok(), "box over 4 GiB");
         let len = (self.buf.len() - at) as u32;
         self.buf[at..at + 4].copy_from_slice(&len.to_be_bytes());
     }
@@ -430,9 +437,15 @@ fn write_sample_entry(w: &mut BoxWriter, t: &SelectedTrack) -> Result<(), RemuxE
             // Opus in MP4 always declares 48 kHz here; the real input
             // rate lives in dOps.
             audio_prefix(w, u16::from(head[9]).max(1), 48_000);
-            w.full(b"dOps", 0, 0);
+            // OpusSpecificBox extends a plain Box, NOT a FullBox: its
+            // first payload byte is the record's own Version (0). Written
+            // as a FullBox until 20 Nov 2026 (sweep wire-parsers-1), the
+            // three flag bytes shifted every field, so a conforming
+            // parser read OutputChannelCount 0.
+            w.open(b"dOps");
+            w.u8(0); // Version
             // OpusHead is little-endian and dOps is big-endian. This
-            // byte swap is the whole content of the box.
+            // byte swap is the rest of the content of the box.
             w.u8(head[9]); // OutputChannelCount
             w.u16(u16::from_le_bytes([head[10], head[11]])); // PreSkip
             w.u32(u32::from_le_bytes([head[12], head[13], head[14], head[15]]));
@@ -677,6 +690,7 @@ mod tests {
             id: 1,
             kind: TrackKind::Video,
             src_id: 1,
+            src_idx: None,
             timescale: 1000,
             // Minimal AVCDecoderConfigurationRecord: version 1, baseline
             // 3.0, four-byte NAL lengths, no parameter sets.
@@ -695,6 +709,7 @@ mod tests {
             id: 2,
             kind: TrackKind::Audio,
             src_id: 2,
+            src_idx: None,
             timescale: 48_000,
             config: TrackConfig::Aac(vec![0x11, 0x90]),
             width: 0,
@@ -782,6 +797,7 @@ mod tests {
             id: 2,
             kind: TrackKind::Audio,
             src_id: 2,
+            src_idx: None,
             timescale: 48_000,
             config: TrackConfig::Opus(head),
             width: 0,
@@ -793,16 +809,29 @@ mod tests {
         };
         let init = build_init(&[t]).unwrap();
         let at = find_box(&init.bytes, b"dOps").expect("no dOps");
+        // OpusSpecificBox extends a plain Box, NOT a FullBox: its first
+        // payload byte is the record's own Version, and OutputChannelCount
+        // follows directly. This test used to pin a FullBox layout
+        // (channels at body[4]), which a conforming parser reads as zero
+        // channels (20 Nov 2026 sweep wire-parsers-1).
+        let size = u32::from_be_bytes([
+            init.bytes[at],
+            init.bytes[at + 1],
+            init.bytes[at + 2],
+            init.bytes[at + 3],
+        ]);
+        assert_eq!(size, 19, "a family-0 dOps is 19 bytes");
         let body = &init.bytes[at + 8..];
-        assert_eq!(body[0], 0, "dOps version");
-        assert_eq!(body[4], 2, "OutputChannelCount");
-        assert_eq!(u16::from_be_bytes([body[5], body[6]]), 312, "PreSkip");
+        assert_eq!(body[0], 0, "dOps Version");
+        assert_eq!(body[1], 2, "OutputChannelCount");
+        assert_eq!(u16::from_be_bytes([body[2], body[3]]), 312, "PreSkip");
         assert_eq!(
-            u32::from_be_bytes([body[7], body[8], body[9], body[10]]),
-            48_000
+            u32::from_be_bytes([body[4], body[5], body[6], body[7]]),
+            48_000,
+            "InputSampleRate"
         );
-        assert_eq!(i16::from_be_bytes([body[11], body[12]]), -256);
-        assert_eq!(body[13], 0, "ChannelMappingFamily");
+        assert_eq!(i16::from_be_bytes([body[8], body[9]]), -256, "OutputGain");
+        assert_eq!(body[10], 0, "ChannelMappingFamily");
     }
 
     /// esds descriptor lengths have to agree with what follows them, or

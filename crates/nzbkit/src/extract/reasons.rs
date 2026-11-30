@@ -79,6 +79,14 @@ pub(super) fn nested_reason(why: &str) -> String {
     format!("nested fallback: {safe}")
 }
 
+/// Why an in-stream RAR5 extraction handed its set to the disk pass on
+/// meeting a file-copy or hard-link entry (`rar -oi` / `rar -oh`). Both
+/// in-stream routes say it - the stored mapper through
+/// [`MapBlocker::LinkEntry`], the live chase from its redirection
+/// callback - and the disk pass is what materializes the entry, as a copy
+/// or link of the member it names (30 Nov 2026 ruling on sweep A17).
+pub const LINK_ENTRY_REASON: &str = "file-copy or hard-link entry (written by the disk pass)";
+
 pub(super) fn blocker_reason(b: &MapBlocker) -> &'static str {
     match b {
         MapBlocker::NotRar => "not a RAR volume",
@@ -92,6 +100,10 @@ pub(super) fn blocker_reason(b: &MapBlocker) -> &'static str {
         MapBlocker::EncryptedNoPassword => "encrypted entries (password required)",
         MapBlocker::BadPassword => "wrong archive password",
         MapBlocker::Corrupt(w) => w,
+        // Free of "compressed", "encrypted" and "password" on purpose:
+        // `diag::fallback_needs_disk_unpack` then sends the set to the
+        // disk pass, which is the one route that writes these entries.
+        MapBlocker::LinkEntry => LINK_ENTRY_REASON,
     }
 }
 

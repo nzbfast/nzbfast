@@ -72,6 +72,13 @@ pub struct FileRow {
     pub found_as: Option<String>,
     /// How far this member's own hashing has got, 0.0 to 1.0.
     pub progress: f64,
+    /// The member's position in the set, 0-based: the row's identity.
+    /// Two members of one set may carry the same FileDesc name (distinct
+    /// file ids), so `name` is not a key and a host must not use it as
+    /// one (Gemini 4 sweep PF-14). Defaults to 0 for a row saved before
+    /// the field existed.
+    #[serde(default)]
+    pub slot: usize,
 }
 
 /// The whole-set verdict.
@@ -90,6 +97,24 @@ pub enum Verdict {
     Repaired,
     /// A repair ran and it is not.
     Failed,
+}
+
+impl Verdict {
+    /// The verdict a verify's exit code IS: 0 complete, 1 repairable,
+    /// anything else unrepairable. The model's own arithmetic reads the
+    /// recovery members alone, and the exit code also answers for a
+    /// non-recovery member (`parfast::verify::refuse_nonrecovery`) and for
+    /// a whole member on disk under another name, which the CLI credits
+    /// without parity - so where the two differ, the code is the truth and
+    /// a snapshot must never carry a verdict that argues with it
+    /// (19 Nov 2026 parfast sweep F29, F30).
+    pub fn of_exit(code: u8) -> Verdict {
+        match code {
+            0 => Verdict::Complete,
+            1 => Verdict::Repairable,
+            _ => Verdict::Unrepairable,
+        }
+    }
 }
 
 /// A block state code, as `block_runs` encodes it. The numbers are
@@ -178,12 +203,23 @@ impl SurveyModel {
         let mut files = Vec::with_capacity(survey.targets.len());
         let mut runs: Vec<[u64; 2]> = Vec::new();
         for (idx, (name, target)) in survey.targets.iter().enumerate() {
-            let file = loaded.set.files.iter().find(|f| &f.name == name);
+            // BY SLOT: `targets` is in the set's own order, one per
+            // member, and two members may share a name - a lookup by
+            // name gave the second one the first one's length (PF-14).
+            // The name check keeps a reordered list from pairing wrong.
+            let file = loaded
+                .set
+                .files
+                .get(idx)
+                .filter(|f| &f.name == name)
+                .or_else(|| loaded.set.files.iter().find(|f| &f.name == name));
             let size = file.map(|f| f.length).unwrap_or(0);
+            // `try_from`: a wire-supplied length on a 32-bit host
+            // (PF-12). Saturating is "more than this host can count".
             let blocks_total = if bs == 0 {
                 0
             } else {
-                size.div_ceil(bs) as usize
+                usize::try_from(size.div_ceil(bs)).unwrap_or(usize::MAX)
             };
             let row_bits = bits.get(idx).map(Vec::as_slice).unwrap_or(&[]);
             let (status, found_as, blocks_ok) = match target {
@@ -208,6 +244,7 @@ impl SurveyModel {
                 blocks_total,
                 found_as,
                 progress: 1.0,
+                slot: idx,
             });
         }
 
@@ -262,8 +299,52 @@ impl SurveyModel {
             files,
             block_runs: runs,
         }
+        .wire_bounded()
+    }
+
+    /// Every number in the model held to what both hosts decode, and the
+    /// strip dropped when it is too long to draw (Gemini 4 sweep PF-12).
+    ///
+    /// A FileDesc length is wire data and, with no IFSC packet, nothing
+    /// bounds it: `u64::MAX` at a 4-byte block is ~4.6e18 blocks. The
+    /// Windows contract reads every count as a 32-bit `int` and a size
+    /// as a 64-bit `long`, so one such number failed the WHOLE snapshot's
+    /// decode, and a strip that did decode was materialized one entry per
+    /// block (`BlockMapModel` -> `MockSurvey.Decode`), and summed in a
+    /// checked Swift `Int`. PAR2 itself caps a set at 32,768 source
+    /// blocks, so [`STRIP_CAP`] is far past any real set; past it the
+    /// map draws nothing, which every host already handles, rather than
+    /// a picture of a set no reader can hold.
+    pub fn wire_bounded(mut self) -> SurveyModel {
+        self.bound_for_wire();
+        self
+    }
+
+    /// [`SurveyModel::wire_bounded`] in place.
+    pub fn bound_for_wire(&mut self) {
+        let count = |n: usize| n.min(i32::MAX as usize);
+        self.source_blocks = count(self.source_blocks);
+        self.recovery_available = count(self.recovery_available);
+        self.recovery_needed = count(self.recovery_needed);
+        self.block_size = self.block_size.min(i64::MAX as u64);
+        for f in &mut self.files {
+            f.size = f.size.min(i64::MAX as u64);
+            f.blocks_ok = count(f.blocks_ok);
+            f.blocks_total = count(f.blocks_total);
+        }
+        let drawn = self
+            .block_runs
+            .iter()
+            .fold(0u64, |acc, r| acc.saturating_add(r[1]));
+        if drawn > STRIP_CAP {
+            self.block_runs.clear();
+        }
     }
 }
+
+/// The longest block strip a model carries; see
+/// [`SurveyModel::wire_bounded`]. 32x PAR2's own 32,768-block limit.
+pub const STRIP_CAP: u64 = 1 << 20;
 
 /// The first unclaimed file in the directory whose bytes ARE this
 /// member, removed from the pool. The predicate is
@@ -315,40 +396,66 @@ fn prefix_matches(path: &Path, file: &nzbkit::par2::Par2File) -> bool {
 
 /// Append one member's blocks to the run-length strip, merging with
 /// whatever ran into it.
+///
+/// In time proportional to the RUNS, never to `total`: `total` comes
+/// from a wire-supplied length and can be ~4.6e18, and a per-block loop
+/// over it wedged a session worker for good with no cancel point
+/// (Gemini 4 sweep PF-12). Only a damaged member's bitmap is walked,
+/// and that is a vector already in memory.
 pub(crate) fn push_blocks(
     runs: &mut Vec<[u64; 2]>,
     status: FileStatus,
     bits: &[bool],
     total: usize,
 ) {
-    for i in 0..total {
-        let state = match status {
-            FileStatus::Complete => block_state::PRESENT,
-            FileStatus::Misnamed => block_state::MISNAMED,
-            FileStatus::Missing => block_state::MISSING,
-            FileStatus::Hashing => block_state::HASHING,
-            FileStatus::Pending | FileStatus::Extra => block_state::PENDING,
-            // The bitmap is the whole point on a damaged member: it is
-            // where the rolling scan's finds are, so a block the engine
-            // located at a shifted offset draws PRESENT and not
-            // DAMAGED.
-            FileStatus::Damaged => {
-                if bits.get(i).copied().unwrap_or(false) {
+    let uniform = match status {
+        FileStatus::Complete => block_state::PRESENT,
+        FileStatus::Misnamed => block_state::MISNAMED,
+        FileStatus::Missing => block_state::MISSING,
+        FileStatus::Hashing => block_state::HASHING,
+        FileStatus::Pending | FileStatus::Extra => block_state::PENDING,
+        // The bitmap is the whole point on a damaged member: it is
+        // where the rolling scan's finds are, so a block the engine
+        // located at a shifted offset draws PRESENT and not
+        // DAMAGED. Past the bitmap's end, a block is damaged.
+        FileStatus::Damaged => {
+            let seen = bits.len().min(total);
+            for &ok in &bits[..seen] {
+                let state = if ok {
                     block_state::PRESENT
                 } else {
                     block_state::DAMAGED
-                }
+                };
+                push_runs(runs, state, 1);
             }
-        };
-        push_run(runs, state);
-    }
+            push_runs(runs, block_state::DAMAGED, (total - seen) as u64);
+            return;
+        }
+    };
+    push_runs(runs, uniform, total as u64);
 }
 
-/// One block onto the strip.
-fn push_run(runs: &mut Vec<[u64; 2]>, state: u8) {
+/// A damaged member known by COUNT alone: `ok` present blocks drawn
+/// first, then the rest damaged. [`push_blocks`] without a bitmap to
+/// build, for the same reason it no longer loops.
+pub(crate) fn push_counted(runs: &mut Vec<[u64; 2]>, status: FileStatus, ok: usize, total: usize) {
+    if status != FileStatus::Damaged {
+        push_blocks(runs, status, &[], total);
+        return;
+    }
+    let ok = ok.min(total);
+    push_runs(runs, block_state::PRESENT, ok as u64);
+    push_runs(runs, block_state::DAMAGED, (total - ok) as u64);
+}
+
+/// `n` blocks of one state onto the strip.
+fn push_runs(runs: &mut Vec<[u64; 2]>, state: u8, n: u64) {
+    if n == 0 {
+        return;
+    }
     match runs.last_mut() {
-        Some(last) if last[0] == u64::from(state) => last[1] += 1,
-        _ => runs.push([u64::from(state), 1]),
+        Some(last) if last[0] == u64::from(state) => last[1] = last[1].saturating_add(n),
+        _ => runs.push([u64::from(state), n]),
     }
 }
 
@@ -416,6 +523,52 @@ mod tests {
             runs,
             strip(&[(block_state::MISNAMED, 2), (block_state::MISSING, 1)])
         );
+    }
+
+    /// Gemini 4 sweep PF-12: a member's block count is wire data, and the
+    /// strip is built in time proportional to its RUNS. The old per-block
+    /// loop over this count did not finish in any time a test can wait.
+    #[test]
+    fn a_huge_declared_member_is_one_run_not_a_loop() {
+        let total = usize::MAX / 4;
+        let mut runs = Vec::new();
+        push_blocks(&mut runs, FileStatus::Missing, &[], total);
+        push_blocks(&mut runs, FileStatus::Damaged, &[true], total);
+        push_counted(&mut runs, FileStatus::Damaged, 2, total);
+        assert_eq!(
+            runs,
+            vec![
+                [u64::from(block_state::MISSING), total as u64],
+                [u64::from(block_state::PRESENT), 1],
+                [u64::from(block_state::DAMAGED), total as u64 - 1],
+                [u64::from(block_state::PRESENT), 2],
+                [u64::from(block_state::DAMAGED), total as u64 - 2],
+            ]
+        );
+        // ...and a model carrying it is bounded for the hosts: counts to
+        // a 32-bit int, sizes to a signed 64-bit, the strip dropped.
+        let mut m = SurveyModel::pending("x.par2".into(), "/abs".into());
+        m.source_blocks = total;
+        m.block_runs = runs;
+        m.files.push(FileRow {
+            name: "x.bin".into(),
+            size: u64::MAX,
+            status: FileStatus::Missing,
+            blocks_ok: 0,
+            blocks_total: total,
+            found_as: None,
+            progress: 1.0,
+            slot: 0,
+        });
+        let m = m.wire_bounded();
+        assert_eq!(m.source_blocks, i32::MAX as usize);
+        assert_eq!(m.files[0].size, i64::MAX as u64);
+        assert_eq!(m.files[0].blocks_total, i32::MAX as usize);
+        assert!(m.block_runs.is_empty());
+        // A real set's strip is left alone.
+        let mut small = SurveyModel::pending("y.par2".into(), "/abs".into());
+        push_blocks(&mut small.block_runs, FileStatus::Complete, &[], 32_768);
+        assert_eq!(small.clone().wire_bounded(), small);
     }
 
     #[test]

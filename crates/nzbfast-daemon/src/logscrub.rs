@@ -72,6 +72,15 @@ impl LogScrub {
                 // are matched exactly: a password IS case-significant,
                 // and folding case here would blank more than it should.
                 push(s.password.clone(), "***".into(), MIN_IDENT, false);
+                // The proxy specs carry a credential of their own,
+                // `user:pass@host:port`, with no `://` for the URL pass
+                // to find, so they were never scrubbed at all (Gemini 4
+                // sweep 10 Nov 2026, DT-15).
+                for spec in [s.socks5.as_deref(), s.http_proxy.as_deref()] {
+                    let (user, pass) = crate::servers::socks5_creds(spec);
+                    push(Some(user), format!("<proxyuser{n}>"), MIN_IDENT, true);
+                    push(Some(pass), "***".into(), MIN_IDENT, false);
+                }
             }
         }
         for i in d.indexers.lock_ok().iter() {

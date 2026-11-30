@@ -590,8 +590,19 @@ impl Archive {
         archive: &mut Archive,
         limit: usize,
     ) -> Result<(), Error> {
-        let num_files = bounded_count(read_variable_u64(header)?, limit, "num files")?;
-        let mut files: Vec<ArchiveEntry> = vec![Default::default(); num_files];
+        // nzbfast (README-nzbfast.md item 15, N-UNP-26): a file costs at
+        // least two header bytes (its name's UTF-16 terminator; every
+        // writer emits kName), so the count is bounded by HALF the header,
+        // and the reservation is fallible. The old bound was the raw
+        // length, which let a ~300-byte packed header that decodes to
+        // 2 MiB declare two million entries and allocate ~200 MiB of them
+        // infallibly before reading one.
+        let num_files = bounded_count(read_variable_u64(header)?, limit / 2, "num files")?;
+        let mut files: Vec<ArchiveEntry> = Vec::new();
+        files
+            .try_reserve_exact(num_files)
+            .map_err(|_| Error::other("num files exceeds available memory"))?;
+        files.resize_with(num_files, Default::default);
 
         let mut is_empty_stream: Option<BitSet> = None;
         let mut is_empty_file: Option<BitSet> = None;
@@ -731,6 +742,20 @@ impl Archive {
             };
         }
 
+        // nzbfast (README-nzbfast.md item 13, N-UNP-25 sibling):
+        // kSubStreamsInfo is OPTIONAL. 7-Zip's reader defaults it to one
+        // sub-stream per folder, sized and CRC'd by the folder, and a
+        // writer may omit it when that default is what it means. Upstream
+        // left `sub_streams_info` None and refused the archive below
+        // ("streams but no subStreamsInfo"). Parsing an empty section
+        // (`kEnd` alone) IS that default, so it is built the same way the
+        // declared one is and cannot drift from it. Done here and not in
+        // `read_streams_info`, so a header with no kFilesInfo keeps its
+        // zero-sub-stream blocks (see `read_header`).
+        if archive.sub_streams_info.is_none() && !archive.blocks.is_empty() {
+            Self::read_sub_streams_info(&mut &[K_END][..], archive, limit)?;
+        }
+
         let mut non_empty_file_counter = 0;
         let mut empty_file_counter = 0;
         for (i, file) in files.iter_mut().enumerate() {
@@ -776,6 +801,19 @@ impl Archive {
                 file.size = 0;
                 empty_file_counter += 1;
             }
+        }
+        // nzbfast (README-nzbfast.md item 12, N-UNP-23): the converse of
+        // the "more streamed files" check above. A sub-stream no file
+        // claims left its block at `block_first_file_index == 0` in
+        // `calculate_stream_map`, and extraction then wrote `files[0]` a
+        // second time from that block's bytes. 7-Zip refuses the same
+        // mismatch (numFiles - numEmptyStreams != unpackSizes.Size()).
+        if let Some(sub) = archive.sub_streams_info.as_ref()
+            && non_empty_file_counter != sub.unpack_sizes.len()
+        {
+            return Err(Error::other(
+                "Archive declares fewer streamed files than sub-streams",
+            ));
         }
         archive.files = files;
 
@@ -894,21 +932,29 @@ impl Archive {
         let num_pack_streams =
             bounded_count(read_variable_u64(header)?, limit, "num pack streams")?;
         let mut nid = header.read_u8()?;
+        // nzbfast (README-nzbfast.md item 15): both vectors grow as their
+        // entries are READ rather than being reserved from the count, so a
+        // count the header cannot back fails on a short read having
+        // allocated only what it parsed.
         if nid == K_SIZE {
-            archive.pack_sizes = vec![0u64; num_pack_streams];
-            for i in 0..archive.pack_sizes.len() {
-                archive.pack_sizes[i] = read_variable_u64(header)?;
+            archive.pack_sizes = Vec::new();
+            for _ in 0..num_pack_streams {
+                archive.pack_sizes.push(read_variable_u64(header)?);
             }
             nid = header.read_u8()?;
         }
 
         if nid == K_CRC {
             archive.pack_crcs_defined = read_all_or_bits(header, num_pack_streams)?;
-            archive.pack_crcs = vec![0; num_pack_streams];
+            archive.pack_crcs = Vec::new();
             for i in 0..num_pack_streams {
-                if archive.pack_crcs_defined.contains(i) {
-                    archive.pack_crcs[i] = header.read_u32()? as u64;
-                }
+                archive
+                    .pack_crcs
+                    .push(if archive.pack_crcs_defined.contains(i) {
+                        header.read_u32()? as u64
+                    } else {
+                        0
+                    });
             }
             nid = header.read_u8()?;
         }
@@ -928,9 +974,15 @@ impl Archive {
         if nid != K_FOLDER {
             return Err(Error::other(format!("Expected kFolder, got {nid}")));
         }
-        let num_blocks = bounded_count(read_variable_u64(header)?, limit, "num blocks")?;
+        // nzbfast (README-nzbfast.md item 15, N-UNP-26): a block costs at
+        // least three header bytes (its coder count, one coder's flags
+        // byte, and its unpack size in kCodersUnpackSize), so the count is
+        // bounded by a third of the header, and nothing is reserved from
+        // it: upstream's `reserve_exact(num_blocks)` took up to ~272 MiB
+        // (2 Mi * 136 B) out of a ~300-byte packed header before reading
+        // block 0. The Vec now grows as blocks actually parse.
+        let num_blocks = bounded_count(read_variable_u64(header)?, limit / 3, "num blocks")?;
 
-        archive.blocks.reserve_exact(num_blocks);
         let external = header.read_u8()?;
         if external != 0 {
             return Err(Error::ExternalUnsupported);
@@ -1003,26 +1055,35 @@ impl Archive {
             nid = header.read_u8()?;
         }
 
+        // nzbfast (README-nzbfast.md item 15): the sizes are PUSHED as they
+        // are read rather than reserved from `total_unpack_streams`, which
+        // is a sum of varints that cost a byte each and so could reserve
+        // ~32 MiB (sizes and CRCs) before a short read. Once the size loop
+        // has run, kSize is known to have backed every multi-stream block
+        // (below), so the CRC vectors are sized from a figure the header
+        // has paid for.
         let mut sub_streams_info = SubStreamsInfo::default();
-        sub_streams_info
-            .unpack_sizes
-            .resize(total_unpack_streams, Default::default());
-        sub_streams_info
-            .has_crc
-            .reserve_len_exact(total_unpack_streams);
-        sub_streams_info.crcs = vec![0; total_unpack_streams];
 
-        let mut next_unpack_stream = 0;
         for block in archive.blocks.iter() {
             if block.num_unpack_sub_streams == 0 {
                 continue;
+            }
+            // nzbfast (README-nzbfast.md item 14, N-UNP-24): kSize is
+            // mandatory for a block of more than one sub-stream (7-Zip's
+            // writer always emits it then, and its reader refuses the
+            // header without it). Upstream fell through to the single-size
+            // arm, advanced one slot instead of N, and shifted every later
+            // block's size onto the wrong file.
+            if block.num_unpack_sub_streams > 1 && nid != K_SIZE {
+                return Err(Error::other(
+                    "block declares several sub-streams but no kSize",
+                ));
             }
             let mut sum: u64 = 0;
             if nid == K_SIZE {
                 for _i in 0..block.num_unpack_sub_streams - 1 {
                     let size = read_variable_u64(header)?;
-                    sub_streams_info.unpack_sizes[next_unpack_stream] = size;
-                    next_unpack_stream += 1;
+                    sub_streams_info.unpack_sizes.push(size);
                     sum = sum
                         .checked_add(size)
                         .ok_or_else(|| Error::other("sub-stream size sum overflow"))?;
@@ -1034,12 +1095,18 @@ impl Archive {
                 ));
             }
             // Calculate the last size from the total minus the sum of N-1 sizes.
-            sub_streams_info.unpack_sizes[next_unpack_stream] = block.get_unpack_size() - sum;
-            next_unpack_stream += 1;
+            sub_streams_info
+                .unpack_sizes
+                .push(block.get_unpack_size() - sum);
         }
+        debug_assert_eq!(sub_streams_info.unpack_sizes.len(), total_unpack_streams);
         if nid == K_SIZE {
             nid = header.read_u8()?;
         }
+        sub_streams_info
+            .has_crc
+            .reserve_len_exact(total_unpack_streams);
+        sub_streams_info.crcs = vec![0; total_unpack_streams];
 
         let mut num_digests = 0;
         for block in archive.blocks.iter() {
@@ -1048,7 +1115,7 @@ impl Archive {
             }
         }
 
-        if nid == K_CRC {
+        let missing = if nid == K_CRC {
             let has_missing_crc = read_all_or_bits(header, num_digests)?;
             let mut missing_crcs = vec![0; num_digests];
             for (i, missing_crc) in missing_crcs.iter_mut().enumerate() {
@@ -1056,28 +1123,40 @@ impl Archive {
                     *missing_crc = header.read_u32()? as u64;
                 }
             }
-            let mut next_crc = 0;
-            let mut next_missing_crc = 0;
-            for block in archive.blocks.iter() {
-                if block.num_unpack_sub_streams == 1 && block.has_crc {
-                    sub_streams_info.has_crc.insert(next_crc);
-                    sub_streams_info.crcs[next_crc] = block.crc;
-                    next_crc += 1;
-                } else {
-                    for _i in 0..block.num_unpack_sub_streams {
+            nid = header.read_u8()?;
+            Some((has_missing_crc, missing_crcs))
+        } else {
+            None
+        };
+        // nzbfast (README-nzbfast.md item 13, N-UNP-25): this walk used to
+        // sit INSIDE `if nid == K_CRC`, so a folder CRC (kUnpackInfo ->
+        // kCRC) reached its file only when kSubStreamsInfo ALSO carried a
+        // kCRC. A valid non-solid archive keeps every CRC in kUnpackInfo,
+        // has no digests left to declare (`num_digests == 0`) and so omits
+        // that kCRC, and every file came out `has_crc = false`: the
+        // one-pass direct mapper then shipped its bytes unchecked and the
+        // password probe read a verifiable archive as unverifiable.
+        let mut next_crc = 0;
+        let mut next_missing_crc = 0;
+        for block in archive.blocks.iter() {
+            if block.num_unpack_sub_streams == 1 && block.has_crc {
+                sub_streams_info.has_crc.insert(next_crc);
+                sub_streams_info.crcs[next_crc] = block.crc;
+                next_crc += 1;
+            } else {
+                for _i in 0..block.num_unpack_sub_streams {
+                    if let Some((has_missing_crc, missing_crcs)) = missing.as_ref() {
                         if has_missing_crc.contains(next_missing_crc) {
                             sub_streams_info.has_crc.insert(next_crc);
                         } else {
                             sub_streams_info.has_crc.remove(next_crc);
                         }
                         sub_streams_info.crcs[next_crc] = missing_crcs[next_missing_crc];
-                        next_crc += 1;
-                        next_missing_crc += 1;
                     }
+                    next_crc += 1;
+                    next_missing_crc += 1;
                 }
             }
-
-            nid = header.read_u8()?;
         }
 
         if nid != K_END {
@@ -1092,6 +1171,18 @@ impl Archive {
         let mut block = Block::default();
 
         let num_coders = bounded_count(read_variable_u64(header)?, limit, "num coders")?;
+        // nzbfast: 7-Zip itself refuses more than 64 coders in a folder
+        // (its folder parser, 7zIn.cpp). Without the cap a header of a
+        // couple of MiB nests ~10^5 boxed decoders in `build_decode_stack` /
+        // `read_encoded_header`, and their recursive drop overflows the
+        // 2 MiB 7z chase thread's stack, aborting the process; the bind-pair
+        // scans are O(N^2) on top. One check here covers every path that
+        // parses a folder. (18 Nov 2026 sweep, B172; README-nzbfast.md item 10.)
+        if num_coders > MAX_CODERS_PER_FOLDER {
+            return Err(Error::other(format!(
+                "too many coders in folder ({num_coders} > {MAX_CODERS_PER_FOLDER})"
+            )));
+        }
         let mut coders = Vec::with_capacity(num_coders);
         let mut total_in_streams: u64 = 0;
         let mut total_out_streams: u64 = 0;
@@ -1125,6 +1216,18 @@ impl Archive {
                 .ok_or_else(|| Error::other("coder stream counts exceed available input"))?;
             if total_in_streams > limit as u64 || total_out_streams > limit as u64 {
                 return Err(Error::other("coder stream counts exceed available input"));
+            }
+            // nzbfast (README-nzbfast.md item 15): 7-Zip refuses a folder
+            // with more than 64 streams (k_Scan_NumCodersStreams_in_Folder_MAX
+            // in 7zIn.cpp). The bound above is the header length, so one
+            // complex coder declaring two million out-streams reserved
+            // 32 MiB of bind pairs (and two stream maps) before failing.
+            if total_in_streams > MAX_STREAMS_PER_FOLDER as u64
+                || total_out_streams > MAX_STREAMS_PER_FOLDER as u64
+            {
+                return Err(Error::other(format!(
+                    "too many streams in folder (more than {MAX_STREAMS_PER_FOLDER})"
+                )));
             }
             if has_attributes {
                 let properties_size =
@@ -1234,6 +1337,15 @@ fn block_file_span(files: &[ArchiveEntry], start: usize, sub_streams: usize) -> 
     }
     None
 }
+
+/// nzbfast: the most coders one folder may declare; 7-Zip's own folder
+/// parser refuses more than 64 too. See `read_block` and README-nzbfast.md item 10.
+const MAX_CODERS_PER_FOLDER: usize = 64;
+
+/// nzbfast: the most in- or out-streams one folder may declare; 7-Zip's
+/// folder parser refuses more than 64 (k_Scan_NumCodersStreams_in_Folder_MAX).
+/// See `read_block` and README-nzbfast.md item 15.
+const MAX_STREAMS_PER_FOLDER: usize = 64;
 
 /// Validates an attacker-controlled count/size decoded from the header against an upper
 /// bound derived from the input (the number of bytes in the header buffer).
@@ -1787,7 +1899,15 @@ impl<R: Read + Seek> ArchiveReader<R> {
                 &self.password,
                 &mut self.source,
             );
-            forder_dec.for_each_entries(&mut each)?;
+            // nzbfast (README-nzbfast.md item 11): `false` from the
+            // closure means STOP, across blocks as well as inside one.
+            // Upstream dropped the block decoder's answer and went on to
+            // the next block, so a caller that stopped after its first
+            // data entry (the 7z password probe) was re-entered once per
+            // block, its verdict taken from the LAST block it read.
+            if !forder_dec.for_each_entries(&mut each)? {
+                return Ok(());
+            }
         }
         // decode empty files
         for file_index in 0..self.archive.files.len() {
@@ -2044,7 +2164,14 @@ impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
         })?;
         for file_index in start..end {
             let file = &archive.files[file_index];
-            if file.has_stream && file.size > 0 {
+            // nzbfast: a ZERO-length streamed entry goes through the
+            // verifying readers too, so a declared nonzero CRC (which no
+            // empty stream can match) is refused instead of skipped.
+            // Upstream's `&& file.size > 0` handed such an entry the bare
+            // empty reader, and a password probe on an encrypted empty
+            // entry read that as success (Gemini4 sweep VC-10;
+            // README-nzbfast.md item 9).
+            if file.has_stream {
                 let mut decoder: Box<dyn Read> =
                     Box::new(BoundedReader::new(&mut block_reader, file.size));
                 if file.has_crc {

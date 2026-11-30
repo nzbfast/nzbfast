@@ -266,7 +266,11 @@ impl Archive {
         let path = Arc::new(path.as_ref().to_path_buf());
         let mut file = File::open(path.as_ref())?;
         let len = file.metadata()?.len();
-        let scan_len = len.min(SFX_SCAN_LIMIT as u64) as usize;
+        // `SFX_SCAN_READ_LEN`, not `SFX_SCAN_LIMIT`: a signature may START
+        // at the limit, so the scan must read its tail too (the VC-08 rule
+        // `lib.rs` and `rar50.rs` got on 10 Nov; nzbfast-local change,
+        // 19 Nov 2026, Neon sweep N-UNP-21, see VENDORING.md).
+        let scan_len = len.min(crate::detect::SFX_SCAN_READ_LEN as u64) as usize;
         let mut scan = vec![0; scan_len];
         file.read_exact(&mut scan)?;
         let sig = find_archive_start(&scan, SFX_SCAN_LIMIT).ok_or(Error::UnsupportedSignature)?;
@@ -305,6 +309,9 @@ impl Archive {
                 break;
             }
 
+            // The 18 Nov B159 block cap, which this walk had missed
+            // (nzbfast-local change, 19 Nov 2026, Neon sweep N-UNP-21).
+            crate::admit_block(entries.len(), 0)?;
             let (header, name, extra, consumed) = FileHeader::parse(&archive[pos..])?;
             let data_start = pos + consumed;
             let data_end =
@@ -347,26 +354,39 @@ impl Archive {
         let mut pos = main.head_size as usize;
         let mut entries = Vec::new();
 
-        while (sfx_offset + pos) as u64 + FILE_HEAD_BASE_SIZE as u64 <= file_len {
-            let header_prefix = read_exact_at(&mut file, sfx_offset + pos, FILE_HEAD_BASE_SIZE)?;
+        // nzbfast-local change, 10 Nov 2026 (Gemini4 sweep VC-05): every
+        // ABSOLUTE position (`sfx_offset + ...`) is checked, not only the
+        // SFX-relative ones. On a 32-bit target `sfx_offset + pos`,
+        // `pos + consumed` and `sfx_offset + data_end` could each pass
+        // `usize::MAX` - a panic under overflow checks, or a wrapped
+        // `packed_range` that inverts and panics on the slice later.
+        // `checked_abs` turns any of them into `InvalidHeader`; the
+        // `file_len` comparisons then run on the true value. See
+        // VENDORING.md.
+        let overflow = || Error::InvalidHeader("RAR 1.3 file data size overflows usize");
+        let checked_abs = |rel: usize| sfx_offset.checked_add(rel).ok_or_else(overflow);
+        while checked_abs(pos)? as u64 + FILE_HEAD_BASE_SIZE as u64 <= file_len {
+            // See `parse_shared` (Neon sweep N-UNP-21).
+            crate::admit_block(entries.len(), 0)?;
+            let header_at = checked_abs(pos)?;
+            let header_prefix = read_exact_at(&mut file, header_at, FILE_HEAD_BASE_SIZE)?;
             let head_size = read_u16(&header_prefix, 10)? as usize;
-            let header_bytes = read_exact_at(&mut file, sfx_offset + pos, head_size)?;
+            let header_bytes = read_exact_at(&mut file, header_at, head_size)?;
             let (header, name, extra, consumed) = FileHeader::parse(&header_bytes)?;
-            let data_start = pos + consumed;
-            let data_end =
-                data_start
-                    .checked_add(header.pack_size as usize)
-                    .ok_or(Error::InvalidHeader(
-                        "RAR 1.3 file data size overflows usize",
-                    ))?;
-            if (sfx_offset + data_end) as u64 > file_len {
+            let data_start = pos.checked_add(consumed).ok_or_else(overflow)?;
+            let data_end = data_start
+                .checked_add(header.pack_size as usize)
+                .ok_or_else(overflow)?;
+            let abs_start = checked_abs(data_start)?;
+            let abs_end = checked_abs(data_end)?;
+            if abs_end as u64 > file_len {
                 return Err(Error::TooShort);
             }
             entries.push(Entry {
                 header,
                 name,
                 extra,
-                packed_range: sfx_offset + data_start..sfx_offset + data_end,
+                packed_range: abs_start..abs_end,
             });
             pos = data_end;
         }
@@ -1822,6 +1842,59 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    /// A RAR 1.3 volume of `count` minimal 21-byte, zero-length entries.
+    fn rar13_volume_of_empty_entries(count: usize) -> Vec<u8> {
+        let mut out = RAR13_SIGNATURE.to_vec();
+        out.extend_from_slice(&MAIN_HEAD_SIZE.to_le_bytes());
+        out.push(MHD_ALWAYS_SET);
+        let mut entry = [0u8; FILE_HEAD_BASE_SIZE];
+        entry[10..12].copy_from_slice(&(FILE_HEAD_BASE_SIZE as u16).to_le_bytes());
+        for _ in 0..count {
+            out.extend_from_slice(&entry);
+        }
+        out
+    }
+
+    /// Neon sweep 19 Nov 2026 N-UNP-21: the 18 Nov B159 block cap reached
+    /// both RAR 1.5-4 walks and the RAR 5 walk but not RAR 1.3's, so a
+    /// volume of 21-byte entries grew `entries` without bound. Both RAR 1.3
+    /// walks (memory and file-backed) now refuse past `MAX_VOLUME_BLOCKS`.
+    #[test]
+    fn a_rar13_volume_past_the_block_cap_is_refused() {
+        let at_cap = rar13_volume_of_empty_entries(crate::MAX_VOLUME_BLOCKS);
+        let parsed = Archive::parse(&at_cap);
+        assert!(parsed.is_ok(), "{:?}", parsed.err());
+        let past = rar13_volume_of_empty_entries(crate::MAX_VOLUME_BLOCKS + 1);
+        let err = Archive::parse(&past).err().expect("memory walk refuses");
+        assert!(err.to_string().contains("too many RAR headers"), "{err}");
+        let path = std::env::temp_dir().join(format!(
+            "rars-rar13-block-cap-{}.rar",
+            std::process::id()
+        ));
+        std::fs::write(&path, &past).unwrap();
+        let from_file = Archive::parse_path(&path);
+        let _ = std::fs::remove_file(&path);
+        let err = from_file.err().expect("file walk refuses");
+        assert!(err.to_string().contains("too many RAR headers"), "{err}");
+    }
+
+    /// N-UNP-21's VC-08 sibling: `find_archive_start` accepts a signature
+    /// STARTING at `SFX_SCAN_LIMIT`, but `parse_path` read only that many
+    /// bytes, cutting the signature off.
+    #[test]
+    fn a_rar13_signature_at_the_sfx_scan_limit_is_found_from_a_path() {
+        let mut bytes = vec![0u8; SFX_SCAN_LIMIT];
+        bytes.extend_from_slice(&rar13_volume_of_empty_entries(1));
+        let path = std::env::temp_dir().join(format!(
+            "rars-rar13-sfx-edge-{}.rar",
+            std::process::id()
+        ));
+        std::fs::write(&path, &bytes).unwrap();
+        let parsed = Archive::parse_path(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(parsed.is_ok(), "{:?}", parsed.err());
+    }
 
     struct CollectWriter(Rc<RefCell<Vec<u8>>>);
 

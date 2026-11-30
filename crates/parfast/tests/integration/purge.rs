@@ -223,3 +223,64 @@ fn a_backup_skips_a_numbered_slot_the_set_protects() {
     );
     assert!(par_files_gone(&dir), "the par half still has to happen");
 }
+
+/// Every `RecvSlic` packet in a `.par2` file's bytes, whole, in order.
+fn recovery_packets(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while at + 64 <= bytes.len() {
+        let len = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap()) as usize;
+        if &bytes[at + 48..at + 64] == b"PAR 2.0\0RecvSlic" {
+            out.extend_from_slice(&bytes[at..at + len]);
+        }
+        at += len;
+    }
+    out
+}
+
+/// Gemini 4 sweep PF-03: one `.par2` can carry two sets interleaved, and
+/// the loaders admit it by membership. `-p` deleted it with the rest,
+/// taking the OTHER set's recovery data with it. It is kept, said so,
+/// and this set's own files still go - on the quiet path and the
+/// default one.
+#[test]
+fn a_purge_keeps_a_par_file_that_also_holds_another_set() {
+    for quiet in [false, true] {
+        let dir = scratch(&format!("purge-mixed-{quiet}"));
+        std::fs::write(dir.join("payload.bin"), payload(20_000, 7)).unwrap();
+        std::fs::write(dir.join("other.bin"), payload(12_000, 29)).unwrap();
+        create(&dir, "set.par2", &["payload.bin"]);
+        create(&dir, "other.par2", &["other.bin"]);
+        // This set's index plus the OTHER set's recovery packets: a file
+        // with a second Main would not load at all (MixedRecoverySets),
+        // so the shape `-p` reaches is foreign packets without one.
+        let mut mixed = std::fs::read(dir.join("set.par2")).unwrap();
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n.starts_with("other.vol") {
+                mixed.extend(recovery_packets(&std::fs::read(e.path()).unwrap()));
+            }
+        }
+        std::fs::write(dir.join("set.mixed.par2"), &mixed).unwrap();
+        let kept = digest(&dir.join("set.mixed.par2"));
+
+        let args: &[&str] = if quiet {
+            &["v", "-q", "-p", "set.par2"]
+        } else {
+            &["v", "-p", "set.par2"]
+        };
+        let (code, out, err) = parfast(&dir, args);
+        assert_eq!(code, 0, "clean verify: {out}{err}");
+        assert_eq!(
+            digest(&dir.join("set.mixed.par2")),
+            kept,
+            "the mixed file was deleted:\n{out}{err}"
+        );
+        assert!(
+            !dir.join("set.par2").exists(),
+            "this set's index still goes"
+        );
+        let (code, out, err) = parfast(&dir, &["v", "other.par2"]);
+        assert_eq!(code, 0, "the other set is whole: {out}{err}");
+    }
+}

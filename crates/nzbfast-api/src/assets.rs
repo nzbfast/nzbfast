@@ -535,24 +535,431 @@ mod tests {
     /// exercise the same code under node, where a developer has one.
     #[cfg(test)]
     fn fn_body(name: &str) -> &'static str {
-        let at = DASHBOARD_HTML
+        fn_body_in(DASHBOARD_HTML, name)
+    }
+
+    /// [`fn_body`] over any embedded page (the wall too).
+    #[cfg(test)]
+    fn fn_body_in(page: &'static str, name: &str) -> &'static str {
+        let at = page
             .find(&format!("function {name}("))
-            .unwrap_or_else(|| panic!("no function {name} in the dashboard"));
-        let start = at + DASHBOARD_HTML[at..].find('{').expect("no body brace");
+            .unwrap_or_else(|| panic!("no function {name} in the page"));
+        let start = at + page[at..].find('{').expect("no body brace");
         let mut depth = 0usize;
-        for (i, b) in DASHBOARD_HTML.as_bytes()[start..].iter().enumerate() {
+        for (i, b) in page.as_bytes()[start..].iter().enumerate() {
             match b {
                 b'{' => depth += 1,
                 b'}' => {
                     depth -= 1;
                     if depth == 0 {
-                        return &DASHBOARD_HTML[start..start + i + 1];
+                        return &page[start..start + i + 1];
                     }
                 }
                 _ => {}
             }
         }
         panic!("unbalanced body for {name}");
+    }
+
+    /// 18 Nov 2026 sweep, B178: the wall's background refreshes - the
+    /// 45 s timer (`periodicRefresh`, which the visibilitychange
+    /// catch-up also calls) and the automatic arrivals catch-up
+    /// (`showArrivals(false)`) - called a bare `browseFetch()`, which
+    /// re-asked every external indexer whenever a search sat in the box
+    /// and the scope included them: ~80 metered API hits an hour per
+    /// indexer, and an exhausted budget then wiped the rows being read.
+    /// Every browseFetch in those two bodies must say it is background,
+    /// and browseFetch must neither ask the indexers nor reset the
+    /// external rows when it is.
+    #[cfg(feature = "indexer")]
+    #[test]
+    fn wall_background_refreshes_never_ask_the_indexers() {
+        let wall = super::WALL_HTML;
+        let calls = |body: &str| -> Vec<String> {
+            body.match_indices("browseFetch(")
+                .map(|(i, _)| {
+                    let rest = &body[i..];
+                    rest[..rest.find(')').expect("unclosed call") + 1].to_string()
+                })
+                .collect()
+        };
+        let periodic = calls(fn_body_in(wall, "periodicRefresh"));
+        assert_eq!(periodic, ["browseFetch({bg:true})"], "periodicRefresh");
+        // The pill click is the user asking; only the automatic
+        // catch-up is background, and only from page 1 (a later page has
+        // no external rows left to keep).
+        let arrivals_body = fn_body_in(wall, "showArrivals");
+        // ...and an automatic catch-up that browseFetch would skip (a
+        // foreground search in flight) leaves the arrivals pending rather
+        // than consuming them unshown.
+        let hold = arrivals_body
+            .find("if(!explicit && view==='releases' && lfgPending>0){ renderPill(); return; }")
+            .expect("no hold-back for a skipped catch-up");
+        let consume = arrivals_body.find("pendNew=0;").expect("no consume");
+        assert!(hold < consume, "the hold-back must precede the consume");
+        let arrivals = calls(arrivals_body);
+        assert_eq!(
+            arrivals,
+            ["browseFetch({bg:!explicit && firstPage})"],
+            "showArrivals"
+        );
+
+        let fetch = fn_body_in(wall, "browseFetch");
+        assert!(fetch.contains("const bg=!!(opts&&opts.bg);"), "no bg flag");
+        // A background tick never supersedes a foreground fetch still in
+        // flight: it returns BEFORE it can bump the sequence that would
+        // discard the user's answer (Fable review of the first cut).
+        let guard = fetch
+            .find("if(bg && lfgPending>0) return;")
+            .expect("no in-flight guard");
+        let bump = fetch.find("const seq=++lseq;").expect("no sequence bump");
+        assert!(guard < bump, "the in-flight guard must precede the bump");
+        assert!(fetch.contains("if(!bg) lfgPending++;"), "no pending count");
+        assert!(
+            fetch.contains("if(!bg) lfgPending--;"),
+            "no pending release"
+        );
+        // Neither failure arm drops the kept external rows in background.
+        assert_eq!(
+            fetch.matches("if(!bg) dropExt();").count(),
+            2,
+            "both the error arm and the catch arm must spare a bg tick's rows"
+        );
+        let want_ext = fetch
+            .lines()
+            .find(|l| l.contains("const wantExt="))
+            .expect("no wantExt");
+        assert!(
+            want_ext.contains("!bg &&"),
+            "wantExt ignores bg: {want_ext}"
+        );
+        // The background arm returns BEFORE the reset that throws the
+        // external rows away, and before the pin is spent.
+        let bg_arm = fetch.find("if(bg){").expect("no background arm");
+        let reset = fetch
+            .find("extNotes=[]; extRows=[]; xexp.clear();")
+            .expect("no reset");
+        let pin = fetch.find("if(extPinned){").expect("no pin arm");
+        assert!(bg_arm < pin && bg_arm < reset, "the bg arm must come first");
+        assert!(
+            fetch[bg_arm..pin].contains("return;"),
+            "the bg arm must return before the pin and the reset"
+        );
+    }
+
+    /// 18 Nov 2026 sweep, B179 + B180: watchlist Apply wrote the rows
+    /// this page LOADED as the whole list, so a watch the wall added
+    /// since was deleted; and it rebuilt each row from a fixed field
+    /// list, dropping min_age/max_age and forcing enabled:true. The save
+    /// re-reads the list, keeps every id this page never loaded, refuses
+    /// on a refused read, and overlays each row on its stored item.
+    /// `web/stale_list_test.js` runs the same function under node.
+    #[test]
+    fn watchlist_apply_merges_and_keeps_fields_it_has_no_control_for() {
+        let save = fn_body("saveWatchlist");
+        let reread = save
+            .find("const fresh=await api('get_config');")
+            .expect("saveWatchlist must re-read the list before writing it");
+        let write = save.find("setCfg('watchlist'").expect("no write");
+        assert!(reread < write, "the re-read must precede the write");
+        assert!(
+            save.contains("if(!cur){ toast("),
+            "a refused re-read must refuse the save"
+        );
+        assert!(
+            save.contains("const elsewhere=curList.filter(w=>!loaded.has(String(w.id)));"),
+            "items added elsewhere must be kept"
+        );
+        assert!(save.contains(".concat(elsewhere);"), "and written back");
+        assert!(
+            save.contains("const w={ ...orig, id:"),
+            "rows overlay the stored item"
+        );
+        assert!(
+            !save.contains("enabled:true }"),
+            "enabled:true hard-coded on every row is the B180 shape"
+        );
+        // wlOwn is the "loaded here" set, so it may only move with a repaint.
+        let load = fn_body("loadWatchlist");
+        assert!(
+            load.contains(
+                "if(!document.querySelector('#wlrows :focus')){ wlOwn=c.watchlist||[]; renderWatchlist(wlOwn); }"
+            ),
+            "loadWatchlist must not move wlOwn without repainting the rows"
+        );
+        assert!(
+            !load.contains("    wlOwn=c.watchlist||[];\n"),
+            "an unconditional wlOwn assignment is back"
+        );
+    }
+
+    /// 18 Nov 2026 sweep, B181 + B182 + B183: the ladder and the
+    /// Settings server rows acted on a server by the INDEX it sat at
+    /// when a list was drawn, and the daemon's server doors act on an
+    /// index alone - so after a reorder or delete (the ladder's own
+    /// "Sort servers fastest-first" is one) a write landed on whichever
+    /// server had moved into that slot. Each path now names the server
+    /// by `srvKey` and resolves it against a fresh read.
+    #[test]
+    fn server_actions_resolve_by_identity_not_by_a_stale_index() {
+        let apply = fn_body("applyConns");
+        assert!(
+            apply.contains("const idx=srvIndexOf(c.servers||[], key, hint);"),
+            "applyConns must resolve its server by identity"
+        );
+        let sort = fn_body("sortServersBySpeed");
+        assert!(
+            sort.contains("map(r=>srvIndexOf(cur, r.key, r.idx));"),
+            "the sort must map tested servers to where they sit now"
+        );
+        assert!(
+            !sort.contains("map(r=>r.idx)"),
+            "the stale-index sort is back"
+        );
+        for (f, onclick) in [
+            ("runLadder", "applyConns(${jsArg(bkey)},"),
+            ("runLadderAll", "applyConns(${jsArg(keys[i])},"),
+        ] {
+            assert!(
+                fn_body(f).contains(onclick),
+                "{f} must hand applyConns the server's key"
+            );
+        }
+        // B182: the ladder's <select> follows every server-list read.
+        let note = fn_body("noteServerConfig");
+        assert!(
+            note.contains("paintLadderServers(srvList);"),
+            "the ladder list must be refilled whenever the servers are read"
+        );
+        let all = fn_body("runLadderAll");
+        assert!(
+            !all.contains("sel.options"),
+            "Test all must not take its servers from the page-load <select>"
+        );
+        // B183: every index-only door resolves first.
+        for (f, call) in [
+            ("delServer", "api('server_delete',`&value=${now}`)"),
+            (
+                "toggleServer",
+                "api('server_enable',`&value=${now}&value2=${on}`)",
+            ),
+            ("revealServerPass", "api('server_secret',`&value=${now}`)"),
+            (
+                "saveServer",
+                "apiPost('server_save',{index, server:srvFormData()})",
+            ),
+        ] {
+            let body = fn_body(f);
+            let resolve = body
+                .find("await srvNowIndex(")
+                .unwrap_or_else(|| panic!("{f} must resolve its server first"));
+            let act = body
+                .find(call)
+                .unwrap_or_else(|| panic!("{f} must act on the resolved index"));
+            assert!(resolve < act, "{f}: resolve before acting");
+        }
+        assert!(
+            fn_body("renderServers").contains("srvDrawn=srvList.slice();"),
+            "renderServers must record the list it drew"
+        );
+    }
+
+    /// 19 Nov 2026 Neon sweep, N-API-03: five server actions B183 missed
+    /// still sent the index a row or the editor was DRAWN at. The test
+    /// and carry doors borrow the stored password (and proxy sign-in) of
+    /// whatever sits at that index, so a reorder in another window sent
+    /// one provider's password to another's host; block-refilled zeroed
+    /// the wrong account on a shared host; and the ladder ran (and spent
+    /// a paid block's bytes) on whichever server moved into the slot.
+    /// Each now resolves by identity first. The fix is on the CLIENT on
+    /// purpose: refusing a host change in `normalized_server` would break
+    /// editing a server's hostname at all.
+    /// `web/stale_list_test.js` runs the same functions under node.
+    ///
+    /// RECORD CHANGED 30 Nov 2026 (owner ruling Q5, sweep item 54). This
+    /// note used to say the edit had to keep the stored password too, and
+    /// Save did: a host edit with the box blank wrote the old provider's
+    /// password onto the new host. The ruling: a blank secret box keeps
+    /// the stored secret only for an UNCHANGED destination - host and
+    /// port for a news server (`normalized_server`), the proxy's own
+    /// `host:port` for its credential (`merge_proxy`), the URL origin for
+    /// an indexer's API key (`set_indexers`). A moved destination stores
+    /// NONE, `server_save` names what was not kept (`secrets_not_kept`),
+    /// and the page says to type it again (`saveServer`, `saveIdx`). The
+    /// host change itself is still accepted, which is all this test's
+    /// client-side fix ever needed. Test had already moved the same way
+    /// (`server_for_a_test_dial`, `borrow_indexer_key`, 59b879b4a6).
+    #[test]
+    fn server_tests_and_block_actions_resolve_by_identity_first() {
+        for (f, resolve, call) in [
+            (
+                "_testSrv",
+                "const now=await srvNowIndex(srvKey(s),i);",
+                "apiPost('server_test',{index:now,",
+            ),
+            (
+                "testServer",
+                "index=await srvNowIndex(srvEditKey,srvEditIdx);",
+                "apiPost('server_test',{index, server:srvFormData()})",
+            ),
+            (
+                "measureCarry",
+                "index=await srvNowIndex(srvEditKey,srvEditIdx);",
+                "apiPost('server_carry',{index, server:srvFormData(),",
+            ),
+            (
+                "blockRefilled",
+                "const now=await srvNowIndex(srvEditKey||srvKey(s),srvEditIdx);",
+                "&index=${now}`",
+            ),
+            (
+                "runLadder",
+                "const now=await srvNowRecord(bkey,",
+                "api('connladder',`&value=${idx}`",
+            ),
+        ] {
+            let body = fn_body(f);
+            let r = body
+                .find(resolve)
+                .unwrap_or_else(|| panic!("{f} must resolve its server first"));
+            let a = body
+                .find(call)
+                .unwrap_or_else(|| panic!("{f} must act on the resolved index"));
+            assert!(r < a, "{f}: resolve before acting");
+        }
+        // A brand-new server (editor index -1) has nothing to resolve and
+        // must stay testable.
+        for f in ["testServer", "measureCarry"] {
+            assert!(
+                fn_body(f).contains("if(index>=0){ index=await srvNowIndex("),
+                "{f} must skip the resolve for an unsaved server"
+            );
+        }
+        let ladder = fn_body("runLadder");
+        let confirm = ladder
+            .find("!confirm(t('ladder.blockconfirm'")
+            .expect("no block confirm");
+        assert!(
+            ladder
+                .find("const bs=now.s||{};")
+                .expect("the confirm must judge the fresh record")
+                < confirm,
+            "runLadder: the paid-block confirm reads the CURRENT record"
+        );
+        assert!(
+            fn_body("testAllServers").contains("(srvDrawn.length?srvDrawn:srvList).map("),
+            "Test all must number its rows as they were drawn"
+        );
+    }
+
+    /// 18 Nov 2026 sweep, B187: with password_prompt=now each job raising
+    /// password_needed fired its own askText, and askText answers any
+    /// open dialog as cancelled - so a second job cancelled the first
+    /// job's prompt (never asked again), and a prompt firing while a
+    /// speed limit was being typed took that dialog over. Automatic asks
+    /// queue, open only when no dialog is up, and name their job.
+    #[test]
+    fn automatic_password_asks_wait_their_turn_and_name_the_job() {
+        let drain = fn_body("pwAskDrain");
+        assert!(
+            drain.contains("if(askCtx) return;"),
+            "an automatic ask must not open over another dialog"
+        );
+        assert!(
+            drain.contains("unlockJob(a.id, a.name)"),
+            "the ask must carry the job's name"
+        );
+        let tick = fn_body("tick");
+        assert!(
+            tick.contains("pwAskQueue.push({id:s.nzo_id,"),
+            "the poll must queue the ask"
+        );
+        assert!(
+            !tick.contains("setTimeout(()=>unlockJob(s.nzo_id), 100);"),
+            "the pre-empting direct ask is back"
+        );
+        assert!(
+            fn_body("unlockJob").contains("t('prompt.password.job',"),
+            "the label must name the job when it is known"
+        );
+    }
+
+    /// 18 Nov 2026 sweep, B188: a probe that never got an answer (a
+    /// rejected fetch, or a non-JSON 5xx from a proxy) was cached as the
+    /// settled "no video file to read here" for the life of the page.
+    /// Those are `transient` and re-asked; a 4xx refusal stays settled.
+    #[test]
+    fn a_probe_that_got_no_answer_is_asked_again() {
+        let fetch = fn_body("probeFetch");
+        assert!(fetch.contains(".catch(()=>TRANSIENT)"), "a rejected fetch");
+        assert!(
+            fetch.contains("r.status>=400&&r.status<500?{media:null,pending:false}:TRANSIENT"),
+            "a non-JSON body is settled only for a 4xx"
+        );
+        assert!(
+            fn_body("probeUnsettled").contains("j.transient"),
+            "a transient answer must be unsettled"
+        );
+    }
+
+    /// 18 Nov 2026 sweep, B184: openCard pushed a stub for an off-page
+    /// key into `cards`, which is also the infinite-scroll cursor
+    /// (offset=cards.length) - so each off-page open skipped one title.
+    /// Stubs live apart, and every lookup goes through `cardByKey`.
+    #[cfg(feature = "indexer")]
+    #[test]
+    fn wall_stub_cards_stay_out_of_the_paging_array() {
+        let wall = super::WALL_HTML;
+        let open = fn_body_in(wall, "openCard");
+        assert!(open.contains("stubs.set(k,c);"), "the stub goes in the map");
+        assert!(
+            !open.contains("cards.push(c)"),
+            "a stub pushed into cards is back"
+        );
+        assert_eq!(
+            wall.matches("cards.find(").count(),
+            1,
+            "every key lookup must go through cardByKey (its own body is the one cards.find)"
+        );
+        assert!(
+            fn_body_in(wall, "cardByKey").contains("stubs.get(k) || cards.find(x=>x.key===k)"),
+            "cardByKey"
+        );
+    }
+
+    /// 18 Nov 2026 sweep, B185: an automatic arrivals catch-up reset the
+    /// release list to page 1 while someone was reading a later page.
+    /// It holds back (pill shown) past page 1, before consuming anything.
+    #[cfg(feature = "indexer")]
+    #[test]
+    fn wall_arrivals_never_page_a_reader_back_to_page_one() {
+        let body = fn_body_in(super::WALL_HTML, "showArrivals");
+        let hold = body
+            .find("if(!explicit && view==='releases' && lpage>0){ renderPill(); return; }")
+            .expect("no hold-back past page 1");
+        let consume = body.find("pendNew=0;").expect("no consume");
+        assert!(hold < consume, "the hold-back must precede the consume");
+    }
+
+    /// 18 Nov 2026 sweep, B186: a slow person_more answer painted its
+    /// credits into whichever person sheet was open when it landed
+    /// (#filmo is a global id). It is dropped once openSeq has moved.
+    #[cfg(feature = "indexer")]
+    #[test]
+    fn wall_filmography_answer_is_dropped_after_the_sheet_changes() {
+        let body = fn_body_in(super::WALL_HTML, "loadFilmography");
+        let seq = body
+            .find("const seq=openSeq;")
+            .expect("no captured sequence");
+        let req = body.find("await api('person_more'").expect("no request");
+        let check = body
+            .find("if(seq!==openSeq || !btn.isConnected) return;")
+            .expect("no stale-answer check");
+        let paint = body.find("getElementById('filmo')").expect("no box lookup");
+        assert!(
+            seq < req && req < check && check < paint,
+            "capture, ask, check, paint"
+        );
     }
 
     /// The cap chip may not read the cap ledger where there is none.
@@ -1323,6 +1730,36 @@ mod tests {
         assert!(
             js.contains("escA(JSON.stringify("),
             "jsArg is JSON.stringify then attribute escaping, nothing less"
+        );
+    }
+
+    /// GH #86's queue journey, red 3 of 3 on 18 Nov 2026 against a release
+    /// daemon: the ghost-click guard `performance.now()-dragEndAt<350` with
+    /// `dragEndAt` starting at 0 swallowed every row click in the page's
+    /// first 350 ms, because `performance.now()` also counts from load. A
+    /// fast page put the journey's click inside that window. The journey
+    /// only sees it when the page loads fast, so the start value is pinned
+    /// here, where load speed does not matter.
+    #[test]
+    fn the_drag_ghost_click_guard_cannot_fire_before_any_drag() {
+        let decls: Vec<&str> = DASHBOARD_HTML
+            .lines()
+            .filter(|l| l.trim_start().starts_with("let ") && l.contains("dragEndAt="))
+            .collect();
+        assert_eq!(
+            decls.len(),
+            1,
+            "expected one `let` declaring dragEndAt: {decls:?}"
+        );
+        assert!(
+            decls[0].contains("dragEndAt=-Infinity"),
+            "dragEndAt must start at -Infinity so a click before any drop is never \
+             read as the ghost click after one: {}",
+            decls[0]
+        );
+        assert!(
+            DASHBOARD_HTML.contains("if(performance.now()-dragEndAt<350) return;"),
+            "the ghost-click guard moved; repoint this test at it"
         );
     }
 }

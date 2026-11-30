@@ -726,13 +726,15 @@ verifieras i bakgrunden och den riktiga nedladdningen startar när du öppnar de
 </ul>
 <div class="note"><b>Spelarnotis</b>VLC, IINA, mpv och Infuse öppnar alla
 <code>/stream</code>-URL:er. För att kontrollera från en annan maskin, använd din maskins LAN-adress i
-stället för <code>localhost</code>.</div>
+stället för <code>localhost</code>.
+Med en instrumentpanelsinloggning satt öppnas inte en naken adress som skrivs in för hand: ge spelaren spellistan eller pekarfilen som appen delar ut, som bär jobbets token.</div>
 <div class="note"><b>Autentiseringsnotis</b>Med en API-nyckel satt kräver öppning av en parkerad biblioteks-
 post över <code>/stream/&lt;id&gt;</code> en token per jobb
 (<code>?t=…</code>) - spelare kan inte skicka API-nycklar, så <code>/m3u</code>-överlämningen
 och <code>.strm</code>-pekaren bäddar in den åt dig; att skapa den (<code>/m3u</code>)
 kräver nyckeln. Rå byte-servering av en redan aktiv nedladdning förblir öppen, och
-nyckellösa installationer beter sig som förr.</div>
+nyckellösa installationer beter sig som förr.
+Med en instrumentpanelsinloggning satt är den inte öppen: varje <code>/stream</code>-begäran kräver nyckeln, jobbets token eller en inloggad webbläsare. Överlämningarna ovan bär redan token, även spellistan för det som laddas ner just nu, så spelare fungerar som vanligt.</div>
 
 <p><b>Att kontrollera en mapp långt efteråt.</b> Varje nedladdning bevisar en
 kontrollsumma för varje fil den hämtar, och de <code>.par2</code>-filer som bar
@@ -762,7 +764,7 @@ ta in eller ur poolen vilken server som helst. Varje server har:</p>
 <div class="tblwrap"><table>
 <tr><th>Fält</th><th>Anmärkningar</th></tr>
 <tr><td>Host / port</td><td>Använd SSL-port <b>563</b>. TLS kostar inget mätbart - nzbfast krypterar alltid.</td></tr>
-<tr><td>Användarnamn / lösenord</td><td>Lagras lokalt i <code>config.local.json</code>, visas aldrig tillbaka till webbläsaren. Att lämna lösenordet tomt vid redigering behåller det sparade. Lösenord är <a href="#passwords">fördunklade på disk, inte krypterade</a>.</td></tr>
+<tr><td>Användarnamn / lösenord</td><td>Lagras lokalt i <code>config.local.json</code>, visas aldrig tillbaka till webbläsaren. Att lämna lösenordet tomt vid redigering behåller det sparade, om du inte ändrar värd eller port: då behålls det inte, och du skriver det igen. Lösenord är <a href="#passwords">fördunklade på disk, inte krypterade</a>.</td></tr>
 <tr><td>Anslutningar</td><td>Samtidiga anslutningar per server. Använd <b>Anslutningstrimning</b> (<a href="#performance">§14</a>) för att hitta varje providers optimala punkt i stället för att gissa högt.</td></tr>
 <tr><td>Nivå (tier)</td><td>0 = primär; högre nivåer är fyllnadsservrar, som bara tillfrågas om artiklar varje lägre nivå missat. Sätt obegränsade konton på 0, blockkonton på 1+.</td></tr>
 <tr><td>Blockstorlek (GB)</td><td>För block-konton (betala per GB): nzbfast spårar livstidsförbrukning mot detta och slutar använda servern när den är slut (varning vid 85 %).</td></tr>
@@ -1002,7 +1004,7 @@ dem också. Vad funktionen gör, och hur man söker med den, står i
 <tr><th>Fält</th><th>Vad det gör</th></tr>
 <tr><td>Namn</td><td>En etikett du väljer själv, och den identitet dagens räknare och gränser förs under. Att byta namn på en rad börjar en ny rad, så skriv in nyckeln igen.</td></tr>
 <tr><td>API-adress</td><td>Sajtens API-adress. Dess vanliga webbadress räcker; en Prowlarr- eller NZBHydra2-rad ser ut som <code>http://host:9696/1/api</code>.</td></tr>
-<tr><td>API-nyckel</td><td>Från din kontosida på den sajten. Stannar på den här maskinen, skickas bara till sajten den hör till, visas aldrig igen och skrivs aldrig i loggen. Tom behåller den sparade.</td></tr>
+<tr><td>API-nyckel</td><td>Från din kontosida på den sajten. Stannar på den här maskinen, skickas bara till sajten den hör till, visas aldrig igen och skrivs aldrig i loggen. Tom behåller den sparade så länge adressen stannar på samma webbplats; flytta den till en annan webbplats och skriv nyckeln igen.</td></tr>
 <tr><td>Sökningar per dag</td><td>Hur många sökningar det här kontot får göra av med per dag. 0 = obegränsat, och standard.</td></tr>
 <tr><td>Nedladdningar per dag</td><td>Hur många hämtningar det får göra av med per dag. 0 = obegränsat. Båda räknarna börjar om vid midnatt UTC.</td></tr>
 <tr><td>på, Testa</td><td><b>på</b> är det som gör en rad sökbar; kryssa ur för att behålla ett konto utan att använda det. <b>Testa</b> frågar sajten vad den klarar och visar svaret, eller felet, på plats.</td></tr>

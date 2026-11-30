@@ -5888,6 +5888,91 @@ async fn corrupt_par2_index_still_fails_a_damaged_payload() {
     );
 }
 
+/// 18 Nov 2026 sweep, B081 (deferred by the 9 Nov sweep for want of
+/// exactly this run): the corrupt index again, plus ONE data article that
+/// never arrives, chosen by segment number from the MIDDLE of
+/// `r.part2.rar` - not its first article (the volume header, whose loss
+/// demotes the set and heals on disk) and not its last (the end block).
+/// The volume is direct-mapped, so `movie.mkv` is written in-stream with
+/// a zero-filled hole. No set activated, so the job takes the set-less
+/// arm, whose disk PAR2 pass rebuilds the VOLUME FILES on disk and used
+/// to raise the job green on that alone: its uncovered-hole scan exempts
+/// mapped and chased slots, and nothing patched the in-stream output. The
+/// job Completed with the hole in `movie.mkv`. `!ok || bytes == inner` is
+/// the property; this fixture's parity covers the article, so the heal is
+/// also owed.
+#[tokio::test(flavor = "multi_thread")]
+async fn corrupt_par2_index_and_a_mid_volume_hole_never_greens_a_holed_payload() {
+    if !have_par2() {
+        eprintln!("skipping: par2 not installed");
+        return;
+    }
+    let (fx, inner, _vols) = rar_release("par2-corrupt-mid", true);
+    let par2_id = fx
+        .articles
+        .keys()
+        .find(|k| k.contains("testset_par2"))
+        .cloned()
+        .expect("par2 index article");
+    // By segment number, never by HashMap order (the old fixture's
+    // `.find` could land on the header article, which is a different
+    // shape). r.part2.rar is the second file added, so its tag is
+    // `r_part2_rar-1`; ~350 KB at 60 kB articles is six of them.
+    let mid = "<r_part2_rar-1-3@mock>".to_string();
+    assert!(
+        fx.articles.contains_key(&mid),
+        "fixture shape moved: no {mid}"
+    );
+    assert!(
+        fx.articles.contains_key("<r_part2_rar-1-5@mock>"),
+        "fixture shape moved: {mid} is no longer a middle article"
+    );
+    let chaos = Chaos {
+        corrupt: [par2_id].into_iter().collect(),
+        missing: [mid].into_iter().collect(),
+        ..Default::default()
+    };
+    let srv = MockServer::start(fx.articles.clone(), chaos).await;
+    let cfg = fx.write_config(&[&srv]);
+    let nzb = fx.write_nzb();
+    let out = fx.dir.join("out");
+    let dir = fx.dir.clone();
+
+    let (log, ok) = tokio::task::spawn_blocking(move || run_get(&cfg, &nzb, &out, &[]))
+        .await
+        .unwrap();
+    // The path under test, so a routing change cannot pass this vacuously.
+    assert!(
+        log.contains("no PAR2 set came from the NZB, but the downloaded files include one"),
+        "the set-less disk PAR2 arm never ran:\n{log}"
+    );
+    let extracted = std::fs::read(dir.join("out/movie.mkv")).unwrap_or_default();
+    if ok {
+        let first_diff = extracted
+            .iter()
+            .zip(&inner)
+            .position(|(a, b)| a != b)
+            .or((extracted.len() != inner.len()).then_some(extracted.len().min(inner.len())));
+        assert!(
+            first_diff.is_none(),
+            "Completed with a corrupt payload: movie.mkv ({} bytes) differs from the \
+             source ({} bytes) from offset {first_diff:?}:\n{log}",
+            extracted.len(),
+            inner.len()
+        );
+    }
+    // The fixture's 20% parity covers one article, and the disk set
+    // repairs the volumes: the heal is owed, not just the refusal. And by
+    // THIS route - the holed mapped volume put on disk and repaired in
+    // place - not some other demote that happened to heal it.
+    assert!(ok, "a coverable one-article hole failed the job:\n{log}");
+    assert!(
+        log.contains("materialized 1 holed in-stream volume(s)"),
+        "the holed in-stream volume was not materialized for the disk set:\n{log}"
+    );
+    assert_eq!(extracted, inner, "extracted bytes differ");
+}
+
 /// Review H4: the NZB parser refuses a segment whose message-id is
 /// wire-unsafe (CR/LF smuggling), but it used to drop the segment
 /// SILENTLY - a file whose every segment was refused entered the

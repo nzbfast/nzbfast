@@ -93,7 +93,8 @@ pub struct Target {
     pub name: String,
     pub kind: Kind,
     /// Server base URL (`http://192.168.1.40:8080`), or the full URL to
-    /// call for a `Webhook`. A trailing slash is tolerated.
+    /// call for a `Webhook`. A trailing slash is tolerated on a base
+    /// address; a `Webhook` url is sent exactly as typed, slash included.
     pub url: String,
     /// Plex token, Jellyfin/Emby API key, or `user:password` for a Kodi
     /// with authentication turned on. Unused by `Webhook`.
@@ -164,8 +165,12 @@ pub struct Outcome {
     /// answered at all (DNS, refused, timeout).
     pub code: u16,
     /// Empty on success. Otherwise the failure as `send` reports it,
-    /// which by construction never contains the url - see the transport
-    /// arm at the bottom of `send`.
+    /// which never contains the url: the transport arm at the bottom of
+    /// `send` reports a URL-free brief, and the status arm keeps only the
+    /// code and a short reason from the refusal's body with every secret
+    /// the target carries redacted (`refusal_detail`). The body is the
+    /// receiver's text, so the guarantee covers what this module knows
+    /// is secret, not whatever else a receiver chooses to say.
     pub error: String,
     /// True when this was a Test rather than a finished download. The row
     /// says which, because "it worked when I pressed Test" and "the last
@@ -463,7 +468,19 @@ fn agent() -> ureq::Agent {
 
 /// Build and send one notification. Returns the HTTP status on success.
 fn send(t: &Target, cx: &Ctx) -> Result<u16, String> {
-    let base = t.url.trim().trim_end_matches('/');
+    // A generic Webhook's url is the whole endpoint the user typed, so
+    // its trailing slash is part of the path the receiver routes on, and
+    // stripping it changed the request - often into a redirect to the
+    // slashed form, which the no-redirect agent then reported as
+    // delivered (18 Nov 2026 sweep B127). Every other kind keeps the
+    // strip: a base address gets a path appended, and the preset
+    // services (Discord, Slack, ntfy, Apprise) have fixed routes that a
+    // pasted trailing slash would only break.
+    let trimmed = t.url.trim();
+    let base = match t.kind {
+        Kind::Webhook => trimmed,
+        _ => trimmed.trim_end_matches('/'),
+    };
     // Email speaks smtp://, and Telegram/Pushover default their public
     // API host on an empty url - neither belongs under the HTTP scheme
     // gate below.
@@ -627,14 +644,22 @@ fn send(t: &Target, cx: &Ctx) -> Result<u16, String> {
         Kind::Email => unreachable!("email returns before the scheme gate"),
     };
     match resp {
+        // Redirects are not followed (the SSRF rule, above), so a 3xx
+        // reaches here as a response - and a notification that was
+        // redirected was NOT delivered. Reporting it as a success put
+        // "accepted" on the row of a target that never saw the message.
+        // The Location is not echoed: the module's URL-secrecy rule.
+        Ok(r) if r.status().is_redirection() => Err(format!(
+            "HTTP {}: the target redirected and the redirect is not followed - \
+             check the url's scheme (http/https) and trailing slash",
+            r.status().as_u16()
+        )),
         Ok(r) => Ok(r.status().as_u16()),
         // A 2xx-shaped failure still carries a status worth reporting;
         // anything else (DNS, refused, timeout) only has a message.
         Err(e) => match e.code() {
             Some(code) => {
-                let detail = e.body_text();
-                let detail = detail.trim();
-                let detail: String = detail.chars().take(200).collect();
+                let detail = refusal_detail(t, &e.body_text());
                 Err(format!(
                     "HTTP {code}{}",
                     if detail.is_empty() {
@@ -647,6 +672,60 @@ fn send(t: &Target, cx: &Ctx) -> Result<u16, String> {
             None => Err(e.to_string()),
         },
     }
+}
+
+/// The short reason a refusal's body gives, safe to log and to store.
+///
+/// The body is the RECEIVER's text, not ours, and some receivers echo the
+/// request back: Express's default 404 is `Cannot POST /hooks/<secret>`,
+/// and older Apache error pages name the path too. For a webhook the path
+/// IS the credential (see [`target_key`]), so the body used to put it in
+/// the log ring and on the settings row (bug sweep 20 Nov 2026,
+/// front-misc-5). Every secret the target carries - the url, each long
+/// piece of its path and query, the token and its `/`- and `:`-separated
+/// parts, the signing secret - is replaced with `[redacted]` over the
+/// WHOLE body first, and only then cut to 200 characters, so a cut can
+/// never leave half a secret that no longer matches. Control characters
+/// are flattened to spaces so one refusal stays one log line.
+fn refusal_detail(t: &Target, body: &str) -> String {
+    const REDACTED: &str = "[redacted]";
+    let mut secrets: Vec<&str> = Vec::new();
+    let url = t.url.trim();
+    secrets.push(url);
+    secrets.push(url.trim_end_matches('/'));
+    // Everything after the authority, and each long piece of it: a
+    // receiver may echo the path alone, or one segment of it.
+    let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
+    if let Some(i) = after_scheme.find(['/', '?']) {
+        let tail = &after_scheme[i..];
+        secrets.push(tail);
+        // `send` strips a trailing slash from the url before posting for
+        // every kind but Webhook, so the path a receiver echoes may lack it.
+        secrets.push(tail.trim_end_matches('/'));
+        secrets.extend(
+            tail.split(['/', '?', '&', '=', '#'])
+                .filter(|p| p.len() >= 6),
+        );
+    }
+    secrets.push(t.token.as_str());
+    secrets.extend(t.token.split(['/', ':']).filter(|p| p.len() >= 4));
+    secrets.push(t.secret.as_str());
+    secrets.retain(|s| s.len() >= 4);
+    // Longest first, so a whole url is redacted before a piece of it
+    // leaves the rest of it standing.
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    secrets.dedup();
+    let mut text = body.to_string();
+    for s in secrets {
+        if text.contains(s) {
+            text = text.replace(s, REDACTED);
+        }
+    }
+    let text: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    text.trim().chars().take(200).collect()
 }
 
 /// A preset's message text: the target's own `body` template rendered
@@ -790,6 +869,23 @@ mod smtp {
         } else {
             return Err("email url must be smtp://host:port or smtps://host:port".into());
         };
+        // NP-13: an AUTHORITY, nothing else - checked before the port
+        // split, which would otherwise read `user:pass@mail.example` as
+        // host `user:pass@mail.example` (or a "port" of `pass@...`). That
+        // host then went out in a cleartext DNS query and came back
+        // verbatim in the `resolve {host}` error - into the log and the
+        // browser-facing `Outcome.error`. A path, query or fragment, or
+        // whitespace is no host either. The message is STATIC on
+        // purpose: it must not echo the input.
+        if rest.is_empty()
+            || rest.chars().any(|c| {
+                c.is_whitespace() || c.is_control() || matches!(c, '@' | '/' | '\\' | '?' | '#')
+            })
+        {
+            return Err("email url must be smtp://host:port or smtps://host:port - \
+                        no login, path or query in it (the login has its own fields)"
+                .into());
+        }
         // BRACKETS FIRST, because a literal IPv6 address is full of
         // colons and `rsplit_once(':')` reads the last one as the port
         // separator. `smtps://[2001:db8::1]` was answered "bad smtp
@@ -811,6 +907,13 @@ mod smtp {
                     h.to_string(),
                     p.parse::<u16>().map_err(|_| "bad smtp port".to_string())?,
                 ),
+                // An unclosed `[` is no address (NP-13): left as it was,
+                // the bracket came off and the rest read as a host.
+                None if !inner.ends_with(']') => {
+                    return Err("email url must be smtp://host:port or smtps://host:port \
+                                - the [ of an IPv6 address is never closed"
+                        .into());
+                }
                 None => (
                     inner.trim_end_matches(']').to_string(),
                     if tls_first { 465 } else { 587 },
@@ -825,6 +928,9 @@ mod smtp {
                 None => (rest.to_string(), if tls_first { 465 } else { 587 }),
             }
         };
+        if host.is_empty() || host.contains(['[', ']']) {
+            return Err("email url must be smtp://host:port or smtps://host:port".into());
+        }
         let to = clean_addr(&t.email_to, "the To address")?;
         let from = if t.email_from.trim().is_empty() {
             "nzbfast@localhost"
@@ -1129,6 +1235,29 @@ mod tests {
         assert!(e.contains("not a plain address"), "{e}");
     }
 
+    /// NP-13: userinfo, a path or an unclosed bracket in the email url
+    /// is refused BEFORE any lookup, with a message that does not echo
+    /// the url - the old split sent `user:SECRET@host` to the resolver
+    /// and back out in the error.
+    #[test]
+    fn an_smtp_url_with_a_login_or_path_is_refused_without_echoing_it() {
+        let mut t = target(Kind::Email);
+        t.email_to = "me@example.com".into();
+        for url in [
+            "smtp://user:SECRETPW@mail.example.com:587",
+            "smtps://user:SECRETPW@mail.example.com",
+            "smtp://mail.example.com/SECRETPW:587",
+            "smtp://mail.example.com?k=SECRETPW",
+            "smtp://[fe80::1",
+            "smtp://SECRETPW mail.example.com:25",
+        ] {
+            t.url = url.into();
+            let e = send(&t, &cx()).unwrap_err();
+            assert!(!e.contains("SECRETPW"), "{url}: {e}");
+            assert!(e.contains("smtp://host:port"), "{url}: {e}");
+        }
+    }
+
     /// SMTP is raw TCP, not a ureq call, so it carries its own copy of
     /// the outbound SSRF rule: the metadata/link-local class every
     /// other fetch of a user-typed host already refuses. Loopback stays
@@ -1390,6 +1519,41 @@ mod tests {
         );
     }
 
+    /// B127: a redirect is not a delivery. The agent does not follow
+    /// redirects, so a 3xx used to come back as Ok and the row read
+    /// "accepted" for a target that never got the message.
+    #[test]
+    fn a_redirect_is_reported_as_a_failed_delivery() {
+        let (url, rx) =
+            capture_answering("301 Moved Permanently\r\nLocation: https://elsewhere/", "");
+        let mut t = target(Kind::Webhook);
+        t.url = format!("{url}/hook");
+        let out = fire(std::slice::from_ref(&t), &cx(), 7);
+        recv(&rx);
+        assert_eq!(out.len(), 1);
+        let o = &out[0].1;
+        assert_eq!(o.code, 0, "a redirect recorded as code {}", o.code);
+        assert!(o.error.contains("HTTP 301"), "{}", o.error);
+        assert!(!o.error.contains("elsewhere"), "the Location is not echoed");
+        // Control: the same target answering 204 is a delivery.
+        let (url, rx) = capture_answering("204 No Content", "");
+        t.url = format!("{url}/hook");
+        assert_eq!(send(&t, &cx()), Ok(204));
+        recv(&rx);
+    }
+
+    /// B127: a full-endpoint url is sent exactly as typed, trailing slash
+    /// included - the slash is part of the path the service routes on.
+    #[test]
+    fn a_full_endpoint_url_keeps_its_trailing_slash() {
+        let (url, rx) = capture_one();
+        let mut t = target(Kind::Webhook);
+        t.url = format!("{url}/hook/");
+        assert_eq!(send(&t, &cx()).unwrap(), 200);
+        let req = recv(&rx);
+        assert!(req.contains(" /hook/ HTTP/1.1"), "{req}");
+    }
+
     #[test]
     fn plex_refreshes_all_sections_with_its_token() {
         let (url, rx) = capture_one();
@@ -1511,6 +1675,69 @@ mod tests {
             "the target's own words: {}",
             o.error
         );
+    }
+
+    /// Bug sweep 20 Nov 2026, front-misc-5: a receiver that echoes the
+    /// request path (Express's default 404) put the webhook's secret path
+    /// into the stored outcome and the log.
+    #[test]
+    fn a_refusal_that_echoes_the_path_records_no_secret() {
+        let (url, rx) = capture_answering(
+            "404 Not Found",
+            "<!DOCTYPE html><html><body><pre>Cannot POST /hooks/SUPERSECRETPATH123</pre></body></html>",
+        );
+        let mut t = target(Kind::Webhook);
+        t.url = format!("{url}/hooks/SUPERSECRETPATH123");
+        let out = fire(&[t], &cx(), 42);
+        recv(&rx);
+        let o = &out[0].1;
+        assert!(o.error.contains("HTTP 404"), "{}", o.error);
+        assert!(!o.error.contains("SUPERSECRETPATH123"), "{}", o.error);
+        assert!(
+            o.error.contains("Cannot POST"),
+            "the reason survives: {}",
+            o.error
+        );
+    }
+
+    #[test]
+    fn refusal_detail_redacts_every_secret_the_target_carries() {
+        let mut t = target(Kind::Telegram);
+        t.url = "https://proxy.example/tg?key=QUERYSECRET".into();
+        t.token = "123456:BOTTOKENXYZ/987654".into();
+        t.secret = "SIGNSECRET".into();
+        let body = "Cannot POST /bot123456:BOTTOKENXYZ/sendMessage from \
+                    https://proxy.example/tg?key=QUERYSECRET chat 987654 sig SIGNSECRET\r\nnext";
+        let d = refusal_detail(&t, body);
+        for s in [
+            "BOTTOKENXYZ",
+            "QUERYSECRET",
+            "987654",
+            "SIGNSECRET",
+            "proxy.example/tg",
+        ] {
+            assert!(!d.contains(s), "{s} survived: {d}");
+        }
+        assert!(!d.contains('\n') && !d.contains('\r'), "one line: {d:?}");
+        assert!(d.starts_with("Cannot POST"), "{d}");
+        // Redaction runs before the cut, so a secret straddling the
+        // 200-character mark cannot leave a prefix behind.
+        let long = format!("{}{}", "x".repeat(195), "SIGNSECRET");
+        let d = refusal_detail(&t, &long);
+        assert!(!d.contains("SIGNS"), "{d}");
+        assert!(d.chars().count() <= 200);
+    }
+
+    /// A pasted trailing slash is stripped before the post for every kind
+    /// but Webhook, so the receiver echoes the path without it; a short
+    /// secret segment (under the 6-character piece floor) must still go.
+    #[test]
+    fn refusal_detail_redacts_a_path_echoed_without_its_trailing_slash() {
+        let mut t = target(Kind::Ntfy);
+        t.url = "https://h.example/x/ab12/".into();
+        let d = refusal_detail(&t, "Cannot POST /x/ab12 here");
+        assert!(!d.contains("ab12"), "{d}");
+        assert!(d.starts_with("Cannot POST"), "{d}");
     }
 
     #[test]

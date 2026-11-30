@@ -133,6 +133,22 @@ impl Extractor {
             if self.direct_attach(inner, slot, &ctl, idx)? {
                 return Ok(true);
             }
+            // EE-04: a set that WAS direct-mapped has no frontier worker
+            // left to join - `sevenz_run` returned once the map took
+            // over - so a part the map refused cannot fall through to a
+            // frontier nobody reads. Its bytes would be held there and
+            // dropped at the finish. The part does not fit the split the
+            // map was built on, so the set is refused whole and the disk
+            // post-pass joins it, which is what a misfit part means on
+            // the frontier path too (`sevenz_join_set`'s register).
+            if ctl.direct.lock_ok().is_some() {
+                let why = format!(
+                    "{} split parts do not line up",
+                    inner.slots[slot].container_fmt.noun()
+                );
+                self.sevenz_fallback_set(inner, &ctl, &why)?;
+                return Ok(false);
+            }
             return self.sevenz_join_set(inner, slot, ctl, idx);
         }
         let Some(head) = usize::try_from(archive_base)
@@ -321,7 +337,7 @@ impl Extractor {
         // See the RAR attach: held spans that disagree with each other
         // mean a repair already landed, and nothing has decoded yet
         // (nor been read, so ask for any rewrite, not a served one).
-        let seeded_conflict = buf.rewritten().is_some();
+        let seeded_rewrite = buf.rewritten();
         // Tail prefetch for a part that joined after the worker started:
         // on a split set the end header lives in the LAST part, which is
         // usually the last to classify, so the promote that matters most
@@ -342,7 +358,13 @@ impl Extractor {
                 inner.pending_promote.push((s, vec![(ls, le)], true));
             }
         }
-        if seeded_conflict {
+        if let Some(low) = seeded_rewrite {
+            // Seeded from the slot's pre-attach holds, which are article
+            // deliveries: two of them disagreed (N-UNP-09). Latched for
+            // settle as `chase_span` latches a live one; where a repair
+            // was among them a recovery set covers the slot, so the
+            // PAR2-less refusal that reads this never sees it.
+            Self::note_article_conflict(inner, slot, low, 1);
             self.sevenz_fallback_set(inner, &ctl, "repair rewrote chased bytes")?;
             return Ok(true);
         }
@@ -485,6 +507,18 @@ impl Extractor {
         ) {
             return Err(sevenz_rust2::Error::Other(reason.into()));
         }
+        // A container with no file entry at all (0-entry, or
+        // directories only) would otherwise walk to Ok with nothing
+        // written, and `sevenz_finish` then drops the container as spent:
+        // "unpacked successfully" having produced nothing. The disk arm
+        // (`nzbfast-unpack/src/rarfix/sevenz.rs`) and the tar chase
+        // refuse this exact shape, so the chase refuses it too, and the
+        // demotion lands the container for the disk arm's own verdict.
+        if reader.archive().files.iter().all(|f| f.is_directory) {
+            return Err(sevenz_rust2::Error::Other(
+                "the 7z archive contains no files".into(),
+            ));
+        }
         // The library defaults to one LZMA2 worker per core, and since
         // the vendored lzma-rust2 spawn fix (98082767aa) it really runs
         // them: each holds a dictionary and a decoded block, so on a big
@@ -563,6 +597,13 @@ impl Extractor {
                 pos: 0,
             };
             if entry.size == 0 {
+                // Read the empty stream FIRST: the verifying reader checks
+                // a zero-length entry's CRC on its first read, and a
+                // 0-byte entry declaring a non-zero CRC is damage the
+                // disk arm catches (its io::copy reads) - skipping the
+                // read let the chase pass it (N-UNP-30, 19 Nov 2026 Neon
+                // sweep, the sevenz.rs half).
+                io::copy(rd, &mut io::sink())?;
                 // An explicit empty write is what creates the output
                 // file - io::copy of an empty reader never calls the
                 // sink, and the disk path does land empty members.
@@ -2248,6 +2289,50 @@ mod tests {
         }
     }
 
+    /// A directory-only 7z decodes to nothing. The chase used to report
+    /// that as a clean Ok and `sevenz_finish` then dropped the container
+    /// as spent, so the job read as unpacked with no payload and no
+    /// archive left for the disk arm (which refuses this shape, as the
+    /// tar chase does). It must demote instead, keeping the container.
+    ///
+    /// NEGATIVE CONTROL, run: delete the `all(|f| f.is_directory)` check
+    /// in `sevenz_run` and `fallbacks` comes back empty with the
+    /// container gone from the output directory.
+    #[test]
+    fn a_7z_with_no_files_demotes_rather_than_reporting_success() {
+        let mut w = sevenz_rust2::ArchiveWriter::new(std::io::Cursor::new(Vec::new())).unwrap();
+        w.push_archive_entry::<&[u8]>(
+            sevenz_rust2::ArchiveEntry::new_directory("only-a-directory"),
+            None,
+        )
+        .unwrap();
+        let arch = w.finish().unwrap().into_inner();
+        let dir = tmpdir("7z-no-files");
+        let ex = Arc::new(Extractor::new(&dir, 1, true));
+        ex.anchor();
+        let art = 7000usize;
+        for s in (0..arch.len()).step_by(art) {
+            let e = (s + art).min(arch.len());
+            ex.write(0, "release.7z", arch.len() as u64, s as u64, &arch[s..e])
+                .unwrap();
+        }
+        let rep = ex.finish().unwrap();
+        assert!(
+            rep.fallbacks
+                .iter()
+                .any(|(_, why)| why.contains("contains no files")),
+            "{:?}",
+            rep.fallbacks
+        );
+        assert!(rep.extracted.is_empty(), "{:?}", rep.extracted);
+        assert_eq!(
+            std::fs::read(dir.join("release.7z")).unwrap(),
+            arch,
+            "the container must survive for the disk arm"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// TODO 118.2 (b): the random-`size=` poster on a posted `.7z`. The
     /// 7z reader seeks to the container's END to open it, so a chase
     /// needs the true length at attach and can never run open-ended the
@@ -3663,6 +3748,105 @@ mod headerless_files_tests {
         out.extend_from_slice(pack);
         out.extend_from_slice(header);
         out
+    }
+
+    /// A Copy folder holding two sub-streams: a 0-byte `e.bin` whose
+    /// declared CRC is `empty_crc`, and a 3-byte `a.bin`.
+    fn zero_length_entry_archive(empty_crc: u32) -> Vec<u8> {
+        let pack = b"abc".to_vec();
+        let mut h = vec![0x01u8, 0x04]; // kHeader, kMainStreamsInfo
+        h.push(0x06); // kPackInfo
+        h.extend(num(0));
+        h.extend(num(1));
+        h.push(0x09);
+        h.extend(num(3));
+        h.push(0x00);
+        h.push(0x07); // kUnpackInfo
+        h.push(0x0B);
+        h.extend(num(1));
+        h.push(0x00);
+        h.extend(num(1)); // one coder
+        h.push(0x01); // idSize 1, no attributes
+        h.push(0x00); // Copy
+        h.push(0x0C);
+        h.extend(num(3));
+        h.push(0x00);
+        h.push(0x08); // kSubStreamsInfo
+        h.push(0x0D);
+        h.extend(num(2));
+        h.push(0x09);
+        h.extend(num(0)); // first sub-stream: 0 bytes
+        h.push(0x0A); // kCRC
+        h.push(0x01); // all defined
+        h.extend_from_slice(&empty_crc.to_le_bytes());
+        h.extend_from_slice(&crc32fast::hash(b"abc").to_le_bytes());
+        h.push(0x00);
+        h.push(0x00); // end of StreamsInfo
+        h.push(0x05); // kFilesInfo
+        h.extend(num(2));
+        let mut names = vec![0u8]; // external = 0
+        for n in ["e.bin", "a.bin"] {
+            for u in n.encode_utf16().chain([0]) {
+                names.extend_from_slice(&u.to_le_bytes());
+            }
+        }
+        h.push(0x11); // kName
+        h.extend(num(names.len() as u64));
+        h.extend(names);
+        h.push(0x00); // end of FilesInfo
+        h.push(0x00); // end of Header
+        archive_with(&h, &pack)
+    }
+
+    /// N-UNP-30's chase half (19 Nov 2026 Neon sweep): `sevenz_run`
+    /// answered a 0-byte entry with an empty write and never read its
+    /// stream, so the verifying reader's zero-length CRC check never ran
+    /// and a 0-byte entry declaring a non-zero CRC one-passed - where
+    /// the disk arm, whose io::copy reads, refuses it.
+    /// NEGATIVE CONTROL, run: without the drain the bad set one-passes.
+    #[test]
+    fn a_zero_length_entry_with_a_wrong_crc_does_not_one_pass() {
+        use crate::extract::Extractor;
+        use crate::extract::testutil::*;
+        use std::sync::Arc;
+        // The fixture itself: the library refuses it once the stream is read.
+        let bad = zero_length_entry_archive(0xDEAD_BEEF);
+        let mut reader = sevenz_rust2::ArchiveReader::new(
+            std::io::Cursor::new(bad.clone()),
+            sevenz_rust2::Password::empty(),
+        )
+        .unwrap();
+        let read = reader.for_each_entries(|_e, r| {
+            std::io::copy(r, &mut std::io::sink())?;
+            Ok(true)
+        });
+        assert!(
+            read.is_err(),
+            "fixture: the library must refuse the bad CRC"
+        );
+        for (label, arch, ok) in [
+            ("good", zero_length_entry_archive(0), true),
+            ("bad", bad, false),
+        ] {
+            let dir = tmpdir(&format!("nunp30-zero-len-{label}"));
+            let ex = Arc::new(Extractor::new(&dir, 1, true));
+            ex.anchor();
+            ex.write(0, "release.7z", arch.len() as u64, 0, &arch)
+                .unwrap();
+            let rep = finish_within(&ex, 60).unwrap();
+            assert_eq!(rep.fallbacks.is_empty(), ok, "{label}: {:?}", rep.fallbacks);
+            if ok {
+                assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), b"abc");
+                assert_eq!(std::fs::read(dir.join("e.bin")).unwrap(), b"");
+            } else {
+                assert!(
+                    !rep.extracted.iter().any(|(n, _)| n == "e.bin"),
+                    "{label}: {:?}",
+                    rep.extracted
+                );
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]

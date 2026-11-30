@@ -1021,7 +1021,9 @@ impl Archive {
         let path = Arc::new(path.as_ref().to_path_buf());
         let mut file = File::open(path.as_ref())?;
         let len = file.metadata()?.len();
-        let scan_len = len.min(SFX_SCAN_LIMIT as u64) as usize;
+        // `SFX_SCAN_READ_LEN`: see `rar13::Archive::parse_path` (VC-08's
+        // rule; nzbfast-local change, 19 Nov 2026, Neon sweep N-UNP-21).
+        let scan_len = len.min(crate::detect::SFX_SCAN_READ_LEN as u64) as usize;
         let mut scan = vec![0; scan_len];
         file.read_exact(&mut scan)?;
         let sig = find_archive_start(&scan, SFX_SCAN_LIMIT).ok_or(Error::UnsupportedSignature)?;
@@ -1083,8 +1085,10 @@ impl Archive {
         let mut pos = main_block.offset + main_block.head_size as usize;
         let mut blocks = Vec::new();
         let mut encrypted_header_ciphers = EncryptedHeaderCipherCache::default();
+        let mut unknown = 0usize;
 
         while pos < archive.len() {
+            crate::admit_block(blocks.len(), unknown)?;
             if archive.len() - pos < 7 {
                 break;
             }
@@ -1147,6 +1151,8 @@ impl Archive {
                 }
                 _ => {
                     let next = checked_block_next(&block, total, archive.len())?;
+                    unknown += usize::from(!is_legacy_known_head(block.head_type));
+                    crate::admit_block(blocks.len(), unknown)?;
                     blocks.push(Block::Unknown(block));
                     pos = next;
                 }
@@ -2632,11 +2638,37 @@ struct EncryptedHeader {
 struct EncryptedHeaderCipherCache {
     salt: Option<[u8; 8]>,
     cipher: Option<Rar30Cipher>,
+    /// Key derivations this walk has run (nzbfast-local, sweep 18 Nov
+    /// 2026 B162): each header of a `-hp` volume names its own salt, and
+    /// one archiver run writes one, so a header table that changes salt
+    /// header after header bought one full RAR 3 KDF per header.
+    derivations: usize,
 }
+
+/// A legacy head type this reader does not decode into its own `Block`
+/// variant but real archivers DO write - RAR 2.x's per-file `SUB_HEAD`
+/// (unix owner, NT ACL, streams, OS/2 EA), the old authenticity and
+/// signature blocks - and so not "unknown" for the B159 cap: a RAR 2.x
+/// volume of more than 4096 such files is ordinary. They still count
+/// against `MAX_VOLUME_BLOCKS` like every retained block (review of sweep
+/// 18 Nov 2026 B159).
+fn is_legacy_known_head(head_type: u8) -> bool {
+    matches!(head_type, SUB_HEAD | 0x76 | 0x79)
+}
+
+/// Most `-hp` header key derivations one walk may run - see
+/// `EncryptedHeaderCipherCache::derivations`.
+const MAX_HEADER_KDF: usize = 64;
 
 impl EncryptedHeaderCipherCache {
     fn cipher(&mut self, password: &[u8], salt: [u8; 8]) -> Result<Rar30Cipher> {
         if self.salt != Some(salt) {
+            if self.derivations >= MAX_HEADER_KDF {
+                return Err(Error::InvalidHeader(
+                    "RAR encrypted headers change salt too many times",
+                ));
+            }
+            self.derivations += 1;
             self.salt = Some(salt);
             self.cipher =
                 Some(Rar30Cipher::new(password, Some(salt)).map_err(map_rar30_crypto_error)?);
@@ -2727,8 +2759,10 @@ fn walk_blocks(
     let file_len = file.source_len();
     let mut encrypted_header_ciphers = EncryptedHeaderCipherCache::default();
     let mut pending_from = None;
+    let mut unknown = 0usize;
 
     while (sfx_offset + pos) as u64 + 7 <= file_len {
+        crate::admit_block(blocks.len(), unknown)?;
         if !blocks.is_empty() && arrived.is_some_and(|arrived| sfx_offset + pos >= arrived()) {
             pending_from = Some(pos);
             break;
@@ -2797,6 +2831,8 @@ fn walk_blocks(
             }
             _ => {
                 let next = checked_file_block_next(sfx_offset, &block, total, file_len)?;
+                unknown += usize::from(!is_legacy_known_head(block.head_type));
+                crate::admit_block(blocks.len(), unknown)?;
                 blocks.push(Block::Unknown(block));
                 pos = next;
             }
@@ -3443,6 +3479,88 @@ mod tests {
     fn test_write_header_crc(out: &mut [u8], start: usize) {
         let crc = (crc32(&out[start + 2..]) & 0xffff) as u16;
         out[start..start + 2].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    /// nzbfast-local, sweep 18 Nov 2026 B162: a `-hp` walk whose headers
+    /// keep changing salt is refused at `MAX_HEADER_KDF` derivations
+    /// rather than paying a full RAR 3 KDF per header. Driven from the
+    /// count, because 64 real derivations cost a minute in a debug build.
+    #[test]
+    fn encrypted_header_salt_changes_are_capped() {
+        let mut cache = EncryptedHeaderCipherCache {
+            derivations: MAX_HEADER_KDF,
+            ..Default::default()
+        };
+        let err = cache.cipher(b"pw", [7; 8]).err().expect("refused at the cap");
+        assert!(err.to_string().contains("change salt too many times"), "{err}");
+        let mut fresh = EncryptedHeaderCipherCache::default();
+        assert!(fresh.cipher(b"pw", [7; 8]).is_ok());
+        assert!(fresh.cipher(b"pw", [7; 8]).is_ok(), "one salt, one derivation");
+        assert_eq!(fresh.derivations, 1);
+    }
+
+    /// nzbfast-local, sweep 18 Nov 2026 B159, RAR 1.5-4 twin of the
+    /// RAR 5 test: a volume of unknown 7-byte blocks is refused past
+    /// `MAX_UNKNOWN_BLOCKS` and still parses at it.
+    #[test]
+    fn a_volume_of_unknown_blocks_is_refused_past_the_cap() {
+        let archive = |unknown: usize| {
+            let mut a = b"Rar!\x1a\x07\x00".to_vec();
+            test_write_main_header(&mut a, 0);
+            for _ in 0..unknown {
+                let start = a.len();
+                a.extend_from_slice(&0u16.to_le_bytes());
+                a.push(0x7f);
+                a.extend_from_slice(&0u16.to_le_bytes());
+                a.extend_from_slice(&7u16.to_le_bytes());
+                test_write_header_crc(&mut a, start);
+            }
+            a
+        };
+        let at_cap = Archive::parse(&archive(crate::MAX_UNKNOWN_BLOCKS));
+        assert!(at_cap.is_ok(), "{:?}", at_cap.err());
+        let err = Archive::parse(&archive(crate::MAX_UNKNOWN_BLOCKS + 1))
+            .err()
+            .expect("past the cap the parse refuses");
+        assert!(err.to_string().contains("too many unknown"), "{err}");
+    }
+
+    /// Neon sweep 19 Nov 2026 N-UNP-21 (the VC-08 sibling):
+    /// `Archive::parse_path` read only `SFX_SCAN_LIMIT` bytes, so a
+    /// signature starting at that limit (which `find_archive_start`
+    /// accepts) was cut off; `rarfix/rev3.rs` calls this entry directly.
+    #[test]
+    fn a_signature_at_the_sfx_scan_limit_is_found_from_a_path() {
+        let mut bytes = vec![0u8; SFX_SCAN_LIMIT];
+        bytes.extend_from_slice(b"Rar!\x1a\x07\x00");
+        test_write_main_header(&mut bytes, 0);
+        let path = std::env::temp_dir().join(format!(
+            "rars-rar15-sfx-edge-{}.rar",
+            std::process::id()
+        ));
+        std::fs::write(&path, &bytes).unwrap();
+        let parsed = Archive::parse_path(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(parsed.is_ok(), "{:?}", parsed.err());
+    }
+
+    /// Review of B159: RAR 2.x writes one `SUB_HEAD` per file (unix owner,
+    /// NT ACL, streams, OS/2 EA), so a volume of more than 4096 files
+    /// carries more than 4096 of them. They are not "unknown" for the cap.
+    #[test]
+    fn many_legacy_sub_heads_are_not_unknown_blocks() {
+        let mut a = b"Rar!\x1a\x07\x00".to_vec();
+        test_write_main_header(&mut a, 0);
+        for _ in 0..crate::MAX_UNKNOWN_BLOCKS + 10 {
+            let start = a.len();
+            a.extend_from_slice(&0u16.to_le_bytes());
+            a.push(SUB_HEAD);
+            a.extend_from_slice(&0u16.to_le_bytes());
+            a.extend_from_slice(&7u16.to_le_bytes());
+            test_write_header_crc(&mut a, start);
+        }
+        let parsed = Archive::parse(&a);
+        assert!(parsed.is_ok(), "{:?}", parsed.err());
     }
 
     fn legacy_auth_block(head_type: u8, head_size: u16) -> Vec<u8> {

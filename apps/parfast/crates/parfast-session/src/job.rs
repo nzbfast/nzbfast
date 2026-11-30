@@ -583,6 +583,19 @@ pub struct ChecksumResult {
     /// checksum CREATE, which has nothing to compare.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entries: Vec<crate::checksum::Row>,
+    /// Rows NOT in `entries`, because a verify keeps at most
+    /// [`crate::checksum::ENTRY_ROWS_CAP`] of them. An ADDITION (Mythos
+    /// sweep 18 Nov 2026, G-F15): the rows ride in every snapshot a host
+    /// polls and in the persisted queue, so a manifest of a few million
+    /// lines made each of those hundreds of MB. Every non-OK row is kept
+    /// ahead of any OK one, so what is omitted is OK rows first; the three
+    /// counts above are always over the WHOLE manifest. Absent when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub entries_omitted: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// What a finished job produced.
@@ -724,6 +737,57 @@ impl JobSnapshot {
             error: None,
             command: String::new(),
             title: String::new(),
+        }
+    }
+
+    /// Every integer in the snapshot held to what BOTH hosts decode, the
+    /// rule [`crate::survey::SurveyModel::bound_for_wire`] already applies
+    /// to the survey: a size, a rate or a time fits a signed 64-bit
+    /// `long` / `Int64`, a count a signed 32-bit `int`, and the progress
+    /// is a finite fraction.
+    ///
+    /// The Windows contract reads `rate_bytes_per_s` as a `long` and the
+    /// mac one as `Int64`, and each decodes the WHOLE queue document at
+    /// once, so one figure past `i64::MAX` blanked (Windows) or froze
+    /// (mac) every row, and it was persisted, so it came back at every
+    /// launch with no way to remove the job (Mythos sweep 18 Nov 2026,
+    /// H-F4). A `.par2` declaring a 2^62-byte member reaches it through
+    /// the verify's rate: declared bytes over a few milliseconds. Applied
+    /// by [`crate::runner::Publisher`] to every snapshot it holds, which
+    /// is every snapshot a host or the store is ever given, restored ones
+    /// included.
+    pub fn bound_for_wire(&mut self) {
+        let big = |n: u64| n.min(i64::MAX as u64);
+        let count = |n: usize| n.min(i32::MAX as usize);
+        self.elapsed_ms = big(self.elapsed_ms);
+        self.eta_ms = self.eta_ms.map(big);
+        self.rate_bytes_per_s = self.rate_bytes_per_s.map(big);
+        self.progress = if self.progress.is_finite() {
+            self.progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if let Some(m) = self.survey.as_mut() {
+            m.bound_for_wire();
+        }
+        if let Some(r) = self.result.as_mut() {
+            r.repaired_files = count(r.repaired_files);
+            for w in &mut r.written {
+                w.size = big(w.size);
+            }
+            if let Some(c) = r.checksum.as_mut() {
+                c.ok = count(c.ok);
+                c.mismatch = count(c.mismatch);
+                c.missing = count(c.missing);
+                c.entries_omitted = count(c.entries_omitted);
+            }
+            if let Some(p) = r.posting.as_mut() {
+                for w in p.rar.iter_mut().chain(p.par2.iter_mut()) {
+                    w.size = big(w.size);
+                }
+                p.source_bytes = big(p.source_bytes);
+                p.source_files = big(p.source_files);
+            }
         }
     }
 }

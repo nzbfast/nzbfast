@@ -418,8 +418,9 @@ fn fit_title(title: &str, room: usize) -> String {
 /// (recomputed by the caller from the job's own stem and the live
 /// NameStyle, exactly as filing computed it), and the tail must begin with
 /// it before any of the checks below run. An empty `suffix` means
-/// auto-rename was off, so the base alone is all filing had - today's
-/// behaviour.
+/// filing wrote none (auto-rename off, or a stem carrying none of the
+/// enabled facts), so only the bare extension chain may follow the base:
+/// an empty suffix is NOT a wildcard over every quality (B110).
 ///
 /// Returns how many files went, and the first refusal if any (see
 /// [`FiledDelete`]). Removes 0 (a deliberate no-op, never a broad delete)
@@ -565,7 +566,15 @@ pub fn is_filed_episode_file(name: &str, bases: &[String], tail_lower: &FiledTai
         name.strip_prefix(base_lower.as_str())
             .and_then(|rest| strip(rest, &tail_lower.title))
             .and_then(|rest| strip(rest, &tail_lower.suffix))
-            .is_some_and(is_rename_tail)
+            // Only the extension chain may follow THIS release's own
+            // suffix. `is_rename_tail`'s bracket and group arms exist to
+            // recognise a quality suffix, and once ours has been consumed
+            // any suffix left can only be ANOTHER release's: with an empty
+            // recorded suffix (auto-rename off, or a stem with none of the
+            // enabled facts) they matched `Show - S03E05 [1080p].mkv` and
+            // `Show - S03E05-GRP.mkv`, so deleting the superseded copy took
+            // the upgrade filed beside it (sweep 18 Nov 2026 B110).
+            .is_some_and(is_extension_tail)
     })
 }
 
@@ -654,6 +663,13 @@ pub fn find_filed_episode_media(dir: &Path, stem: &str, tail: &FiledTail) -> Opt
 ///
 /// `rest` arrives ASCII-lowercased from [`delete_filed_episode`]; the
 /// `e`-prefix checks assume that.
+///
+/// Test-only since 18 Nov 2026 (B110): [`is_filed_episode_file`] strips
+/// the job's own recorded suffix first, so production asks only
+/// [`is_extension_tail`]. This stays as the statement of every shape our
+/// rename writes, and its tests still drive the extension arm's range
+/// refusals.
+#[cfg(test)]
 pub(super) fn is_rename_tail(rest: &str) -> bool {
     // Optional " [1080p WEB h264]".
     let rest = match rest.strip_prefix(" [") {
@@ -663,15 +679,8 @@ pub(super) fn is_rename_tail(rest: &str) -> bool {
         },
         None => rest,
     };
-    if let Some(tail) = rest.strip_prefix('.') {
-        // Our own tail is nothing but the extension chain (".mkv",
-        // ".en.srt"), so only the FIRST segment could be a range's second
-        // episode - later ones are the extension. A dot-spelled range
-        // ("Show - S03E05.06.mkv") lands here rather than in the group
-        // arm below, so it needs the same refusal.
-        let first = tail.split('.').next().unwrap_or_default();
-        let token = first.split([' ', '[']).next().unwrap_or_default();
-        return !tail.is_empty() && !reads_as_episode_number(token);
+    if rest.starts_with('.') {
+        return is_extension_tail(rest);
     }
     // Optional "-GRP". A group token is one word, so a space anywhere in
     // it means this is a title, not our suffix.
@@ -689,6 +698,23 @@ pub(super) fn is_rename_tail(rest: &str) -> bool {
         // a range ("Show - S03E05-06"), never a release group. Groups that
         // merely BEGIN with a digit ("3LT0N", "2HD") are real and stay ours.
         && !reads_as_episode_number(group)
+}
+
+/// Is `rest` nothing but an extension chain (".mkv", ".en.srt") whose
+/// first segment is not a range's second episode?
+///
+/// Our own tail is nothing but the extension chain once the quality
+/// suffix is consumed, so only the FIRST segment could be a range's
+/// second episode - later ones are the extension. A dot-spelled range
+/// ("Show - S03E05.06.mkv") lands here rather than in a `-` arm, so it
+/// needs the same refusal.
+pub(super) fn is_extension_tail(rest: &str) -> bool {
+    let Some(tail) = rest.strip_prefix('.') else {
+        return false;
+    };
+    let first = tail.split('.').next().unwrap_or_default();
+    let token = first.split([' ', '[']).next().unwrap_or_default();
+    !tail.is_empty() && !reads_as_episode_number(token)
 }
 
 /// Does this lowercased token read as an episode number - the second half

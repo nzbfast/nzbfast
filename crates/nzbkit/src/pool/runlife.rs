@@ -186,11 +186,37 @@ pub(super) async fn release_drained_conn(
     idx: usize,
     conn: Connection,
 ) {
-    if shared.over_budget(idx) {
+    if shared.over_budget(idx) || dies_with_run(shared, &conn) {
         conn.quit().await;
     } else {
         park_or_quit(cfg, server, conn).await;
     }
+}
+
+/// Whether `conn` was dialled on one of this run's own shard runtimes,
+/// and so cannot outlive the run.
+///
+/// `fetch_all_sharded` gives each shard a tokio runtime of its own and
+/// drops it when the run returns, and a tokio socket stays registered
+/// with the I/O driver of the runtime it was dialled on: once that
+/// driver is shut down every read and write fails ("A Tokio 1.x context
+/// was found, but it is being shutdown") from whichever runtime asks.
+/// Parked, such a session was a corpse for the next job's DATE to find,
+/// so on a box big enough to shard the warm pool reused nothing - and a
+/// job that claimed one while the run that parked it was still draining
+/// had it fail under its feet the moment that run returned.
+///
+/// Per SESSION rather than per run, which is what keeps this narrow: a
+/// session the run TOOK from the warm pool was dialled on the pool
+/// owner's long-lived runtime and still goes back to it. On the
+/// single-runtime path `shard_runtimes` is empty and this is one
+/// uncontended lock on an exit path, answering false.
+///
+/// Pinned by `a_sharded_run_parks_only_sessions_that_outlive_its_runtimes`
+/// in `crate::warmpool`.
+pub(super) fn dies_with_run(shared: &Shared, conn: &Connection) -> bool {
+    conn.runtime_id()
+        .is_some_and(|id| shared.shard_runtimes.lock_ok().contains(&id))
 }
 
 /// Hot-spare filler: keeps ONE authenticated connection parked for its
@@ -400,8 +426,12 @@ pub(super) async fn worker(
         _ => None,
     };
     let admitted = admitted && (cfg.lease.is_none() || permit.is_some());
+    // A run that is ALREADY over (born drained - see `Shared::for_run`)
+    // claims nothing: racing `take` against a `run_over` that is ready
+    // at once drops whichever candidate was mid-validation, so a job
+    // with nothing to fetch spent a parked session per worker.
     let warm_conn = match &cfg.warm {
-        Some(w) if admitted => tokio::select! {
+        Some(w) if admitted && !*fin.borrow() => tokio::select! {
             c = w.take(server) => c,
             // Nothing left to claim it for. Fall through as if the pool
             // were empty rather than returning: `life.retire()` below is
@@ -705,18 +735,31 @@ pub(super) async fn backoff_or_finish(
     }
 }
 
+/// A dead connection's whole pipeline leaves flight: every casualty goes
+/// back in the queue in its original order (promoted ones into the
+/// promoted run at the front), except a hedge dup (dropped, its hedge
+/// budget returned), an article whose outcome a dup already emitted
+/// (dropped), and a charged front article whose retry budget is spent
+/// with no live server still owed a go, which is emitted `Failed`.
+///
 /// `charge_front`: whether the front-of-pipeline casualty pays for the
-/// death (attempts bump + this server's `tried_fail` bit). Pass true
-/// when the front article is implicated - its own read stalled past
-/// budget, or the session never did any useful work (the RST-after-AUTH
-/// livelock the charge exists to break). Pass false for a clean
-/// connection death AFTER at least one completed body: that is the flap
-/// shape, the next-queued article is innocent, and branding it walked a
-/// whole twin-only backlog into the queue - the flapping server then
+/// death (attempts bump + this server's `tried_fail` bit). "Front" is
+/// the first entry popped from `inflight`, so when that entry is a dup
+/// or already done, nothing is charged this call. Pass true when the
+/// front article is implicated - its own read stalled past budget, the
+/// server's own 4xx/5xx status line answered its command (B001, 18 Nov
+/// 2026 sweep: charged whatever the session did before), or the session
+/// never completed a response at all (the RST-after-AUTH livelock the
+/// charge exists to break). Pass false for a clean connection death
+/// AFTER at least one completed response - a body OR an authoritative
+/// 430/423, since every caller keys on the response count, not on bytes
+/// (this paragraph used to say "body", which no caller tests): that is
+/// the flap shape, the next-queued article is innocent, and branding it
+/// walked a whole twin-only backlog into the queue - the flapping server then
 /// sat idle for the entire drain of a bandwidth-saturated sibling
 /// (measured 7.5 s of wasted capacity per 300 MB on the chaos flap
 /// leg) because every queued article carried its bit and
-/// `other_can_take` barred a retake. A session with a completed body
+/// `other_can_take` barred a retake. A session with a completed response
 /// is progress by definition, so the uncharged requeue cannot livelock:
 /// the moment such an article is the FIRST casualty of a zero-work
 /// session, that session charges it.

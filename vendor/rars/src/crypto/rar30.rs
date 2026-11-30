@@ -48,6 +48,51 @@ impl Rar30Cipher {
         Ok(Self { cipher, iv })
     }
 
+    /// [`Self::new`] through a small process-wide cache of derived
+    /// (key, IV) pairs, for the READ path. RAR 1.5-4 has no per-file IV:
+    /// both come from (password, salt), and every encrypted member derived
+    /// them afresh - 262,144 SHA-1 rounds each - so an archive whose files
+    /// share a salt paid one full derivation per file. A hit skips it.
+    /// The cache does not CAP distinct salts: `rars`'s own writer, and so
+    /// postfast, give every file a fresh random salt to keep CBC IVs
+    /// unique, so a cap would refuse legitimate archives. Writers keep
+    /// [`Self::new`], since a fresh salt can never hit. Entries are keyed
+    /// by a SHA-256 of the password and salt and zeroized on eviction,
+    /// the shape of nzbkit-base's `KDF4_CACHE`. (nzbfast-local change,
+    /// 19 Nov 2026, Neon sweep N-UNP-18; see vendor/rars/VENDORING.md.)
+    pub fn new_cached(password: &[u8], salt: Option<[u8; 8]>) -> Result<Self> {
+        let id = cache_id(password, salt);
+        let hit = KDF_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| (entry.key, entry.iv));
+        let (mut key, iv) = match hit {
+            Some(found) => found,
+            None => {
+                let derived = derive_key_iv(password, salt)?;
+                let mut cache = KDF_CACHE
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !cache.iter().any(|entry| entry.id == id) {
+                    if cache.len() >= KDF_CACHE_MAX {
+                        cache.pop_front();
+                    }
+                    cache.push_back(CachedKdf {
+                        id,
+                        key: derived.0,
+                        iv: derived.1,
+                    });
+                }
+                derived
+            }
+        };
+        let cipher = Aes128::new(&key.into());
+        key.zeroize();
+        Ok(Self { cipher, iv })
+    }
+
     pub fn decrypt_in_place(&mut self, data: &mut [u8]) -> Result<()> {
         if !data.len().is_multiple_of(16) {
             return Err(Error::UnalignedInput);
@@ -88,6 +133,44 @@ impl Rar30Cipher {
     }
 }
 
+/// Distinct (password, salt) derivations `Rar30Cipher::new_cached` keeps.
+const KDF_CACHE_MAX: usize = 64;
+
+#[derive(Zeroize, ZeroizeOnDrop)]
+struct CachedKdf {
+    id: [u8; 32],
+    key: [u8; 16],
+    iv: [u8; 16],
+}
+
+static KDF_CACHE: std::sync::Mutex<std::collections::VecDeque<CachedKdf>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// What a cache entry is found by: SHA-256 over the password's length,
+/// the password, and the salt, so neither the password nor the salt alone
+/// is held and no two (password, salt) pairs share an id by concatenation.
+fn cache_id(password: &[u8], salt: Option<[u8; 8]>) -> [u8; 32] {
+    use sha2::Digest as _;
+    let mut hash = sha2::Sha256::new();
+    hash.update((password.len() as u64).to_le_bytes());
+    hash.update(password);
+    match salt {
+        Some(salt) => {
+            hash.update([1]);
+            hash.update(salt);
+        }
+        None => hash.update([0]),
+    }
+    hash.finalize().into()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Full derivations run on this thread, so a test can count misses
+    /// without racing other tests' threads.
+    static DERIVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Derive the AES-128 key and CBC IV for `password` and `salt`.
 ///
 /// The seed is the password as UTF-16LE followed by the salt. One running
@@ -101,6 +184,8 @@ impl Rar30Cipher {
 /// archives made with a long password do not open without it.
 fn derive_key_iv(password: &[u8], salt: Option<[u8; 8]>) -> Result<([u8; 16], [u8; 16])> {
     let password = str::from_utf8(password).map_err(|_| Error::NonUtf8Password)?;
+    #[cfg(test)]
+    DERIVATIONS.with(|count| count.set(count.get() + 1));
     // Sized for the worst case, two UTF-16 bytes per UTF-8 byte, so no
     // reallocation leaves an unzeroised copy of the seed behind.
     let mut input = Zeroizing::new(Vec::with_capacity(password.len() * 2 + 8 + 3));
@@ -232,6 +317,35 @@ fn schedule_tail(block: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Neon sweep 19 Nov 2026 N-UNP-18: the read path derived a member's
+    /// key afresh every time, so files sharing a salt paid 262,144 SHA-1
+    /// rounds each. `new_cached` derives once per (password, salt), and a
+    /// different salt or password is still a fresh, correct derivation.
+    #[test]
+    fn cached_cipher_derives_once_per_password_and_salt() {
+        let count = || DERIVATIONS.with(std::cell::Cell::get);
+        let password = b"n-unp-18-cache-test";
+        let salt = Some([0x18; 8]);
+        let mut expected = *b"0123456789abcdef0123456789abcdef";
+        Rar30Cipher::new(password, salt)
+            .unwrap()
+            .encrypt_in_place(&mut expected)
+            .unwrap();
+        let before = count();
+        for _ in 0..3 {
+            let mut data = *b"0123456789abcdef0123456789abcdef";
+            Rar30Cipher::new_cached(password, salt)
+                .unwrap()
+                .encrypt_in_place(&mut data)
+                .unwrap();
+            assert_eq!(data, expected);
+        }
+        assert_eq!(count() - before, 1, "one derivation for one (password, salt)");
+        Rar30Cipher::new_cached(password, Some([0x19; 8])).unwrap();
+        Rar30Cipher::new_cached(b"n-unp-18-other", salt).unwrap();
+        assert_eq!(count() - before, 3, "another salt or password derives again");
+    }
 
     fn raw_kdf_material(password: &[u8], salt: Option<[u8; 8]>) -> Vec<u8> {
         let mut raw = Vec::with_capacity(password.len() * 2 + 8);

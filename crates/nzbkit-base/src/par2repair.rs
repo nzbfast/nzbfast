@@ -181,21 +181,26 @@ pub enum RepairError {
     /// sha-verified - only the budget differed.
     #[error(
         "recovery set needs {needed_mb} MB for the solve ({m} missing blocks at {block_size} B \
-         each) - over this machine's {budget_mb} MB solve-window budget \
-         (NZBFAST_REPAIR_SOLVE_BUDGET). The set itself is fine: retry on a machine with more \
-         memory, or raise the budget"
+         each) - over the {budget_mb} MB solve-window budget {set_by}. The set itself is fine: \
+         retry on a machine with more memory, or raise the budget"
     )]
     SolveBudget {
         /// Missing blocks, which is the solve's dimension: the window
         /// is `m` by `block_size`.
         m: usize,
-        /// The set's block size in bytes, from the Main packet.
+        /// The set's block size in bytes, from the Main packet - never a
+        /// slab's width (M36: `reconstruct::check_dense_slab_fits`).
         block_size: usize,
         /// What the solve window would have cost, in MB.
         needed_mb: u64,
-        /// This machine's solve-window budget in MB, as
-        /// `NZBFAST_REPAIR_SOLVE_BUDGET` resolved it.
+        /// The solve-window budget in MB, as `solve_window_budget`
+        /// resolved it.
         budget_mb: u64,
+        /// WHO set that budget, in the message's words
+        /// (`reconstruct::solve_budget_set_by`). It named the variable
+        /// whatever had set it, which sent a `-m256` user to an
+        /// environment variable they had never touched (M36).
+        set_by: &'static str,
     },
     /// The chosen recovery slices do not span the missing blocks: their
     /// RS constants are linearly dependent, so the matrix cannot be
@@ -375,6 +380,9 @@ pub struct Reconstructor {
     /// Pending present slices, packed into the next batch's arena.
     batch: FeedBatch,
     batch_capacity: usize,
+    /// The pending batch's short-slice pad charge when NTT retention is
+    /// selected (M13 residual: `reconstruct::Reconstructor::feed`).
+    batch_padded: usize,
     /// How the feed pipeline is sized for this construction - see
     /// `reconstruct::FeedShape`. The drivers split its batch across
     /// their readers with [`Reconstructor::per_reader_batch`].
@@ -396,8 +404,28 @@ pub struct Reconstructor {
     /// Released explicitly where finish drops the rows; the RAII drop
     /// covers an abandoned Reconstructor.
     syn_charge: crate::memgauge::Charge,
+    /// Tells the syndrome worker an abandoned construction is going away
+    /// - see the `Drop` impl.
+    abort: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// TEST ONLY fault injection, from the `NttForce*` test paths.
     ntt_fault: NttFault,
+}
+
+/// An abandoned construction - an early `?` before `finish`, an I/O
+/// error, a cancel - stops its syndrome worker and WAITS for it (F13, 19
+/// Nov 2026 parfast sweep). With no `Drop`, the worker was detached: it
+/// kept folding whatever was queued across every core, firing `Fold`
+/// progress after the repair had returned, while `syn_charge` released
+/// the memory gauge for rows the worker still held. Fields drop after
+/// this body, so the charge is released only once the worker is gone.
+impl Drop for Reconstructor {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            self.abort.store(true, std::sync::atomic::Ordering::Release);
+            drop(self.tx.take());
+            let _ = worker.join();
+        }
+    }
 }
 
 /// TEST ONLY fault injected after the NTT transform (see
@@ -557,18 +585,19 @@ pub struct Feeder {
     batch: FeedBatch,
     pool: std::sync::Arc<linalg::ArenaPool>,
     max_batch: usize,
+    /// The block size when the worker retains for the NTT, which charges
+    /// a SHORT slice a whole zero-padded block, else 0 - and the current
+    /// batch's pad charge under that rule (M13, `reconstruct::Feeder`).
+    pad_block: usize,
+    padded: usize,
 }
 
 impl Feeder {
     /// Same contract as [`Reconstructor::feed`].
     pub fn feed(&mut self, input_index: usize, data: &[u8]) {
-        if self.batch.arena.len() + data.len() > self.max_batch {
-            self.flush();
-        }
+        let pad = self.make_room(data.len());
         self.batch.push(self.base_logs[input_index], data);
-        if self.batch.arena.len() >= self.max_batch {
-            self.flush();
-        }
+        self.sealed(pad);
     }
 
     /// Read one slice directly into this feeder's packed arena. The arena is
@@ -581,14 +610,10 @@ impl Feeder {
         len: usize,
         fill: impl FnOnce(&mut [u8]) -> Result<(), E>,
     ) -> Result<(), E> {
-        if self.batch.arena.len() + len > self.max_batch {
-            self.flush();
-        }
+        let pad = self.make_room(len);
         self.batch
             .push_with(self.base_logs[input_index], len, fill)?;
-        if self.batch.arena.len() >= self.max_batch {
-            self.flush();
-        }
+        self.sealed(pad);
         Ok(())
     }
 
@@ -596,6 +621,7 @@ impl Feeder {
         if self.batch.slices.is_empty() {
             return;
         }
+        self.padded = 0;
         let batch = std::mem::replace(&mut self.batch, self.pool.take(self.max_batch));
         // The worker outlives every sender; send can't fail.
         let _ = self.tx.send(batch);
@@ -981,19 +1007,20 @@ fn repair_mapped_inner(
     // The same bracket the disk driver takes, on the path a DOWNLOAD
     // waits on rather than the CLI one (`forney::PlanPrepCounters`).
     let _prep = forney::PrepSpan::start("mapped repair");
-    // MEMORY SETS THE PASS COUNT, NEVER A VERDICT. A window too big for
-    // the budget is cut along the block's byte axis and swept once per
-    // slab instead of being refused - `reconstruct::plan_slabs` carries
-    // the argument and the incident. `slabs == 1` is the ordinary case
-    // and reproduces the pre-slab code exactly: one construction, one
-    // pass over the payload, one write per missing block.
+    // MEMORY SETS THE PASS COUNT, AND A VERDICT IN ONE CASE ONLY. A
+    // window too big for the budget is cut along the block's byte axis
+    // and swept once per slab instead of being refused -
+    // `reconstruct::plan_slabs` carries the argument and the incident.
+    // `slabs == 1` is the ordinary case and reproduces the pre-slab code
+    // exactly: one construction, one pass over the payload, one write per
+    // missing block. The one case: a DENSE-arm selection whose `m x m`
+    // matrix alone is over the budget, which no slab shrinks and which
+    // `reconstruct::check_dense_slab_fits` refuses (M36).
     // Priced AFTER selection: an unstructured selection is the dense arm
     // whatever the gate says (`reconstruct::solve_buffers`, TODO 348 C).
-    let plan = reconstruct::plan_slabs_for(
-        missing.len(),
-        block_size,
-        reconstruct::selection_structured(n_inputs, &missing, &exps),
-    );
+    let structured = reconstruct::selection_structured(n_inputs, &missing, &exps);
+    reconstruct::check_dense_slab_fits(missing.len(), block_size, structured, control)?;
+    let plan = reconstruct::plan_slabs_for(missing.len(), block_size, structured);
     if plan.slabs > 1 {
         info!(
             target: "repair-timing",
@@ -1096,8 +1123,8 @@ fn repair_mapped_inner(
             control,
             backsub,
         )?;
+        probe.note_selected(rec.ntt_selected());
         if si == 0 {
-            probe.selected = rec.ntt_selected();
             probe.m = missing.len();
             probe.block_size = block_size;
             probe.max_exp = chosen.last().map_or(0, |&(e, _)| e);
@@ -1162,8 +1189,8 @@ fn repair_mapped_inner(
         // feed above is empty and this is where the cancel first lands.
         control.check()?;
         let (rebuilt, syn_report) = rec.finish_owned_reported();
+        probe.note_used(syn_report.ntt_used);
         if si == 0 {
-            probe.used = syn_report.ntt_used;
             probe.n_present = syn_report.n_present;
         }
         if timing {
@@ -1834,6 +1861,13 @@ struct DirContext {
     /// `survey::repair_dir_set_surveyed_as`. Every other door settles
     /// both before the call and leaves this false.
     settle_names_after_scan: bool,
+    /// How a declared name becomes a target path, and which spelling it
+    /// is (`par2repair/names.rs`). Sanitized by default; only the CLI's
+    /// doors set Declared (M01, M06, 18 Nov 2026).
+    names: crate::disk::NamePolicy,
+    /// `Some` exactly when a `parfast` door opened this repair: the ONE
+    /// marker every CLI-only rule keys on - see `survey::CliDoor`.
+    cli: Option<survey::CliDoor>,
 }
 
 // Extra-file adoption - the candidate walk (repair dir plus §293 donor
@@ -1868,6 +1902,33 @@ pub use collect::{MAX_PACKET_FILE_BYTES, sniffed_packet_files};
 #[cfg(test)]
 use collect::collect_packet_files_bounded;
 
+/// The identified targets the last-resort escalation in
+/// [`repair_dir_set_inner`] scans for blocks it is still missing, with
+/// their on-disk lengths.
+///
+/// A target short of some of its OWN blocks always qualified. So, since
+/// parfast sweep finding 07 (18 Nov 2026), does one LONGER than its
+/// FileDesc: `alpha` written as `alpha || beta` with `beta` gone holds
+/// every block of its own and the whole of its neighbour in the tail,
+/// which the old rule never read - par2cmdline and Turbo both restore
+/// the pair. Any target that ends up a source is rebuilt via
+/// temp+rename, never patched in place, so this one is covered too.
+fn escalation_candidates(targets: &[Target]) -> std::io::Result<Vec<(PathBuf, u64)>> {
+    let mut out = Vec::new();
+    for t in targets {
+        let identified = t.exists && (t.intact || t.present.iter().any(|&p| p));
+        if !identified {
+            continue;
+        }
+        let len = std::fs::metadata(&t.path)?.len();
+        let short_of_own = t.present.iter().any(|&p| !p);
+        if len > 0 && (short_of_own || len > t.file.length) {
+            out.push((t.path.clone(), len));
+        }
+    }
+    Ok(out)
+}
+
 /// One recovery-set file mapped onto the global slice index space.
 struct Target {
     file: Par2File,
@@ -1891,11 +1952,13 @@ struct Target {
     md5_unfinished: bool,
 }
 
+mod names;
 mod survey;
 pub use survey::{
     AfterSurvey, ExtraFileMatch, MemberSurvey, PacketFileScan, PacketSeen, RecoverySeen,
-    RepairForecast, ScanReport, SolveKind, SurveyObserver, repair_dir_set_surveyed,
-    repair_dir_set_surveyed_as,
+    RepairForecast, ScanReport, SolveKind, SurveyObserver, repair_dir_set_declared_as,
+    repair_dir_set_declared_named_as, repair_dir_set_surveyed, repair_dir_set_surveyed_as,
+    repair_dir_set_surveyed_named_as,
 };
 
 // What a repair says WHILE it runs, and how a caller stops it - the
@@ -2015,7 +2078,11 @@ pub struct SetOutcome {
     /// caller reporting it over a post that carries several has nothing
     /// else to say which one it measured (31 Aug 2026).
     pub set_id: [u8; 16],
-    /// Every file name this set's FileDesc packets declare.
+    /// The file names this set's repair VERIFIED: the FileDescs whose id
+    /// the set's Main packet lists as RECOVERY files. Not every FileDesc
+    /// the set carries - a verify-only member, an orphan descriptor and
+    /// one only a contradicting Main lists are never repair targets, so
+    /// no verdict here speaks for them (18 Nov 2026 Mythos sweep B029).
     pub names: Vec<String>,
     /// What repairing it produced. `Ok` means every one of `names` is
     /// verified on disk; anything else means the set speaks for none of
@@ -2045,16 +2112,74 @@ fn repair_sets_catalog(
     }
     let fold = crate::disk::case_insensitive_dir(dir);
     let mut order: Vec<[u8; 16]> = Vec::new();
-    let mut names: HashMap<[u8; 16], Vec<String>> = HashMap::new();
+    // Every FileDesc the set carries, as (file id, name) - the `present`
+    // gate below asks about all of them, exactly as it always has.
+    let mut descs: HashMap<[u8; 16], Vec<([u8; 16], String, bool)>> = HashMap::new();
+    // The recovery list of each set's Main packets, split by whether the
+    // body BINDS the set id (`MD5(body) == set id`, M24): the repair
+    // takes a binding Main over a non-binding one (`SetReplay`), so only
+    // when no Main binds does a non-binding one's list count.
+    let mut recovery: HashMap<[u8; 16], (HashSet<[u8; 16]>, HashSet<[u8; 16]>)> = HashMap::new();
     for (_, occ) in cat.walk() {
-        names.entry(occ.set_id).or_insert_with(|| {
+        descs.entry(occ.set_id).or_insert_with(|| {
             order.push(occ.set_id);
             Vec::new()
         });
-        if let Some(Crit::FileDesc(_, d)) = cat.crit(&occ.md5) {
-            names.get_mut(&occ.set_id).unwrap().push(d.name.clone());
+        match cat.crit(&occ.md5) {
+            Some(Crit::FileDesc(fid, d)) => {
+                // Whether it BINDS its id (`filedesc_id(d) == fid`): a
+                // binder out-ranks every unbound descriptor for that id
+                // (`claim_desc_or_contradict`), so an out-ranked one is
+                // never the repair's target either.
+                let binds = par2::filedesc_id(d) == *fid;
+                descs
+                    .get_mut(&occ.set_id)
+                    .unwrap()
+                    .push((*fid, d.name.clone(), binds));
+            }
+            Some(Crit::Main(_, ids, binds)) => {
+                let (bound, unbound) = recovery.entry(occ.set_id).or_default();
+                if *binds { bound } else { unbound }.extend(ids.iter().copied());
+            }
+            _ => {}
         }
     }
+    // What a verdict SPEAKS FOR: the FileDescs whose id is in the Main's
+    // RECOVERY list, because those are the only targets
+    // `repair_dir_set_inner` builds (`file_ids`) and so the only files a
+    // NoDamage or Repaired actually verified. A descriptor in the Main's
+    // non-recovery half (QuickPar's verify-only members), an orphan
+    // descriptor no Main lists (MultiPar writes those, M4-64), one a
+    // contradicting Main lists and an unbound one a BINDING descriptor
+    // for the same id out-ranks are never hashed by this repair - and
+    // `SetOutcome::names` is read downstream as "verified on disk"
+    // (`nzbfast-engine`'s set-less settle counts every name as covered,
+    // so a damaged verify-only member settled Completed; 18 Nov 2026
+    // Mythos sweep B029). A set with no Main lists nothing, which is the
+    // `NoMainPacket` its repair answers anyway.
+    let names: HashMap<[u8; 16], Vec<String>> = descs
+        .iter()
+        .map(|(id, all)| {
+            let listed = recovery.get(id).map(
+                |(bound, unbound)| {
+                    if bound.is_empty() { unbound } else { bound }
+                },
+            );
+            let bound: HashSet<&[u8; 16]> = all
+                .iter()
+                .filter(|(_, _, b)| *b)
+                .map(|(f, _, _)| f)
+                .collect();
+            let verified = all
+                .iter()
+                .filter(|(fid, _, binds)| {
+                    listed.is_some_and(|l| l.contains(fid)) && (*binds || !bound.contains(fid))
+                })
+                .map(|(_, n, _)| n.clone())
+                .collect();
+            (*id, verified)
+        })
+        .collect();
     // Which descriptors claim each destination name, directory-wide -
     // `PacketCatalog::declared_and_contested`, shared with the
     // single-set-out-of-a-shared-directory entry point so the two
@@ -2072,12 +2197,14 @@ fn repair_sets_catalog(
         patch_existing: false,
         caller,
         settle_names_after_scan: false,
+        names: crate::disk::NamePolicy::Sanitized,
+        cli: None,
     };
     let mut out = Vec::new();
     for id in &order {
-        let present = names[id]
-            .iter()
-            .any(|n| crate::disk::join_out_name(dir, &crate::disk::sanitize_out_name(n)).is_file());
+        let present = descs[id].iter().any(|(_, n, _)| {
+            crate::disk::join_out_name(dir, &crate::disk::sanitize_out_name(n)).is_file()
+        });
         if present {
             let status = repair_dir_set(cat, Some(*id), &ctx, false, observe.as_deref_mut());
             let cancelled = matches!(status, Err(RepairError::Cancelled));
@@ -2121,7 +2248,7 @@ fn repair_sets_catalog(
             for id in &order {
                 // A SET THAT NAMES NOTHING IS NO SET, and this loop is
                 // the one place that has to say so out loud. The name
-                // gate above tests `names[id].iter().any(is_file)`, so
+                // gate above tests `descs[id].iter().any(is_file)`, so
                 // an id with no FileDesc packet at all never reaches it;
                 // here every id in the walk is attempted, and one whose
                 // Main packet lists file ids no FileDesc describes comes
@@ -2145,7 +2272,9 @@ fn repair_sets_catalog(
                 // a genuinely damaged index - still reaches
                 // `repair_dir_set` and still reports its error, which is
                 // a statement about a set this post really has.
-                if names[id].is_empty() {
+                // `descs`, not `names`: "declared" is every FileDesc the
+                // set carries, whether or not its Main lists it.
+                if descs[id].is_empty() {
                     continue;
                 }
                 let status = repair_dir_set(cat, Some(*id), &ctx, false, observe.as_deref_mut());
@@ -2402,7 +2531,7 @@ fn repair_dir_set_inner(
     // UNDER the target-verify pass below (disjoint files: .par2 volumes
     // here, data files there). A prebuilt catalog replays the same walk
     // from memory and reads nothing.
-    let mut replay = SetReplay::new(want);
+    let mut replay = SetReplay::for_door(cat, want, ctx.cli.as_ref().map(|c| c.named.as_deref()))?;
     let mut fed = replay.feed_files(cat, 0, SetReplay::criticals_complete);
     while !replay.criticals_complete() && cat.scan_next()? {
         fed = replay.feed_files(cat, fed, SetReplay::criticals_complete);
@@ -2418,6 +2547,7 @@ fn repair_dir_set_inner(
     // --- lay the recovery-set files onto the global slice index space ---
     let mut targets: Vec<Target> = Vec::with_capacity(file_ids.len());
     let mut next_slice = 0usize;
+    let mut unis = names::unicode_names(cat, replay.set_id, ctx.names);
     for (fno, fid) in file_ids.iter().enumerate() {
         let Some(d) = replay.descs.remove(fid) else {
             // Without the FileDesc we know neither name nor length, and
@@ -2477,15 +2607,15 @@ fn repair_dir_set_inner(
             .remove(fid)
             .map(|b| par2::fit_ifsc(b, d.length, bs as u64))
             .unwrap_or_default();
-        // Wire-supplied names never touch the filesystem raw.
-        // Tree-preserving: a provably safe FileDesc path keeps its
-        // directory structure (VIDEO_TS trees have to stay trees to
-        // play); anything else flattens exactly as before.
-        let path = crate::disk::join_out_name(dir, &crate::disk::sanitize_out_name(&d.name));
+        // Wire-supplied names never touch the filesystem raw: the door's
+        // policy decides the path (`disk::member_path`; tree-preserving,
+        // so a VIDEO_TS tree stays a tree) and, on the CLI's, the spelling.
+        let name = unis.remove(fid).unwrap_or(d.name);
+        let path = crate::disk::member_path(dir, &name, ctx.names);
         targets.push(Target {
             file: Par2File {
                 file_id: *fid,
-                name: d.name,
+                name,
                 length: d.length,
                 md5: d.md5,
                 md5_16k: d.md5_16k,
@@ -2514,7 +2644,7 @@ fn repair_dir_set_inner(
     // `par2repair/dupclaim.rs` (M4-99/M4-80, 31 Aug 2026), which is also
     // where the report that a declared name could not be honoured lives -
     // this file had eight lines free at the time.
-    dupclaim::disambiguate_colliding_targets(&mut targets, &ctx.contested, fold, dir);
+    dupclaim::disambiguate_colliding_targets(&mut targets, &ctx.contested, fold, dir, ctx.names);
 
     // A sniffed packet file that is also a recovery-set target is data
     // first - keep it eligible for the adoption scan. Compared through
@@ -2566,16 +2696,16 @@ fn repair_dir_set_inner(
     control.finish(control::RepairPhase::Verify);
     // The surveying door's PROVISIONAL pass settles here (see
     // `DirContext::settle_names_after_scan`): the catalog is complete,
-    // so the name sets can be derived. A contested name means the
-    // disambiguation above ran without its one input, so this pass is
-    // thrown away (retained corpus included, before the rerun admits
-    // its own) and rerun with the settled context - the path every
-    // other entry point takes, before the observer saw anything or a
-    // byte was written. `fresh` stays true: nothing wrote to the
-    // directory since the listing.
+    // so the name sets can be derived. Only the set the CLI NAMED may
+    // contest (M02: a neighbour set's claim diverted the repair to
+    // `.dup-`), so `contested` comes back empty and the restart below,
+    // which throws this pass away (retained corpus included) and reruns
+    // it settled before the observer saw anything, cannot fire from the
+    // one door that sets this. `fresh` stays true: nothing was written.
     let settled: Option<DirContext> = if ctx.settle_names_after_scan {
         debug_assert!(cat.complete(), "the scan above completes the catalog");
-        let (declared, contested) = cat.declared_and_contested(fold, None);
+        let only = ctx.cli.as_ref().and(want).map(|w| HashSet::from([w]));
+        let (declared, contested) = cat.declared_and_contested(fold, only.as_ref());
         let resolved = DirContext {
             contested,
             declared,
@@ -2667,6 +2797,7 @@ fn repair_dir_set_inner(
                 match f.solve {
                     survey::SolveKind::Structured => "structured",
                     survey::SolveKind::Unstructured => "unstructured",
+                    survey::SolveKind::Short => "no (recovery short before adoption)",
                 }
             );
         }
@@ -2876,15 +3007,7 @@ fn repair_dir_set_inner(
     // source is later rebuilt via temp+rename, never patched in place.
     if !missing.is_empty() && missing.len() > by_exp.len() && !adopt::disabled_for_screen() {
         let start = cands.len();
-        for t in &targets {
-            let identified = t.exists && (t.intact || t.present.iter().any(|&p| p));
-            if identified && t.present.iter().any(|&p| !p) {
-                let len = std::fs::metadata(&t.path)?.len();
-                if len > 0 {
-                    cands.push((t.path.clone(), len));
-                }
-            }
-        }
+        cands.extend(escalation_candidates(&targets)?);
         if cands.len() > start {
             let missing_set: HashSet<usize> = missing.iter().copied().collect();
             let indices: Vec<usize> = (start..cands.len()).collect();
@@ -2918,19 +3041,6 @@ fn repair_dir_set_inner(
     // argument and the reason the donor NAMES were not plumbed here.
     let adopted = adopted;
     let missing = missing;
-    // The extra-file scan's results, before the fold and free when
-    // nothing was adopted - [`SurveyObserver::extra_files_scanned`].
-    if let Some(o) = observe.as_mut() {
-        o.extra_files_scanned(&adopt::extra_file_matches(
-            dir,
-            &cands,
-            donor_from,
-            &targets,
-            &adopted,
-            bs,
-            &whole_claims,
-        ));
-    }
     let mut cand_reader = adopt::CandReader {
         cands: &cands,
         open: pinned,
@@ -2968,6 +3078,26 @@ fn repair_dir_set_inner(
             by_exp.len()
         );
     }
+    // The extra-file scan's results, before the fold and free when
+    // nothing was adopted - [`SurveyObserver::extra_files_scanned`].
+    // AFTER the donor-parity harvest and not straight after adoption
+    // (parfast sweep finding 09, 18 Nov 2026): the outlook it is paired
+    // with has to be the shortfall verdict below, and that verdict reads
+    // `by_exp` as the harvest leaves it. Announced first so a caller that
+    // prints "Repair is possible." from the scan handshake can hold it
+    // back when the engine is about to refuse.
+    if let Some(o) = observe.as_mut() {
+        o.repair_outlook(needed, by_exp.len());
+        o.extra_files_scanned(&adopt::extra_file_matches(
+            dir,
+            &cands,
+            donor_from,
+            &targets,
+            &adopted,
+            bs,
+            &whole_claims,
+        ));
+    }
     let pool = SlicePool {
         cat,
         donor: &donor_vols,
@@ -2985,12 +3115,15 @@ fn repair_dir_set_inner(
     // proven byte-exact is not thrown away with the set. Verdict and
     // arithmetic are unchanged. See `status::finish`.
     let mut shortfall = (by_exp.len() < needed).then_some(by_exp.len());
-    // MEMORY SETS THE PASS COUNT, NEVER A VERDICT. `check_repair_dim`
-    // used to refuse here when the solve's window was over budget, which
-    // repaired NOTHING on a set that was perfectly good; the plan below
-    // cuts the solve along the block's byte axis instead and sweeps the
-    // payload once per slab. `reconstruct::plan_solve` carries the
-    // argument, the tiers and the incident.
+    // MEMORY SETS THE PASS COUNT, AND A VERDICT IN ONE CASE ONLY.
+    // `check_repair_dim` used to refuse here when the solve's window was
+    // over budget, which repaired NOTHING on a set that was perfectly
+    // good; the plan below cuts the solve along the block's byte axis
+    // instead and sweeps the payload once per slab.
+    // `reconstruct::plan_solve` carries the argument, the tiers and the
+    // incident. The one case is a DENSE-arm selection whose `m x m`
+    // matrix alone is over the budget: no slab shrinks it, and
+    // `reconstruct::check_dense_slab_fits` refuses it below (M36).
     //
     // PRICED AFTER SELECTION (TODO 348 C): whether the selected exponents
     // have structure decides the arm, and the arm decides the window - an
@@ -3004,6 +3137,7 @@ fn repair_dir_set_inner(
         &catalog::selected_exponents(&by_exp, needed),
     );
     let mut solve = if shortfall.is_none() && needed > 0 {
+        reconstruct::check_dense_slab_fits(needed, bs, structured, &control)?;
         reconstruct::plan_solve_for(needed, bs, structured)
     } else {
         reconstruct::plan_solve_for(0, bs, true)
@@ -3027,11 +3161,9 @@ fn repair_dir_set_inner(
             && structured
         {
             let exps: Vec<u32> = rec.iter().map(|(e, _)| *e).collect();
-            let replanned = reconstruct::plan_solve_for(
-                needed,
-                bs,
-                reconstruct::selection_structured(n_inputs, &missing, &exps),
-            );
+            let now = reconstruct::selection_structured(n_inputs, &missing, &exps);
+            reconstruct::check_dense_slab_fits(needed, bs, now, &control)?;
+            let replanned = reconstruct::plan_solve_for(needed, bs, now);
             if replanned != solve {
                 solve = replanned;
                 loaded = load_selected_recovery_span(
@@ -3183,8 +3315,8 @@ fn repair_dir_set_inner(
                 &mut probe.pinned_rows,
                 || catalog::independent_rows(n_inputs, &missing, &by_exp, &control),
             )?;
+            probe.note_selected(rec.ntt_selected());
             if si == 0 {
-                probe.selected = rec.ntt_selected();
                 probe.m = missing.len();
                 probe.block_size = bs;
                 probe.max_exp = max_exp;
@@ -3360,8 +3492,8 @@ fn repair_dir_set_inner(
             // carried it out.
             control.check()?;
             let (r, syn_report) = rec.finish_owned_reported();
+            probe.note_used(syn_report.ntt_used);
             if si == 0 {
-                probe.used = syn_report.ntt_used;
                 probe.n_present = syn_report.n_present;
             }
             match &mut store {
@@ -3583,15 +3715,17 @@ fn repair_dir_set_inner(
             || shortfall.is_some()
             || used_sources.contains(&path_identity_key(fold, &t.path));
         // In temp mode verified blocks are copied over from the old
-        // file; in place they're already where they belong.
-        if !via_temp {
-            let f = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&t.path)
-                .inspect_err(|_| cleanup(&renames, None))?;
+        // file; in place they're already where they belong. A member the
+        // repair may not WRITE (mode 0444) is rebuilt through a temp and
+        // renamed over instead, which needs only the directory - the
+        // reference's own route for it (M22, 18 Nov 2026).
+        let in_place = if via_temp {
+            None
+        } else {
+            open_in_place(&t.path)
+        };
+        if let Some(f) = in_place {
+            let f = f.inspect_err(|_| cleanup(&renames, None))?;
             jobs.push(PatchJob {
                 ti,
                 file: f,
@@ -3615,11 +3749,24 @@ fn repair_dir_set_inner(
             //
             // Held back at the STEM rather than capped on the composed
             // name, unlike the `.dup-` destination above: this name is
-            // nobody's identity key (it is created with `create_new`,
-            // renamed away, and swept by its infix), so what matters is
-            // that it stays RECOGNISABLE as a repair temp - and capping
-            // the composed name truncates the `.nzbfast-repair.` marker
-            // off exactly the names that needed shortening.
+            // nobody's identity key (it is created with `create_new` and
+            // renamed away), so what matters is that it stays RECOGNISABLE
+            // as a repair temp - and capping the composed name truncates
+            // the `.nzbfast-repair.` marker off exactly the names that
+            // needed shortening.
+            //
+            // NOTHING SWEEPS IT AFTER A CRASH. This comment used to say it
+            // was "swept by its infix", and no such sweep exists (sweep
+            // 20 Nov 2026, `par2-3`): cleanup removes it on every
+            // in-process failure arm, but a repair killed mid-patch (the
+            // OOM kill `rebuilt::sweep_stale_spills` was written for)
+            // leaves a member-sized hidden temp behind, and the retry's
+            // loop below just takes the next `n`. A safe sweep needs what
+            // the spill sweep has and this name does not - an owner pid
+            // in the name and an advisory lock held for the temp's life -
+            // or it could delete a temp a concurrent repair of the same
+            // directory is writing. Until then the infix is what lets a
+            // human, or a future sweep, recognise one.
             //
             // ONE closure spells the decoration and the reserve is that
             // same closure over an empty stem, so the two cannot drift:
@@ -3811,76 +3958,10 @@ fn repair_dir_set_inner(
     Ok(status::finish(shortfall, needed, adopted.len(), report))
 }
 
-/// The last stage of [`repair_dir_set_inner`]: rename every rebuild temp
-/// and every adopted whole-file donor onto its target, and record what
-/// landed.
-///
-/// A free function rather than the tail of that one since 21 Sep 2026,
-/// under the size gate - the caller sits on a baseline and this block is
-/// the one self-contained stage of it that needed no state to move with
-/// it. The body is verbatim except for the donor guard named below, and
-/// for the cleanup of the temps a failed rename never reached (A24).
-fn land_rebuilds(
-    mut renames: Vec<(PathBuf, usize)>,
-    whole: adopt::WholeMatches,
-    unpublished: &[usize],
-    damaged: &mut Vec<usize>,
-    targets: &[Target],
-    shortfall: Option<usize>,
-    report: &mut RepairReport,
-) -> Result<(), RepairError> {
-    renames.extend(whole.renames);
-    status::drop_unpublished(unpublished, damaged, &mut renames);
-    let temp_set: HashSet<usize> = renames.iter().map(|&(_, ti)| ti).collect();
-    for &ti in damaged.iter() {
-        if !temp_set.contains(&ti) {
-            report.files_patched.push(targets[ti].file.name.clone());
-        }
-    }
-    // An iterator held across the loop rather than consumed by it, so the
-    // one arm that gives up (a failed rename on a set that is NOT short)
-    // can clean up the rebuild temps it never reached. Consuming the list
-    // orphaned every one of them under its `.nzbfast-repair.` name (A24).
-    let mut pending = renames.into_iter();
-    while let Some((tmp, ti)) = pending.next() {
-        let t = &targets[ti];
-        // Rename straight over the target - no remove first.
-        //
-        // `fs::rename` replaces atomically on unix AND windows
-        // (MOVEFILE_REPLACE_EXISTING), so the file is never absent. Removing
-        // it first opened a window where a crash, or any rename failure, left
-        // NO canonical file at all: the original had been deleted and the
-        // rebuilt copy was still sitting under its temp name.
-        if let Err(e) = std::fs::rename(&tmp, &t.path) {
-            // ...AND `tmp` IS THE DONOR ITSELF on a whole-file match, so
-            // the unlink below is a rebuild temp's only. See
-            // `adopt::WholeMatches` for what a donor costs when this arm
-            // deletes one: read-only sweep finding 1, 21 Sep 2026.
-            if !whole.targets.contains(&ti) {
-                let _ = std::fs::remove_file(&tmp);
-            }
-            if let Err(e) = status::publish_failed(shortfall, &t.file.name, e.into()) {
-                // The donor guard again: a whole-file match's `tmp` is
-                // the donor, and stays where it is.
-                for (rest, rti) in pending {
-                    if !whole.targets.contains(&rti) {
-                        let _ = std::fs::remove_file(&rest);
-                    }
-                }
-                return Err(e);
-            }
-            continue;
-        }
-        report.files_patched.push(t.file.name.clone());
-        if !t.exists {
-            report.files_created.push(t.file.name.clone());
-        }
-        if whole.targets.contains(&ti) {
-            report.files_renamed.push(t.file.name.clone());
-        }
-    }
-    Ok(())
-}
+// The patch's destinations and its last stage, landing the rebuild temps
+// and whole-file donors. Its own file for the size gate (M05, M22).
+mod land;
+use land::{land_rebuilds, open_in_place};
 
 // The verify half of the repair - the block-hash pass, the pass-1
 // verdict and its resume snapshot, and the final whole-file proof.

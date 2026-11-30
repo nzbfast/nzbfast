@@ -954,7 +954,8 @@ pub(super) const AUTOMATION: &[Setting] = &[
     // M35 pull-search indexers. The apikey never round-trips: the UI
     // learns `has_key`, and the writer merges a blank key back onto the
     // stored one (the server-password convention), so an edit in the
-    // dashboard cannot leak or erase a key.
+    // dashboard cannot leak or erase a key - for an entry still on the
+    // same URL origin; a moved one stores none (Q5, `set_indexers`).
     Setting {
         name: "indexers",
         expose: Expose::Config(|c| {
@@ -1417,6 +1418,19 @@ pub fn key_charset_ok(k: &str) -> bool {
 pub(super) const KEY_CHARSET_ERR: &str =
     "keys may use letters, digits, '-' and '_' only - other characters break generated links";
 
+/// The ceiling on `server_outage_mins`: seven days, the dashboard
+/// field's own `max`. The value is later multiplied by 60 into a
+/// `Duration`, and an unbounded u64 off the API overflowed that product
+/// - a panic in a checked build and, in release, a wrap to a SHORT
+/// outage budget, which retires a healthy server (18 Nov 2026 sweep
+/// B100). Clamped here, the persisted echo is clamped too, so an API
+/// write can no longer put an unbounded figure in settings.json; the
+/// `seed_server_outage_mins` clamp covers the value this daemon echoes
+/// back. NOT covered from here: the engine reads settings.json itself
+/// (`nzbfast-engine`'s `fleet_knobs`), so a file written by an older
+/// build or edited by hand still needs a clamp at that read.
+pub const MAX_OUTAGE_MINS: u64 = 7 * 24 * 60;
+
 /// Apply one settings-UI change to the running daemon. Returns
 /// `(applied_live, persist_value)` - `persist_value` is what lands in
 /// settings.json under `name`. `applied_live = false` marks the few
@@ -1432,6 +1446,13 @@ pub fn apply_setting(
             .map_err(|_| format!("{name}: not a number"))
     };
     let size = || parse_size(v).ok_or_else(|| format!("{name}: bad size (e.g. 4M, 10G, 0 = off)"));
+    // A QUANTITY of bytes, never a rate: a lowercase `b` is BYTES, so a
+    // `10gb` typed into the min_free or quota field is ten gigabytes. Only
+    // `line_speed` (and `speedlimit`, in its own setter) is a rate and keeps
+    // `size`, where `900Mb` is the megabits an ISP quotes. Saved values are
+    // unaffected: these arms persist the parsed NUMBER, not the string.
+    let bytes =
+        || parse_byte_size(v).ok_or_else(|| format!("{name}: bad size (e.g. 4M, 10G, 0 = off)"));
     let flag = || v == "1" || v.eq_ignore_ascii_case("true");
     Ok(match name {
         "speedlimit" => set_speedlimit(d, name, v)?,
@@ -1506,7 +1527,7 @@ pub fn apply_setting(
             (true, json!(n))
         }
         "alt_max_extra_bytes" => {
-            let n = size()?;
+            let n = bytes()?;
             d.alt.max_extra_bytes.store(n, Ordering::Relaxed);
             (true, json!(n))
         }
@@ -1540,7 +1561,7 @@ pub fn apply_setting(
         // road with no byte ceiling is the one shape §310 must not have,
         // so there is no value of this setting that grants one.
         "heal_auto_max_bytes" => {
-            let n = size()?;
+            let n = bytes()?;
             d.heal_auto.max_bytes.store(n, Ordering::Relaxed);
             (true, json!(n))
         }
@@ -1731,7 +1752,7 @@ pub fn apply_setting(
         "verify_mode" => set_verify_mode(d, name, v)?,
         "out_umask" => set_out_umask(d, name, v)?,
         "min_free" => {
-            let b = size()?;
+            let b = bytes()?;
             d.min_free.store(b, Ordering::Relaxed);
             (true, json!(b))
         }
@@ -1740,12 +1761,13 @@ pub fn apply_setting(
             let m = v
                 .trim()
                 .parse::<u64>()
-                .map_err(|_| "server_outage_mins must be a number")?;
+                .map_err(|_| "server_outage_mins must be a number")?
+                .min(MAX_OUTAGE_MINS);
             d.server_outage_mins.store(m, Ordering::Relaxed);
             (true, json!(m))
         }
         "quota" => {
-            let b = size()?;
+            let b = bytes()?;
             d.quota.store(b, Ordering::Relaxed);
             (true, json!(b))
         }

@@ -70,7 +70,7 @@ pub(super) fn candidates(
     nzb: &Nzb,
 ) -> Option<std::collections::HashMap<Arc<str>, (usize, u64)>> {
     let rule = crate::get::census::SpareRule::of(slots);
-    let mut out = std::collections::HashMap::new();
+    let mut keyed: std::collections::HashMap<&str, (usize, u64)> = std::collections::HashMap::new();
     for (sidx, s) in slots.iter().enumerate() {
         if s.is_par2() || !rule.spares(&s.hint) {
             continue;
@@ -79,11 +79,47 @@ pub(super) fn candidates(
             continue;
         };
         for seg in &nzb.files[fi].segments {
-            let id: Arc<str> = format!("<{}>", seg.message_id).into();
-            out.insert(id, (sidx, seg.bytes));
+            keyed
+                .entry(seg.message_id.as_str())
+                .or_insert((sidx, seg.bytes));
         }
     }
+    drop_ids_owned_earlier(&mut keyed, slot_file, nzb);
+    let out: std::collections::HashMap<Arc<str>, (usize, u64)> = keyed
+        .into_iter()
+        .map(|(id, v)| (Arc::from(format!("<{id}>")), v))
+        .collect();
     (!out.is_empty()).then_some(out)
+}
+
+/// The plan's FIRST-WINS ownership of a repeated message-id, applied to
+/// a candidate map keyed by the bare id (Gemini 4 sweep EE-10, 10 Nov
+/// 2026). `plan_downloads` fetches a repeated id once, for the EARLIEST
+/// slot that carries it, and books every later copy as already resolved.
+/// A census that read the raw NZB segments instead mapped such an id to
+/// whichever slot it met last, so the give-up could cancel a PAYLOAD
+/// slot's live article on a furniture slot's behalf, and then charge it
+/// to a slot whose `remaining` had no such article left to count down.
+/// Slots are visited in index order, which is the plan's file order, so
+/// an id owned by an earlier slot is dropped from a later claimant.
+pub(super) fn drop_ids_owned_earlier(
+    keyed: &mut std::collections::HashMap<&str, (usize, u64)>,
+    slot_file: &[usize],
+    nzb: &Nzb,
+) {
+    if keyed.is_empty() {
+        return;
+    }
+    for (sidx, &fi) in slot_file.iter().enumerate() {
+        for seg in &nzb.files[fi].segments {
+            if keyed
+                .get(seg.message_id.as_str())
+                .is_some_and(|&(owner, _)| owner > sidx)
+            {
+                keyed.remove(seg.message_id.as_str());
+            }
+        }
+    }
 }
 
 /// The stillness clock: `true` once the count of pending articles has
@@ -123,19 +159,43 @@ impl Stillness {
 /// adopted recovery set. All or nothing - a single article that fails
 /// keeps the whole tail on its ladder, because the point of the arm is
 /// that NOTHING but furniture is left waiting.
+///
+/// `in_set` is the verifier's CONTENT binding (`slot_in_set`), asked as
+/// well as the name test (Gemini 4 sweep EE-01, 10 Nov 2026): an
+/// obfuscated post's subject `02.nfo` can be bound by its first 16 KiB
+/// to a FileDesc named `extra.mkv`, which no subject-name test sees, and
+/// giving its articles up here cancelled payload a set could heal.
+///
+/// `written_as` is the slot's ON-DISK name, the writer's identity for
+/// the bytes already down (`Extractor::slot_file_info`), asked exactly
+/// as the census asks it (`SpareRule::spares_slot`; 18 Nov 2026 sweep
+/// F05, the remaining half of EE-01). A subject `02.nfo` whose first
+/// article was written as yEnc `name=bonus.mkv` is payload: judged on
+/// the subject alone, its slow but still-arriving last article was
+/// given up here, and the census then failed the job on the very video
+/// this arm had cancelled. `None` (nothing written yet) leaves the
+/// subject as the only name there is.
 pub(super) fn claimable(
     walkers: Vec<nzbkit::pool::Walker>,
     slots: &[Arc<FileSlot>],
     set_names: Option<&std::collections::HashSet<String>>,
     cands: &std::collections::HashMap<Arc<str>, (usize, u64)>,
+    in_set: impl Fn(usize) -> bool,
+    written_as: impl Fn(usize) -> Option<String>,
 ) -> Option<Vec<nzbkit::pool::Walker>> {
     let rule = crate::get::census::SpareRule::of(slots);
     for w in &walkers {
         let &(sidx, _) = cands.get(&*w.id)?;
         let s = &slots[sidx];
-        let covered = set_names
-            .is_some_and(|n| n.contains(&nzbkit::disk::sanitize_out_name(&s.hint).to_lowercase()));
-        if s.is_par2() || covered || !rule.spares(&s.hint) {
+        let on_disk = written_as(sidx);
+        let covered = in_set(sidx)
+            || set_names.is_some_and(|n| {
+                n.contains(&nzbkit::disk::sanitize_out_name(&s.hint).to_lowercase())
+                    || on_disk.as_ref().is_some_and(|d| {
+                        n.contains(&nzbkit::disk::sanitize_out_name(d).to_lowercase())
+                    })
+            });
+        if s.is_par2() || covered || !rule.spares_slot(&s.hint, on_disk.as_deref()) {
             return None;
         }
     }
@@ -159,9 +219,18 @@ pub(super) fn charge_missing(
         let Some(&(sidx, bytes)) = cands.get(&**id) else {
             continue;
         };
+        // Never below zero (EE-10): a slot with nothing left to count
+        // down was not owed this article, so it is charged nothing. A
+        // wrap here read as `usize::MAX` unresolved in the census.
+        if slots[sidx]
+            .remaining
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |r| r.checked_sub(1))
+            .is_err()
+        {
+            continue;
+        }
         fetch_done.fetch_add(bytes, Ordering::Relaxed);
         slots[sidx].missing.fetch_add(1, Ordering::Relaxed);
-        slots[sidx].remaining.fetch_sub(1, Ordering::AcqRel);
         touched.insert(sidx);
     }
     touched.into_iter().map(|i| slots[i].hint.clone()).collect()
@@ -243,6 +312,55 @@ mod tests {
         assert_eq!(c.get("<n1@t>"), Some(&(1, 700)));
     }
 
+    /// Gemini 4 sweep EE-10: an id the PAYLOAD file carries first and the
+    /// `.nfo` repeats belongs to the payload, the plan's first-wins rule.
+    /// Mapped to the `.nfo` it let the give-up cancel the video's live
+    /// article, and charging it wrapped the `.nfo`'s `remaining` (already
+    /// booked for the repeat at plan time) from 0 to `usize::MAX`.
+    #[test]
+    fn a_repeated_id_belongs_to_its_first_owner_and_never_underflows() {
+        let n = Nzb::parse(
+            r#"<?xml version="1.0"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+ <file subject='"movie.mkv" yEnc (1/2)' date="1700000000">
+  <groups><group>alt.binaries.test</group></groups>
+  <segments>
+   <segment bytes="5000" number="1">m1@t</segment>
+   <segment bytes="5000" number="2">dup@t</segment>
+  </segments>
+ </file>
+ <file subject='"movie.nfo" yEnc (1/2)' date="1700000000">
+  <groups><group>alt.binaries.test</group></groups>
+  <segments>
+   <segment bytes="700" number="1">dup@t</segment>
+   <segment bytes="700" number="2">n2@t</segment>
+  </segments>
+ </file>
+</nzb>"#
+                .as_bytes(),
+        )
+        .unwrap();
+        // The plan booked the .nfo's copy of `dup` as resolved already.
+        let slots = vec![slot("movie.mkv", 1), slot("movie.nfo", 1)];
+        let c = candidates(&slots, &[0, 1], &n).expect("an .nfo beside a video");
+        assert_eq!(
+            c.get("<dup@t>"),
+            None,
+            "the payload owns the repeated id; the furniture tail must never claim it"
+        );
+        assert_eq!(c.get("<n2@t>"), Some(&(1, 700)));
+        // And the charge is floored: a slot with nothing owed is charged
+        // nothing, rather than wrapped.
+        let done = AtomicU64::new(0);
+        let forged: std::collections::HashMap<Arc<str>, (usize, u64)> =
+            [(Arc::from("<dup@t>"), (1, 700))].into_iter().collect();
+        slots[1].remaining.store(0, Ordering::Relaxed);
+        charge_missing(&["<dup@t>".into()], &forged, &slots, &done);
+        assert_eq!(slots[1].remaining.load(Ordering::Relaxed), 0);
+        assert_eq!(slots[1].missing.load(Ordering::Relaxed), 0);
+        assert_eq!(done.load(Ordering::Relaxed), 0);
+    }
+
     /// A post whose only file is furniture has no payload for the
     /// furniture to sit beside (row M4-33), so the arm has no candidate
     /// and can never touch a text release that IS its `.txt`.
@@ -290,26 +408,122 @@ mod tests {
         let c = candidates(&slots, &[0, 1, 2], &n).unwrap();
         let ws = || vec![walker("<n1@t>", 7)];
 
-        assert_eq!(claimable(ws(), &slots, None, &c).map(|v| v.len()), Some(1));
+        assert_eq!(
+            claimable(ws(), &slots, None, &c, |_| false, |_| None).map(|v| v.len()),
+            Some(1)
+        );
 
         // A set that names movie.nfo can rebuild it: the ladder keeps it.
         let names: std::collections::HashSet<String> =
             ["movie.nfo".to_string()].into_iter().collect();
-        assert!(claimable(ws(), &slots, Some(&names), &c).is_none());
+        assert!(claimable(ws(), &slots, Some(&names), &c, |_| false, |_| None).is_none());
         // A set that names only the video does not.
         let other: std::collections::HashSet<String> =
             ["movie.mkv".to_string()].into_iter().collect();
-        assert!(claimable(ws(), &slots, Some(&other), &c).is_some());
+        assert!(claimable(ws(), &slots, Some(&other), &c, |_| false, |_| None).is_some());
+        // EE-01: the verifier bound the `.nfo`-subject slot to a set entry
+        // by CONTENT, under a name no subject test sees. It is the set's
+        // file, and the ladder keeps it.
+        assert!(
+            claimable(ws(), &slots, Some(&other), &c, |i| i == 1, |_| None).is_none(),
+            "a slot the verifier bound to the set is never given up as furniture"
+        );
 
         // An id outside the candidate map (a payload article).
         let mixed = vec![walker("<n1@t>", 7), walker("<m2@t>", 3)];
-        assert!(claimable(mixed, &slots, None, &c).is_none());
+        assert!(claimable(mixed, &slots, None, &c, |_| false, |_| None).is_none());
 
         // The slot turned out to be recovery data.
         slots[1]
             .par2_sniffed
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        assert!(claimable(ws(), &slots, None, &c).is_none());
+        assert!(claimable(ws(), &slots, None, &c, |_| false, |_| None).is_none());
+    }
+
+    /// 18 Nov 2026 sweep F05: a two-part file the subject calls `02.nfo`
+    /// whose first article the writer put down under its yEnc
+    /// `name=bonus.mkv`. Its last article is slow but still arriving, and
+    /// it is the only thing the pool owes. The writer's identity says
+    /// payload, so the furniture tail must leave it on its ladder; the
+    /// subject alone gave it up and the job failed on the cancelled video.
+    /// The control is the same post whose file really IS an `.nfo` on
+    /// disk (and one with nothing written yet): stalled furniture is
+    /// still given up, so the bound keeps doing its job.
+    #[test]
+    fn a_furniture_subject_written_as_payload_is_never_given_up() {
+        let n = Nzb::parse(
+            r#"<?xml version="1.0"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+ <file subject='"movie.mkv" yEnc (1/1)' date="1700000000">
+  <groups><group>alt.binaries.test</group></groups>
+  <segments><segment bytes="8000" number="1">m1@t</segment></segments>
+ </file>
+ <file subject='"02.nfo" yEnc (1/2)' date="1700000000">
+  <groups><group>alt.binaries.test</group></groups>
+  <segments>
+   <segment bytes="17000" number="1">b1@t</segment>
+   <segment bytes="17000" number="2">b2@t</segment>
+  </segments>
+ </file>
+</nzb>"#
+                .as_bytes(),
+        )
+        .unwrap();
+        let run_at = |written: Option<&str>, offset: u64| {
+            let d = std::env::temp_dir().join(format!(
+                "nzbfast-metatail-f05-{}-{}-{offset}",
+                std::process::id(),
+                written.unwrap_or("none")
+            ));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            let ex = Arc::new(nzbkit::extract::Extractor::new(&d, 2, true));
+            ex.anchor();
+            ex.write(0, "movie.mkv", 8_000, 0, &[b'm'; 8_000]).unwrap();
+            if let Some(name) = written {
+                ex.write(1, name, 32_768, offset, &[b'v'; 16_384]).unwrap();
+            }
+            let slots = vec![slot("movie.mkv", 0), slot("02.nfo", 1)];
+            let c = candidates(&slots, &[0, 1], &n).expect("an .nfo subject beside a video");
+            let got = claimable(
+                vec![walker("<b2@t>", 1)],
+                &slots,
+                None,
+                &c,
+                |_| false,
+                // The recovery worker's own spelling (N-ENG-02).
+                |i| crate::get::census::slot_known_name(&ex, i),
+            )
+            .map(|v| v.len());
+            drop(ex);
+            let _ = std::fs::remove_dir_all(&d);
+            got
+        };
+        let run = |written: Option<&str>| run_at(written, 0);
+        assert_eq!(
+            run(Some("bonus.mkv")),
+            None,
+            "a file the writer established as payload is never given up as furniture"
+        );
+        assert_eq!(
+            run(Some("02.nfo")),
+            Some(1),
+            "a genuinely dispensable stalled .nfo is still given up"
+        );
+        assert_eq!(
+            run(None),
+            Some(1),
+            "with nothing written the subject is the only name, as before"
+        );
+        // 19 Nov 2026 sweep N-ENG-02: the SECOND article arrived first,
+        // so the slot is still writerless (unknown mode) and only the
+        // latched name says payload. Asked of the writer alone it read as
+        // "nothing written" and the slow first article was given up.
+        assert_eq!(
+            run_at(Some("bonus.mkv"), 16_384),
+            None,
+            "a writerless slot latched under a payload name is never given up"
+        );
     }
 
     /// The books: bytes credited to the bar, the slot's article counted

@@ -1593,6 +1593,27 @@ pub(super) const TAIL_KEEP: u64 = 8_000_000;
 /// blocked round-trip.
 pub(super) const PRE_ROLL: u64 = 4_000_000;
 
+/// Where the promoted playhead window ends: `SEEK_READAHEAD` past `pos`,
+/// clipped to the file.
+///
+/// SATURATING, because `size` is the poster's declared size and is stored
+/// unclamped (`FileWriter::size`), so it can sit at `u64::MAX` and `pos`
+/// is a Range start bounded only by it. A plain add panicked a debug
+/// build on a Range near the end of such a file and, in release, wrapped
+/// the window to a few MB from zero, so the margin test below fired on
+/// every read. The sibling add in `span_deliverable` was made saturating
+/// for the same reason; this one runs earlier on the same request (bug
+/// sweep 20 Nov 2026, daemon-edge-3).
+fn playhead_window_end(pos: u64, size: u64) -> u64 {
+    pos.saturating_add(SEEK_READAHEAD).min(size)
+}
+
+/// Has the playhead come within `ROLL_MARGIN` of the promoted edge?
+/// Saturating for the reason [`playhead_window_end`] gives.
+fn playhead_near_edge(pos: u64, promoted_to: u64) -> bool {
+    pos.saturating_add(ROLL_MARGIN) > promoted_to
+}
+
 /// One promotion covering the playhead window AND - while it's still
 /// uncovered - the file tail. A single call because each promote rewrites
 /// the queue's promoted set: promoting only [pos, pos+window] would
@@ -1604,7 +1625,7 @@ pub fn promote_playhead(
     w: &nzbkit::disk::FileWriter,
     pos: u64,
 ) -> (usize, u64) {
-    let end = (pos + SEEK_READAHEAD).min(w.size);
+    let end = playhead_window_end(pos, w.size);
     let tail = w.size.saturating_sub(TAIL_KEEP);
     let mut spans = vec![(pos.saturating_sub(PRE_ROLL), end)];
     if !w.covered(tail, w.size - tail) {
@@ -1638,7 +1659,7 @@ impl std::io::Read for LiveRangeReader {
             // the file's last few MB (promote spam).
             if current
                 && self.promoted_to < self.w.size
-                && self.pos + ROLL_MARGIN > self.promoted_to
+                && playhead_near_edge(self.pos, self.promoted_to)
             {
                 let (moved, end) = promote_playhead(sc, &self.name, &self.w, self.pos);
                 self.promoted_to = end;
@@ -1773,7 +1794,7 @@ impl std::io::Read for LiveRangeReader {
                     dead_votes = if dead { dead_votes + 1 } else { 0 };
                     if dead_votes >= dead_span_votes() && !self.covered(self.pos, 1) {
                         let gap = nzbkit::disk::chunk_len(self.uncovered_hole_len(runway), n);
-                        self.dead_until = self.pos + hole;
+                        self.dead_until = self.pos.saturating_add(hole);
                         buf[..gap].fill(0);
                         self.stats
                             .zero_filled_bytes
@@ -2086,6 +2107,30 @@ mod preview_probe_tests {
         assert_eq!(body["coverage"]["tail_ok"], false, "{body}");
         assert!(!need_tail, "{body}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod playhead_window_tests {
+    use super::*;
+
+    /// Bug sweep 20 Nov 2026, daemon-edge-3: a Range near the end of a
+    /// file whose declared size is `u64::MAX` must neither overflow nor
+    /// wrap the window back towards zero.
+    #[test]
+    fn the_playhead_window_saturates_at_a_poster_declared_size() {
+        let size = u64::MAX;
+        let pos = u64::MAX - 1_000;
+        assert_eq!(playhead_window_end(pos, size), size);
+        assert_eq!(playhead_window_end(0, size), SEEK_READAHEAD);
+        assert_eq!(playhead_window_end(10, 100), 100);
+        // The margin test saturates too: it must not overflow at the
+        // end of such a file, and a window already promoted to its edge
+        // is not "near" it.
+        assert!(!playhead_near_edge(pos, size));
+        assert!(playhead_near_edge(pos, pos));
+        assert!(!playhead_near_edge(0, ROLL_MARGIN));
+        assert!(playhead_near_edge(1, ROLL_MARGIN));
     }
 }
 

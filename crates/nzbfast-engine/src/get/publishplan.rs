@@ -291,11 +291,25 @@ pub(super) fn plan_publish_names(
         // the COMPOSED name here and not at the write, and note it is
         // the plain `format!` byte for byte for any name inside both
         // caps, so no ordinary post moves.
-        let aside = nzbkit::disk::disambiguated_out_name(&here, sidx, 0);
+        //
+        // And FREE ON DISK (Gemini 4 sweep EE-11, 10 Nov 2026): the
+        // rename below is a `renameat`, which replaces whatever sits at
+        // the destination, so a sibling already at `{sidx:03}-{here}` -
+        // another slot's file, or a previous run's - was overwritten.
         // Bound on the destination side too - see
         // `nzbkit::disk::rename_out_under` for the ancestor-swap half.
-        match nzbkit::disk::rename_out_under(out_dir, &aside, &p) {
-            Ok(t) => {
+        let moved = free_aside(out_dir, &here, sidx)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "every disambiguated name is already taken",
+                )
+            })
+            .and_then(|aside| {
+                nzbkit::disk::rename_out_under(out_dir, &aside, &p).map(|t| (t, aside))
+            });
+        match moved {
+            Ok((t, aside)) => {
                 info!(
                     target: "extract",
                     "renamed {here} → {aside} (the recovery set names that file)"
@@ -372,5 +386,59 @@ pub(super) fn plan_publish_names(
                 path.display()
             ),
         }
+    }
+}
+
+/// The `{slot:03}-` name an uncovered occupant steps aside to, the first
+/// one NOTHING is sitting at (Gemini 4 sweep EE-11, 10 Nov 2026).
+///
+/// The move is a `renameat`, which replaces its destination, so a fixed
+/// `retry 0` name overwrote whatever was already there: a sibling
+/// posted as `001-Copy.One.bin`, or a previous run's aside. The volume
+/// is ASKED, through `symlink_metadata`, so its own case folding
+/// decides what "already there" means and a dangling link counts as
+/// occupied. Any answer but `NotFound` is occupied too: a name the
+/// volume will not even describe is no name to rename onto. Bounded,
+/// so a directory that somehow holds every candidate gives up (the
+/// caller then leaves the occupant where it is) rather than spinning.
+fn free_aside(out_dir: &Path, here: &str, sidx: usize) -> Option<String> {
+    (0..1024)
+        .map(|n| nzbkit::disk::disambiguated_out_name(here, sidx, n))
+        .find(|cand| {
+            matches!(
+                std::fs::symlink_metadata(nzbkit::disk::join_out_name(out_dir, cand)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            )
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// EE-11: a sibling already at the first aside name is never the
+    /// rename's destination; the next free one is.
+    #[test]
+    fn an_aside_never_lands_on_a_file_already_there() {
+        let d = std::env::temp_dir().join(format!(
+            "nzbfast-get-publishplan-aside-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        assert_eq!(
+            free_aside(&d, "Copy.One.bin", 1).as_deref(),
+            Some("001-Copy.One.bin"),
+            "an empty directory takes the plain aside"
+        );
+        std::fs::write(d.join("001-Copy.One.bin"), b"a sibling").unwrap();
+        let got = free_aside(&d, "Copy.One.bin", 1).expect("a free name exists");
+        assert_ne!(got, "001-Copy.One.bin");
+        assert!(!d.join(&got).exists());
+        assert_eq!(
+            std::fs::read(d.join("001-Copy.One.bin")).unwrap(),
+            b"a sibling"
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

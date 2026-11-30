@@ -657,7 +657,7 @@ public class ChartModelTests
     {
         // A stat lambda rather than the real filesystem, which is what makes this
         // runnable on any host: CreateViewModel takes one for exactly this.
-        var core = new MockCore();
+        var core = new MockCore(clock: false);
         var vm = new CreateViewModel(
             core, _ => (2L * 1024 * 1024 * 1024, DateTimeOffset.UnixEpoch, false));
         vm.Add(["/set/a.bin"]);
@@ -674,7 +674,7 @@ public class ChartModelTests
     [Fact]
     public void TheProgressSheetSRateHistoryFillsFromSnapshots()
     {
-        var core = new MockCore();
+        var core = new MockCore(clock: false);
         var vm = new ProgressViewModel(core);
         var id = core.Submit(JobSpec.ForVerify(new VerifySpec { Par2 = "/set/damaged.par2" }));
         vm.Open(id);

@@ -55,7 +55,7 @@ pub fn is_forbidden_fetch_ip(ip: std::net::IpAddr) -> bool {
                 || a == Ipv4Addr::new(192, 0, 0, 192)
         }
         IpAddr::V6(a) => {
-            if let Some(v4) = a.to_ipv4_mapped() {
+            if let Some(v4) = embedded_ipv4(a) {
                 return is_forbidden_fetch_ip(IpAddr::V4(v4));
             }
             let s = a.segments();
@@ -66,6 +66,30 @@ pub fn is_forbidden_fetch_ip(ip: std::net::IpAddr) -> bool {
                 || (s[0] == 0xfd00 && s[1] == 0x0ec2)
         }
     }
+}
+
+/// The IPv4 address an IPv6 one carries, for the three guards above and
+/// below. IPv4-mapped (`::ffff:a.b.c.d`) and, since NP-20, the NAT64
+/// prefixes: the well-known `64:ff9b::/96` and the local-use
+/// `64:ff9b:1::/48`. On a NAT64 network a resolver hands out
+/// `64:ff9b::a9fe:a9fe` for a v4-only name, and that IS 169.254.169.254
+/// once the translator forwards it; unwrapping only the mapped form let
+/// every v4 rule be walked round by DNS64.
+///
+/// The local-use prefix is read at /96 (the low 32 bits), which is how it
+/// is deployed in practice; RFC 6052 allows shorter prefixes inside it
+/// that spread the address differently, and those are not decoded.
+pub fn embedded_ipv4(a: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    if let Some(v4) = a.to_ipv4_mapped() {
+        return Some(v4);
+    }
+    let s = a.segments();
+    let well_known = s[..6] == [0x64, 0xff9b, 0, 0, 0, 0];
+    let local_use = s[..3] == [0x64, 0xff9b, 1];
+    (well_known || local_use).then(|| {
+        let o = a.octets();
+        std::net::Ipv4Addr::new(o[12], o[13], o[14], o[15])
+    })
 }
 
 /// The daemon-API reading of [`is_forbidden_fetch_ip`]: link-local is a
@@ -88,12 +112,15 @@ pub fn is_forbidden_daemon_ip(ip: std::net::IpAddr) -> bool {
             a == Ipv4Addr::new(169, 254, 169, 254) || a == Ipv4Addr::new(169, 254, 170, 2)
         }
         IpAddr::V6(a) => {
-            if let Some(v4) = a.to_ipv4_mapped() {
+            if let Some(v4) = embedded_ipv4(a) {
                 return is_forbidden_daemon_ip(IpAddr::V4(v4));
             }
-            // fe80::/10 carries no metadata service.
+            // fe80::/10 is a legitimate `--host`, with ONE metadata
+            // service inside it: OpenStack's IPv6 endpoint,
+            // fe80::a9fe:a9fe (169.254.169.254's twin). The comment here
+            // used to say the block carried none (NP-20).
             if (a.segments()[0] & 0xffc0) == 0xfe80 {
-                return false;
+                return a.segments()[4..] == [0, 0, 0xa9fe, 0xa9fe];
             }
             is_forbidden_fetch_ip(ip)
         }
@@ -125,7 +152,7 @@ pub fn is_private_fetch_ip(ip: std::net::IpAddr) -> bool {
                 || (o[0] == 100 && (o[1] & 0xc0) == 64)
         }
         IpAddr::V6(a) => {
-            if let Some(v4) = a.to_ipv4_mapped() {
+            if let Some(v4) = embedded_ipv4(a) {
                 return is_private_fetch_ip(IpAddr::V4(v4));
             }
             // fc00::/7 unique-local covers both fc00::/8 and fd00::/8.
@@ -176,8 +203,9 @@ fn note_resolution(netloc: &str, addrs: &[std::net::SocketAddr]) {
 /// `netloc` resolved to while it ran.
 ///
 /// `netloc` is spelled the way [`url_netloc`] spells it, which is the
-/// way ureq spells it - the comparison is against what the resolver was
-/// asked for, so the two have to agree.
+/// way `uri_netloc` spells the `Uri` ureq hands the resolver - the
+/// comparison is against what the resolver was asked for, so the two
+/// have to agree.
 ///
 /// The result is the SEARCH-time truth that a later grab is checked
 /// against; see [`SourceOrigin`]. A fetch that resolved something else
@@ -639,8 +667,9 @@ pub fn tls_config() -> ureq::tls::TlsConfig {
 ///   the last response once the cap was reached and ureq 3 raises
 ///   `TooManyRedirects` instead. That matters most at `redirects = 0`,
 ///   which three callers here use to mean "do not follow, tell me what
-///   it said" - `notify` reports the status it got, and turning that
-///   into a transport error would relabel a working webhook as broken.
+///   it said" - `notify` reads the status it got (a 3xx is reported as
+///   "redirected, not followed", B127), and a transport error in its
+///   place would lose the code that says why.
 /// - **`proxy(None)`**, which is the one that is not cosmetic. ureq 3's
 ///   `Config::default()` calls `Proxy::try_from_env()`, where ureq 2
 ///   proxied only when asked. With a proxy in the environment ureq
@@ -933,9 +962,12 @@ impl Resolver for OriginBoundResolver {
                 "refusing to fetch an internal address ({netloc})"
             )));
         }
-        // ureq builds netloc as `host_str():port_or_known_default()`, so
-        // both sides carry an explicit port and a bracketed IPv6 literal
-        // is spelled the same way `url_netloc` spells it.
+        // `uri_netloc` builds this side with ureq 3's
+        // `DefaultResolver::host_and_port` over the `http::Uri` authority
+        // (`host():port`, scheme default filled in), so both sides carry
+        // an explicit port and a bracketed IPv6 literal is spelled the
+        // same way `url_netloc` spells it. (Under ureq 2 this side was
+        // the `url` crate's `host_str():port_or_known_default()`.)
         let same_origin = !self.origin.is_empty() && netloc.eq_ignore_ascii_case(&self.origin);
         let private: Vec<std::net::IpAddr> = addrs
             .iter()
@@ -1008,6 +1040,19 @@ impl Resolver for EnrichResolver {
         config: &ureq::config::Config,
         timeout: NextTimeout,
     ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        // Decide what the NAME allows before resolving it: a DNS query
+        // for a metadata host is itself an outbound call, and it went
+        // out under NZBFAST_NO_ENRICH=1 before the address check below
+        // could refuse (Gemini4 AIU-17). Only a loopback literal or a
+        // `localhost` name can be loopback, so nothing else is looked up.
+        if !crate::identity::may_call_out() && !may_name_loopback(uri) {
+            let netloc = uri_netloc(uri);
+            return Err(refused(format!(
+                "enrichment is switched off, so {netloc} was not contacted \
+                 (project invariant 5 - unset NZBFAST_NO_ENRICH \
+                 to allow it)"
+            )));
+        }
         let addrs = SsrfGuardResolver.resolve(uri, config, timeout)?;
         if !crate::identity::may_call_out() && !addrs.iter().all(|a| a.ip().is_loopback()) {
             let netloc = uri_netloc(uri);
@@ -1019,6 +1064,20 @@ impl Resolver for EnrichResolver {
         }
         Ok(addrs)
     }
+}
+
+/// Could `uri`'s host be loopback, judged from the name alone? A
+/// loopback IP literal, or `localhost` / `*.localhost` (RFC 6761 pins
+/// both to loopback). Anything else needs DNS to answer, and with
+/// enrichment off that question is not asked.
+fn may_name_loopback(uri: &ureq::http::Uri) -> bool {
+    let host = uri.host().unwrap_or("");
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
+    }
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "localhost" || host.ends_with(".localhost")
 }
 
 /// An agent for fetching a link that `origin`'s RESPONSE supplied.
@@ -1301,15 +1360,21 @@ pub fn redact_url_creds(s: &str) -> String {
     // Text before the first URL is somebody's prose and is copied as is;
     // text after one may be the URL's own tail past a stray space.
     let mut after_url = false;
+    // The URL just consumed ended on `=` or `/`: the next word is its
+    // VALUE, cut off by a stray space (`?apikey= SECRET`) - see push_gap.
+    let mut dangling = false;
     while let Some((p, sep)) = next_url(rest) {
-        push_gap(&mut out, &rest[..p], after_url);
+        push_gap(&mut out, &rest[..p], after_url, dangling);
         let url = &rest[p..];
         let scheme_len = sep - p + 3;
         // The authority ends at the first path/query/fragment character,
         // or at whatever ends the URL inside a longer sentence.
         let after = &url[scheme_len..];
+        // A backslash too (NP-14): `https://idx.example\get\SECRET` is
+        // malformed, but read as all-authority it printed the secret as
+        // the "host".
         let end = after
-            .find(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace())
+            .find(|c: char| matches!(c, '/' | '\\' | '?' | '#') || c.is_whitespace())
             .unwrap_or(after.len());
         let authority = &after[..end];
         // Userinfo (user:pass@host) is a credential too.
@@ -1342,7 +1407,20 @@ pub fn redact_url_creds(s: &str) -> String {
             out.push_str(&url[..scheme_len]);
             out.push_str("...");
             rest = &tail[stop..];
+            // NP-14: when the userinfo held SPACES, every word up to and
+            // including the one carrying the `@` is the credential, and
+            // only the `@` word is URL-shaped - `user:my secret pass@h`
+            // printed `secret`. Drop through the end of that word.
+            if stop == 0
+                && let Some(at) = gap.find('@')
+            {
+                let word_end = gap[at..]
+                    .find(char::is_whitespace)
+                    .map_or(gap.len(), |e| at + e);
+                rest = &tail[word_end..];
+            }
             after_url = true;
+            dangling = false;
             continue;
         }
         out.push_str(&url[..scheme_len]);
@@ -1350,10 +1428,14 @@ pub fn redact_url_creds(s: &str) -> String {
         if stop > 0 {
             out.push_str("/...");
         }
+        // A bare `/` is an empty path, not a value a space cut off:
+        // `nntps://host:563/ refused` must keep its `refused`.
+        let path = &tail[..stop];
+        dangling = path.ends_with(['=', '\\']) || (path.len() > 1 && path.ends_with('/'));
         rest = &tail[stop..];
         after_url = true;
     }
-    push_gap(&mut out, rest, after_url);
+    push_gap(&mut out, rest, after_url, dangling);
     out
 }
 
@@ -1394,17 +1476,26 @@ fn next_url(s: &str) -> Option<(usize, usize)> {
 
 /// Copy the text between URLs into `out`, dropping every word that is
 /// shaped like a piece of the URL before it when `scrub` is set.
+///
 /// Whitespace is copied exactly, so the sentence keeps its shape.
-fn push_gap(out: &mut String, gap: &str, scrub: bool) {
+///
+/// `dangling` says the URL itself ended on `=` or `/`, and a word that
+/// ends that way does the same for the word after it: a space after the
+/// `=` of `?apikey= SECRET`, or after a webhook's `/123/ SECRET`, leaves
+/// the value standing alone as a word with no URL shape at all (NP-14),
+/// so the word FOLLOWING such an ending is dropped whatever it looks
+/// like.
+fn push_gap(out: &mut String, gap: &str, scrub: bool, dangling: bool) {
     if !scrub {
         out.push_str(gap);
         return;
     }
     let mut word_start = None;
+    let mut redact_next = dangling;
     for (i, c) in gap.char_indices() {
         if c.is_whitespace() {
             if let Some(w) = word_start.take() {
-                push_word(out, &gap[w..i]);
+                redact_next = push_word(out, &gap[w..i], redact_next);
             }
             out.push(c);
         } else if word_start.is_none() {
@@ -1412,16 +1503,19 @@ fn push_gap(out: &mut String, gap: &str, scrub: bool) {
         }
     }
     if let Some(w) = word_start {
-        push_word(out, &gap[w..]);
+        push_word(out, &gap[w..], redact_next);
     }
 }
 
-fn push_word(out: &mut String, w: &str) {
-    if url_fragment_shaped(w) {
+/// Copy one word, or `...` for it; answers whether the NEXT word is a
+/// value this one left dangling.
+fn push_word(out: &mut String, w: &str, forced: bool) -> bool {
+    if forced || url_fragment_shaped(w) {
         out.push_str("...");
     } else {
         out.push_str(w);
     }
+    w.ends_with(['=', '/', '\\'])
 }
 
 /// Could this word be the rest of a URL that a stray space cut short?
@@ -1434,7 +1528,8 @@ fn url_fragment_shaped(w: &str) -> bool {
     if w.contains(['=', '&', '@']) {
         return true;
     }
-    let relative_path = w.contains('/') && !w.starts_with('/');
+    // A backslash is a path separator in a malformed URL just as `/` is.
+    let relative_path = w.contains(['/', '\\']) && !w.starts_with(['/', '\\']);
     relative_path
         && !w
             .chars()
@@ -1475,6 +1570,31 @@ mod forbidden_ip_tests {
             assert!(!is_forbidden_fetch_ip(ip.parse().unwrap()), "{ip}");
         }
     }
+
+    /// NP-20: OpenStack's IPv6 metadata endpoint sits inside the fe80::/10
+    /// the daemon guard otherwise allows, and the NAT64 prefixes carry a
+    /// v4 address that every v4 rule must still see. Ordinary link-local
+    /// and NAT64-wrapped public addresses stay allowed.
+    #[test]
+    fn openstack_v6_metadata_and_nat64_wrapped_addresses_are_refused() {
+        for ip in [
+            "fe80::a9fe:a9fe",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::a9fe:a9fe",
+            "64:ff9b::168.63.129.16",
+        ] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert!(is_forbidden_daemon_ip(ip), "{ip}");
+        }
+        for ip in ["64:ff9b::a9fe:a9fe", "64:ff9b:1::169.254.170.2"] {
+            assert!(is_forbidden_fetch_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["fe80::1", "fe80::a9fe:a9ff"] {
+            assert!(!is_forbidden_daemon_ip(ip.parse().unwrap()), "{ip}");
+        }
+        assert!(!is_forbidden_fetch_ip("64:ff9b::8.8.8.8".parse().unwrap()));
+    }
 }
 
 #[cfg(test)]
@@ -1509,6 +1629,31 @@ mod redact_tests {
         );
     }
 
+    /// NP-14: three more shapes that leaked. A userinfo holding SEVERAL
+    /// spaces (only the `@` word was URL-shaped, so the middle words
+    /// survived), a value cut off after `=` or `/` by a stray space (the
+    /// value alone is a plain word), and backslash delimiters (read as
+    /// part of the authority, so the secret printed as the host).
+    #[test]
+    fn spaced_userinfo_dangling_values_and_backslashes_do_not_leak() {
+        for input in [
+            "fetch https://user:my SECRET pass@idx.example/p failed",
+            "fetch https://idx.example/rss?apikey= SECRET failed",
+            "fetch https://hooks.example/api/webhooks/123/ SECRET failed",
+            "fetch https://idx.example\\get\\SECRET failed",
+            "fetch https://idx.example/x?a=1 then= SECRET failed",
+        ] {
+            let got = redact_url_creds(input);
+            assert!(!got.contains("SECRET"), "{input} leaked: {got}");
+            assert!(got.starts_with("fetch https://"), "{got}");
+            assert!(got.ends_with(" failed"), "{input} lost its sentence: {got}");
+        }
+        assert_eq!(
+            redact_url_creds("fetch https://idx.example\\get\\SECRET failed"),
+            "fetch https://idx.example/... failed"
+        );
+    }
+
     /// ...and the sentence around a well-formed URL still reads, prose
     /// before the first URL is never touched, and two URLs both go.
     #[test]
@@ -1530,6 +1675,10 @@ mod redact_tests {
         assert_eq!(
             redact_url_creds("https://idx.example refused"),
             "https://idx.example refused"
+        );
+        assert_eq!(
+            redact_url_creds("connect nntps://news.example.com:563/ refused"),
+            "connect nntps://news.example.com:563/... refused"
         );
         assert_eq!(redact_url_creds("a :// b"), "a :// b");
         assert_eq!(redact_url_creds("plain error"), "plain error");
@@ -1946,5 +2095,40 @@ mod ureq3_tests {
             .call()
             .expect("a 3xx at the cap comes back as a response");
         assert_eq!(resp.status().as_u16(), 302);
+    }
+}
+
+#[cfg(test)]
+mod enrich_resolver_tests {
+    use super::{EnrichResolver, resolve_netloc};
+
+    /// Gemini4 AIU-17. With enrichment off, a NAMED metadata host is
+    /// refused before any DNS query is made - the lookup is itself an
+    /// outbound call. `.invalid` never resolves, so the old order
+    /// answered with a DNS failure (having asked); the refusal naming the
+    /// switch is the proof nothing was asked. Loopback stays reachable by
+    /// literal and by `localhost`.
+    ///
+    /// NEGATIVE CONTROL, run: drop the `may_name_loopback` arm and the
+    /// first assertion sees a resolution error instead of the refusal.
+    #[test]
+    fn a_named_host_is_refused_before_it_is_resolved() {
+        if crate::identity::may_call_out() {
+            return;
+        }
+        let e = resolve_netloc(&EnrichResolver, "api.nzbfast-aiu17.invalid:443")
+            .expect_err("a named host with enrichment off");
+        assert!(
+            e.to_string().contains("enrichment is switched off"),
+            "refused by name, not after a lookup: {e}"
+        );
+        assert!(resolve_netloc(&EnrichResolver, "127.0.0.1:9").is_ok());
+        assert!(resolve_netloc(&EnrichResolver, "[::1]:9").is_ok());
+        assert!(super::may_name_loopback(
+            &"http://localhost:9/".parse().unwrap()
+        ));
+        assert!(!super::may_name_loopback(
+            &"http://8.8.8.8/".parse().unwrap()
+        ));
     }
 }

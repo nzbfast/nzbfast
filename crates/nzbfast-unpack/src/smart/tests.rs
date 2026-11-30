@@ -304,6 +304,38 @@ fn a_refused_disposal_is_retried_by_the_next_stage() {
     let _ = std::fs::remove_dir_all(&parent);
 }
 
+/// Sweep 18 Nov 2026 B108: a process that exits after a sweep must be
+/// able to let the deferred worker finish first. `flush_deferred_trash`
+/// is that wait, and it returns only once every parked file is disposed
+/// of and the emptied staging folder pruned - the state a CLI `get`
+/// should leave beside the download.
+#[test]
+fn flushing_the_deferred_trash_leaves_no_staging_folder() {
+    let _steady = trash_globals_steady();
+    let parent = std::env::temp_dir().join(format!("nzbfast-defer-flush-{}", std::process::id()));
+    let job = parent.join("job");
+    let _ = std::fs::remove_dir_all(&parent);
+    std::fs::create_dir_all(&job).unwrap();
+    let staging = trash_staging_dir(&job).unwrap();
+    // Enough files that the worker is usually still busy when staging
+    // returns (measured ~50 ms a file on the dev Mac, where 200 took 9 s),
+    // which is what lets the control - this assertion with the wait
+    // removed - go red. That control is timing-dependent (red in 2 of 3
+    // runs at 200 files); the deterministic half is the fence itself.
+    for n in 0..50 {
+        let f = job.join(format!("junk{n}.sfv"));
+        std::fs::write(&f, b"x").unwrap();
+        remove_swept_file(&f, true, Some(&staging)).unwrap();
+        assert!(!f.exists(), "parked out of the job at once");
+    }
+    assert!(flush_deferred_trash(std::time::Duration::from_secs(120)));
+    assert!(
+        !staging.exists(),
+        "every parked file is disposed of and the folder pruned"
+    );
+    let _ = std::fs::remove_dir_all(&parent);
+}
+
 #[test]
 fn latched_swept_delete_stays_inline() {
     // With the latch set there is no Trash to park FOR, so the sweep
@@ -843,6 +875,37 @@ fn date_shapes_are_not_episode_numbers() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// EE-20: a link standing at the `Season NN` folder inside the library
+/// is refused, as the mover refuses one - `create_dir_all` followed it
+/// and filed the episode wherever it pointed. A link inside the job's
+/// own folder is left behind rather than planted into the library.
+#[cfg(unix)]
+#[test]
+fn tv_organize_refuses_a_symlinked_season_folder() {
+    let stem = "Some.Show.S01E02.1080p.WEB.x264-GRP";
+    let root = scratch("tvlink");
+    let out = root.join("job");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("Some.Show.S01E02.1080p.WEB.x264-GRP.mkv"), b"v").unwrap();
+    let outside = root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let show = root.join("tv").join("Some Show");
+    std::fs::create_dir_all(&show).unwrap();
+    std::os::unix::fs::symlink(&outside, show.join("Season 01")).unwrap();
+    let got = tv_organize(&root.join("tv"), stem, &out, "", &EpisodeTitles::default());
+    assert!(got.is_none(), "filed through a link: {got:?}");
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+    assert!(out.join("Some.Show.S01E02.1080p.WEB.x264-GRP.mkv").exists());
+
+    // Without the link it files, and a link in the job folder stays put.
+    std::fs::remove_file(show.join("Season 01")).unwrap();
+    std::os::unix::fs::symlink(&outside, out.join("extras")).unwrap();
+    let dest = tv_organize(&root.join("tv"), stem, &out, "", &EpisodeTitles::default()).unwrap();
+    assert!(dest.join("Some Show - S01E02.mkv").exists());
+    assert!(std::fs::symlink_metadata(dest.join("extras")).is_err());
+    assert!(std::fs::symlink_metadata(out.join("extras")).is_ok());
+}
+
 /// Stage 4's shape for a daily: Season-filed under the air year when
 /// tv_sort is on, renamed in place when it is off.
 #[test]
@@ -938,6 +1001,57 @@ fn delete_filed_episode_spares_siblings() {
     );
     assert!(dir.join("The Bear - S03E04.mkv").exists());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// B110 (sweep 18 Nov 2026): an EMPTY recorded suffix was a wildcard.
+///
+/// `is_filed_episode_file` strips the job's own title and suffix and
+/// then asked the full rename-tail matcher, whose ` [..]` and `-GROUP`
+/// arms can only match text that is NOT this job's suffix once that is
+/// consumed. A job filed with no suffix (auto-rename off, or a stem
+/// carrying none of the enabled facts) therefore claimed every
+/// bracketed and group-tailed quality of its episode: deleting it as
+/// the superseded copy took the upgrade filed beside it, and Play
+/// served the upgrade (` [` sorts before `.`).
+#[test]
+fn delete_filed_episode_with_empty_suffix_spares_bracketed_and_group_qualities() {
+    let _steady = trash_globals_steady();
+    let dir = std::env::temp_dir().join(format!("nzbfast-filed-b110-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ours = ["The Bear - S03E05.mkv", "The Bear - S03E05.en.srt"];
+    let theirs = [
+        "The Bear - S03E05 [1080p].mkv",
+        "The Bear - S03E05 [1080p WEB]-GRP.mkv",
+        "The Bear - S03E05-GRP.mkv",
+        "The Bear - S03E05 [Bluray-1080p].mkv",
+        "The Bear - S03E06.mkv",
+    ];
+    for f in ours.iter().chain(theirs.iter()) {
+        std::fs::write(dir.join(f), b"x").unwrap();
+    }
+    let stem = "The.Bear.S03E05.HDTV-A";
+    // Play first: it must serve this job's own file, not the upgrade.
+    assert_eq!(
+        find_filed_episode_media(&dir, stem, &FiledTail::suffix("")),
+        Some(dir.join("The Bear - S03E05.mkv"))
+    );
+    let n = delete_filed_episode(&dir, stem, &FiledTail::suffix("")).removed;
+    assert_eq!(n, ours.len(), "only the bare video and its sidecar");
+    for f in ours {
+        assert!(!dir.join(f).exists(), "{f} is ours and should have gone");
+    }
+    for f in theirs {
+        assert!(dir.join(f).exists(), "{f} is another release's copy");
+    }
+    // A non-empty suffix that is a PREFIX of another release's suffix is
+    // the same wildcard one step later: ` [1080p]` must not claim
+    // ` [1080p]-GRP`.
+    std::fs::write(dir.join("The Bear - S03E05 [1080p]-ZZZ.mkv"), b"x").unwrap();
+    let n = delete_filed_episode(&dir, stem, &FiledTail::suffix(" [1080p]")).removed;
+    assert_eq!(n, 1, "only the exact ` [1080p]` file");
+    assert!(dir.join("The Bear - S03E05 [1080p]-ZZZ.mkv").exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Regression: pressing Play on a completed filed TV row served
@@ -1037,16 +1151,22 @@ fn delete_filed_episode_spares_the_users_own_library_file() {
     let dir = std::env::temp_dir().join(format!("nzbfast-filed-lib-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let ours = [
-        "The Bear - S03E05 [1080p].mkv",
-        "The Bear - S03E05 [1080p WEB h264].mkv",
-        "The Bear - S03E05-GRP.mkv",
+    // Each file is ours under the suffix filing RECORDED for it: an
+    // empty suffix claims only the bare extension chain, never every
+    // bracketed or `-GROUP` quality of the episode (B110), so the cases
+    // are paired with the suffix that wrote them.
+    let ours: [(&str, &[&str]); 6] = [
+        (" [1080p]", &["The Bear - S03E05 [1080p].mkv"]),
+        (
+            " [1080p WEB h264]",
+            &["The Bear - S03E05 [1080p WEB h264].mkv"],
+        ),
+        ("-GRP", &["The Bear - S03E05-GRP.mkv"]),
         // Real groups that merely START with a digit are still ours -
         // refusing these would leave our own files behind forever.
-        "The Bear - S03E05-3LT0N.mkv",
-        "The Bear - S03E05-2HD.mkv",
-        "The Bear - S03E05.en.srt",
-        "The Bear - S03E05.nfo",
+        ("-3LT0N", &["The Bear - S03E05-3LT0N.mkv"]),
+        ("-2HD", &["The Bear - S03E05-2HD.mkv"]),
+        ("", &["The Bear - S03E05.en.srt", "The Bear - S03E05.nfo"]),
     ];
     let theirs = [
         // Sonarr / Plex default naming, pre-existing in the library.
@@ -1071,21 +1191,31 @@ fn delete_filed_episode_spares_the_users_own_library_file() {
         // Siblings.
         "The Bear - S03E06.mkv",
     ];
-    for f in ours.iter().chain(theirs.iter()) {
+    for f in ours
+        .iter()
+        .flat_map(|(_, fs)| fs.iter())
+        .chain(theirs.iter())
+    {
         std::fs::write(dir.join(f), b"x").unwrap();
     }
-    let n = delete_filed_episode(
-        &dir,
-        "The.Bear.S03E05.1080p.WEB.h264-GRP",
-        &FiledTail::suffix(""),
-    )
-    .removed;
-    assert_eq!(n, ours.len(), "every file this job filed, and only those");
-    for f in ours {
-        assert!(!dir.join(f).exists(), "{f} is ours and should have gone");
-    }
-    for f in theirs {
-        assert!(dir.join(f).exists(), "{f} is not ours to delete");
+    for (suffix, files) in ours {
+        let n = delete_filed_episode(
+            &dir,
+            "The.Bear.S03E05.1080p.WEB.h264-GRP",
+            &FiledTail::suffix(suffix),
+        )
+        .removed;
+        assert_eq!(
+            n,
+            files.len(),
+            "suffix {suffix:?}: every file this job filed, and only those"
+        );
+        for f in files {
+            assert!(!dir.join(f).exists(), "{f} is ours and should have gone");
+        }
+        for f in theirs {
+            assert!(dir.join(f).exists(), "{f} is not ours to delete");
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1803,6 +1933,45 @@ fn a_staged_move_publishes_the_whole_tree_then_drains_the_source() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// EE-12: the staging copy opened each leaf to TRUNCATE, so when two
+/// source names folded to one name on the destination volume (a
+/// case-sensitive download folder holding `Movie.mkv` and `movie.mkv`,
+/// staged onto a case-insensitive share) the second copy overwrote the
+/// first and the drain deleted both sources. Staged here by a leaf that
+/// is already in the fresh staging dir, which is the same meeting
+/// without needing two filesystems: the first file must survive and the
+/// newcomer must land under a free name.
+#[test]
+fn a_staged_copy_never_truncates_a_leaf_already_staged() {
+    let root = std::env::temp_dir().join(format!("nzbfast-stagefold-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let src = root.join("out/Film.2020");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("Film.mkv"), b"second").unwrap();
+    let staging = root.join("nas/.Film.2020.moving");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::write(staging.join("Film.mkv"), b"the first copy, 4 GiB").unwrap();
+
+    let mut copied = std::collections::HashSet::new();
+    copy_tree_into_paced(&src, &staging, &mut copied, None, true).unwrap();
+    assert_eq!(
+        std::fs::read(staging.join("Film.mkv")).unwrap(),
+        b"the first copy, 4 GiB",
+        "the leaf already staged is untouched"
+    );
+    let mut names: Vec<String> = std::fs::read_dir(&staging)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names.len(), 2, "the newcomer landed beside it: {names:?}");
+    let other = names.iter().find(|n| *n != "Film.mkv").unwrap();
+    assert_eq!(std::fs::read(staging.join(other)).unwrap(), b"second");
+    assert!(copied.contains(&src.join("Film.mkv")));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Regression: the drain re-walked the source and deleted every file it
 /// found, rather than the ones the copy pass actually reproduced. A file
 /// created between the two - a post-processing script's output, a user's
@@ -1822,7 +1991,7 @@ fn a_staged_move_does_not_drain_what_it_never_copied() {
     // Stand in for the window between the copy pass and the drain: copy
     // and publish by hand, drop a new file in, then drain.
     let mut copied = std::collections::HashSet::new();
-    copy_tree_into_paced(&src, &staging, &mut copied, None).unwrap();
+    copy_tree_into_paced(&src, &staging, &mut copied, None, true).unwrap();
     publish_staged(&staging, &dst).unwrap();
     std::fs::write(src.join("post-process.log"), b"late").unwrap();
     std::fs::write(src.join("Subs/late.srt"), b"late").unwrap();

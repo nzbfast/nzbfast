@@ -474,9 +474,30 @@ pub fn layout_for(
 ) -> Result<(Profile, Layout), PostError> {
     let p = override_source(profile, &inputs);
     let payload: Vec<Vec<u8>> = inputs.into_iter().map(|i| i.bytes).collect();
-    let layout = crate::layout::generate_over_with(&p, payload, packing)?;
+    let layout = crate::layout::generate_over_with(&p, payload, packing).map_err(|e| {
+        match e {
+            // The refusal itself stands - a compressed selection that
+            // came out stored is a C1 archive under a C3 label, and this
+            // tool honours every non-source plane exactly - but its own
+            // message diagnoses a GENERATED payload (the ChaCha stream,
+            // a `[source]` key to add), and none of that applies to a
+            // person's files (Mythos 18 Nov sweep B155).
+            crate::layout::GenError::Container(
+                crate::container::ContainerError::NothingToCompress,
+            ) => PostError::Plan(STORED_REAL_FILES.to_string()),
+            e => PostError::Gen(e),
+        }
+    })?;
     Ok((p, layout))
 }
+
+/// What a compressed selection's all-stored refusal means when the
+/// bytes are real files, in place of the generator's own message.
+const STORED_REAL_FILES: &str = "the profile selects a compressed archive, but the archiver \
+     stored input it could not shrink (already compressed or encrypted data does not), so what \
+     it would build is not the compressed shape the profile names. Post these files under a \
+     stored kind (rar-stored, zip-stored), or under 7z-compressed if the client must run a \
+     decoder: the 7z writer never falls back to storing";
 
 // ---------------------------------------------------------------------
 // Wire articles
@@ -685,6 +706,33 @@ fn sfv_text(layout: &Layout) -> String {
     s
 }
 
+/// The generated NZB with every `<file>`'s groups set to `groups`, the
+/// same set `wire_articles` puts on each article's Newsgroups line.
+/// `nzb::render` writes the layout's own group, and an NZB naming a
+/// group the articles were never posted to sends every downloader to
+/// the wrong place (Gemini 4 sweep PF-21). Empty `groups` leaves the
+/// layout's group standing, as it does on the wire.
+///
+/// Refused rather than passed through when `groups` is non-empty and
+/// the emitter's own group line is not there to replace: failing to
+/// find is failing.
+pub fn regroup_nzb(nzb: &str, groups: &[String]) -> Result<String, PostError> {
+    if groups.is_empty() {
+        return Ok(nzb.to_string());
+    }
+    let line = format!("      <group>{}</group>\n", esc(crate::naming::GROUP));
+    if !nzb.contains(&line) {
+        return Err(PostError::Nzb(
+            "the generated NZB carries no group line to set the posted groups on".into(),
+        ));
+    }
+    let with: String = groups
+        .iter()
+        .map(|g| format!("      <group>{}</group>\n", esc(g)))
+        .collect();
+    Ok(nzb.replace(&line, &with))
+}
+
 /// Splice companion `<file>` entries into a generated NZB.
 ///
 /// Refused rather than appended blind when the closing element is not
@@ -834,6 +882,7 @@ pub struct Report {
 mod live {
     use super::*;
     use std::collections::HashMap;
+    use std::path::Path;
 
     /// Post a profile's layout over real files, and optionally prove
     /// the round trip.
@@ -882,21 +931,28 @@ mod live {
         }
 
         let nzb_text = splice_companions(
-            &layout.nzb,
+            &regroup_nzb(&layout.nzb, &args.groups)?,
             &extras,
             &args.groups,
             crate::naming::POSTER,
             crate::encode::FRESH_DATE_UNIX,
         )?;
 
-        let bytes = upload(&server, &wires, args.spread_ms).await?;
-
-        if let Some(parent) = args.nzb.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&args.nzb, nzb_text.as_bytes())?;
+        // The NZB destination is proven writable BEFORE anything goes
+        // out (Mythos 18 Nov sweep B149). The upload is irreversible and
+        // its Message-IDs are seed-determined, so a rerun of the same
+        // command meets its own articles as a refused duplicate: a bad
+        // `--nzb` discovered after the upload left every article public
+        // with nothing listing them and no way to list them again.
+        let staged = NzbStage::open(&args.nzb)?;
+        let bytes = match upload(&server, &wires, args.spread_ms).await {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                staged.discard();
+                return Err(e);
+            }
+        };
+        staged.commit(nzb_text.as_bytes())?;
 
         let mut report = Report {
             profile: profile.layout.name.clone(),
@@ -911,6 +967,145 @@ mod live {
             report.verified = true;
         }
         Ok(report)
+    }
+
+    /// The NZB's destination, opened before the upload and filled after
+    /// it: a sibling temporary file held open, renamed over the real
+    /// path only once the post succeeded, so a failed post leaves no NZB
+    /// claiming one and a destination that cannot be written refuses
+    /// the run before a single article is sent.
+    ///
+    /// Two destinations take the DIRECT form instead, writing the path
+    /// itself (opened up front, so it is still proven before any
+    /// article): one that exists and is not a regular file (`/dev/null`,
+    /// a FIFO), which a rename would replace with a plain file, and one
+    /// whose directory refuses the sibling temp while the file itself is
+    /// writable. A symlinked destination stages beside its TARGET, so
+    /// the rename replaces the file rather than the link.
+    ///
+    /// A finished NZB is never deleted to tidy up: if the final rename
+    /// fails after the upload, the temp IS the only copy, so it stays and
+    /// the error names it (review of B149). The temp goes only on a
+    /// failed post, through [`Self::discard`] or `Drop`.
+    pub(super) struct NzbStage {
+        dest: PathBuf,
+        /// `None` in the direct form.
+        temp: Option<PathBuf>,
+        file: Option<std::fs::File>,
+    }
+
+    impl NzbStage {
+        pub(super) fn open(dest: &Path) -> Result<Self, PostError> {
+            let named = |e: std::io::Error, p: &Path| {
+                std::io::Error::new(e.kind(), format!("{}: {e}", p.display()))
+            };
+            if dest.is_dir() {
+                return Err(PostError::Io(std::io::Error::new(
+                    std::io::ErrorKind::IsADirectory,
+                    format!("--nzb {} is a directory", dest.display()),
+                )));
+            }
+            // Through a link to the file it names; a dangling or absent
+            // path stays as given.
+            let dest = std::fs::canonicalize(dest).unwrap_or_else(|_| dest.to_path_buf());
+            let direct = |dest: PathBuf| -> Result<Self, PostError> {
+                let file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&dest)
+                    .map_err(|e| named(e, &dest))?;
+                Ok(Self {
+                    dest,
+                    temp: None,
+                    file: Some(file),
+                })
+            };
+            if std::fs::metadata(&dest).is_ok_and(|m| !m.is_file()) {
+                return direct(dest);
+            }
+            if let Some(parent) = dest.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|e| named(e, parent))?;
+            }
+            let mut temp = dest.as_os_str().to_owned();
+            temp.push(format!(".postfast-{}.partial", std::process::id()));
+            let temp = PathBuf::from(temp);
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&temp)
+            {
+                Ok(file) => Ok(Self {
+                    dest,
+                    temp: Some(temp),
+                    file: Some(file),
+                }),
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && dest.is_file() => {
+                    direct(dest)
+                }
+                Err(e) => Err(PostError::Io(named(e, &temp))),
+            }
+        }
+
+        pub(super) fn commit(mut self, text: &[u8]) -> Result<(), PostError> {
+            use std::io::Write;
+            let named = |e: std::io::Error, p: &Path| {
+                PostError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("{}: {e}", p.display()),
+                ))
+            };
+            let mut file = self.file.take().expect("an open stage holds its file");
+            let Some(temp) = self.temp.take() else {
+                // Direct: the destination itself, emptied first when it is
+                // a regular file (a device takes the bytes as they come).
+                let wrote = if file.metadata().is_ok_and(|m| m.is_file()) {
+                    file.set_len(0)
+                } else {
+                    Ok(())
+                }
+                .and_then(|()| file.write_all(text))
+                .and_then(|()| file.flush());
+                return wrote.map_err(|e| named(e, &self.dest));
+            };
+            if let Err(e) = file.write_all(text).and_then(|()| file.sync_all()) {
+                let _ = std::fs::remove_file(&temp);
+                return Err(named(e, &temp));
+            }
+            drop(file);
+            std::fs::rename(&temp, &self.dest).map_err(|e| {
+                PostError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "the post succeeded but its NZB could not be moved to {}: {e}; \
+                         the NZB is complete at {}",
+                        self.dest.display(),
+                        temp.display()
+                    ),
+                ))
+            })
+        }
+
+        fn discard(mut self) {
+            self.file.take();
+            if let Some(temp) = self.temp.take() {
+                let _ = std::fs::remove_file(&temp);
+            }
+        }
+    }
+
+    /// A stage dropped without [`NzbStage::commit`] or
+    /// [`NzbStage::discard`] - a panic, or a cancelled upload future - is
+    /// a post that did not finish, so its empty temp goes too; the
+    /// pid-keyed name would otherwise pile up a `.partial` per rerun.
+    impl Drop for NzbStage {
+        fn drop(&mut self) {
+            self.file.take();
+            if let Some(temp) = self.temp.take() {
+                let _ = std::fs::remove_file(&temp);
+            }
+        }
     }
 
     /// Send every article over one connection, returning the wire bytes
@@ -933,6 +1128,12 @@ mod live {
                 tokio::time::sleep(std::time::Duration::from_millis(spread_ms)).await;
             }
             let mut attempt = 0u32;
+            // An earlier attempt sent this body whole and lost its
+            // acknowledgement. Only then is a "you already have it" ours
+            // to adopt: the Message-IDs are seed-deterministic, so on the
+            // first offer (or after a "not now") a held id is an EARLIER
+            // run's article, possibly over other bytes (sweep 18 Nov F04).
+            let mut ack_outstanding = false;
             loop {
                 attempt += 1;
                 if conn.is_none() {
@@ -948,7 +1149,7 @@ mod live {
                     }
                 }
                 let c = conn.as_mut().expect("connected just above");
-                match nzbkit::post::post_article(c, &w.wire, &w.message_id, ihave, attempt > 1)
+                match nzbkit::post::post_article(c, &w.wire, &w.message_id, ihave, ack_outstanding)
                     .await
                 {
                     Ok(used_ihave) => {
@@ -956,12 +1157,23 @@ mod live {
                         sent += w.wire.len() as u64;
                         break;
                     }
+                    // A definitive rejection repeats on retry, and a retry
+                    // is worse than useless: it goes out as a RESEND, so a
+                    // `441 435 Duplicate` against an article some EARLIER
+                    // run posted under this seed-deterministic Message-ID
+                    // reads as "our first attempt landed", the STAT finds
+                    // the old article, and the run exits 0 with an NZB
+                    // pointing at bytes it never sent (Gemini 4 sweep
+                    // PF-22). Abort, as `nzbkit::post::post_files` does.
+                    Err(nzbkit::post::PostError::Other(m)) => {
+                        return Err(PostError::Wire(format!("article {}: {m}", w.message_id)));
+                    }
                     Err(e) if attempt < 3 => {
                         // Reconnect and re-offer: a "not now" is a
                         // condition to wait out, not a verdict.
                         conn = None;
+                        ack_outstanding |= matches!(e, nzbkit::post::PostError::Unconfirmed(_));
                         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                        let _ = e;
                     }
                     Err(e) => {
                         return Err(PostError::Wire(format!("article {}: {e}", w.message_id)));
@@ -973,6 +1185,36 @@ mod live {
             c.quit().await;
         }
         Ok(sent)
+    }
+
+    /// Write one decoded part into its file's buffer at `offset`, refusing
+    /// a part whose end passes `largest` (the biggest file posted) or
+    /// overflows. The offset comes off the wire (`=ypart begin=`), and
+    /// trusting it panicked on overflow, wrapped on 32-bit and could
+    /// size a multi-GiB `resize` (Gemini 4 sweep PF-23).
+    pub(super) fn place(
+        buf: &mut Vec<u8>,
+        offset: u64,
+        data: &[u8],
+        largest: u64,
+    ) -> Result<(), String> {
+        let end = offset
+            .checked_add(data.len() as u64)
+            .filter(|&e| e <= largest)
+            .ok_or_else(|| {
+                format!(
+                    "a part at offset {offset} of {} bytes reaches past the largest posted \
+                     file ({largest} bytes)",
+                    data.len()
+                )
+            })?;
+        // Both fit in usize: `largest` is the length of a buffer in memory.
+        let (at, end) = (offset as usize, end as usize);
+        if buf.len() < end {
+            buf.resize(end, 0);
+        }
+        buf[at..end].copy_from_slice(data);
+        Ok(())
     }
 
     /// Round-trip proof: parse the NZB that was just written, fetch
@@ -1013,15 +1255,30 @@ mod live {
             }
         }
         let total = reqs.len();
+        // The group a session selects if the reader answers a BODY with
+        // `412 no newsgroup selected`, by the downloader's own rule. Left
+        // at the default `None`, a reader that requires GROUP failed every
+        // read-back of an article that was filed (sweep 18 Nov F12).
         let pool = PoolConfig {
             connections: connections.clamp(1, 16),
             window: 4,
+            group: nzb.first_group().map(std::sync::Arc::from),
             ..PoolConfig::default()
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel::<FetchOutcome>(64);
         let servers = vec![(server.clone(), pool)];
         let fetcher = tokio::spawn(async move { fetch_all_multi(&servers, reqs, tx).await });
 
+        // No fetched part may reach past the largest file that was
+        // posted: such a part matches nothing, and its `=ypart begin=`
+        // is the server's word, which must not size an allocation.
+        let largest = layout
+            .files
+            .iter()
+            .map(|(_, b)| b.len())
+            .chain(extras.iter().map(|c| c.content.len()))
+            .max()
+            .unwrap_or(0) as u64;
         let mut got = 0usize;
         let mut buffers: Vec<Vec<u8>> = vec![Vec::new(); nzb.files.len()];
         let mut problems: Vec<String> = Vec::new();
@@ -1033,13 +1290,10 @@ mod live {
                     };
                     match nzbkit::yenc::decode(&raw) {
                         Ok(dec) => {
-                            let at = dec.offset() as usize;
-                            let end = at + dec.data.len();
-                            if buffers[fi].len() < end {
-                                buffers[fi].resize(end, 0);
+                            match place(&mut buffers[fi], dec.offset(), &dec.data, largest) {
+                                Ok(()) => got += 1,
+                                Err(e) => problems.push(format!("{id}: {e}")),
                             }
-                            buffers[fi][at..end].copy_from_slice(&dec.data);
-                            got += 1;
                         }
                         Err(e) => problems.push(format!("{id}: decode: {e}")),
                     }
@@ -1195,6 +1449,46 @@ mod tests {
         assert!(
             best < lazy,
             "the flag posted {best} bytes against the default's {lazy}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Mythos 18 Nov sweep B155: real files RAR cannot shrink, under a
+    /// rar-compressed profile, are still refused - the post would be a
+    /// stored archive under a compressed label - but with a message
+    /// about THESE files, not the generator's text about the seeded
+    /// `[source]` stream and a key the post cannot use.
+    #[test]
+    fn real_files_rar_cannot_shrink_are_refused_with_a_post_message() {
+        let dir = scratch("stored-real");
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let path = dir.join("noise.bin");
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let bytes: Vec<u8> = (0..60_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 32) as u8
+            })
+            .collect();
+        std::fs::write(&path, &bytes).expect("write input");
+        let profile = Profile::parse(
+            "[layout]\nname = \"post-stored\"\nseed = 7\n\n\
+             [source]\nfiles = [{ name = \"placeholder.bin\", bytes = 1 }]\n\n\
+             [container]\nkind = \"rar-compressed\"\nversion = \"rar5\"\n\n\
+             [encoding]\narticle_bytes = 4000\n",
+        )
+        .expect("profile parses");
+        let inputs = read_inputs(std::slice::from_ref(&path), 4000).expect("inputs read");
+        let e = layout_for(&profile, inputs, crate::container::Packing::LAZY)
+            .expect_err("a stored archive under a compressed label is refused");
+        let msg = e.to_string();
+        assert!(!msg.contains("ChaCha"), "{msg}");
+        assert!(!msg.contains("[source] periodic"), "{msg}");
+        assert!(
+            msg.contains("rar-stored") && msg.contains("7z-compressed"),
+            "{msg}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1479,6 +1773,30 @@ complete = true
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// PF-21: the NZB names the groups the articles were posted to, on
+    /// every payload and recovery `<file>`, not the layout's own group.
+    #[test]
+    fn the_group_flag_reaches_every_nzb_file() {
+        let (_, layout, dir) = posted_layout("regroup");
+        let groups = vec!["alt.test".to_string(), "alt.binaries.misc".to_string()];
+        let text = regroup_nzb(&layout.nzb, &groups).expect("regroups");
+        let nzb = nzbkit::nzb::Nzb::parse(text.as_bytes()).expect("nzb parses");
+        assert!(!nzb.files.is_empty());
+        for f in &nzb.files {
+            assert_eq!(f.groups, groups, "{}", f.subject);
+        }
+        assert_eq!(
+            regroup_nzb(&layout.nzb, &[]).expect("no groups"),
+            layout.nzb,
+            "no --group leaves the layout's group"
+        );
+        assert!(matches!(
+            regroup_nzb("<nzb>\n</nzb>\n", &groups),
+            Err(PostError::Nzb(_))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // -----------------------------------------------------------------
     // D4: companions
     // -----------------------------------------------------------------
@@ -1578,12 +1896,15 @@ complete = true
 
     #[test]
     fn server_selection_is_strict() {
-        let cfg = config_json(
-            "{\"host\":\"one.invalid\",\"port\":119},\
-             {\"host\":\"two.invalid\",\"port\":119},\
-             {\"host\":\"two.invalid\",\"port\":563},\
-             {\"host\":\"off.invalid\",\"port\":119,\"enabled\":false}",
-        );
+        // One complete literal per line: tools/lock-gate.py counts braces a
+        // line at a time, and a `\`-continued string hid this whole test
+        // module from its `#[cfg(test)]` mask (found 18 Nov 2026).
+        let cfg = config_json(concat!(
+            "{\"host\":\"one.invalid\",\"port\":119},",
+            "{\"host\":\"two.invalid\",\"port\":119},",
+            "{\"host\":\"two.invalid\",\"port\":563},",
+            "{\"host\":\"off.invalid\",\"port\":119,\"enabled\":false}",
+        ));
         assert_eq!(
             select_server(&cfg, "One.Invalid").expect("one match").host,
             "one.invalid"
@@ -1689,5 +2010,348 @@ complete = true
             assert_eq!(f.groups, vec!["alt.binaries.test".to_string()]);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// PF-21 and PF-22 on the wire. The Message-IDs are seed-determined,
+    /// not content-determined, so posting the same profile over NEW
+    /// bytes meets `441 435 Duplicate` on every article. That is a
+    /// definitive refusal and must fail the run: retrying it as a resend
+    /// read the duplicate as "our first attempt landed", STAT found the
+    /// EARLIER run's article, and the run exited 0 with an NZB naming
+    /// bytes it never sent. The first run also proves a `--group` other
+    /// than the layout's own reaches every NZB `<file>`.
+    /// PF-23: a fetched part's wire offset is bounded by what was posted.
+    #[cfg(feature = "live-post")]
+    #[test]
+    fn a_part_past_every_posted_file_is_refused_not_allocated() {
+        let mut buf = Vec::new();
+        live::place(&mut buf, 2, b"ab", 4).expect("in range");
+        assert_eq!(buf, b"\0\0ab");
+        assert!(live::place(&mut buf, 3, b"ab", 4).is_err());
+        assert!(live::place(&mut buf, u64::MAX, b"ab", u64::MAX).is_err());
+        assert!(live::place(&mut buf, 1 << 40, b"ab", 4).is_err());
+        assert_eq!(buf.len(), 4, "a refused part sizes nothing");
+    }
+
+    #[cfg(feature = "live-post")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_duplicate_refusal_fails_the_post_rather_than_adopting_old_articles() {
+        let srv = nzbkit::mock::MockServer::start(Default::default(), Default::default()).await;
+        let dir = scratch("dup");
+        let paths = write_inputs(&dir, &[("release.bin", 26000)]);
+        let profile_path = dir.join("profile.toml");
+        std::fs::write(&profile_path, C2_P1).expect("profile written");
+        let config_path = dir.join("config.json");
+        std::fs::write(
+            &config_path,
+            format!(
+                "{{\"servers\":[{{\"host\":\"127.0.0.1\",\"port\":{},\"tls\":false}}]}}",
+                srv.addr.port()
+            ),
+        )
+        .expect("config written");
+        let args = Args {
+            profile: profile_path,
+            paths: paths.clone(),
+            server: format!("127.0.0.1:{}", srv.addr.port()),
+            config: config_path,
+            nzb: dir.join("posted.nzb"),
+            groups: vec!["alt.binaries.misc".into()],
+            spread_ms: 0,
+            companions: Companions::default(),
+            verify: false,
+            optimal_parse: false,
+            dictionary: None,
+            connections: 2,
+        };
+        run(&args).await.expect("the first post");
+        let nzb = nzbkit::nzb::Nzb::parse(&std::fs::read(&args.nzb).unwrap()).expect("nzb parses");
+        for f in &nzb.files {
+            assert_eq!(
+                f.groups,
+                vec!["alt.binaries.misc".to_string()],
+                "{}",
+                f.subject
+            );
+        }
+
+        let other: Vec<u8> = (0..26000u32)
+            .map(|i| (i.wrapping_mul(7) ^ 0x5a) as u8)
+            .collect();
+        std::fs::write(&paths[0], &other).expect("new bytes");
+        let again = run(&Args {
+            nzb: dir.join("again.nzb"),
+            ..args
+        })
+        .await;
+        assert!(
+            matches!(again, Err(PostError::Wire(_))),
+            "a duplicate refusal was adopted: {again:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Args for one loopback post of a 26,000-byte file through `srv`,
+    /// as the PF-22 test above spells them, with `verify` left to the
+    /// caller.
+    #[cfg(feature = "live-post")]
+    fn loopback_args(srv: &nzbkit::mock::MockServer, dir: &Path) -> Args {
+        let paths = write_inputs(dir, &[("release.bin", 26000)]);
+        let profile_path = dir.join("profile.toml");
+        std::fs::write(&profile_path, C2_P1).expect("profile written");
+        let config_path = dir.join("config.json");
+        std::fs::write(
+            &config_path,
+            format!(
+                "{{\"servers\":[{{\"host\":\"127.0.0.1\",\"port\":{},\"tls\":false}}]}}",
+                srv.addr.port()
+            ),
+        )
+        .expect("config written");
+        Args {
+            profile: profile_path,
+            paths,
+            server: format!("127.0.0.1:{}", srv.addr.port()),
+            config: config_path,
+            nzb: dir.join("posted.nzb"),
+            groups: vec!["alt.test".into()],
+            spread_ms: 0,
+            companions: Companions::default(),
+            verify: false,
+            optimal_parse: false,
+            dictionary: None,
+            connections: 2,
+        }
+    }
+
+    /// Mythos 18 Nov sweep B149: an `--nzb` that cannot be written
+    /// refuses the run BEFORE the upload. It used to be discovered after
+    /// every article was accepted, and a seeded rerun then met its own
+    /// articles as refused duplicates, so the post could never be
+    /// listed. The control is the same args with a good path.
+    /// Review of B149: the stage must never lose a finished NZB and must
+    /// write the destination the user named. A rename that fails AFTER
+    /// the upload keeps the temp (it is the only copy) and names it; a
+    /// device such as `/dev/null` is written directly; a symlink is
+    /// written through to its target; a stage dropped unfinished leaves
+    /// no `.partial` behind.
+    #[cfg(all(feature = "live-post", unix))]
+    #[test]
+    fn the_nzb_stage_never_loses_a_finished_nzb() {
+        use live::NzbStage;
+        let dir = std::env::temp_dir().join(format!("postfast-stage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let partials = |d: &Path| -> Vec<String> {
+            std::fs::read_dir(d)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.ends_with(".partial"))
+                .collect()
+        };
+        // The rename fails: the destination became a directory mid-post.
+        let dest = dir.join("out.nzb");
+        let stage = NzbStage::open(&dest).unwrap();
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(dest.join("x"), b"x").unwrap();
+        let err = stage.commit(b"<nzb/>").unwrap_err().to_string();
+        let kept = partials(&dir);
+        assert_eq!(kept.len(), 1, "the finished NZB is kept: {err}");
+        assert!(err.contains(&kept[0]), "and the error names it: {err}");
+        assert_eq!(std::fs::read(dir.join(&kept[0])).unwrap(), b"<nzb/>");
+        std::fs::remove_file(dir.join(&kept[0])).unwrap();
+        // A device is written in place, not replaced.
+        NzbStage::open(Path::new("/dev/null"))
+            .unwrap()
+            .commit(b"<nzb/>")
+            .unwrap();
+        assert!(!std::fs::metadata("/dev/null").unwrap().is_file());
+        // A symlink is written through: the link survives.
+        let target = dir.join("real.nzb");
+        std::fs::write(&target, b"old").unwrap();
+        let link = dir.join("link.nzb");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        NzbStage::open(&link).unwrap().commit(b"<nzb/>").unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"<nzb/>");
+        // Dropped unfinished: nothing left behind.
+        drop(NzbStage::open(&dir.join("dropped.nzb")).unwrap());
+        assert!(partials(&dir).is_empty(), "{:?}", partials(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "live-post")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unwritable_nzb_path_refuses_before_any_article_is_sent() {
+        let srv = nzbkit::mock::MockServer::start(Default::default(), Default::default()).await;
+        let dir = scratch("nzbdir");
+        let args = loopback_args(&srv, &dir);
+        let as_dir = dir.join("taken");
+        std::fs::create_dir_all(&as_dir).expect("a directory where the NZB goes");
+        let refused = run(&Args {
+            nzb: as_dir.clone(),
+            ..args.clone()
+        })
+        .await;
+        let msg = match &refused {
+            Err(e) => e.to_string(),
+            Ok(r) => panic!("posted {} articles to a directory NZB", r.articles),
+        };
+        assert!(msg.contains("taken"), "the error names the path: {msg}");
+        assert!(
+            srv.stored_articles().is_empty(),
+            "articles went out before the NZB path was proven"
+        );
+        // Nothing left beside it, either.
+        assert_eq!(
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().contains(".partial"))
+                .count(),
+            0
+        );
+
+        let ok = run(&args).await.expect("the same post with a good path");
+        assert_eq!(srv.stored_articles().len(), ok.articles);
+        assert!(args.nzb.is_file(), "the NZB is written");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Sweep 18 Nov F04, PF-22's IHAVE counterpart. A provider that takes
+    /// only IHAVE answers a seeded rerun's already-held Message-IDs with
+    /// `435 not wanted` on the FIRST offer. STAT confirmed the earlier
+    /// run's article, and the rerun exited 0 having filed nothing, with
+    /// an NZB naming the OLD bytes. It must fail, and the server's copy
+    /// must be the first run's.
+    #[cfg(feature = "live-post")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_ihave_rerun_over_new_bytes_fails_rather_than_adopting_old_articles() {
+        let srv = nzbkit::mock::MockServer::start(
+            Default::default(),
+            nzbkit::mock::Chaos {
+                post_rejected: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        let dir = scratch("ihavedup");
+        let args = loopback_args(&srv, &dir);
+        let first = run(&args).await.expect("the first post");
+        let held = srv.stored_articles();
+        assert_eq!(held.len(), first.articles, "every article filed once");
+
+        let other: Vec<u8> = (0..26000u32)
+            .map(|i| (i.wrapping_mul(7) ^ 0x5a) as u8)
+            .collect();
+        std::fs::write(&args.paths[0], &other).expect("new bytes");
+        let again_nzb = dir.join("again.nzb");
+        let again = run(&Args {
+            nzb: again_nzb.clone(),
+            ..args
+        })
+        .await;
+        assert!(
+            matches!(&again, Err(PostError::Wire(m)) if m.contains("never sent")),
+            "a first-offer 435 was adopted: {again:?}"
+        );
+        assert!(!again_nzb.exists(), "no NZB is written for a refused post");
+        assert_eq!(
+            srv.stored_articles(),
+            held,
+            "the old articles are untouched"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The control F04 asks for: a TRUE lost acknowledgement on the IHAVE
+    /// path. The first body goes out whole, the server files it and the
+    /// socket dies before the 235, so the re-offer's 435 is our own copy
+    /// and STAT confirms it. That post succeeds, and the round trip
+    /// proves the NZB names this run's bytes.
+    #[cfg(feature = "live-post")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_ihave_lost_acknowledgement_is_still_confirmed_by_stat() {
+        let srv = nzbkit::mock::MockServer::start(
+            Default::default(),
+            nzbkit::mock::Chaos {
+                post_rejected: true,
+                post: nzbkit::mock::PostChaos {
+                    ack_lost: 1,
+                    ack_lost_keeps: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await;
+        let dir = scratch("ihaveack");
+        let args = Args {
+            verify: true,
+            ..loopback_args(&srv, &dir)
+        };
+        let report = run(&args)
+            .await
+            .expect("a lost ack confirmed by STAT is a post");
+        assert!(report.verified);
+        assert!(srv.stats.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Sweep 18 Nov F12: `--verify` read back through a pool that knew
+    /// no group, so a reader that answers BODY `412 no newsgroup
+    /// selected` until a GROUP failed every read-back of an article that
+    /// WAS filed, and the operator was told to post again. Both readers:
+    /// the one that needs GROUP gets the NZB's first group, by the
+    /// downloader's own rule, and in neither case is anything posted
+    /// twice.
+    #[cfg(feature = "live-post")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn verify_selects_the_nzbs_group_for_a_reader_that_requires_one() {
+        for require_group in [false, true] {
+            let srv = nzbkit::mock::MockServer::start(
+                Default::default(),
+                nzbkit::mock::Chaos {
+                    require_group,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let dir = scratch(&format!("verifygroup-{require_group}"));
+            let args = Args {
+                verify: true,
+                ..loopback_args(&srv, &dir)
+            };
+            let report = run(&args)
+                .await
+                .unwrap_or_else(|e| panic!("require_group={require_group}: {e}"));
+            assert!(report.verified, "require_group={require_group}");
+            assert_eq!(
+                srv.stored_articles().len(),
+                report.articles,
+                "require_group={require_group}: every article filed exactly once"
+            );
+            let groups: Vec<String> = srv
+                .session
+                .group_log
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, g)| g.clone())
+                .collect();
+            if require_group {
+                assert!(!groups.is_empty(), "a GROUP was selected");
+                assert!(groups.iter().all(|g| g == "alt.test"), "{groups:?}");
+            } else {
+                assert!(groups.is_empty(), "never sent unasked: {groups:?}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

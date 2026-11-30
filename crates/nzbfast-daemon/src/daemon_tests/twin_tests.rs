@@ -118,6 +118,39 @@ fn a_released_twin_is_not_started_beside_its_live_original() {
     });
 }
 
+/// DT-06 (Gemini 4 sweep, 10 Nov 2026): a waiting twin is not always an
+/// empty one. One that fetched part of the post and was paused back to
+/// `Queued` used to leave the queue with no tombstone and no custody,
+/// so its partial folder stayed on disk with nothing naming it.
+#[test]
+fn a_twin_dropped_at_the_door_takes_its_partial_download_with_it() {
+    with_daemon("twin-partial", |d| {
+        let (orig, twin) = twin_pair(d, &["pt1@x", "pt2@x", "pt3@x"]);
+        force(d, &twin);
+        let t = d.queue_job(&twin).unwrap();
+        let twin_dir = t.lock_ok().out_dir.clone();
+        let orig_dir = d.queue_job(&orig).unwrap().lock_ok().out_dir.clone();
+        assert_ne!(twin_dir, orig_dir, "the premise: two folders");
+        std::fs::create_dir_all(&twin_dir).unwrap();
+        std::fs::write(twin_dir.join("m.bin"), b"part of the post").unwrap();
+        std::fs::write(twin_dir.join(".nzbfast.journal"), b"journal").unwrap();
+
+        assert!(d.refuse_twin_start(&t));
+        assert!(!queued(d, &twin));
+        assert!(t.lock_ok().tombstone, "a dropped row must be tombstoned");
+        assert!(
+            !twin_dir.join("m.bin").exists(),
+            "the twin's partial download was orphaned in {}",
+            twin_dir.display()
+        );
+        assert!(
+            !d.reserved.lock_ok().contains(&twin_dir),
+            "reservation leaked"
+        );
+        assert!(queued(d, &orig));
+    });
+}
+
 /// The prefetch picker's door is the same function, so it is enough to
 /// prove the function answers `true` and removes the row; this pins the
 /// direct call the sidecar makes, including that it refuses to touch a

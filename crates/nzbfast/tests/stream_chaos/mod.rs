@@ -264,17 +264,52 @@ fn record_stream(port: u16, path: &str, wall_cap: f64, idle_cap: f64) -> Arrival
     curve
 }
 
+/// Hold a store set to the geometry a real archiver writes - constant
+/// volume size, the last volume no longer than the rest - so the
+/// one-pass map places it under ANY article arrival order.
+///
+/// `movie_corpus` used to build equal pieces under the default
+/// `Numberless` head, which is a byte shorter than every later volume's,
+/// so volume 0's data area ENDED a byte before volume 1's. With four
+/// connections and no throttle, `m.part3.rar`'s header often parses
+/// before `m.part2.rar`'s (and in the zero-fill rigs part2 is the volume
+/// carrying the missing articles); `ArchiveMap::resolve_arithmetic` then
+/// places part3 provisionally off part1's geometry, one byte low, part2
+/// contradicts it, and the group demotes "non-uniform store set". That
+/// abandons the live output, so `/stream` never answered 206 and
+/// `stream_zero_fills_after_the_run_detaches` failed "stream never came
+/// up within 60s" in 3 of 20 runs with `--retries 0` (30 Nov 2026; every
+/// failure's log shows part3 completing before part2 and that demote,
+/// with the whole job done in about 0.1 s). The same fixture defect, and
+/// the same check, as `stream_live`'s `stream_while_downloading` fix.
+///
+/// Asserted on the WHOLE set: when the closed set places, every partial
+/// arrival's provisional bases agree with it, so no order can demote.
+///
+/// One copy of the check, shared with `stream_live`.
+fn archiver_shaped(vols: &[Vec<u8>]) {
+    super::stream_live::archiver_shaped(vols)
+}
+
 /// The corpus: a `movie.mkv` of `size` bytes inside a 3-volume
 /// store-mode RAR5 set (the shape the one-pass pipeline maps 1:1), as
 /// (nzb xml, article map, the inner payload).
 fn movie_corpus(size: usize) -> (String, HashMap<String, Vec<u8>>, Vec<u8>) {
     let inner = payload(size, 7);
-    let (a, b) = (size / 3, 2 * size / 3);
-    let vols = fixtures::rar5_volume_set(&[
-        &[("movie.mkv", size as u64, &inner[..a], false, true)],
-        &[("movie.mkv", size as u64, &inner[a..b], true, true)],
-        &[("movie.mkv", size as u64, &inner[b..], true, false)],
-    ]);
+    // Parts 1 and 2 carry equal pieces and part3 the remainder, under
+    // uniform NumberedZero heads: see `archiver_shaped`, which is why
+    // the zero-fill rig failed about one run in seven.
+    let a = size.div_ceil(3);
+    let b = 2 * a;
+    let vols = fixtures::rar5_volume_set_head(
+        &[
+            &[("movie.mkv", size as u64, &inner[..a], false, true)],
+            &[("movie.mkv", size as u64, &inner[a..b], true, true)],
+            &[("movie.mkv", size as u64, &inner[b..], true, false)],
+        ],
+        fixtures::Rar5Head::NumberedZero,
+    );
+    archiver_shaped(&vols);
     let mut articles = HashMap::new();
     let mut xml = String::from(
         "<?xml version=\"1.0\"?>\n<nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n",

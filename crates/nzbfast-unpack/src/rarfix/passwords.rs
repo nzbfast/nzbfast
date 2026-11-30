@@ -272,7 +272,7 @@ pub(crate) const SEVENZ_PROBE_CAP: u64 = 64 << 20;
 /// "First file entry" means the first that can actually judge the key:
 /// where the metadata names an AES block, entries outside one are
 /// skipped, because a plaintext entry decodes to its checksum under
-/// every value at all (see [`sevenz_encrypted_entry_names`]).
+/// every value at all (see [`sevenz_encrypted_entries`]).
 pub(crate) fn sevenz_password_check(parts: &[PathBuf], password: Option<&str>) -> SevenzKey {
     sevenz_password_check_capped(parts, password, SEVENZ_PROBE_CAP)
 }
@@ -305,7 +305,7 @@ pub(crate) fn sevenz_password_check_capped(
     // sidecar password the later block needs was never harvested.
     // Empty means nothing in here is encrypted, and then the first data
     // entry is the right one to read, exactly as before.
-    let encrypted = sevenz_encrypted_entry_names(reader.archive());
+    let encrypted = sevenz_encrypted_entries(reader.archive());
     let capped = std::cell::Cell::new(false);
     let probed = std::cell::Cell::new(false);
     // An entry with NO checksum settles nothing either, and this is the
@@ -325,10 +325,14 @@ pub(crate) fn sevenz_password_check_capped(
     // reason: the read finished without ever reaching a checksum.
     let unchecked = std::cell::Cell::new(false);
     let res = reader.for_each_entries(|entry, rd| {
-        if entry.is_directory || !entry.has_stream {
+        // `size == 0` too (VC-10): a streamed but EMPTY encrypted entry
+        // reaches this closure through the library's empty reader, so no
+        // byte passes the AES coder and no checksum is compared - and it
+        // came back `Opens` for the first wrong candidate tried.
+        if entry.is_directory || !entry.has_stream || entry.size == 0 {
             return Ok(true); // need a real data stream to verify the key
         }
-        if !encrypted.is_empty() && !encrypted.contains(&entry.name) {
+        if !encrypted.is_empty() && !encrypted.contains(&std::ptr::from_ref(entry).addr()) {
             return Ok(true); // a plaintext entry decodes under any value
         }
         probed.set(true);
@@ -362,15 +366,23 @@ pub(crate) fn sevenz_password_check_capped(
     }
 }
 
-/// The names of the entries a 7z key check may honestly read: those
-/// whose block passes through the AES-256-SHA256 coder. Empty for a
-/// container with no encrypted data block at all.
+/// The entries a 7z key check may honestly read: those whose block
+/// passes through the AES-256-SHA256 coder. Empty for a container with
+/// no encrypted data block at all.
 ///
 /// `file_block_index` is the archive's own file-to-block map, and an
 /// entry with no block (an empty file) is not one a key check can use.
-fn sevenz_encrypted_entry_names(
-    archive: &sevenz_rust2::Archive,
-) -> std::collections::HashSet<String> {
+///
+/// Keyed by the entry's ADDRESS in `archive.files`, not its name
+/// (N-UNP-30, 19 Nov 2026 sweep): a mixed container may carry one name
+/// in a plaintext block and again in an AES one, and a name key let the
+/// probe judge the key on the plaintext copy, which decodes under any
+/// value. `for_each_entries` hands the closure references into that same
+/// `files` vector (the library's own `read_file` compares them with
+/// `ptr::eq`), and it does NOT visit them in index order - streamless
+/// entries come after every block - so counting closure calls would be
+/// wrong where the address is not.
+fn sevenz_encrypted_entries(archive: &sevenz_rust2::Archive) -> std::collections::HashSet<usize> {
     let aes = |bi: usize| {
         archive.blocks.get(bi).is_some_and(|b| {
             b.coders
@@ -382,6 +394,11 @@ fn sevenz_encrypted_entry_names(
         .files
         .iter()
         .enumerate()
+        // An empty entry cannot judge a key whatever its block says (the
+        // probe above skips it), so it must not count as the encrypted
+        // entry the walk is owed either: an archive whose only AES entry
+        // is empty would otherwise fail every candidate as `missed`.
+        .filter(|&(_, f)| f.size > 0)
         .filter(|&(i, _)| {
             archive
                 .stream_map
@@ -391,7 +408,7 @@ fn sevenz_encrypted_entry_names(
                 .flatten()
                 .is_some_and(aes)
         })
-        .map(|(_, f)| f.name.clone())
+        .map(|(_, f)| std::ptr::from_ref(f).addr())
         .collect()
 }
 

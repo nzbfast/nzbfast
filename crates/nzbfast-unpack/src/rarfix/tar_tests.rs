@@ -283,3 +283,57 @@ fn a_tar_reads_as_an_extractable_archive() {
         b"not an archive"
     )));
 }
+
+/// Bug sweep 20 Nov 2026, unpack-4: a forfeited chase left `film.mkv`
+/// cut to its mark in the output directory, and the ledger was then
+/// stood down (a disk-side repair rewrote the container) - or the
+/// partial's length moved after the cut. Either way `resumeout::plan`
+/// is empty, and this arm used to skip `clear_unresumed` whenever it
+/// was, so the publish found the member's own name occupied and shunted
+/// the real payload out to `extracted-1-film.mkv` beside the partial.
+#[test]
+fn a_partial_the_pass_is_not_resuming_never_shunts_the_member_to_a_second_name() {
+    let movie: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+    let arch = tar_of(&[Spec::file("film.mkv", &movie)]);
+    // (stood down, bytes on disk at the cut, mark the ledger recorded)
+    for (stood_down, on_disk, mark) in [(true, 100usize, 100u64), (false, 140, 100)] {
+        let dir = tmp(&format!("unresumed-{stood_down}-{on_disk}"));
+        put(&dir, "release.tar", &arch);
+        let partial = put(&dir, "film.mkv", &movie[..on_disk]);
+        let ledger = [nzbkit::extract::ResumeOutput {
+            member: "film.mkv".to_string(),
+            path: partial.clone(),
+            len: mark,
+            crc32: 0,
+        }];
+        {
+            let _arm = if stood_down {
+                crate::resumeout::ResumeArm::stood_down(&ledger)
+            } else {
+                crate::resumeout::ResumeArm::new(&ledger)
+            };
+            assert!(
+                crate::resumeout::plan(&dir).is_empty(),
+                "the shape under test offers no resume"
+            );
+            let jobs = collect_tar_containers(&dir).unwrap();
+            assert!(extract_tar(&dir, &jobs).is_empty(), "nothing may decline");
+        }
+        let mut names: Vec<String> = std::fs::read_dir(&*dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["film.mkv".to_string(), "release.tar".to_string()],
+            "stood_down={stood_down}: the member was published under a second name"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("film.mkv")).unwrap(),
+            movie,
+            "stood_down={stood_down}: film.mkv is not the real member"
+        );
+    }
+}

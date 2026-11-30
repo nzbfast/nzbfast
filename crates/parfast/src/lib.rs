@@ -341,6 +341,21 @@ pub fn run_with(argv0: &str, args: &[String], sink: &mut out::Sink) -> u8 {
     run_controlled(argv0, args, sink, None)
 }
 
+/// The argument `verify::resolve_set_name`'s walk stopped on - the first
+/// that is not an existing DATA file - refused by the reference's
+/// set-name wildcard check when it carries a wildcard. `None` when it
+/// does not, or when the walk ran out of arguments.
+fn refuse_wildcard_where_the_walk_stopped(
+    cands: &[std::path::PathBuf],
+    sink: &mut out::Sink,
+) -> Option<u8> {
+    const DATA_FILE: &str = "You must specify a Recovery file.";
+    let stop = cands
+        .iter()
+        .find(|c| verify::resolve_set_name(std::slice::from_ref(*c)) != Err(DATA_FILE))?;
+    cli::refuse_wildcard_set_name(stop, sink)
+}
+
 /// [`run_with`] with the interrupt gate the binary installs. `None` is
 /// the in-process shape: nothing can cancel it and the meter is silent.
 pub fn run_controlled(
@@ -492,25 +507,61 @@ pub fn run_controlled(
         None
     };
     nzbkit::digest_cache::publish(digest_cache);
-    // `-a` NAMING A SET THAT EXISTS MAKES EVERY BARE ARGUMENT A DATA FILE
-    // on verify and repair too, as it already did on create. The parser
-    // puts the first one in `par2` because it cannot know yet whether the
-    // archive is there (`Options::archive` says why), and `verify::locate`
-    // then reads the archive and never looks at `par2` again - so
-    // `parfast r -a set.par2 donor.dat` dropped its only donor, where
-    // par2cmdline 1.2.0 repairs from it (measured 9 Nov 2026; sweep, CLI
-    // section B). `par2` stays set as well, so `locate`'s wildcard check
-    // still sees every name the user typed, in the reference's order.
+    // THE SET IS SETTLED HERE ON VERIFY AND REPAIR, by the reference's
+    // rule (`verify::resolve_set_name`), and every argument the walk
+    // passed on the way is a DATA file: `-a set.par2 donor.dat` and
+    // `-ab.bin set.par2` both hand their other names to the engine as
+    // extra files, as par2cmdline does (the first: measured against
+    // 1.2.0 on 9 Nov 2026, sweep CLI section B, where `donor.dat` used to
+    // be dropped). A name the rule REFUSES is left as typed, so
+    // `verify::locate` reports it after its wildcard check, which is the
+    // reference's order; a typed wildcard is left for that check too.
     if matches!(parsed.command, Command::Verify | Command::Repair)
-        && parsed
-            .opts
-            .archive
-            .as_deref()
-            .is_some_and(std::path::Path::exists)
-        && let Some(first) = parsed.opts.par2.clone()
+        && ![
+            parsed.opts.archive_typed.as_deref(),
+            parsed.opts.par2.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(cli::has_wildcard)
     {
-        parsed.opts.files.insert(0, first);
+        let cands = verify::set_name_candidates(&parsed.opts);
+        match verify::resolve_set_name(&cands) {
+            Ok((set, at)) => {
+                let mut files: Vec<std::path::PathBuf> = cands[..at].to_vec();
+                files.extend(cands[at + 1..].iter().cloned());
+                parsed.opts.par2 = Some(set);
+                parsed.opts.archive = None;
+                parsed.opts.archive_typed = None;
+                parsed.opts.files = files;
+            }
+            // REFUSED HERE, and only when there are `@listfile` lines to
+            // keep out of the walk: `verify::locate` would otherwise walk
+            // `files` again after the merge below and promote a listed
+            // `.par2` to the set (sweep F24). The line and the exit code
+            // are the ones `locate` gives, so nothing a caller reads moves.
+            //
+            // A WILDCARD WHERE THE WALK STOPPED is the reference's own
+            // wildcard refusal: in `v a.bin '*.par2'` the pattern is the
+            // argument par2cmdline takes as its par file, so it says
+            // "par2 file must not have a wildcard in it." first, which
+            // `locate` (checking only `-a` and the first bare argument)
+            // never printed (sweep F23's second facet).
+            Err(line) => {
+                if let Some(code) = refuse_wildcard_where_the_walk_stopped(&cands, sink) {
+                    return code;
+                }
+                if !parsed.opts.listed.is_empty() {
+                    sink.err(line);
+                    return EXIT_INVALID_ARGS;
+                }
+            }
+        }
     }
+    // The `@listfile` lines join the data files once the set is settled
+    // (see `cli::Options::listed`).
+    let listed = std::mem::take(&mut parsed.opts.listed);
+    parsed.opts.files.extend(listed);
     let command = parsed.command;
     // The watch reads the sink's loudness when it is built, so the level
     // goes on first; the commands set it again, to the same value.
@@ -743,9 +794,12 @@ mod switch_tests {
     /// `--no-clobber` is accepted on every command, is OFF unless it is
     /// given, and is not reached by a near-miss spelling.
     ///
-    /// The default is the load-bearing half: par2cmdline overwrites and
-    /// parfast is a drop-in, so a `parfast c` over an existing set must
-    /// keep replacing it. Accepted on verify and repair for the same
+    /// The default is the load-bearing half: a `parfast c` over an
+    /// existing set must keep replacing it. That is a stated divergence -
+    /// par2cmdline 1.3.0 and Turbo 1.5.0 both refuse a create over an
+    /// existing set, and this said "par2cmdline overwrites" until the
+    /// Mythos sweep of 18 Nov 2026 (M03); `cli::Options::no_clobber` says
+    /// why parfast overwrites anyway. Accepted on verify and repair for the same
     /// wrapper reason `--slow` and `--digest-cache` are - one set of
     /// switches passed to all three commands must not fail on the two
     /// where it does nothing.

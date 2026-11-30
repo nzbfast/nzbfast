@@ -127,8 +127,18 @@ const SAB_INI_FILE: &str = "sabnzbd.ini";
 /// on show. TODO 281 IO1, and the shape
 /// research/PLAN-MOBILE-DOWNLOADER-2026-08-24.md asked for.
 ///
-/// `apikey` may be NULL for an open loopback API (the host app is the
-/// only possible client on iOS - the bind is hard-wired to 127.0.0.1).
+/// `apikey` NULL (or empty) lets the ENGINE choose, and what it chooses
+/// depends on the directory's history, so it is not "an open API" (18 Nov
+/// 2026 sweep B145): on a fresh `config_dir` the engine's first-run step
+/// MINTS a key, writes it to `<config_dir>/apikey` and requires it; on an
+/// existing install with no key file the loopback API is open. A host that
+/// wants a stable contract passes its own key, as both shipped callers do,
+/// and a non-NULL `out_dir` or `apikey` that is not UTF-8 is -2.
+///
+/// With `port` 0, `<config_dir>/runtime.json` is rewritten only once the
+/// engine has bound, and it SURVIVES from the previous run until then - a
+/// host reading the port out of it must delete it before starting, or
+/// compare its pid, as `Engine.swift` does.
 ///
 /// `mem_limit_bytes` is the engine's memory budget, or 0 for the
 /// engine's own default of a quarter of physical RAM.
@@ -203,12 +213,22 @@ pub unsafe extern "C" fn nzbfast_start(
     // valid NUL-terminated string. NULL (and the empty string, which a
     // host that built the path from an empty setting would hand over)
     // both mean "you choose", which is the derived path below.
-    let out_root = unsafe { cstr_utf8(out_dir) }
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+    //
+    // A NON-NULL argument that is not UTF-8 is -2, not "you choose"
+    // (18 Nov 2026 sweep B145): mapped to NULL, a non-UTF-8 key gave an
+    // install with no key file an OPEN API where the host asked for a
+    // keyed one, and a non-UTF-8 out_dir landed downloads somewhere the
+    // host never named - both silently.
+    let Ok(out_root) = (unsafe { cstr_opt_utf8(out_dir) }) else {
+        return -2;
+    };
+    let out_root = out_root.filter(|s| !s.is_empty()).map(PathBuf::from);
     // SAFETY: as above - the caller guarantees `apikey` is NULL or a
     // valid NUL-terminated string.
-    let apikey = unsafe { cstr_utf8(apikey) }.filter(|s| !s.is_empty());
+    let Ok(apikey) = (unsafe { cstr_opt_utf8(apikey) }) else {
+        return -2;
+    };
+    let apikey = apikey.filter(|s| !s.is_empty());
 
     // REFUSE a start with no configuration in the directory we were
     // given, rather than letting `Config::load` walk on to `$HOME`. See
@@ -392,6 +412,20 @@ pub extern "C" fn nzbfast_is_up() -> i32 {
         Some(e) if !e.thread.is_finished() => 1,
         _ => 0,
     }
+}
+
+/// An OPTIONAL string argument: NULL is `Ok(None)`, a string that is not
+/// UTF-8 is `Err` - the two must not be confused (B145).
+///
+/// # Safety
+/// `p` is NULL or a valid NUL-terminated string.
+unsafe fn cstr_opt_utf8(p: *const c_char) -> Result<Option<String>, ()> {
+    if p.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: `p` is non-NULL and the caller guarantees the rest, exactly
+    // as for `cstr_utf8`.
+    unsafe { cstr_utf8(p) }.map(Some).ok_or(())
 }
 
 /// # Safety

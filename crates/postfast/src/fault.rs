@@ -270,6 +270,33 @@ pub fn apply(
     Ok(())
 }
 
+/// The recovery-plane members a damage span `[at, at + bytes)` on source
+/// `i` lands in: the source itself, or, when that source is split and the
+/// set describes the PARTS, every part the span overlaps, cut exactly as
+/// `crate::split::apply` cuts them (fixed-size parts by
+/// `crate::split::part_len`, the last one short). `split::apply` refuses all but one source, so a part's
+/// index is its index in the described list.
+fn described_members(
+    profile: &Profile,
+    i: usize,
+    source: &SourceFile,
+    at: u64,
+    bytes: u64,
+) -> Vec<usize> {
+    let spec = profile.source.files.get(i);
+    let Some(n) = spec
+        .filter(|f| f.split > 0 && f.split_names == crate::profile::SplitNames::Parts)
+        .map(|f| f.split as u64)
+    else {
+        return vec![i];
+    };
+    let len = source.bytes.len() as u64;
+    let each = crate::split::part_len(len, n).max(1);
+    let part_of = |off: u64| (off / each).min(n - 1) as usize;
+    let last = at.saturating_add(bytes.max(1) - 1);
+    (part_of(at)..=part_of(last)).collect()
+}
+
 /// G1: replace named spans of a payload file with fault-stream bytes,
 /// AFTER the recovery set was cut over the clean ones.
 ///
@@ -326,10 +353,16 @@ fn spoil_payload(
             .iter()
             .position(|s| s.rel == d.file)
             .expect("the schema refuses a corrupt_payload file [source] does not have");
-        if !recovered.covers(i) {
+        // The recovery plane's indices are the members it DESCRIBES. On a
+        // split whose set names the parts (`split_names = "parts"`) those
+        // are the parts, not the source, so the span's cover is every part
+        // it overlaps - judged as source index 0 it asked part 0 about a
+        // span that sat in `.002` (Gemini 4 sweep PF-24).
+        let described = described_members(profile, i, &sources[i], d.at, d.bytes);
+        if !described.iter().all(|&m| recovered.covers(m)) {
             return Err(FaultError::PayloadDamageWithoutCover(d.file.clone()));
         }
-        if recovered.is_unposted(i) {
+        if described.iter().any(|&m| recovered.is_unposted(m)) {
             return Err(FaultError::PayloadDamageOnAnUnpostedMember(d.file.clone()));
         }
         let files = wire.get_or_insert_with(|| sources.to_vec());
@@ -511,7 +544,11 @@ fn add_duplicate_set(
 /// as random bytes would test whether the client recognises a `.par2`
 /// by extension, a different question and P10's.
 fn damage_indexes(recovered: &mut Recovered) {
-    for f in recovered.files.iter_mut().filter(|f| !f.parity) {
+    // Not the P10 decoy, which is `!parity` too and is not an index:
+    // its genuine Main and Creator packets are the rungs it poses, and
+    // unsealing them would change what the row is (Mythos 18 Nov sweep
+    // B150).
+    for f in recovered.files.iter_mut().filter(|f| !f.parity && !f.decoy) {
         let spans = par2patch::packets(&f.bytes);
         for (start, len, _) in spans {
             // The first body byte, which is inside the region the
@@ -538,7 +575,9 @@ fn remove_indexes(profile: &Profile, recovered: &mut Recovered) -> Result<(), Fa
     if profile.recovery.redundancy_pct == 0 {
         return Err(FaultError::AbsentIndexRemovesTheSet);
     }
-    recovered.files.retain(|f| f.parity);
+    // The decoy stays: it is not an index, and dropping it with the
+    // real one would silently not emit P10 (Mythos 18 Nov sweep B150).
+    recovered.files.retain(|f| f.parity || f.decoy);
     Ok(())
 }
 
@@ -564,6 +603,11 @@ fn corrupt_packets(
     let mut pool: Vec<(usize, usize, usize)> = Vec::new();
     for (i, f) in recovered.files.iter().enumerate() {
         if !f.parity && index_state != IndexState::Present {
+            continue;
+        }
+        // The decoy is not part of any set, so F4's budget is not
+        // spent on it (Mythos 18 Nov sweep B150).
+        if f.decoy {
             continue;
         }
         for (start, len, _) in par2patch::packets(&f.bytes) {
@@ -748,6 +792,38 @@ article_bytes = 20000
         );
         assert_eq!(part[..10000], expected[60000..70000]);
         assert_eq!(part[10064..], expected[70064..]);
+    }
+
+    /// Gemini 4 sweep PF-24: on a split whose set describes the PARTS, the
+    /// recovery plane's members are the parts. `covers = "first"` over two
+    /// parts is a real choice (it was refused as "one member"), and a span
+    /// in the UNCOVERED second part is refused by name rather than judged
+    /// as source index 0, which is part one, and posted unrepairable.
+    #[test]
+    fn a_span_in_an_uncovered_part_is_refused() {
+        let parts = BASE.replace(
+            "bytes = 120000",
+            "bytes = 120000, split = 2, split_names = \"parts\"",
+        );
+        let covers_first = format!("{SET}covers = \"first\"\n");
+        let p = Profile::parse(&format!("{parts}{covers_first}")).expect("covers first loads");
+        generate(&p).unwrap_or_else(|e| panic!("layout generates: {e}"));
+        let p = Profile::parse(&format!(
+            "{parts}{covers_first}\n[fault]\ncorrupt_payload = [{{ file = \"payload.bin\", at = 70000, bytes = 64 }}]\n"
+        ))
+        .expect("profile parses");
+        match generate(&p) {
+            Err(GenError::Fault(FaultError::PayloadDamageWithoutCover(n))) => {
+                assert_eq!(n, "payload.bin")
+            }
+            other => panic!("expected the uncovered part refused, got {other:?}"),
+        }
+        // ...while the same span in the covered FIRST part generates.
+        let p = Profile::parse(&format!(
+            "{parts}{covers_first}\n[fault]\ncorrupt_payload = [{{ file = \"payload.bin\", at = 1000, bytes = 64 }}]\n"
+        ))
+        .expect("profile parses");
+        generate(&p).unwrap_or_else(|e| panic!("covered span generates: {e}"));
     }
 
     /// ...and a profile that names no span forks nothing, so every row
@@ -1291,6 +1367,83 @@ duplicate_set = true
             assert_eq!(a.files, b.files, "{extra}");
             assert_eq!(a.articles, b.articles, "{extra}");
             assert_eq!(a.fingerprint(), b.fingerprint(), "{extra}");
+        }
+    }
+
+    /// Mythos 18 Nov sweep B151: the cover check maps a span to parts
+    /// by the SAME cut `split::apply` makes, so when that cut moved to
+    /// fixed-size parts with a short tail this mirror had to move with
+    /// it. 120,001 bytes in two parts is 60,001 + 60,000, so byte 60,000
+    /// is in part 0 - the floor cut put it in part 1.
+    #[test]
+    fn a_span_maps_to_the_part_split_apply_puts_it_in() {
+        let p = Profile::parse(&format!(
+            "{}{SET}",
+            BASE.replace(
+                "bytes = 120000",
+                "bytes = 120001, split = 2, split_names = \"parts\""
+            )
+        ))
+        .expect("profile parses");
+        let sources =
+            crate::assemble::sources(&p, &mut Rng::for_profile(&p)).expect("sources assemble");
+        let parts = crate::split::apply(&p, &sources).expect("the profile splits");
+        assert_eq!(parts.posted[0].bytes.len(), 60_001);
+        assert_eq!(described_members(&p, 0, &sources[0], 60_000, 1), vec![0]);
+        assert_eq!(described_members(&p, 0, &sources[0], 60_001, 1), vec![1]);
+        assert_eq!(described_members(&p, 0, &sources[0], 60_000, 2), vec![0, 1]);
+    }
+
+    /// Mythos 18 Nov sweep B150: the index arms keyed on `!parity`,
+    /// which a P10 decoy also is. `index = "absent"` dropped the decoy
+    /// with the index (the plane silently not emitted), `"damaged"`
+    /// unsealed its genuine packets, and F4 could spend its budget on
+    /// it. The decoy is not a set and no index arm may touch it.
+    #[test]
+    fn the_index_arms_leave_a_decoy_exactly_as_it_was_built() {
+        const DECOY: &str = "decoy = { name = \"extras.par2\", bytes = 3072 }\n";
+        let decoy_of = |l: &crate::Layout| {
+            recovery_files(l)
+                .into_iter()
+                .find(|(n, _)| n == "extras.par2")
+                .map(|(_, b)| b)
+        };
+        let clean = decoy_of(&built(&format!("{ONE_VOL}{DECOY}"))).expect("the clean row posts it");
+
+        let absent = built(&format!("{ONE_VOL}index = \"absent\"\n{DECOY}"));
+        assert_eq!(
+            decoy_of(&absent).as_ref(),
+            Some(&clean),
+            "index = absent removed or changed the decoy"
+        );
+
+        let damaged = built(&format!("{ONE_VOL}index = \"damaged\"\n{DECOY}"));
+        assert_eq!(
+            decoy_of(&damaged).as_ref(),
+            Some(&clean),
+            "index = damaged unsealed the decoy"
+        );
+
+        // F4 with the index present: spend the whole budget the REAL set
+        // offers, over several seeds, and the decoy must never be drawn.
+        let real_packets: usize = recovery_files(&built(SET))
+            .iter()
+            .map(|(_, b)| par2patch::packets(b).len())
+            .sum();
+        for seed in 1..=6u64 {
+            let p = Profile::parse(&format!(
+                "{}{SET}{DECOY}\n[fault]\ncorrupt_recovery_packets = {real_packets}\n",
+                BASE.replace("seed = 5", &format!("seed = {seed}"))
+            ))
+            .expect("profile parses");
+            let l = generate(&p).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            let clean = Profile::parse(&format!(
+                "{}{SET}{DECOY}",
+                BASE.replace("seed = 5", &format!("seed = {seed}"))
+            ))
+            .expect("profile parses");
+            let clean = decoy_of(&generate(&clean).expect("clean generates"));
+            assert_eq!(decoy_of(&l), clean, "seed {seed}: F4 damaged the decoy");
         }
     }
 

@@ -414,3 +414,106 @@ fn every_state_word_has_a_dashboard_label() {
         );
     }
 }
+
+/// A one-file spool, enough for `queued_rows` to have something to say.
+const ONE_FILE_NZB: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+<file poster="p" date="1700000000" subject="Test [1/1] - &quot;a.bin&quot; yEnc (1/1)"><groups><group>alt.binaries.test</group></groups><segments><segment bytes="1000" number="1">a1@x</segment></segments></file>
+</nzb>
+"#;
+
+/// Bug sweep 18 Nov 2026, F13: a spool whose stamp reads but whose
+/// bytes do not is NOT cached as an empty listing. It used to be, under
+/// the unchanged stamp, so the job listed no files after access came
+/// back until something rewrote the spool. Recovery is exercised with
+/// the stamp held still (a mode change moves neither mtime nor length),
+/// and the control arm is that the recovered answer IS cached.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_spool_is_retried_not_cached_as_empty() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tmp("unreadable");
+    let nzb = dir.join("spool.nzb");
+    std::fs::write(&nzb, ONE_FILE_NZB).unwrap();
+    let stamp = spool_stamp(&nzb);
+    std::fs::set_permissions(&nzb, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&nzb).is_ok() {
+        // Root reads a mode-0 file, so this box cannot make the fault.
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("skipped: a mode-0 file is readable here (running as root?)");
+        return;
+    }
+    let while_unreadable = queued_rows(&nzb).len();
+    let cached_while_unreadable = queued_rows_cached(&nzb);
+    std::fs::set_permissions(&nzb, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let stamp_after = spool_stamp(&nzb);
+    let after = queued_rows(&nzb).len();
+    let cached_after = queued_rows_cached(&nzb);
+    let reads = spool_reads();
+    let again = queued_rows(&nzb).len();
+    let reads_again = spool_reads() - reads;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        stamp, stamp_after,
+        "the rig moved the stamp, so it proves nothing"
+    );
+    assert_eq!(while_unreadable, 0);
+    assert!(!cached_while_unreadable, "a failed read was cached");
+    assert_eq!(after, 1, "the spool's file is listed once it reads again");
+    assert!(cached_after, "a successful parse is cached");
+    assert_eq!((again, reads_again), (1, 0), "the cached answer is served");
+}
+
+/// F13's second arm: whether an empty answer is cached follows the
+/// PARSE, not the row count. `Nzb::parse` refuses an NZB with no files
+/// today (checked 18 Nov 2026), so that spool is a failure and is not
+/// cached - the old code cached it as an empty listing. Held against
+/// the parser's own answer, so if it ever accepts an empty NZB that
+/// success is cached like any other.
+#[test]
+fn an_empty_spool_is_cached_only_if_it_parses() {
+    let dir = tmp("emptynzb");
+    let nzb = dir.join("empty.nzb");
+    std::fs::write(
+        &nzb,
+        "<?xml version=\"1.0\"?>\n<nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\"></nzb>\n",
+    )
+    .unwrap();
+    let parsed = nzbkit::nzb::Nzb::parse(&std::fs::read(&nzb).unwrap()).is_ok();
+    let n = queued_rows(&nzb).len();
+    let cached = queued_rows_cached(&nzb);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(n, 0);
+    // The rule is "a successful parse is cached", so it is held against
+    // whatever the parser says about an empty NZB.
+    assert_eq!(
+        cached, parsed,
+        "an empty spool is cached exactly when it parses"
+    );
+}
+
+/// F14, the rows cache's own half: a walk over more spools than
+/// `QUEUED_ROWS_CAP` keeps hits on its second pass. Clearing at the cap
+/// made the second pass read every spool (zero hits at cap + 1).
+#[test]
+fn a_rows_walk_past_the_cap_keeps_most_of_its_hits() {
+    let dir = tmp("rowscap");
+    let n = QUEUED_ROWS_CAP + 1;
+    let paths: Vec<_> = (0..n).map(|i| dir.join(format!("s{i}.nzb"))).collect();
+    for p in &paths {
+        std::fs::write(p, ONE_FILE_NZB).unwrap();
+    }
+    for p in &paths {
+        assert_eq!(queued_rows(p).len(), 1);
+    }
+    let before = spool_reads();
+    for p in &paths {
+        assert_eq!(queued_rows(p).len(), 1);
+    }
+    let second = spool_reads() - before;
+    let _ = std::fs::remove_dir_all(&dir);
+    eprintln!("rows cache second pass: {second} reads of {n} spools");
+    // Other tests share the cache and can evict a few of these, so the
+    // bound is "far from every spool", not an exact figure.
+    assert!(second < n / 4, "second pass re-read {second} of {n} spools");
+}

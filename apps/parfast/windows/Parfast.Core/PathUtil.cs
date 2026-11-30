@@ -20,7 +20,12 @@ public static class PathUtil
 {
     private static readonly char[] Separators = ['\\', '/'];
 
-    /// <summary>The last component, whichever separator the path uses.</summary>
+    /// <summary>
+    /// The last component, whichever separator the path uses. A drive root
+    /// (<c>D:\</c>, or a bare <c>D:</c>) has none and answers empty: it used to
+    /// answer <c>D:</c>, which a pane then used as a set or archive NAME, giving
+    /// <c>D:\D:.par2</c> - an NTFS alternate data stream (Gemini 4 sweep PF-16).
+    /// </summary>
     public static string FileName(string? path)
     {
         if (string.IsNullOrEmpty(path))
@@ -30,10 +35,17 @@ public static class PathUtil
 
         var trimmed = path.TrimEnd(Separators);
         var at = trimmed.LastIndexOfAny(Separators);
-        return at < 0 ? trimmed : trimmed[(at + 1)..];
+        var name = at < 0 ? trimmed : trimmed[(at + 1)..];
+        return IsDrive(name) && at < 0 ? string.Empty : name;
     }
 
-    /// <summary>Everything before the last component, or an empty string.</summary>
+    /// <summary>
+    /// Everything before the last component, or an empty string. A ROOT keeps its
+    /// separator: the folder of <c>D:\movie.mkv</c> is <c>D:\</c> and of
+    /// <c>/movie.mkv</c> is <c>/</c>. Trimmed to <c>D:</c> it named the drive's
+    /// CURRENT directory instead, and joined back it made <c>D:name</c>; the unix
+    /// root came back empty (Gemini 4 sweep PF-16).
+    /// </summary>
     public static string DirectoryName(string? path)
     {
         if (string.IsNullOrEmpty(path))
@@ -43,10 +55,23 @@ public static class PathUtil
 
         var trimmed = path.TrimEnd(Separators);
         var at = trimmed.LastIndexOfAny(Separators);
-        return at <= 0 ? string.Empty : trimmed[..at];
+        if (at < 0)
+        {
+            return string.Empty;
+        }
+
+        var dir = trimmed[..at];
+        return dir.Length == 0 || IsDrive(dir) ? trimmed[..(at + 1)] : dir;
     }
 
-    /// <summary>The last extension including the dot, lowercased, or an empty string.</summary>
+    /// <summary>A bare drive designator, <c>X:</c>.</summary>
+    private static bool IsDrive(string s) => s.Length == 2 && s[1] == ':' && char.IsAsciiLetter(s[0]);
+
+    /// <summary>
+    /// The last extension including the dot, in the CASE THE PATH SPELLS IT, or
+    /// an empty string. Not lowercased: a caller that matches on it lowercases
+    /// or compares case-insensitively itself.
+    /// </summary>
     public static string Extension(string? path)
     {
         var name = FileName(path);

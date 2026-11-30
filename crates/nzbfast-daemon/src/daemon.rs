@@ -979,6 +979,12 @@ pub struct Daemon {
     /// carries the argument.
     #[cfg(feature = "indexer")]
     pub search_log_clear_pending: std::sync::atomic::AtomicBool,
+    /// Bumped by every clear of the search log, so a flush that drained
+    /// its batch BEFORE a clear and reached the index AFTER it can tell,
+    /// and drops the batch instead of writing the forgotten searches
+    /// back (Gemini 4 sweep 10 Nov 2026, DT-16).
+    #[cfg(feature = "indexer")]
+    pub search_log_clear_gen: AtomicU64,
     /// §131 #6 posted-NZB ingestion (live setting index_nzbimport, ON
     /// by default): one-file `*.nzb` posts are fetched, parsed and
     /// joined against the identity substrate by message-id. The kill
@@ -2805,7 +2811,7 @@ impl Daemon {
     /// of identical articles is not one. Bounded by the queue: every
     /// refusal removes a row, and a refusal that could not remove it
     /// answers `false` and lets the ordinary start checks decide.
-    pub fn pick_job_for_start(&self, queue_paused: bool) -> Option<Arc<Mutex<Job>>> {
+    pub fn pick_job_for_start(self: &Arc<Self>, queue_paused: bool) -> Option<Arc<Mutex<Job>>> {
         loop {
             let j = self.pick_job(queue_paused)?;
             if !self.refuse_twin_start(&j) {

@@ -240,9 +240,13 @@ impl LockedNonRar {
                 all_ok = false;
             }
         }
-        if !self.zips.is_empty() {
-            if crate::rarfix::extract_zip(dir, &self.zips, Some(password)) {
+        // One at a time too, so each zip that opened is recorded: its
+        // member check stops vouching for it once an inner layer is
+        // consumed (see `UNLOCKED_7Z_MARKER`).
+        for zip in &self.zips {
+            if crate::rarfix::extract_zip(dir, std::slice::from_ref(zip), Some(password)) {
                 info!(target: "unlock", "{}: zip container unlocked", dir.display());
+                record_sevenz_unlocked(dir, &zip.parts);
             } else {
                 all_ok = false;
             }
@@ -273,41 +277,29 @@ impl LockedNonRar {
 /// as delivered only when EVERY part matches its line exactly, so a
 /// container rewritten under the same name (a retry, a re-download) is
 /// a fresh lock again.
-pub(crate) const UNLOCKED_7Z_MARKER: &str = ".nzbfast.unlocked-7z";
+///
+/// A zip the unlock opened is recorded the same way since 18 Nov 2026
+/// (sweep F07). Its member check
+/// ([`crate::diag::zip_already_delivered`], which reads this record too)
+/// stops answering once a layer it held is consumed - an encrypted
+/// `inner.rar` whose extraction deletes it - and the spent zip then read
+/// as a lock again: spent under the next password, republishing the RAR
+/// it had just opened. The constant lives in `crate::diag` for that
+/// reader.
+pub(crate) const UNLOCKED_7Z_MARKER: &str = crate::diag::UNLOCKED_CONTAINER_MARKER;
 
-/// The marker line for one part, or None when it cannot be stamped
-/// honestly (unreadable metadata, or a name the line format cannot
-/// carry). An unstampable part is simply never recorded, which fails
-/// toward asking again rather than toward skipping a lock.
+/// The marker line for one part: [`crate::diag::unlocked_part_stamp`].
 fn sevenz_part_stamp(p: &Path) -> Option<String> {
-    let name = p.file_name()?.to_str()?;
-    if name.contains(['\t', '\n', '\r']) {
-        return None;
-    }
-    let md = std::fs::metadata(p).ok()?;
-    let mtime = md
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_nanos();
-    Some(format!("{}\t{mtime}\t{name}", md.len()))
+    crate::diag::unlocked_part_stamp(p)
 }
 
-/// Did an earlier [`unlock`] in this directory open this 7z set, and is
-/// every part still the file it opened?
+/// Did an earlier [`unlock`] in this directory open this container (a
+/// 7z set or a zip), and is every part still the file it opened?
 fn sevenz_already_unlocked(dir: &Path, parts: &[PathBuf]) -> bool {
-    let Ok(text) = std::fs::read_to_string(dir.join(UNLOCKED_7Z_MARKER)) else {
-        return false;
-    };
-    let lines: std::collections::HashSet<&str> = text.lines().collect();
-    !parts.is_empty()
-        && parts
-            .iter()
-            .all(|p| sevenz_part_stamp(p).is_some_and(|s| lines.contains(s.as_str())))
+    crate::diag::recorded_unlocked(dir, parts)
 }
 
-/// Stamp a 7z set as delivered. Best effort: a failed write costs the
+/// Stamp a 7z set or a zip as delivered. Best effort: a failed write costs the
 /// stuck prompt this exists to prevent, never a wrong unlock, so it is
 /// logged and nothing more.
 fn record_sevenz_unlocked(dir: &Path, parts: &[PathBuf]) {
@@ -327,7 +319,7 @@ fn record_sevenz_unlocked(dir: &Path, parts: &[PathBuf]) {
     if let Err(e) = wrote {
         tracing::warn!(
             target: "unlock",
-            "{}: could not record the unlocked 7z set ({e}) - it will be asked for again",
+            "{}: could not record the unlocked container ({e}) - it will be asked for again",
             dir.display()
         );
     }
@@ -589,10 +581,27 @@ fn unlock_all(dir: &Path, password: &str) -> std::result::Result<(), Option<Stri
         // and the tail's ordinary cleanup could delete the zip and the
         // 7z both (6 Nov 2026 sweep F2). A layer it does not open stops
         // the walk; `unlock` then reports the lock that is left.
+        //
+        // A LOCKED RAR layer gets it too. The walk used to stop at the
+        // first one it exposed, so an encrypted 7z or AES zip holding an
+        // `inner.rar` under the same password answered `Err(None)` with
+        // the right password already spent - a passwords-file sweep whose
+        // only line was that password left the job locked, and a typed
+        // one was told it did not work (18 Nov 2026 sweep F07). Progress
+        // is the locked volumes changing: the extraction removes what it
+        // consumed, so a pass that moved nothing must not run again. A
+        // PLAIN RAR layer is still not this walk's to take: the
+        // undelivered check below names it.
         for _ in 0..NESTED_UNLOCK_DEPTH {
-            if encrypted_rar(dir).is_some()
-                || LockedNonRar::exposed(dir, &before).spend(dir, password) != Some(true)
-            {
+            if encrypted_rar(dir).is_some() {
+                let locked = locked_rar_volumes(dir);
+                match crate::reextract_dir_why(dir, Some(password)) {
+                    Ok(Ok(())) if locked_rar_volumes(dir) != locked => continue,
+                    Ok(Err(Some(why))) => return Err(Some(why)),
+                    _ => break,
+                }
+            }
+            if LockedNonRar::exposed(dir, &before).spend(dir, password) != Some(true) {
                 break;
             }
         }
@@ -658,7 +667,7 @@ fn unlock_all(dir: &Path, password: &str) -> std::result::Result<(), Option<Stri
             })
             .unwrap_or_default()
     };
-    let before = vol_snapshot(dir);
+    let vols_before = vol_snapshot(dir);
     // `reextract_dir_why`, not the bool wrapper: an io error is still
     // "this password opened nothing" (as `unwrap_or(false)` always read
     // it), but a bomb verdict is not, and dropping it here is what let
@@ -679,7 +688,7 @@ fn unlock_all(dir: &Path, password: &str) -> std::result::Result<(), Option<Stri
             return Err(None);
         }
     }
-    let removed = before.difference(&vol_snapshot(dir)).count();
+    let removed = vols_before.difference(&vol_snapshot(dir)).count();
     info!(
         target: "unlock",
         "{} unpacked - {removed} volume file(s) spent",
@@ -691,6 +700,57 @@ fn unlock_all(dir: &Path, password: &str) -> std::result::Result<(), Option<Stri
     // so the next password goes to what is still packed.
     if others.spend(dir, password) == Some(false) {
         return Err(None);
+    }
+    // The layers the RAR set EXPOSED get the same password, as the
+    // non-RAR arm above already gives its own (EE-07). This arm used to
+    // answer Ok here over whatever the outer set published: a plain
+    // `inner.7z` was reported unlocked, the tail's ordinary cleanup then
+    // deleted it as a spent `.7z`, and an inner RAR locked under the
+    // same password was never offered it - the walk moved to the next
+    // candidate with the right one already spent. `before` is the
+    // archive snapshot taken before anything extracted, so only what
+    // this unlock published counts as a layer.
+    //
+    // A RAR layer is a named one OR an obfuscated one - a hash name with
+    // the magic, the same test `archive_files` and `locked_rar_volumes`
+    // use (N-UNP-03, 19 Nov 2026 sweep). Asking the name alone skipped
+    // an exposed `deadbeef...` RAR: locked, the walk answered `Err(None)`
+    // with the right password spent; plain, `unlock_left_packed`. A RAR5
+    // recovery volume carries the magic too and is never a layer.
+    let new_rar = |dir: &Path| -> std::collections::HashSet<PathBuf> {
+        archive_files(dir)
+            .into_iter()
+            .filter(|p| {
+                !before.contains(p)
+                    && (crate::archname::looks_like_named_rar(p)
+                        || (nzbkit::extract::archive_sniff_eligible(p)
+                            && crate::rarfix::rar_magic(p)))
+                    && !crate::archname::rar_recovery_volume_magic(p)
+            })
+            .collect()
+    };
+    for _ in 0..NESTED_UNLOCK_DEPTH {
+        let rar_layer = new_rar(dir);
+        if !rar_layer.is_empty() {
+            match crate::reextract_dir_why(dir, Some(password)) {
+                // Progress is the layer's own volumes going: the
+                // extraction removes what it consumed. A pass that
+                // answered Ok and moved nothing must not run again.
+                Ok(Ok(())) if new_rar(dir) != rar_layer => continue,
+                Ok(Err(Some(why))) => return Err(Some(why)),
+                _ => break,
+            }
+        }
+        if LockedNonRar::exposed(dir, &before).spend(dir, password) != Some(true) {
+            break;
+        }
+    }
+    // Delivered, not merely "nothing locked is left" - the same rule and
+    // the same named refusal as the non-RAR arm's.
+    if encrypted_archive(dir).is_none()
+        && let Some(left) = undelivered_exposed(dir, &before)
+    {
+        return Err(Some(crate::diag::unlock_left_packed(&left)));
     }
     Ok(())
 }
@@ -1072,9 +1132,16 @@ mod tests {
             "the record stays exactly as long as the spent 7z it vouches for"
         );
 
-        // Once the spent container is gone (a cleanup, the move), the
-        // next Ok drops the record with it.
+        // Once the spent containers are gone (a cleanup, the move), the
+        // next Ok drops the record with them. The zip the second call
+        // opened is recorded too (sweep F07), so it has to go as well.
         std::fs::remove_file(dir.join("film.7z")).unwrap();
+        assert_eq!(unlock(&dir, "anything"), Ok(()), "nothing is locked");
+        assert!(
+            dir.join(UNLOCKED_7Z_MARKER).exists(),
+            "the spent zip is still vouched for"
+        );
+        std::fs::remove_file(dir.join("extra.zip")).unwrap();
         assert_eq!(unlock(&dir, "anything"), Ok(()), "nothing is locked");
         assert!(
             !dir.join(UNLOCKED_7Z_MARKER).exists(),
@@ -1277,6 +1344,97 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// EE-07: the RAR arm answered Ok over whatever the outer set
+    /// published. A plain `inner.7z` inside an encrypted RAR was reported
+    /// unlocked with the payload still packed (and the tail's cleanup
+    /// then deleted it), and an inner RAR locked under the SAME password
+    /// was never offered it. Both layers now get the password.
+    #[test]
+    fn a_locked_rar_spends_its_password_on_the_layers_it_exposes() {
+        use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
+        let film: Vec<u8> = (0..50_000u32).map(|i| (i * 19 + 4) as u8).collect();
+
+        let dir = tmp("ee07-plain-7z");
+        let inner = {
+            let mut w = ArchiveWriter::new(std::io::Cursor::new(Vec::new())).unwrap();
+            w.push_archive_entry(ArchiveEntry::new_file("film.mkv"), Some(&film[..]))
+                .unwrap();
+            w.finish().unwrap().into_inner()
+        };
+        std::fs::write(
+            dir.join("outer.rar"),
+            locked_rar("ee07", "inner.7z", &inner),
+        )
+        .unwrap();
+        assert_eq!(unlock(&dir, "ee07"), Ok(()));
+        assert_eq!(
+            std::fs::read(dir.join("film.mkv")).unwrap(),
+            film,
+            "the exposed 7z layer is delivered"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = tmp("ee07-shared-rar");
+        let inner = locked_rar("ee07", "film.mkv", &film);
+        std::fs::write(
+            dir.join("outer.rar"),
+            locked_rar("ee07", "inner.rar", &inner),
+        )
+        .unwrap();
+        assert_eq!(unlock(&dir, "ee07"), Ok(()));
+        assert_eq!(
+            std::fs::read(dir.join("film.mkv")).unwrap(),
+            film,
+            "the inner RAR under the same password is opened by it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // An inner RAR under a DIFFERENT password is still a lock.
+        let dir = tmp("ee07-other-rar");
+        let inner = locked_rar("second", "film.mkv", &film);
+        std::fs::write(
+            dir.join("outer.rar"),
+            locked_rar("ee07", "inner.rar", &inner),
+        )
+        .unwrap();
+        assert_eq!(unlock(&dir, "ee07"), Err(None));
+        assert!(dir.join("inner.rar").exists());
+        assert_eq!(unlock(&dir, "second"), Ok(()));
+        assert_eq!(std::fs::read(dir.join("film.mkv")).unwrap(), film);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// N-UNP-03 (19 Nov 2026 sweep): the layer an encrypted RAR exposes
+    /// may be an OBFUSCATED RAR - a hash name, no extension. The nested
+    /// walk asked `looks_like_named_rar` only, so it never offered the
+    /// password: locked under the same one it answered `Err(None)` with
+    /// the right password spent, and plain it failed `unlock_left_packed`.
+    #[test]
+    fn a_locked_rar_spends_its_password_on_an_obfuscated_rar_it_exposes() {
+        let film: Vec<u8> = (0..50_000u32).map(|i| (i * 23 + 1) as u8).collect();
+        let hash = "deadbeef1234567890abcdef";
+
+        let dir = tmp("nunp03-locked");
+        let inner = locked_rar("pw", "film.mkv", &film);
+        std::fs::write(dir.join("outer.rar"), locked_rar("pw", hash, &inner)).unwrap();
+        assert_eq!(unlock(&dir, "pw"), Ok(()));
+        assert_eq!(std::fs::read(dir.join("film.mkv")).unwrap(), film);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = tmp("nunp03-plain");
+        let inner = nzbkit::rar::fixtures::rar5_volume(&[(
+            "film.mkv",
+            film.len() as u64,
+            &film,
+            false,
+            false,
+        )]);
+        std::fs::write(dir.join("outer.rar"), locked_rar("pw", hash, &inner)).unwrap();
+        assert_eq!(unlock(&dir, "pw"), Ok(()));
+        assert_eq!(std::fs::read(dir.join("film.mkv")).unwrap(), film);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The non-RAR walk's named refusal, when the password opened a
     /// container and exposed a layer the walk does not take (here a plain
     /// RAR).
@@ -1304,5 +1462,89 @@ mod tests {
         assert!(why.contains("inner.rar"), "{why:?}");
         assert!(crate::diag::unlock_answers(&why), "{why:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An outer container of `kind` ("7z", header-encrypted, or "zip",
+    /// WinZip AES-256) holding `inner` as `inner.rar`, under `pw`.
+    fn outer_holding_rar(kind: &str, pw: &'static str, inner: &[u8]) -> (String, Vec<u8>) {
+        match kind {
+            "7z" => ("outer.7z".into(), mhe_named(pw, "inner.rar", inner)),
+            _ => {
+                use nzbkit::zip::fixtures::{Encrypt, Spec, zip_of};
+                let bytes = zip_of(&[Spec {
+                    encrypt: Some(Encrypt::Ae {
+                        password: pw,
+                        strength: 3,
+                        vendor_version: 2,
+                    }),
+                    ..Spec::stored("inner.rar", inner)
+                }]);
+                ("outer.zip".into(), bytes)
+            }
+        }
+    }
+
+    /// 18 Nov 2026 sweep F07: an encrypted 7z or AES zip holding an
+    /// encrypted RAR. The non-RAR walk stopped at the first locked RAR
+    /// it exposed, so one call with the right password answered
+    /// `Err(None)` with the inner RAR still packed - and a sweep whose
+    /// only candidate was that password left the job locked. On the zip,
+    /// a second call opened the RAR, whose extraction deletes it, and
+    /// that made the spent zip read as undelivered: it was spent again
+    /// and republished `inner.rar`, so no call could ever answer `Ok`,
+    /// which also stranded an inner RAR under a DIFFERENT password.
+    #[test]
+    fn a_locked_container_spends_its_password_on_the_locked_rar_it_exposes() {
+        let film: Vec<u8> = (0..40_000u32).map(|i| (i * 23 + 7) as u8).collect();
+        for kind in ["7z", "zip"] {
+            // One password for both layers: ONE call delivers.
+            let dir = tmp(&format!("f07-same-{kind}"));
+            let (name, bytes) =
+                outer_holding_rar(kind, "f07", &locked_rar("f07", "film.mkv", &film));
+            std::fs::write(dir.join(&name), bytes).unwrap();
+            assert_eq!(unlock(&dir, "f07"), Ok(()), "{kind}: one call");
+            assert_eq!(std::fs::read(dir.join("film.mkv")).unwrap(), film, "{kind}");
+            assert!(
+                !dir.join("inner.rar").exists(),
+                "{kind}: the RAR layer is spent"
+            );
+            assert_eq!(encrypted_archive(&dir), None, "{kind}: nothing locked left");
+            assert!(
+                crate::diag::unsupported_archive_present(&dir).is_none(),
+                "{kind}: the spent outer layer is not reported as left packed"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+
+            // A different inner password: the first answers for the
+            // outer layer only, the second finishes the job, and the
+            // spent outer layer is never reopened.
+            let dir = tmp(&format!("f07-other-{kind}"));
+            let (name, bytes) =
+                outer_holding_rar(kind, "f07", &locked_rar("second", "film.mkv", &film));
+            std::fs::write(dir.join(&name), bytes).unwrap();
+            assert_eq!(unlock(&dir, "f07"), Err(None), "{kind}: inner still locked");
+            assert_eq!(
+                encrypted_archive(&dir),
+                Some(dir.join("inner.rar")),
+                "{kind}"
+            );
+            assert_eq!(unlock(&dir, "second"), Ok(()), "{kind}: the inner password");
+            assert_eq!(std::fs::read(dir.join("film.mkv")).unwrap(), film, "{kind}");
+            assert!(!dir.join("inner.rar").exists(), "{kind}: not republished");
+            assert_eq!(encrypted_archive(&dir), None, "{kind}");
+            let _ = std::fs::remove_dir_all(&dir);
+
+            // The passwords-file walk the tail runs, with the right
+            // password as its ONLY candidate: each candidate is spent
+            // once, so the first call has to be the one that answers.
+            let dir = tmp(&format!("f07-auto-{kind}"));
+            let (name, bytes) =
+                outer_holding_rar(kind, "f07", &locked_rar("f07", "film.mkv", &film));
+            std::fs::write(dir.join(&name), bytes).unwrap();
+            let winner = ["f07"].into_iter().find(|pw| unlock(&dir, pw).is_ok());
+            assert_eq!(winner, Some("f07"), "{kind}: the one candidate wins");
+            assert_eq!(std::fs::read(dir.join("film.mkv")).unwrap(), film, "{kind}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

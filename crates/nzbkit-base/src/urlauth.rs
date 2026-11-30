@@ -1,11 +1,19 @@
 //! Hand-rolled http(s) URL authority parsing - the host / netloc
 //! extraction behind the daemon's origin-bound fetch rules
-//! (`failure_link_allowed`, `OriginBoundResolver` in nzbfast's
-//! fetch.rs). Lives here rather than in the daemon so the fuzz
-//! harness (`crates/nzbkit/fuzz`, target `url_authority_diff`) can
-//! reach it: these functions run over attacker-influenced strings, and
-//! the fuzz target pins them differentially against the `url` crate -
-//! the parser ureq actually dials with.
+//! (`failure_link_allowed` in nzbfast-daemon's fetch.rs,
+//! `OriginBoundResolver` in nzbfast-core's netfetch.rs). Lives here
+//! rather than in the daemon so the fuzz harness (`crates/nzbkit/fuzz`,
+//! target `url_authority_diff`) can reach it: these functions run over
+//! attacker-influenced strings, and the fuzz target pins them
+//! differentially against the `url` crate.
+//!
+//! The `url` crate WAS the parser ureq dialled with, under ureq 2, and
+//! the oracle was chosen for that reason. Since the ureq 3 port
+//! (26fd70bcb3) ureq parses with `http::Uri` instead, and the netloc
+//! its resolver is compared on is `uri_netloc` in netfetch.rs, built
+//! by `DefaultResolver::host_and_port` from that `Uri`'s authority. So
+//! the fuzz oracle is now the WHATWG reading of the string, not the
+//! dialler's own; nothing fuzzes these functions against `http::Uri`.
 //!
 //! Hand-rolled because the daemon has no URL crate (the `url` crate is
 //! a fuzz-harness-only dependency). These parse less than a real one,
@@ -29,7 +37,7 @@ pub fn url_host(url: &str) -> String {
     // Authority ends at the first '/', '?', '#' - or '\', which for a
     // special scheme (http/https both are) the WHATWG URL parser treats
     // exactly like '/'. Leaving it out made this disagree with the
-    // parser that actually dials: ureq hands the string to `url`, whose
+    // parser that actually dialled: ureq 2 handed the string to `url`, whose
     // userinfo scan and host scan BOTH break at a backslash, so
     // `https://192.168.1.1\@indexer.example/x` connects to 192.168.1.1
     // while this function - splitting only on '/?#', then taking the
@@ -62,7 +70,9 @@ pub fn url_host(url: &str) -> String {
 
 /// `host:port` of an http(s) URL - [`url_host`] plus the port, with the
 /// scheme's default filled in when the URL omits it - or empty when the
-/// URL does not parse. This is the spelling ureq hands its resolver, so
+/// URL does not parse. This is the spelling `uri_netloc` in
+/// nzbfast-core's netfetch.rs builds from the `Uri` ureq hands its
+/// resolver (ureq 2 handed the resolver this string itself), so
 /// `OriginBoundResolver` can compare the two as strings.
 ///
 /// Port-bearing where `url_host` is port-blind, deliberately: see that

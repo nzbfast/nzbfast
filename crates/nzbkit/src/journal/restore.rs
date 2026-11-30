@@ -12,6 +12,28 @@
 
 use super::*;
 
+/// Open a restore DESTINATION (a slot's volume file) for positional
+/// writes, keeping what is there. Two rules, both from the 18 Nov 2026
+/// sweep:
+///
+/// - B072: through the descriptor-bound, no-follow leaf door every
+///   `FileWriter` uses, never a plain `OpenOptions::open` by path. This
+///   pass runs before any of those, and a symlink planted at the
+///   volume's name between two attempts had its OUTSIDE target resized
+///   and written with posted article bytes before any crc check (the
+///   X5-06 shape the writers were moved off for). A refusal answers
+///   `None`, which fails the article to a refetch like any unopenable
+///   destination.
+/// - B068: never GROWN to the slot's declared size. That size is the
+///   poster's yEnc `size=` for a writerless slot and nothing capped it
+///   here, and an inflated length then made `seed_slot`'s capped
+///   preallocation reserve the whole declared size (`size.max(cur)`).
+///   Positional writes extend the file to what was actually restored,
+///   and `seed_slot` sets the logical size under its own ceiling.
+fn open_restore_dest(out_dir: &Path, name: &str) -> Option<File> {
+    crate::disk::open_out_leaf_under(out_dir, name, crate::disk::LeafOpen::Keep).ok()
+}
+
 /// One plaintext-once fragment restore job for [`restore_crypto`]:
 /// re-encrypt plaintext `[file_off, file_off+len)` of `file` and write
 /// the resulting posted bytes at `vol_off` of the slot's volume file.
@@ -20,8 +42,9 @@ struct CryptoRestoreJob {
     file_off: u64,
     vol_off: u64,
     len: u64,
-    dest: PathBuf,
-    dest_size: u64,
+    /// The slot's out-name, opened UNDER `out_dir` through the no-follow
+    /// leaf door (B072) - never a pre-joined path.
+    dest: String,
 }
 
 /// Re-encrypt plaintext-once fragments back into volume files. Returns
@@ -94,7 +117,7 @@ fn restore_crypto(
             .collect();
         ckpts.sort_unstable();
         jobs.sort_by_key(|j| j.file_off);
-        let mut dests: HashMap<PathBuf, Option<File>> = HashMap::new();
+        let mut dests: HashMap<String, Option<File>> = HashMap::new();
         // Rolling chain state: cipher block [cpos-16, cpos).
         let (mut cpos, mut chain): (u64, [u8; 16]) = (0, meta.iv);
         let mut walk = vec![0u8; 64 << 10];
@@ -203,23 +226,12 @@ fn restore_crypto(
             let mut enc = crate::rarcrypt::CbcEncStream::new(&keys.aes(), &chain);
             enc.encrypt(&mut buf);
             let new_chain: [u8; 16] = buf[n - 16..].try_into().unwrap();
-            let dest = dests.entry(j.dest.clone()).or_insert_with(|| {
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    // Never truncate: the writes below land at offsets
-                    // inside a file this may be re-opening, and set_len
-                    // only ever grows it.
-                    .truncate(false)
-                    .open(&j.dest)
-                    .ok()
-                    .inspect(|d| {
-                        let cur = d.metadata().map(|m| m.len()).unwrap_or(0);
-                        if j.dest_size > cur {
-                            let _ = d.set_len(j.dest_size);
-                        }
-                    })
-            });
+            // Never truncate (`LeafOpen::Keep`): the writes below land at
+            // offsets inside a file this may be re-opening. See
+            // `open_restore_dest` for the two rules the open keeps.
+            let dest = dests
+                .entry(j.dest.clone())
+                .or_insert_with(|| open_restore_dest(out_dir, &j.dest));
             let Some(dest) = dest.as_ref() else {
                 article_ok[j.article] = false;
                 continue;
@@ -704,8 +716,7 @@ pub fn restore_for(
                             file_off: f.file_off,
                             vol_off: f.vol_off,
                             len: f.len,
-                            dest: out_dir.join(&rec.name),
-                            dest_size: rec.size,
+                            dest: rec.name.clone(),
                         });
                 } else {
                     meta_missing.push(article);
@@ -812,9 +823,10 @@ pub fn restore_for(
     // generation that re-records slot A under a name generation 1 gave
     // slot B leaves both slots pointing at one destination. Serially that
     // is already a mess; in parallel it is a WORSE one, because the
-    // materialising arm opens the destination per slot and calls
-    // `set_len` on it - two threads doing that to one file can truncate
-    // away bytes the other just wrote. So a duplicate name stands the
+    // materialising arm opens the destination per slot and writes into
+    // it - and when it also grew it with `set_len` (until B068, 18 Nov
+    // 2026), two threads doing that to one file could truncate away
+    // bytes the other just wrote. So a duplicate name stands the
     // pool down rather than being handled: it is rare enough that its
     // speed has never mattered, and "run it the way it has always run"
     // is the only answer here that cannot be subtly wrong.
@@ -926,7 +938,6 @@ fn restore_slot(
     buf: &mut [u8],
 ) -> SlotOutcome {
     let mut out = SlotOutcome::default();
-    let dest_path = out_dir.join(&rec.name);
     // `None` = no such file before this restore; `Some(n)` = it was n
     // bytes long, the ceiling an identity fragment has to fit under.
     let dest_len = pre_len.get(rec.name.as_str()).copied();
@@ -1031,21 +1042,10 @@ fn restore_slot(
                 continue;
             }
             if dest.is_none() {
-                dest = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    // Never truncate - same reason as the encrypt
-                    // path above: offset writes into a file that may
-                    // already hold earlier records.
-                    .truncate(false)
-                    .open(&dest_path)
-                    .ok()
-                    .inspect(|d| {
-                        let cur = d.metadata().map(|m| m.len()).unwrap_or(0);
-                        if rec.size > cur {
-                            let _ = d.set_len(rec.size);
-                        }
-                    });
+                // Never truncate - same reason as the encrypt path
+                // above: offset writes into a file that may already hold
+                // earlier records.
+                dest = open_restore_dest(out_dir, &rec.name);
             }
             let Some(dest) = dest.as_ref() else {
                 all_ok = false;

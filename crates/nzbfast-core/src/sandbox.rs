@@ -28,7 +28,7 @@
 //! [`Policy::tool`] is the strict one. An archive tool has no business
 //! reading `$HOME`, so it does not: on macOS the generated profile is
 //! `(deny default)` with reads allowed only under the system prefixes
-//! and the tool's own directory, writes allowed only under the job
+//! and the tool's own executable file, writes allowed only under the job
 //! directory, and no network at all. That matters because the daemon's
 //! own config file holds the provider password in cleartext-equivalent
 //! form (`config.rs:600` documents the `obf1:` wrapper as NOT
@@ -163,7 +163,10 @@
 //!   way to conjure a filesystem, only to permit paths that exist.
 //! * **`unshare` (the Linux second rung) is network-only.** It buys no
 //!   filesystem confinement at all, and the health row says which rung
-//!   is in force so a reader is never left guessing.
+//!   is in force so a reader is never left guessing. It therefore
+//!   confines the archive TOOLS only: a user's script keeps its network,
+//!   so on this rung it runs bare rather than inside a user namespace
+//!   that confines nothing and breaks setuid and `sudo` (B128).
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -192,7 +195,8 @@ pub enum Mechanism {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Bwrap,
     /// Linux: `unshare --user --map-current-user --net`. Network only -
-    /// no filesystem confinement whatsoever.
+    /// no filesystem confinement whatsoever - so it wraps the tools and
+    /// leaves a network-keeping script bare (see `linux::unshare_args`).
     // Not #[expect]: built only under cfg(target_os = "linux").
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     UnshareNet,
@@ -335,7 +339,11 @@ impl Policy {
 /// share that is not mounted) canonicalizes as far as it can and keeps
 /// the rest verbatim, so the rule is still the best available spelling
 /// rather than nothing at all.
-fn resolve(p: &Path) -> PathBuf {
+///
+/// Public so a check about a path the policy will grant judges the path
+/// actually granted (the script chain's FINALDIR refusal, 18 Nov 2026
+/// sweep B201) - one copy of the rule, not a second resolver.
+pub fn resolve(p: &Path) -> PathBuf {
     if let Ok(c) = std::fs::canonicalize(p) {
         return c;
     }
@@ -598,13 +606,23 @@ pub mod linux {
     /// The `unshare` arguments for the network-only rung. A user
     /// namespace is what makes this work without privilege;
     /// `--map-current-user` keeps the uid the files are owned by.
-    pub fn unshare_args(policy: &Policy) -> Vec<OsString> {
-        let mut a: Vec<OsString> = vec!["--user".into(), "--map-current-user".into()];
-        if !policy.network {
-            a.push("--net".into());
+    ///
+    /// `None` for a policy that KEEPS its network (the user's own
+    /// script): network is the only thing this rung confines, so for
+    /// that policy the wrapper confined nothing - and still put the
+    /// script in a user namespace where only its own uid is mapped,
+    /// which quietly broke setuid helpers and `sudo` inside it (18 Nov
+    /// 2026 sweep B128). Such a program runs bare on this rung.
+    pub fn unshare_args(policy: &Policy) -> Option<Vec<OsString>> {
+        if policy.network {
+            return None;
         }
-        a.push("--".into());
-        a
+        Some(vec![
+            "--user".into(),
+            "--map-current-user".into(),
+            "--net".into(),
+            "--".into(),
+        ])
     }
 
     /// What the settings row says when NEITHER wrapper is on `$PATH`.
@@ -1058,12 +1076,29 @@ fn path_candidates(name: &str, windows: bool) -> Vec<String> {
 
 /// First runnable match for `name` on `$PATH`, as an absolute path.
 fn find_in_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os("PATH").and_then(|paths| find_in(&paths, name))
+}
+
+/// [`find_in_path`] over an explicit search list, so the tests need not
+/// touch the process-wide `$PATH`.
+///
+/// The match is CANONICALIZED, exactly as [`locate`] does for a
+/// path-bearing program (NP-06). Both policies grant the tool's own FILE,
+/// and both kernels check the RESOLVED path: a `$PATH` entry that is a
+/// symlink (`/usr/local/bin/unrar` into `/nix/store` or a home
+/// directory, a Homebrew link into the Cellar) was granted as the link,
+/// so the strict child could not read the binary it was told to run -
+/// and on Linux a link under `/usr` also passed `shown`, so no bind was
+/// laid down at all. A RELATIVE `$PATH` entry resolves against the
+/// daemon's directory here and then broke under the caller's
+/// `current_dir(job_dir)`; the absolute answer is the one `execvp` would
+/// have found.
+fn find_in(paths: &std::ffi::OsStr, name: &str) -> Option<PathBuf> {
     let names = path_candidates(name, cfg!(windows));
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .flat_map(|d| names.iter().map(move |n| d.join(n)))
-            .find(|p| runnable(p))
-    })
+    std::env::split_paths(paths)
+        .flat_map(|d| names.iter().map(move |n| d.join(n)))
+        .find(|p| runnable(p))
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
 }
 
 /// Is this a file the OS would actually exec? `execvp` skips a
@@ -1099,9 +1134,10 @@ fn runnable(p: &Path) -> bool {
 /// the two tests that caught it; `an_uninstalled_tool_is_spawned_bare`
 /// in `sandbox_tests` is the unit pin.
 ///
-/// Resolving also gives the macOS profile the path the KERNEL will see
-/// (a Homebrew binary is a symlink into the Cellar), and it is what
-/// makes `program.parent()` a real directory to grant reads under.
+/// Resolving also gives both profiles the path the KERNEL will see (a
+/// Homebrew binary is a symlink into the Cellar), which matters because
+/// what they grant is that one FILE - for a `$PATH` match as much as for
+/// a path-bearing program (see [`find_in`]).
 fn locate(program: &Path) -> Option<PathBuf> {
     match program.parent() {
         // Path-bearing: `Command` would exec it directly, no `$PATH`.
@@ -1340,9 +1376,11 @@ fn detect_uncached() -> Availability {
         }
         refused = Some(linux::bwrap_refused(&bwrap, &err));
     }
-    if let Some(unshare) = find_in_path("unshare") {
+    // The probe policy is a tool's, which keeps no network, so it
+    // always has unshare arguments; the `if let` only spares a panic.
+    if let (Some(unshare), Some(args)) = (find_in_path("unshare"), linux::unshare_args(&policy)) {
         let mut c = std::process::Command::new(&unshare);
-        c.args(linux::unshare_args(&policy)).arg(&probe);
+        c.args(args).arg(&probe);
         let (st, err) = probe_status_capturing(c, PROBE_SECS, true);
         if st.is_some_and(|st| st.success()) {
             return Availability {
@@ -1351,8 +1389,10 @@ fn detect_uncached() -> Availability {
                 strict: false,
                 writes_confined: false,
                 network_confined: true,
-                detail: "confining subprocesses with unshare: no network. Install bubblewrap \
-                         (bwrap) to confine the filesystem as well"
+                detail: "confining archive tools with unshare: no network. Your own scripts \
+                         run unconfined on this rung, since network is all it confines and \
+                         they keep theirs. Install bubblewrap (bwrap) to confine the \
+                         filesystem as well"
                     .to_string(),
             };
         }
@@ -1515,11 +1555,16 @@ pub fn command(program: &Path, policy: &Policy) -> std::process::Command {
             c.args(linux::bwrap_args(program, policy)).arg(program);
             c
         }
-        (Mechanism::UnshareNet, Some(unshare)) => {
-            let mut c = std::process::Command::new(unshare);
-            c.args(linux::unshare_args(policy)).arg(program);
-            c
-        }
+        (Mechanism::UnshareNet, Some(unshare)) => match linux::unshare_args(policy) {
+            Some(args) => {
+                let mut c = std::process::Command::new(unshare);
+                c.args(args).arg(program);
+                c
+            }
+            // A network-keeping policy: this rung confines nothing for
+            // it, so it runs bare (see `unshare_args`).
+            None => std::process::Command::new(program),
+        },
         // No REQUIRE_ENV here, on purpose: a real spawn that cannot be
         // confined must still run the program. Only the probe asks to
         // be refused - see `windows::REQUIRE_ENV`.

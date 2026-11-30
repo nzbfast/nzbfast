@@ -16,7 +16,7 @@ extern "C" {
 /* Start the engine on a background thread.
  * config_dir: writable directory (UTF-8); config, settings, the runtime
  *             record and the spool live under it.
- * out_dir:    where finished downloads land, or NULL for
+ * out_dir:    (UTF-8) where finished downloads land, or NULL for
  *             <config_dir>/downloads. They are separate arguments
  *             because iOS makes them separate: UIFileSharingEnabled
  *             exposes only Documents, so the payload has to be under it
@@ -24,8 +24,14 @@ extern "C" {
  *             nzbfast_start doc comment in src/lib.rs.
  * port:       TCP port to serve on (bound to 127.0.0.1 only). Pass 0 to
  *             let the OS pick and read the answer back out of
- *             <config_dir>/runtime.json.
- * apikey:     API key to require, or NULL for an open loopback API.
+ *             <config_dir>/runtime.json - which survives from the
+ *             previous run until this one has bound, so delete it before
+ *             starting (or check its pid) rather than read a stale port.
+ * apikey:     (UTF-8) API key to require, or NULL to let the engine
+ *             choose: on a fresh config_dir it MINTS a key, writes it to
+ *             <config_dir>/apikey and requires it; on an existing install
+ *             with no key file the loopback API is open. Pass your own
+ *             key for a stable contract.
  * mem_limit_bytes:
  *             the engine's memory budget, or 0 for its own default of a
  *             quarter of physical RAM. THAT DEFAULT IS A DESKTOP FIGURE
@@ -39,7 +45,8 @@ extern "C" {
  *             floor, never rejected; a saved mem_limit in settings.json
  *             still overrides it.
  * Returns 0 = started (asynchronously - poll the port for readiness),
- * -1 = already running, -2 = bad arguments, -3 = no configuration in
+ * -1 = already running, -2 = bad arguments (including a non-NULL
+ * out_dir or apikey that is not UTF-8), -3 = no configuration in
  * config_dir.
  *
  * -3 means config_dir holds neither config.local.json nor a sabnzbd.ini

@@ -297,7 +297,10 @@ struct CreateView: View {
             }
 
             Row(label: S.createOutputFirstBlock, help: S.createOutputFirstBlockTip) {
-                NumberField(value: $model.firstRecoveryBlock, range: 0...65535, width: 80)
+                // 32768: the CLI parser's own ceiling for `-f` ("Invalid first block
+                // option"), which the engine's preview refuses past since 18 Nov 2026.
+                NumberField(value: $model.firstRecoveryBlock,
+                            range: 0...MockPlanner.maxFirstRecoveryBlock, width: 80)
             }
             Row(label: S.createOutputComment) {
                 TextField("", text: $model.comment)
@@ -361,7 +364,9 @@ struct CreateView: View {
                                 .controlSize(.small)
                         }
                         Button(S.createActionQueue) { app.startCreate(queueOnly: true) }
+                            .disabled(model.planRefusal != nil)
                         Button(S.createActionCreate) { app.startCreate() }
+                            .disabled(model.planRefusal != nil)
                             .buttonStyle(.borderedProminent)
                             .keyboardShortcut(.defaultAction)
                     }
@@ -376,6 +381,12 @@ struct CreateView: View {
                 // so `--shot create` already frames it.
                 CostBarView(model: model.cost)
 
+                if let refused = model.planRefusal {
+                    // A plan the core refused is an error, not a note (M46).
+                    Label(refused.message, systemImage: "xmark.octagon")
+                        .font(.system(size: 11))
+                        .foregroundStyle(T.statusBad)
+                }
                 if let warnings = model.preview?.warnings, !warnings.isEmpty {
                     ForEach(warnings, id: \.self) { warning in
                         Label(warning, systemImage: "exclamationmark.triangle")

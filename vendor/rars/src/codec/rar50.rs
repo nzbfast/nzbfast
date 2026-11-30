@@ -61,6 +61,20 @@ const STREAM_INITIAL_WINDOW_CAP: usize = 64 * 1024 * 1024;
 // overlapping-but-not-identical filters fall back via FilteredMember.
 const STREAM_FILTER_HOLD_LIMIT: usize = 8 * 1024 * 1024;
 const STREAM_MAX_PENDING_FILTERS: usize = 8192;
+// nzbfast-local change, 10 Nov 2026 (Gemini4 sweep VC-02): the streaming
+// ring's positions (`head`, `flushed`, `next_flush_check`, filter
+// `ring_start`s, `emit_cap`) are monotonic and start at the carried
+// history's length, so on a 32-bit target a member or chain near 4 GiB
+// (history + output past `usize::MAX`) overflowed them: a panic under
+// overflow checks, or a wrapped flush watermark and a decoder spinning
+// forever in release. Past this mark a flush REBASES them down by a whole
+// number of ring lengths, which leaves every `pos & mask` unchanged. It is
+// never reached on a 64-bit target in production; the test build lowers it
+// so the whole decode suite runs through rebases. See VENDORING.md.
+#[cfg(not(test))]
+const STREAM_REBASE_AT: usize = usize::MAX / 2;
+#[cfg(test)]
+const STREAM_REBASE_AT: usize = 4 << 20;
 // nzbfast: the buffered decoder's filter WORK budget. Each filter record is
 // a few bytes of packed input and its range may span the whole member
 // output, and filters may overlap, so unbounded records cost
@@ -74,6 +88,29 @@ const STREAM_MAX_PENDING_FILTERS: usize = 8192;
 const FILTER_MIN_COST: usize = 4096;
 const FILTER_WORK_PER_OUTPUT_BYTE: usize = 4;
 const FILTER_WORK_SLACK: usize = 64 * FILTER_MIN_COST;
+
+/// nzbfast-local change, 10 Nov 2026 (Gemini4 sweep VC-01): the filter
+/// work budget of a member (or a solid chain group) of `output_size`
+/// bytes. The buffered decoder had it; the streaming ring and the flat
+/// buffer, which carry every compressed member over 4 MiB, did not, so an
+/// identical-range filter stack re-ran the filter over the whole range
+/// once per record. See vendor/rars/VENDORING.md.
+fn filter_work_budget(output_size: usize) -> usize {
+    output_size
+        .saturating_mul(FILTER_WORK_PER_OUTPUT_BYTE)
+        .saturating_add(FILTER_WORK_SLACK)
+}
+
+/// Charge one declared filter against `budget`, refusing the member once
+/// the running total passes it. Shared by all three output paths so they
+/// cannot drift apart.
+fn charge_filter_work(work: &mut usize, budget: usize, length: usize) -> Result<()> {
+    *work = work.saturating_add(length.max(FILTER_MIN_COST));
+    if *work > budget {
+        return Err(Error::InvalidData("RAR 5 filters exceed their work budget"));
+    }
+    Ok(())
+}
 const MAX_ENCODER_MATCH_OFFSET: usize = DEFAULT_DICTIONARY_SIZE;
 const MAX_ENCODER_MATCH_LENGTH: usize = 4096;
 pub(crate) const MAX_COMPRESSED_BLOCK_OUTPUT: usize = 4 * 1024 * 1024;
@@ -174,10 +211,14 @@ pub struct DecodeTables {
 
 impl DecodeTables {
     pub fn from_lengths(lengths: &TableLengths) -> Result<Self> {
-        let align_mode = lengths
-            .align
-            .iter()
-            .any(|&length| length != 0 && length != 4);
+        // The raw 4-bit shortcut equals the table decode only for the
+        // identity code, every length 4. A table mixing 0s and 4s is a
+        // valid incomplete code in which a 4-bit code names the n-th
+        // PRESENT symbol, so "no length other than 0 or 4" read the wrong
+        // symbol there (nzbfast-local, sweep 18 Nov 2026 B170). An all-zero
+        // table keeps the shortcut: it has no symbols to decode at all.
+        let align_mode = !lengths.align.iter().all(|&length| length == 4)
+            && !lengths.align.iter().all(|&length| length == 0);
         Ok(Self {
             main: HuffmanTable::from_lengths(&lengths.main)?,
             distance: HuffmanTable::from_distance_lengths(&lengths.distance)?,
@@ -6133,9 +6174,7 @@ impl Rar50Decoder {
         let mut output = Vec::with_capacity(output_size.min(MAX_INITIAL_OUTPUT_CAPACITY));
         let mut filters = Vec::new();
         // nzbfast: see FILTER_WORK_PER_OUTPUT_BYTE.
-        let filter_budget = output_size
-            .saturating_mul(FILTER_WORK_PER_OUTPUT_BYTE)
-            .saturating_add(FILTER_WORK_SLACK);
+        let filter_budget = filter_work_budget(output_size);
         let mut filter_work = 0usize;
 
         let mut payload_buf = Vec::new();
@@ -6188,12 +6227,7 @@ impl Rar50Decoder {
                     0..=255 => output.push(symbol as u8),
                     256 if mode.uses_lz() => {
                         let filter = parse_filter_record(&mut bits, output.len())?;
-                        filter_work = filter_work.saturating_add(filter.length.max(FILTER_MIN_COST));
-                        if filter_work > filter_budget {
-                            return Err(Error::InvalidData(
-                                "RAR 5 filters exceed their work budget",
-                            ));
-                        }
+                        charge_filter_work(&mut filter_work, filter_budget, filter.length)?;
                         filters.push(filter);
                     }
                     257 if mode.uses_lz() => {
@@ -6366,12 +6400,14 @@ impl Rar50Decoder {
         // Gated to non-solid members <= flat_limit; everything else (solid,
         // over-limit, non-parallel builds) keeps the streaming-MT/serial path.
         #[cfg(feature = "parallel")]
-        if self.use_flat_mode(
-            flat_plan_bytes(0, output_size, history_limit),
-            output_size,
-            solid,
-            flat_limit,
-        ) {
+        if mt_tape_allowed(history_limit)
+            && self.use_flat_mode(
+                flat_plan_bytes(0, output_size, history_limit),
+                output_size,
+                solid,
+                flat_limit,
+            )
+        {
             debug_assert!(
                 self.history_window_len() == 0,
                 "flat mode is gated to non-solid members, which carry no history"
@@ -6402,7 +6438,7 @@ impl Rar50Decoder {
         );
 
         #[cfg(feature = "parallel")]
-        let mt_done = if self.capped_workers(output_size) >= 2 {
+        let mt_done = if mt_tape_allowed(history_limit) && self.capped_workers(output_size) >= 2 {
             self.run_blocks_parallel(
                 input,
                 algorithm_version,
@@ -6521,6 +6557,15 @@ impl Rar50Decoder {
             self.reset();
         }
         let history_limit = dictionary_size.min(self.window_limit);
+        // The chain is all tape; a window the tape's u32 distances cannot
+        // carry declines it here, and the caller decodes the members one
+        // at a time, serially (B171).
+        if !mt_tape_allowed(history_limit) {
+            return Err(Error::InvalidData(
+                "RAR 5 solid chain window is past what the parallel tape carries",
+            )
+            .into());
+        }
         self.trim_history_to(history_limit);
         let Some(first) = next_input() else {
             return Err(Error::InvalidData("RAR 5 solid chain is empty").into());
@@ -6536,8 +6581,12 @@ impl Rar50Decoder {
         // so taking this path would silently drop it and reject any match
         // reaching into it - the streaming path below honors it.
         if self.history_zero_prefix == 0
-            && flat_plan_bytes(self.history_window_len(), total_output_size, history_limit) as u64
-                <= flat_limit
+            && flat_chain_fits(
+                self.history_window_len(),
+                total_output_size,
+                history_limit,
+                flat_limit,
+            )
         {
             let mut flat = FlatOutput::new_seeded(
                 self.history_window(),
@@ -6818,6 +6867,11 @@ struct StreamingOutput {
     /// Group-relative end of each chained member, in order. Empty when the
     /// ring streams a single member; see `member_base_of`.
     member_ends: Vec<usize>,
+    /// Index into `member_ends` of the member whose blocks are being
+    /// applied: advanced by `check_member_end`, read by `queue_filter` to
+    /// hold a filter to its declaring member. (nzbfast-local change,
+    /// 19 Nov 2026, Neon sweep N-UNP-22; see VENDORING.md.)
+    current_member: usize,
     filter_scratch: Vec<u8>,
     /// The delta filter's working buffer, kept alongside `filter_scratch`
     /// so a member full of delta blocks allocates once rather than once
@@ -6831,6 +6885,16 @@ struct StreamingOutput {
     /// that run past the member's declared size stay in the ring as window
     /// for the next solid member and never reach the sink.
     emit_cap: usize,
+    /// Filter work charged so far against `filter_budget`, cumulative over
+    /// the member or chain group: `pending_filters` is cleared on every
+    /// flush, so it cannot stand in for this. (nzbfast VC-01; see
+    /// `filter_work_budget`.)
+    filter_work: usize,
+    filter_budget: usize,
+    /// Total ring positions subtracted by `rebase_if_due` (VC-02), so
+    /// `into_history` can still count the dropped bytes of an all-zero
+    /// stream.
+    rebased: usize,
 }
 
 impl StreamingOutput {
@@ -6886,9 +6950,13 @@ impl StreamingOutput {
             reserve_ok_upto: 0,
             pending_filters: std::collections::VecDeque::new(),
             member_ends: Vec::new(),
+            current_member: 0,
             filter_scratch: Vec::new(),
             delta_scratch: Vec::new(),
             emit_cap: usize::MAX,
+            filter_work: 0,
+            filter_budget: filter_work_budget(output_limit),
+            rebased: 0,
         }
     }
 
@@ -6911,13 +6979,35 @@ impl StreamingOutput {
     /// ordinary output limit and is not checked here; neither is a lone
     /// member, which has no `member_ends`.
     #[cfg(feature = "parallel")]
-    fn check_member_end(&self, index: usize) -> Result<()> {
+    fn check_member_end(&mut self, index: usize) -> Result<()> {
         match self.member_ends.get(index) {
             Some(&end) if index + 1 < self.member_ends.len() && self.written() != end => Err(
                 Error::InvalidData("RAR 5 solid member does not end at its declared size"),
             ),
-            _ => Ok(()),
+            _ => {
+                self.current_member = index + 1;
+                Ok(())
+            }
         }
+    }
+
+    /// A chained member's filter must end inside that member: serial
+    /// decode refuses a filter past its member's output, so the chain must
+    /// not apply one across the next member's bytes. Kept by an INDEX
+    /// rather than `member_base_of(written())`, which at a member's exact
+    /// end already names the next one. (nzbfast-local change, 19 Nov 2026,
+    /// Neon sweep N-UNP-22; see VENDORING.md.)
+    fn check_filter_in_member(&self, filter: &PendingFilter) -> Result<()> {
+        if let Some(&member_end) = self.member_ends.get(self.current_member) {
+            if filter
+                .start
+                .checked_add(filter.length)
+                .is_none_or(|end| end > member_end)
+            {
+                return Err(Error::InvalidData("RAR 5 filter range exceeds its member"));
+            }
+        }
+        Ok(())
     }
 
     fn queue_filter<E>(
@@ -6934,6 +7024,7 @@ impl StreamingOutput {
         // output start; pin that origin now, while the declaration position
         // is known.
         let mut filter = filter;
+        self.check_filter_in_member(&filter)?;
         filter.file_start = filter.start - member_base_of(&self.member_ends, filter.start);
         // From here on every ring growth reserves filter hold-back headroom;
         // grow now so the pending range fits ahead of head.
@@ -6952,6 +7043,7 @@ impl StreamingOutput {
                 return Err(StreamDecodeError::FilteredMember);
             }
         }
+        charge_filter_work(&mut self.filter_work, self.filter_budget, filter.length)?;
         self.pending_filters
             .push_back(StreamFilter { filter, ring_start });
         Ok(())
@@ -7197,9 +7289,43 @@ impl StreamingOutput {
     ) -> std::result::Result<(), StreamDecodeError<E>> {
         if self.head >= self.next_flush_check {
             self.flush(sink)?;
+            if self.head >= STREAM_REBASE_AT {
+                self.rebase_if_due();
+            }
             self.next_flush_check = self.head + STREAM_FLUSH_THRESHOLD;
         }
         Ok(())
+    }
+
+    /// Subtract a whole number of ring lengths from every ring position
+    /// (see `STREAM_REBASE_AT`). Only once the ring has reached its final
+    /// size: `reserve` reads `head` as "how far back output reaches", which
+    /// a rebase understates, so the ring must no longer need to grow from
+    /// it. `flushed` (and therefore `head`) stays at least one ring above
+    /// zero, so `window_len` still reads a full retained window and every
+    /// `head - distance` stays in range.
+    #[cold]
+    #[inline(never)]
+    fn rebase_if_due(&mut self) {
+        let len = self.ring.len();
+        if self.reserve_ok_upto != usize::MAX || self.flushed < 2 * len {
+            return;
+        }
+        let shift = (self.flushed - len) & !(len - 1);
+        if shift == 0 {
+            return;
+        }
+        self.head -= shift;
+        self.flushed -= shift;
+        for held in &mut self.pending_filters {
+            // A pending range starts at or after `flushed`.
+            held.ring_start -= shift;
+        }
+        if self.emit_cap != usize::MAX {
+            // `flush` never passes `emit_cap`, so it is at or above `flushed`.
+            self.emit_cap -= shift;
+        }
+        self.rebased = self.rebased.saturating_add(shift);
     }
 
     fn push_repeated<E>(
@@ -7588,7 +7714,9 @@ impl StreamingOutput {
         // than guessed at - 0 is always safe, it merely narrows the next
         // member's accepted distances back to the ring itself.
         let zero_prefix = if self.all_zero {
-            self.zero_prefix + (self.head - keep)
+            self.zero_prefix
+                .saturating_add(self.head - keep)
+                .saturating_add(self.rebased)
         } else if keep == self.head {
             self.zero_prefix
         } else {
@@ -7797,6 +7925,14 @@ mod tape_kind {
     pub(super) const FILTER: u32 = 4;
 }
 
+/// May the parallel tape pipelines decode a member whose match window is
+/// `history_limit` bytes? Only when every distance it can use fits the
+/// tape's u32 (B171); on a 32-bit host that is always.
+#[cfg(feature = "parallel")]
+fn mt_tape_allowed(history_limit: usize) -> bool {
+    u32::try_from(history_limit).is_ok()
+}
+
 /// One op on a worker's tape: 8 bytes, both fields naturally aligned.
 ///
 /// This was a Rust enum until 3 Sep 2026, and the enum shape was the single
@@ -7819,11 +7955,13 @@ mod tape_kind {
 /// run is capped at `TAPE_LITS_CAP`. `min` is belt and braces so a
 /// malformed stream can never carry a length into the kind bits.
 ///
-/// `distance`: a distance the window can hold is under the 1 GiB stream
-/// window limit; a stream distance past `u32::MAX` (a RAR 7
-/// giant-dictionary archive, which the window limit refuses anyway)
-/// saturates and errors as "exceeds dictionary". For a `REP` op it carries
-/// the rep INDEX instead.
+/// `distance`: the tape path is only ever taken when every distance the
+/// member can legitimately use fits in a u32 - see [`mt_tape_allowed`],
+/// which the MT gates ask (nzbfast-local, sweep 18 Nov 2026 B171). Past
+/// that, a saturated `u32::MAX` is itself a valid distance once the window
+/// reaches 4 GiB, and the tape would copy from the wrong place where the
+/// serial decoder keeps the full value. For a `REP` op it carries the rep
+/// INDEX instead.
 #[cfg(feature = "parallel")]
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
@@ -9251,6 +9389,11 @@ struct FlatOutput {
     /// Group-relative end of each chained member, in order. Empty when this
     /// buffer holds a single member; see `member_base_of`.
     member_ends: Vec<usize>,
+    /// Index into `member_ends` of the member whose blocks are being
+    /// applied: advanced by `check_member_end`, read by `queue_filter` to
+    /// hold a filter to its declaring member. (nzbfast-local change,
+    /// 19 Nov 2026, Neon sweep N-UNP-22; see VENDORING.md.)
+    current_member: usize,
     filter_scratch: Vec<u8>,
     /// See `StreamingOutput::delta_scratch`.
     delta_scratch: Vec<u8>,
@@ -9279,6 +9422,16 @@ struct FlatOutput {
     /// and a subtract every time. Recomputed on every slide, beside
     /// `fast_end`. (nzbfast-local change, 3 Sep 2026; see VENDORING.md.)
     limit_pos: usize,
+    /// See `StreamingOutput::filter_work`. (nzbfast VC-01.)
+    filter_work: usize,
+    filter_budget: usize,
+    /// Largest `buf.len()` `make_room` may grow to: the plan plus
+    /// `STREAM_FILTER_HOLD_LIMIT`. A held filter range longer than the
+    /// slack pins `emitted`, so no slide can make room for it; the buffer
+    /// grows instead, by at most the streaming ring's own hold bound.
+    /// (nzbfast-local change, 19 Nov 2026, Neon sweep N-UNP-15; see
+    /// VENDORING.md.)
+    grow_cap: usize,
 }
 
 /// Emit granularity: keep the writer-thread pipe fed in ~1 MB batches while
@@ -9378,6 +9531,21 @@ fn flat_slack_with(output_size: usize, history_limit: usize, slack_min: usize) -
 /// function of the dictionary, not the member
 /// (research/RAR-PERF-AUDIT-2026-09-02.md, round 3). Not feature-gated:
 /// the admission gate in rar50/extract.rs prices the plan in every build.
+/// May a solid chain group seeded with `seed` window bytes take the flat
+/// path? Its plan must fit `flat_limit`, AND `seed + output_size` - the
+/// buffer's logical end, which `FlatOutput::new_seeded` computes
+/// unchecked - must fit a `usize`. `flat_plan_bytes` saturates and caps
+/// the output at the window, so on a 32-bit target a 16 MiB seed in front
+/// of a chain just under 4 GiB passed the plan check and then overflowed
+/// `output_end`: a panic under overflow checks, or in release a wrapped
+/// end that "finished" with nothing written. (nzbfast-local change,
+/// 10 Nov 2026, Gemini4 sweep VC-04; see VENDORING.md.)
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+fn flat_chain_fits(seed: usize, output_size: usize, history_limit: usize, flat_limit: u64) -> bool {
+    seed.checked_add(output_size).is_some()
+        && flat_plan_bytes(seed, output_size, history_limit) as u64 <= flat_limit
+}
+
 pub(crate) fn flat_plan_bytes(seed: usize, output_size: usize, history_limit: usize) -> usize {
     let window = history_limit.saturating_add(flat_slack(output_size, history_limit));
     seed.saturating_add(output_size.min(window))
@@ -9522,6 +9690,7 @@ impl FlatOutput {
             history_limit,
             pending_filters: std::collections::VecDeque::new(),
             member_ends: Vec::new(),
+            current_member: 0,
             filter_scratch: Vec::new(),
             delta_scratch: Vec::new(),
             next_emit_check: seed.len() + FLAT_EMIT_THRESHOLD,
@@ -9530,6 +9699,9 @@ impl FlatOutput {
             fast_end: buf_len.min(seed.len() + output_size).saturating_sub(16),
             fast_distance_max: dictionary_size.min(history_limit),
             limit_pos: seed.len() + output_size,
+            filter_work: 0,
+            filter_budget: filter_work_budget(output_size),
+            grow_cap: buf_len.saturating_add(STREAM_FILTER_HOLD_LIMIT),
         }
     }
 
@@ -9551,13 +9723,35 @@ impl FlatOutput {
     /// ordinary output limit and is not checked here; neither is a lone
     /// member, which has no `member_ends`.
     #[cfg(feature = "parallel")]
-    fn check_member_end(&self, index: usize) -> Result<()> {
+    fn check_member_end(&mut self, index: usize) -> Result<()> {
         match self.member_ends.get(index) {
             Some(&end) if index + 1 < self.member_ends.len() && self.written() != end => Err(
                 Error::InvalidData("RAR 5 solid member does not end at its declared size"),
             ),
-            _ => Ok(()),
+            _ => {
+                self.current_member = index + 1;
+                Ok(())
+            }
         }
+    }
+
+    /// A chained member's filter must end inside that member: serial
+    /// decode refuses a filter past its member's output, so the chain must
+    /// not apply one across the next member's bytes. Kept by an INDEX
+    /// rather than `member_base_of(written())`, which at a member's exact
+    /// end already names the next one. (nzbfast-local change, 19 Nov 2026,
+    /// Neon sweep N-UNP-22; see VENDORING.md.)
+    fn check_filter_in_member(&self, filter: &PendingFilter) -> Result<()> {
+        if let Some(&member_end) = self.member_ends.get(self.current_member) {
+            if filter
+                .start
+                .checked_add(filter.length)
+                .is_none_or(|end| end > member_end)
+            {
+                return Err(Error::InvalidData("RAR 5 filter range exceeds its member"));
+            }
+        }
+        Ok(())
     }
 
     /// Logical bytes of THIS GROUP's output (the seeded prefix is not
@@ -9596,9 +9790,14 @@ impl FlatOutput {
     /// window moves to `buf[0..]` and every physical position (pos,
     /// emitted, pending filter starts, the emit watermark) shifts with it,
     /// `origin` absorbing the shift so logical positions are unchanged. A
-    /// pending filter holding back more than the slack leaves nothing to
-    /// slide, which is the same condition the streaming path answers with
-    /// `FilteredMember`: the member falls back to the buffered decoder.
+    /// pending filter holding back more than the slack leaves too little to
+    /// slide, so the buffer then GROWS to hold the filter's range, up to
+    /// `grow_cap`; only past that does the member report `FilteredMember`
+    /// (the streaming path's answer to a filter past its hold limit) and
+    /// fall back to the buffered decoder. Until 19 Nov 2026 it refused at
+    /// once, which failed a valid member whose filter was merely longer
+    /// than the slack (Neon sweep N-UNP-15; nzbfast-local change, see
+    /// VENDORING.md).
     #[cold]
     fn make_room<E>(
         &mut self,
@@ -9609,19 +9808,36 @@ impl FlatOutput {
         let shift = self
             .emitted
             .min(self.pos.saturating_sub(self.history_limit));
-        if shift == 0 || self.pos - shift + needed > self.buf.len() {
-            return Err(StreamDecodeError::FilteredMember);
+        if shift > 0 {
+            self.buf.copy_within(shift..self.pos, 0);
+            self.pos -= shift;
+            self.emitted -= shift;
+            self.origin += shift;
+            self.next_emit_check = self.next_emit_check.saturating_sub(shift);
+            self.limit_pos = self.output_end.saturating_sub(self.origin);
+            for held in &mut self.pending_filters {
+                held.start -= shift;
+            }
         }
-        self.buf.copy_within(shift..self.pos, 0);
-        self.pos -= shift;
-        self.emitted -= shift;
-        self.origin += shift;
-        self.next_emit_check = self.next_emit_check.saturating_sub(shift);
-        self.limit_pos = self.output_end.saturating_sub(self.origin);
+        let want = self
+            .pos
+            .checked_add(needed)
+            .ok_or(StreamDecodeError::FilteredMember)?;
+        if want > self.buf.len() {
+            if want > self.grow_cap {
+                return Err(StreamDecodeError::FilteredMember);
+            }
+            // Grow far enough to hold the front filter's whole range in one
+            // step, so a long held range is not re-grown run by run.
+            let held_end = self
+                .pending_filters
+                .front()
+                .map(|held| held.start.saturating_add(held.length).min(self.limit_pos))
+                .unwrap_or(0);
+            let target = want.max(held_end).min(self.grow_cap);
+            self.buf.resize(target, 0);
+        }
         self.fast_end = self.buf.len().min(self.limit_pos).saturating_sub(16);
-        for held in &mut self.pending_filters {
-            held.start -= shift;
-        }
         Ok(())
     }
 
@@ -9646,7 +9862,7 @@ impl FlatOutput {
                 return Err(Error::InvalidData("RAR 5 match exceeds output limit").into());
             }
             if self.pos + bytes.len() > self.buf.len() {
-                self.make_room(bytes.len(), sink)?;
+                return self.push_bytes_sliding(bytes, sink);
             }
         }
         // The TINY run - which is nearly all of them - is a handful of
@@ -9662,6 +9878,36 @@ impl FlatOutput {
         }
         self.pos = pos + count;
         self.maybe_emit(sink)
+    }
+
+    /// A literal run that does not fit the buffer's remaining room, copied
+    /// a buffer-full at a time with a slide between pieces. The tape packs
+    /// up to `TAPE_LITS_CAP` (4 MiB) of literals into one run while a
+    /// sliding buffer's slack can be far less (`flat_slack` is the square
+    /// root rule, 1.6 MiB for a 32 MiB member at a 256 KiB dictionary), and
+    /// one `make_room` for the whole run refused it, failing a valid member.
+    /// The caller has already checked the run against the output limit.
+    /// (nzbfast-local change, 19 Nov 2026, Neon sweep N-UNP-15; see
+    /// VENDORING.md.)
+    #[cold]
+    #[inline(never)]
+    fn push_bytes_sliding<E>(
+        &mut self,
+        bytes: &[u8],
+        sink: &mut impl FnMut(DecodedChunk<'_>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), StreamDecodeError<E>> {
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            if self.pos == self.buf.len() {
+                self.make_room(1, sink)?;
+            }
+            let take = rest.len().min(self.buf.len() - self.pos);
+            self.buf[self.pos..self.pos + take].copy_from_slice(&rest[..take]);
+            self.pos += take;
+            rest = &rest[take..];
+            self.maybe_emit(sink)?;
+        }
+        Ok(())
     }
 
     /// Copy a back-reference forward inside `buf`, over the whole
@@ -9833,8 +10079,12 @@ impl FlatOutput {
     /// `start` indexes `buf` directly. Identical-range chains are kept and
     /// applied together at emit; partially-overlapping or out-of-order filters
     /// fall back to the buffered path exactly as the streaming path does
-    /// (`FilteredMember`). Unlike streaming there is no hold-back limit —
-    /// memory is already committed — so long filters are handled here.
+    /// (`FilteredMember`). A buffer sized to the whole member has no
+    /// hold-back limit, its memory being committed already; a SLIDING one
+    /// grows in `make_room` to hold a range longer than its slack, by at
+    /// most `STREAM_FILTER_HOLD_LIMIT` past its plan. (That paragraph used
+    /// to say there was no limit at all, written before the buffer could
+    /// slide; nzbfast-local change, 19 Nov 2026, Neon sweep N-UNP-15.)
     fn queue_filter<E>(
         &mut self,
         filter: PendingFilter,
@@ -9848,6 +10098,7 @@ impl FlatOutput {
         // `written()` counts the whole GROUP, so pin the origin the filter
         // itself needs - the offset inside the declaring member - while the
         // start is still group-logical.
+        self.check_filter_in_member(&filter)?;
         filter.file_start = filter.start - member_base_of(&self.member_ends, filter.start);
         filter.start = filter
             .start
@@ -9861,6 +10112,7 @@ impl FlatOutput {
                 return Err(StreamDecodeError::FilteredMember);
             }
         }
+        charge_filter_work(&mut self.filter_work, self.filter_budget, filter.length)?;
         self.pending_filters.push_back(filter);
         Ok(())
     }
@@ -13032,6 +13284,42 @@ mod tests {
         assert_eq!(table.decode(&mut second).unwrap(), 1);
     }
 
+    /// nzbfast-local, sweep 18 Nov 2026 B171: the tape stores distances
+    /// as u32, so a window that can hold a larger one keeps the member
+    /// off the parallel tape (and the solid chain declines to per-member
+    /// serial decode); ordinary windows keep it.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn the_tape_is_used_only_where_its_distances_fit() {
+        assert!(mt_tape_allowed(1 << 30));
+        assert!(mt_tape_allowed(u32::MAX as usize));
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert!(!mt_tape_allowed(u32::MAX as usize + 1));
+            assert!(!mt_tape_allowed(8 << 30));
+        }
+    }
+
+    /// nzbfast-local, sweep 18 Nov 2026 B170: a table mixing only 0s and
+    /// 4s is NOT the identity code, so it takes the table decode.
+    #[test]
+    fn a_mixed_zero_and_four_align_table_is_not_the_raw_shortcut() {
+        let tables_for = |align: Vec<u8>| {
+            DecodeTables::from_lengths(&TableLengths {
+                main: vec![1, 1],
+                distance: vec![1, 1],
+                align,
+                length: vec![1, 1],
+            })
+            .unwrap()
+        };
+        let mut mixed = vec![4; ALIGN_TABLE_SIZE];
+        mixed[2] = 0;
+        assert!(tables_for(mixed).align_mode);
+        assert!(!tables_for(vec![4; ALIGN_TABLE_SIZE]).align_mode);
+        assert!(!tables_for(vec![0; ALIGN_TABLE_SIZE]).align_mode);
+    }
+
     #[test]
     fn detects_rar50_align_mode_when_align_lengths_are_not_uniform_four() {
         let mut align = vec![4; ALIGN_TABLE_SIZE];
@@ -13759,6 +14047,82 @@ mod tests {
         assert!(decoded == payload, "raised-limit decode mismatch");
     }
 
+    // nzbfast (VC-01, Gemini4 sweep 10 Nov 2026): the streaming and flat
+    // outputs charge the same filter WORK budget the buffered decoder does,
+    // cumulatively over the member (or chain), so identical-range filter
+    // stacks cannot multiply the filter passes past it - not even across
+    // the streaming ring's flushes, which clear `pending_filters`.
+    fn identical_full_range_filter(length: usize) -> PendingFilter {
+        PendingFilter {
+            start: 0,
+            file_start: 0,
+            length,
+            filter_type: FilterType::Delta,
+            channels: 1,
+        }
+    }
+
+    #[test]
+    fn streaming_filter_stack_is_charged_against_the_work_budget() {
+        let output_size = 1 << 20;
+        let mut output = StreamingOutput::new(Vec::new(), 0, output_size, 1 << 20, 1 << 20);
+        let mut accepted = 0usize;
+        let error = loop {
+            match output.queue_filter::<std::convert::Infallible>(identical_full_range_filter(
+                output_size,
+            )) {
+                Ok(()) => accepted += 1,
+                Err(error) => break error,
+            }
+            assert!(accepted <= 64, "filter stack never hit the work budget");
+        };
+        assert!(
+            matches!(error, StreamDecodeError::Decode(Error::InvalidData(_))),
+            "an over-budget stack must be refused as invalid data, not deferred"
+        );
+        assert_eq!(accepted, FILTER_WORK_PER_OUTPUT_BYTE);
+    }
+
+    #[test]
+    fn streaming_filter_budget_survives_pending_filters_being_cleared() {
+        let output_size = 1 << 20;
+        let mut output = StreamingOutput::new(Vec::new(), 0, output_size, 1 << 20, 1 << 20);
+        for _ in 0..FILTER_WORK_PER_OUTPUT_BYTE {
+            output
+                .queue_filter::<std::convert::Infallible>(identical_full_range_filter(
+                    output_size,
+                ))
+                .unwrap();
+            // What a flush does once the range has been applied.
+            output.pending_filters.clear();
+        }
+        assert!(output
+            .queue_filter::<std::convert::Infallible>(identical_full_range_filter(output_size))
+            .is_err());
+    }
+
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn flat_filter_stack_is_charged_against_the_work_budget() {
+        let output_size = 1 << 20;
+        let mut output = FlatOutput::new(output_size, 1 << 20, 1 << 20);
+        let mut accepted = 0usize;
+        let error = loop {
+            match output.queue_filter::<std::convert::Infallible>(identical_full_range_filter(
+                output_size,
+            )) {
+                Ok(()) => accepted += 1,
+                Err(error) => break error,
+            }
+            assert!(accepted <= 64, "filter stack never hit the work budget");
+        };
+        assert!(matches!(
+            error,
+            StreamDecodeError::Decode(Error::InvalidData(_))
+        ));
+        assert_eq!(accepted, FILTER_WORK_PER_OUTPUT_BYTE);
+    }
+
     #[test]
     fn streaming_decode_bails_on_overlong_filter_hold_span() {
         let filter = PendingFilter {
@@ -13833,6 +14197,100 @@ mod tests {
             let byte = stream[stream.len() - distance];
             stream.push(byte);
         }
+    }
+
+    #[test]
+    fn a_seeded_chain_whose_logical_end_overflows_is_not_flat() {
+        // VC-04: the plan check alone admits this (the plan is capped at
+        // the window); the logical end `seed + output` does not fit.
+        let seed = 16 << 20;
+        let output = usize::MAX - (4 << 20);
+        let history_limit = 64 << 20;
+        assert!(flat_plan_bytes(seed, output, history_limit) as u64 <= u64::MAX);
+        assert!(!flat_chain_fits(seed, output, history_limit, u64::MAX));
+        assert!(flat_chain_fits(seed, 1 << 20, history_limit, u64::MAX));
+    }
+
+    #[test]
+    fn streaming_ring_positions_rebase_without_changing_the_output() {
+        // VC-02: on a 32-bit target `head` used to run monotonically to
+        // `history + output` and overflow near 4 GiB. The test build's
+        // `STREAM_REBASE_AT` is 4 MiB, so 12 MiB of mixed literals,
+        // matches reaching the full window and a filter declared across the
+        // rebase points must come out byte-identical to a reference while
+        // the ring positions stay bounded.
+        let dict = 64 << 10;
+        let total = 12 << 20;
+        let mut output = StreamingOutput::new(Vec::new(), 0, total, dict, dict);
+        let mut expected: Vec<u8> = Vec::new();
+        let mut decoded: Vec<u8> = Vec::new();
+        let mut sink = |chunk: DecodedChunk<'_>| {
+            match chunk {
+                DecodedChunk::Bytes(bytes) => decoded.extend_from_slice(bytes),
+                DecodedChunk::Repeated { byte, len } => decoded.resize(decoded.len() + len, byte),
+            }
+            Ok::<_, std::convert::Infallible>(())
+        };
+        let mut seed = 0x9e37_79b9u32;
+        let mut max_head = 0usize;
+        let mut filtered_at = None;
+        while expected.len() < total - 4096 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            if expected.len() > (6 << 20) && filtered_at.is_none() {
+                let start = expected.len() + 100;
+                filtered_at = Some(start);
+                output
+                    .queue_filter::<std::convert::Infallible>(PendingFilter {
+                        start,
+                        file_start: start,
+                        length: 2048,
+                        filter_type: FilterType::Delta,
+                        channels: 1,
+                    })
+                    .unwrap();
+            }
+            if seed.is_multiple_of(3) && expected.len() > dict {
+                let distance = 1 + (seed as usize >> 4) % (dict - 1);
+                let length = 2 + (seed as usize >> 20) % 300;
+                output.copy_match(distance, length, &mut sink).unwrap();
+                reference_extend(&mut expected, distance, length);
+            } else {
+                for byte in seed.to_le_bytes() {
+                    output.push(byte, &mut sink).unwrap();
+                    expected.push(byte);
+                }
+            }
+            max_head = max_head.max(output.head);
+        }
+        output.finish(&mut sink).unwrap();
+        assert!(output.rebased > 0, "the ring never rebased");
+        assert!(
+            max_head < STREAM_REBASE_AT + output.ring.len() + (1 << 20),
+            "ring positions kept growing: {max_head}"
+        );
+        #[allow(clippy::drop_non_drop)]
+        drop(sink);
+        let start = filtered_at.unwrap();
+        let mut filtered = expected[start..start + 2048].to_vec();
+        let mut scratch = Vec::new();
+        apply_filter_to_vec(
+            &mut filtered,
+            &PendingFilter {
+                start,
+                file_start: start,
+                length: 2048,
+                filter_type: FilterType::Delta,
+                channels: 1,
+            },
+            start,
+            &mut scratch,
+        )
+        .unwrap();
+        expected[start..start + 2048].copy_from_slice(&filtered);
+        assert_eq!(decoded.len(), expected.len());
+        assert!(decoded == expected, "rebased ring changed the output");
     }
 
     #[test]
@@ -16106,6 +16564,40 @@ mod tests {
         }
     }
 
+    /// Neon sweep 19 Nov 2026 N-UNP-22: a solid chain's outputs checked
+    /// only that each member ENDED at its size, so a filter member 0
+    /// declared across its end was applied over member 1's bytes, where
+    /// serial decode refuses it. Both chain outputs now hold a filter to
+    /// the member it was declared in, including one declared in the
+    /// member's last block once its output is complete.
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn chain_outputs_refuse_a_filter_crossing_its_member() {
+        let filter = |start: usize, length: usize| PendingFilter {
+            start,
+            file_start: 0,
+            length,
+            filter_type: FilterType::Delta,
+            channels: 1,
+        };
+        let refused = |result: std::result::Result<(), StreamDecodeError<std::convert::Infallible>>| {
+            matches!(result, Err(StreamDecodeError::Decode(Error::InvalidData(message))) if message.contains("exceeds its member"))
+        };
+        let mut ring = StreamingOutput::new(Vec::new(), 0, 200, 1 << 20, 1 << 20)
+            .with_member_ends(vec![100, 200]);
+        assert!(ring.queue_filter::<std::convert::Infallible>(filter(90, 10)).is_ok());
+        assert!(refused(ring.queue_filter(filter(90, 20))));
+        let mut flat = FlatOutput::new(200, 1 << 20, 1 << 20).with_member_ends(vec![100, 200]);
+        assert!(flat.queue_filter::<std::convert::Infallible>(filter(90, 10)).is_ok());
+        assert!(refused(flat.queue_filter(filter(90, 20))));
+        // Once member 0 has ended, member 1's filters are held to ITS end.
+        let mut flat = FlatOutput::new(200, 1 << 20, 1 << 20).with_member_ends(vec![100, 200]);
+        flat.pos = 100;
+        flat.check_member_end(0).unwrap();
+        assert!(flat.queue_filter::<std::convert::Infallible>(filter(150, 50)).is_ok());
+        assert!(refused(flat.queue_filter(filter(150, 51))));
+    }
+
     /// Data an address-translating filter actually rewrites: `e8 <rel32>`
     /// calls for E8/E8E9 and 4-aligned words ending in 0xeb for ARM, so a
     /// wrong filter origin shows up as different bytes rather than a no-op.
@@ -16775,6 +17267,73 @@ mod tests {
             Ok(out) => assert_eq!(out, expected, "filtered output diverged across slides"),
             Err(other) => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    /// Pseudo-random bytes the encoder finds no match in, so every byte is
+    /// a literal and the tape packs them into runs of `TAPE_LITS_CAP`.
+    #[cfg(feature = "parallel")]
+    fn incompressible_bytes(len: usize, seed: u64) -> Vec<u8> {
+        let mut lcg = seed;
+        let mut out = Vec::with_capacity(len + 8);
+        while out.len() < len {
+            lcg = lcg
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            out.extend_from_slice(&(lcg >> 11).to_le_bytes());
+        }
+        out.truncate(len);
+        out
+    }
+
+    /// Neon sweep 19 Nov 2026 N-UNP-15: a literal run longer than the
+    /// sliding flat buffer's slack was written in one piece, so `make_room`
+    /// could not fit it and answered `FilteredMember` - which, once any byte
+    /// had been emitted, failed a VALID member outright. Production runs
+    /// reach `TAPE_LITS_CAP` (4 MiB) while the slack can be well under it;
+    /// here the dictionary is 4 KiB, so the test build's slack is 4 KiB and
+    /// its 16 KiB runs overshoot it the same way.
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn flat_decode_writes_a_literal_run_longer_than_the_slack() {
+        let dictionary = 4096;
+        assert!(TAPE_LITS_CAP > flat_slack(256 << 10, dictionary));
+        let data = incompressible_bytes(256 << 10, 0x51ED_5EED);
+        let encoded = encode_lz_member_with_options(&data, 0, EncodeOptions::new(4)).unwrap();
+        let mut flat_decoder = Rar50Decoder::new();
+        let flat_out =
+            flat_sink_decode_with_dictionary(&encoded, data.len(), dictionary, &mut flat_decoder)
+                .expect("a long literal run over a sliding flat buffer");
+        assert_eq!(flat_out, data);
+    }
+
+    /// N-UNP-15's sibling in `queue_filter`: a filter whose range is longer
+    /// than the slack pins `emitted` at its start, so the buffer cannot
+    /// slide far enough to materialize the range and the member failed the
+    /// same way. A held filter range now grows the buffer (by at most
+    /// `STREAM_FILTER_HOLD_LIMIT`, the streaming ring's own hold bound).
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn flat_decode_holds_a_filter_longer_than_the_slack() {
+        let dictionary = 4096;
+        let data = incompressible_bytes(192 << 10, 0xF11_7E25);
+        let start = 40 << 10;
+        let end = start + (64 << 10);
+        assert!(end - start > flat_slack(data.len(), dictionary));
+        let encoded = Rar50Encoder::new()
+            .encode_member_with_filters(
+                &data,
+                0,
+                &[Rar50FilterSpec::range(
+                    Rar50FilterKind::Delta { channels: 3 },
+                    start..end,
+                )],
+            )
+            .unwrap();
+        let mut flat_decoder = Rar50Decoder::new();
+        let flat_out =
+            flat_sink_decode_with_dictionary(&encoded, data.len(), dictionary, &mut flat_decoder)
+                .expect("a long filter over a sliding flat buffer");
+        assert_eq!(flat_out, data);
     }
 
     #[test]

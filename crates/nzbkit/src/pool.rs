@@ -175,6 +175,8 @@ struct SessionTally<'a> {
 impl<'a> SessionTally<'a> {
     fn up(shared: &'a Shared, idx: usize) -> Self {
         shared.sessions[idx].fetch_add(1, Ordering::AcqRel);
+        // The flap breaker's episode clock: see `Shared::note_flap`.
+        shared.flap_est[idx].fetch_add(1, Ordering::AcqRel);
         SessionTally { shared, idx }
     }
 }
@@ -780,6 +782,18 @@ struct AuthState {
     /// permanent outage could never reach `Dead` (each worker bounced
     /// off the stale value forever instead of parking).
     episode: tokio::sync::watch::Sender<(CapEpisode, u64)>,
+    /// Fresh sessions this server has GRANTED this run (a dial that
+    /// connected and authenticated, never a warm claim). A worker that
+    /// parked because its OWN connects kept failing, while siblings
+    /// still held sessions, rejoins when this moves (B006, 18 Nov 2026
+    /// sweep): `Reopened` is published only by an elected prober, and
+    /// with siblings serving nobody is elected, so such a parker waited
+    /// out the whole run. Capacity yielders deliberately ignore it - an
+    /// ordinary sibling redial must not undo issue #16's back-off.
+    granted: AtomicU64,
+    /// The highest `granted` value a connect-outage parker has already
+    /// woken on, so each grant wakes ONE such parker (B006 review).
+    grant_claimed: AtomicU64,
     /// The server's own words, kept for the log and the dashboard.
     reason: std::sync::Mutex<Option<String>>,
     /// Unix ms the CURRENT outage began, 0 while the server is granting
@@ -817,6 +831,8 @@ impl Default for AuthState {
             yielded: Default::default(),
             cap_prober: Default::default(),
             episode: tokio::sync::watch::channel((CapEpisode::Idle, 0)).0,
+            granted: Default::default(),
+            grant_claimed: Default::default(),
             reason: Default::default(),
             down_since: Default::default(),
             down_ms_total: Default::default(),
@@ -922,17 +938,17 @@ impl AuthState {
     /// behind. fetch_update serialises two simultaneous refusals so they
     /// cannot both conclude they are not the last one out.
     ///
-    /// The caller's `alive` decrement lands after this returns (the
-    /// worker unwinds to `life.retire()`), so `yielded` holds the claims
-    /// that have not shown up in `alive` yet. Counting both makes the
-    /// rule conservative: a full fleet stands down to about half rather
-    /// than to a single survivor. That is deliberate. Reading `alive`
-    /// alone would reduce to exactly one, but leaves a window where two
-    /// simultaneous refusals both see two workers left and both go,
-    /// which is the zero-worker failure this exists to prevent. Half a
-    /// fleet still stops the hammering and still asks the provider for
-    /// fewer sessions, which is what a simultaneous-connection cap
-    /// actually wants; a stranded server is unrecoverable for the run.
+    /// A yielder PARKS (`parkprobe::park_or_probe`) and keeps its
+    /// `alive` count while parked, so `yielded` counts workers that are
+    /// still inside `alive`: the rule leaves at least one non-yielded
+    /// worker behind, and the claims serialise through fetch_update so
+    /// two simultaneous refusals cannot both conclude they are not the
+    /// last one out. Because parkers hold `alive`, a fleet whose
+    /// non-parked workers all LEAVE some other way (the session-attempt
+    /// ceiling, a spent block) is left with nobody but parkers; the park
+    /// loop's orphan release and over-budget exit are what stop that
+    /// from holding `workers_live` above zero for the run (B004,
+    /// 18 Nov 2026 sweep).
     fn claim_yield(&self, alive: &AtomicUsize) -> bool {
         self.yielded
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |y| {
@@ -1108,6 +1124,12 @@ struct Shared {
     /// channel accepts the body.
     done_ok: std::sync::Mutex<HashSet<Arc<str>>>,
     start: Instant,
+    /// The idle-branch dump throttle's last stamp, in `start`-relative
+    /// seconds (offset by 5, see `debug_dump_idle`). PER RUN, not a
+    /// process-wide static: compared against this run's own clock, a
+    /// static raised by an earlier (older) pool swallowed every later
+    /// pool's dumps until its age caught up (B009's sibling, B007).
+    last_dump: AtomicU64,
     /// Monotonic count of DELIBERATE non-terminal progress. The
     /// caller's deadlock watchdog treats a run as wedged when decoded
     /// bytes AND outstanding articles both sit frozen; two kinds of
@@ -1205,6 +1227,10 @@ struct Shared {
     /// [`PoolConfig::race_escape`]). Fleet-wide like the gate itself,
     /// so the `any` fold is the bool analogue of the gate's `max`.
     race_escape: bool,
+    /// Per-server `retention_days`, kept only when some server HAS a
+    /// window (`None` otherwise, so [`Shared::refused_430`] is free on
+    /// the common configuration). See that method.
+    retentions: Option<Box<[u32]>>,
     /// TTFB-suspicion hedge (see [`PoolConfig::ttfb_hedge`]), uniform.
     ttfb_hedge: bool,
     /// TTFB-suspicion fast path: true while some in-flight article MAY
@@ -1269,10 +1295,19 @@ struct Shared {
     spares: Vec<std::sync::Mutex<Option<Connection>>>,
     /// One filler per server, whichever worker gets there first.
     spare_filler_started: Vec<AtomicBool>,
-    /// Flap breaker: per-server timestamps of established-session
-    /// deaths (recorded at the successful REDIAL, which is when the
-    /// worker knows the old session both worked and died).
+    /// Flap breaker: per-server timestamps of COUNTED established-session
+    /// deaths - one per flap episode, see [`Shared::note_flap`] - recorded
+    /// where the death happens.
     flap_deaths: Vec<std::sync::Mutex<VecDeque<Instant>>>,
+    /// Flap breaker episode gate (20 Nov 2026 sweep pool-nntp-1): sessions
+    /// established on each server so far this run, monotone, bumped by
+    /// `SessionTally::up`. A death counts only when this has moved since
+    /// the last counted one (`flap_counted_est`), so every socket one
+    /// correlated event takes down is a single death.
+    flap_est: Vec<AtomicU64>,
+    /// Per server: the `flap_est` reading at the last counted death. Read
+    /// and written only under that server's `flap_deaths` lock.
+    flap_counted_est: Vec<AtomicU64>,
     /// Per server: keeper slots claimed by the workers that keep a
     /// flapping server's light on; everyone else bows out for the run.
     /// The target is 1 (the shipped clamp) unless `flap_cap_keepers`
@@ -1331,12 +1366,12 @@ struct Shared {
     /// primary (all its workers bowed out) never wedges the queue.
     levels: Vec<u32>,
     alive: Vec<AtomicUsize>,
-    /// Per-server count of workers that have CLAIMED a cross-job
-    /// hand-over and are on their way out ([`Shared::claim_handoff`]).
-    /// Monotone for the run except when a claim's leftover reservation
-    /// fails and the claim is handed straight back - otherwise never
-    /// released, the same conservative trade `ServerState::claim_yield`
-    /// makes, and for the same reason.
+    /// Per-server count of hand-over claims IN FLIGHT inside
+    /// [`Shared::claim_handoff`]: it serializes concurrent claims between
+    /// that function's two steps and is given back when the claim lands
+    /// or fails. It used to stay charged for the run after a granted
+    /// claim, which double-counted every departure against the `alive`
+    /// the claim had already taken (B013, 18 Nov 2026 sweep).
     handoff_out: Vec<AtomicUsize>,
     /// Per-server count of `alive` decrements already taken by a
     /// granted hand-over claim (the finding-25 reservation in
@@ -1553,6 +1588,13 @@ struct Shared {
     /// counter (design 5.2; fleet-wide deliberately, the 3d/3c trap:
     /// per-server counters read zero for cross-server quantities).
     dup_bytes_lost: AtomicU64,
+    /// The tokio runtimes [`fetch_all_sharded`] built for this run, which
+    /// it drops when the run returns. A session DIALLED on one of them is
+    /// registered with that runtime's I/O driver and dies with it, so it
+    /// must never be parked in the warm pool (`runlife::dies_with_run`).
+    /// Empty on the single-runtime path, which runs on its caller's
+    /// runtime and parks exactly as it always did.
+    shard_runtimes: std::sync::Mutex<Vec<tokio::runtime::Id>>,
 }
 
 /// B3 wire-cap charge per dispatched BODY - the same ~800 KB working
@@ -1697,6 +1739,12 @@ const RECYCLE_RACE_LOSSES: u32 = 2;
 /// before a server is clamped to one keeper connection. Six deaths in a
 /// minute is a pattern no healthy provider produces; a single bounce or
 /// an idle-timeout reap never reaches it.
+///
+/// Deaths are counted per EPISODE, not per socket ([`Shared::note_flap`],
+/// 20 Nov 2026 sweep pool-nntp-1): until then "a single bounce never
+/// reaches it" held only for a server with fewer than six connections,
+/// because one network blip or laptop wake killed every session at once
+/// and each was its own entry.
 const FLAP_DEATHS: usize = 6;
 const FLAP_WINDOW: Duration = Duration::from_secs(60);
 
@@ -1796,6 +1844,31 @@ impl Shared {
     fn stream_active(&self) -> bool {
         let until = self.stream_until.load(Ordering::Acquire);
         until != 0 && (self.start.elapsed().as_millis() as u64) < until
+    }
+
+    /// [`Shared::new`] for a real run: both public entry points
+    /// (`fetch_all_multi_ctl` and `fetch_all_sharded`) build through
+    /// this, so neither can forget the born-drained latch below.
+    ///
+    /// `finished` fires from the completion that lands `pending` on zero,
+    /// and a run BORN at zero - no articles, or every one outside every
+    /// server's retention - has no such completion. It drained anyway, so
+    /// it says so now: the drain marker the graph reads, and the join
+    /// deadline that bounds a straggling worker, both hang off this send,
+    /// and nothing can raise `pending` again without a cancelled stash,
+    /// which a run with nothing in flight cannot have. The sharded path
+    /// (the daemon's production one) once built through `new` directly
+    /// and skipped this, so a crash-resumed job with every segment
+    /// journaled never latched `finished` (NP-04).
+    fn for_run(
+        reqs: Vec<ArticleReq>,
+        servers: &[(ServerConfig, PoolConfig)],
+    ) -> (Arc<Shared>, Vec<Arc<str>>) {
+        let (shared, unservable) = Shared::new(reqs, servers);
+        if shared.pending.load(Ordering::Acquire) == 0 {
+            shared.finish_if_drained();
+        }
+        (shared, unservable)
     }
 
     /// Build the queue, seeding each Work's `tried_430` with the servers
@@ -1917,6 +1990,7 @@ impl Shared {
             steer_inbox: std::sync::Mutex::new(Vec::new()),
             done_ok: std::sync::Mutex::new(HashSet::new()),
             start: Instant::now(),
+            last_dump: AtomicU64::new(0),
             deferred: AtomicU64::new(0),
             dups_issued: AtomicU64::new(0),
             tail_started: std::sync::Mutex::new(None),
@@ -1959,6 +2033,8 @@ impl Shared {
             flap_deaths: (0..n_servers)
                 .map(|_| std::sync::Mutex::new(VecDeque::new()))
                 .collect(),
+            flap_est: (0..n_servers).map(|_| AtomicU64::new(0)).collect(),
+            flap_counted_est: (0..n_servers).map(|_| AtomicU64::new(0)).collect(),
             flap_keeper: (0..n_servers).map(|_| AtomicUsize::new(0)).collect(),
             sessions: (0..n_servers).map(|_| AtomicUsize::new(0)).collect(),
             flap_cap_seen: (0..n_servers).map(|_| AtomicUsize::new(0)).collect(),
@@ -2013,6 +2089,10 @@ impl Shared {
             race_envelope: servers.iter().any(|(_, c)| c.race_envelope),
             sat: saturation::Saturation::new(servers),
             race_escape: servers.iter().any(|(_, c)| c.race_escape),
+            retentions: retentions
+                .iter()
+                .any(|&d| d > 0)
+                .then(|| retentions.clone().into_boxed_slice()),
             line_cap: linecap::LineCap::new(servers),
             surge: surge::Surge::new(servers),
             idle_conns: AtomicUsize::new(0),
@@ -2023,6 +2103,7 @@ impl Shared {
                 .collect(),
             budget_noted: (0..n_servers).map(|_| AtomicBool::new(false)).collect(),
             dup_bytes_lost: AtomicU64::new(0),
+            shard_runtimes: std::sync::Mutex::new(Vec::new()),
             stat_probe: servers.iter().any(|(_, c)| c.stat_probe),
             stat_probe_block: servers.iter().any(|(_, c)| c.stat_probe_block),
         });
@@ -2030,26 +2111,37 @@ impl Shared {
     }
 
     /// NZBFAST_POOL_DEBUG=1: dump unresolved queue/inflight state from a
-    /// worker's idle branch, at most once per 5 s. Diagnostic only.
+    /// worker's idle branch, at most once per 5 s of THIS run. Diagnostic
+    /// only. Returns whether it dumped.
     ///
     /// `now` is offset by the throttle so the FIRST dump is never
-    /// swallowed: with `LAST` starting at 0 and a bare elapsed-seconds
-    /// clock, every dump in the pool's first five seconds read as
-    /// "within 5 s of the last one" and was dropped - which is exactly
-    /// the window a hang at startup would want diagnosed (and what
-    /// `dump_state_survives_a_held_queue_and_then_prints_it` had to
-    /// sleep 5.1 s to get past).
-    fn debug_dump_idle(&self) {
-        static LAST: AtomicU64 = AtomicU64::new(0);
+    /// swallowed: with `last_dump` starting at 0 and a bare
+    /// elapsed-seconds clock, every dump in the pool's first five seconds
+    /// read as "within 5 s of the last one" and was dropped - which is
+    /// exactly the window a hang at startup would want diagnosed.
+    ///
+    /// The stall watchdog's forced dump does NOT come through here: it
+    /// is one shot per incident and calls [`Self::dump_state_now`]
+    /// directly, so an idle dump a moment earlier cannot swallow it.
+    fn debug_dump_idle(&self) -> bool {
         let now = self.start.elapsed().as_secs() + 5;
-        let last = LAST.load(Ordering::Relaxed);
+        let last = self.last_dump.load(Ordering::Relaxed);
         if now < last + 5
-            || LAST
+            || self
+                .last_dump
                 .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
                 .is_err()
         {
-            return;
+            return false;
         }
+        self.dump_state_now();
+        true
+    }
+
+    /// The pool-state dump itself, unthrottled: the stall watchdog's
+    /// `QueueControl::dump_state` and the throttled idle branch above.
+    fn dump_state_now(&self) {
+        let now = self.start.elapsed().as_secs();
         let alive: Vec<usize> = self
             .alive
             .iter()
@@ -2097,6 +2189,25 @@ impl Shared {
         }
     }
 
+    /// The REFUSAL evidence in a `tried_430` mask: the bits a server set
+    /// by answering, without the retention seed `Shared::new` put there.
+    ///
+    /// The seed is right for ROUTING (an out-of-retention server is
+    /// skipped exactly like one that 430'd), and every routing read keeps
+    /// the raw mask. It is wrong as EVIDENCE: a seeded article nobody
+    /// has ever asked was classed as a refusal-walker in the tail
+    /// give-up census (B002) and as a ladder probe that pick_dup dup-raced
+    /// on every other server with none of the speculative gates (B003,
+    /// both 18 Nov 2026 sweep). Exact rather than heuristic: routing never
+    /// asks a server outside its window, so a seeded bit can never also
+    /// be a real refusal.
+    fn refused_430(&self, tried_430: u32, age_days: u32) -> u32 {
+        match &self.retentions {
+            Some(r) if tried_430 != 0 => tried_430 & !retention_mask(r, age_days),
+            _ => tried_430,
+        }
+    }
+
     /// Mark one article terminal; wakes every worker when the last lands.
     fn complete_one(&self) {
         // The drain floor's cache is keyed on time, and this is the one
@@ -2130,7 +2241,12 @@ impl Shared {
         let _gate = self.finish_gate.lock_ok();
         if self.pending.load(Ordering::Acquire) == 0 {
             self.mark_drained();
-            let _ = self.finished.send(true);
+            // `send_replace`, not `send`: a watch `send` with no receiver
+            // alive returns Err and STORES NOTHING, and a run born
+            // drained calls this from `for_run` before any worker has
+            // subscribed - so every later `subscribe()` read `false` and
+            // the latch was a no-op on exactly the path it exists for.
+            self.finished.send_replace(true);
         }
     }
 
@@ -2141,6 +2257,9 @@ impl Shared {
     /// anything broke.
     fn mark_drained(&self) {
         *self.drained_at.lock_ok() = Some(Instant::now());
+        // B016: the run's last burst windows have no later event to
+        // close them; judge them now.
+        self.flush_bursts();
         if let Some(l) = &self.live {
             l.note_run(
                 "drained",
@@ -2163,7 +2282,39 @@ impl Shared {
                 self.spent_n.store(m.len(), Ordering::Release);
             }
         }
-        self.done.lock_ok().claim(ord)
+        let first = self.done.lock_ok().claim(ord);
+        // §129 3g, the same reasoning (20 Nov 2026 sweep pool-nntp-3): a
+        // re-arm pass is only ever taken by a later bare refusal of THIS
+        // article, which a terminal article never meets. Left standing,
+        // the entry sat in the capped map for the rest of the run, and
+        // enough of them made `void_soft_430` refuse every new id. AFTER
+        // the claim, and not under the `done` guard: `void_soft_430`
+        // checks `done` and publishes `soft_rearm_n` while holding both
+        // this map and `done`, so a claim that lands after its check
+        // reads a nonzero count here and removes what it inserted, and
+        // one that lands before is skipped there. The lock order is
+        // map-then-done on that side and never the reverse here.
+        //
+        // Stated limit: `done` is not always permanent. Under
+        // `crc_steer` this claim is provisional, and a bad-body verdict
+        // clears the bit and sends the article back down the ladder
+        // (`queue.rs`'s steer path, beside `restore_spent`); a resubmit
+        // clears it too. The re-arm pass dropped here is NOT put back on
+        // either path, and a `void_soft_430` that ran while the article
+        // was provisionally done skipped it. So an article whose bare
+        // refusal was proven misaligned and which was then steered back
+        // loses that one pass. Accepted for now: it needs a desync and a
+        // CRC steer on the same article, and the harm still needs the
+        // fenced pass to be misread as well. Restoring it means carrying
+        // the entry through the steer handle beside `h.spent`, which is
+        // a `queue.rs` change.
+        if self.soft_rearm_n.load(Ordering::Acquire) > 0 {
+            let mut m = self.soft_rearm.lock_ok();
+            if m.remove(id).is_some() {
+                self.soft_rearm_n.store(m.len(), Ordering::Release);
+            }
+        }
+        first
     }
 
     /// §129 3g: a session has just shown it was reading responses off by
@@ -2182,18 +2333,39 @@ impl Shared {
     /// The ledger is capped, and so is this map: the cost of a re-arm is
     /// at most one extra dispatch per article, but an unbounded map on a
     /// 50,000-article job is a leak.
-    fn void_soft_430(&self, ids: &VecDeque<Arc<str>>, group_bits: u32) {
+    ///
+    /// The map holds only articles that can still use the pass (20 Nov
+    /// 2026 sweep pool-nntp-3). A window id that is already terminal is
+    /// skipped here, and one that goes terminal later leaves with its
+    /// claim (`claim_done`). Before both, a large dead post on a provider
+    /// with bare refusals filled the map with terminal ids - most of a
+    /// ledger's refusals go terminal on their fenced pass - and the cap
+    /// then refused every NEW id for the rest of the run, so a proven
+    /// desync could no longer give a live article its pass back. `done`
+    /// is read while this map is held; see `claim_done` for why that
+    /// order closes the race with a concurrent claim.
+    fn void_soft_430(&self, ids: &VecDeque<(Arc<str>, u32)>, group_bits: u32) {
         if ids.is_empty() {
             return;
         }
         let mut m = self.soft_rearm.lock_ok();
-        for id in ids {
+        let done = self.done.lock_ok();
+        for (id, ord) in ids {
+            if done.contains(*ord) {
+                continue;
+            }
             if m.len() >= SOFT_REARM_MAX && !m.contains_key(id) {
                 break;
             }
             *m.entry(id.clone()).or_insert(0) |= group_bits;
         }
+        // Publish the count BEFORE `done` is released. `claim_done` only
+        // takes this map when it reads `soft_rearm_n > 0`, so storing it
+        // after the drop left a window: a claim landing between the two
+        // read the old zero, skipped the removal, and the id it had just
+        // made terminal stayed in the map for the run.
         self.soft_rearm_n.store(m.len(), Ordering::Release);
+        drop(done);
     }
 
     /// §129 3g: a fence went unanswered. Harmless when this server has
@@ -2401,17 +2573,7 @@ pub async fn fetch_all_multi_ctl(
         cfg.window = cfg.window.max(1);
     }
     let servers = &servers[..];
-    let (shared, unservable) = Shared::new(reqs, servers);
-    // `finished` fires from the completion that lands `pending` on zero,
-    // and a run BORN at zero - no articles, or every one outside every
-    // server's retention - has no such completion. It drained anyway, so
-    // it says so now: the drain marker the graph reads, and the join
-    // deadline that bounds a straggling worker, both hang off this send,
-    // and nothing can raise `pending` again without a cancelled stash,
-    // which a run with nothing in flight cannot have.
-    if shared.pending.load(Ordering::Acquire) == 0 {
-        shared.finish_if_drained();
-    }
+    let (shared, unservable) = Shared::for_run(reqs, servers);
     if let Some(c) = ctl {
         c.attach(&shared);
     }
@@ -2631,7 +2793,9 @@ pub fn fetch_all_sharded(
         cfg.connections = cfg.connections.max(1);
         cfg.window = cfg.window.max(1);
     }
-    let (shared, unservable) = Shared::new(reqs, &servers);
+    // `for_run`, not `new`: a run BORN drained has to say so here too
+    // (NP-04 - this path once skipped it, and it is the daemon's).
+    let (shared, unservable) = Shared::for_run(reqs, &servers);
     // Same pause/abort/state-dump hookup as fetch_all_multi_ctl: the ctl
     // attaches to Shared, which every shard's workers already poll - so
     // the daemon keeps its whole control surface on the sharded path.
@@ -2710,6 +2874,10 @@ pub fn fetch_all_sharded(
                         return;
                     }
                 };
+                // Before any worker can dial on it: a session this
+                // runtime registers dies when `rt` drops below, so the
+                // warm pool must be told not to keep it.
+                shared.shard_runtimes.lock_ok().push(rt.handle().id());
                 rt.block_on(async move {
                     let mut tasks = Vec::new();
                     for (si, ramp_step, life) in plan {

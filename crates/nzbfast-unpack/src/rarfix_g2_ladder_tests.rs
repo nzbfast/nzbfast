@@ -230,3 +230,117 @@ fn a_small_obfuscated_stray_beside_what_unpacked_is_tolerated_and_named() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// N-UNP-01 (19 Nov 2026 sweep), missing head: an old-style main set
+/// whose `movie.rar` never arrived, beside an extra that unpacks.
+/// `packed_groups` admitted only `.rar` and numeric names, so the
+/// headless `movie.r00`... `.r18` formed no group, `outcome.packed`
+/// came back empty and the job completed with the film undelivered and
+/// the `.rev` rung never asked.
+#[test]
+fn a_headless_old_style_main_set_beside_an_extra_stays_packed() {
+    let dir = g2_dir("headless-main");
+    let main = old_style_main(&dir);
+    std::fs::remove_file(&main[0]).unwrap();
+    let left: Vec<PathBuf> = main[1..].to_vec();
+    good_extra(&dir, 8_000);
+
+    let o = try_unrar_outcome(&dir, None).expect("the extra unpacked");
+    assert_eq!(o.packed.len(), 1, "the headless main set is a leftover");
+    assert_eq!(o.packed[0].what, "movie");
+    assert_eq!(o.packed[0].bytes, bytes_of(&left));
+    assert!(matches!(
+        judge(&o.packed, None, o.largest_produced),
+        VouchVerdict::MainPayload { .. }
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// N-UNP-01, damaged head: the same set with the first four bytes of
+/// `movie.rar` wrecked (a repair can still mend it). The `Rar!` gate on
+/// every non-lead volume dropped the whole 19-volume set, so nothing
+/// named it and neither the `.rev` nor the recovery-record rung ran.
+#[test]
+fn a_magic_damaged_main_set_beside_an_extra_stays_packed() {
+    let dir = g2_dir("magic-main");
+    let main = old_style_main(&dir);
+    let mut head = std::fs::read(&main[0]).unwrap();
+    head[..4].copy_from_slice(b"XXXX");
+    std::fs::write(&main[0], head).unwrap();
+    good_extra(&dir, 8_000);
+
+    let o = try_unrar_outcome(&dir, None).expect("the extra unpacked");
+    assert_eq!(o.packed.len(), 1, "the damaged main set is a leftover");
+    assert_eq!(o.packed[0].what, "movie");
+    assert_eq!(o.packed[0].bytes, bytes_of(&main));
+    assert!(o.packed[0].volumes.contains(&main[0]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// N-UNP-01's fix trap, the scoped retry: `retry_leftovers_after_rev`
+/// scopes the retry to the volumes the first pass left packed. When the
+/// head was missing those are `.r00`... only, and a `.rev` rebuild then
+/// puts `movie.rar` back; the retry must still find the group.
+#[test]
+fn the_scoped_retry_finds_a_set_whose_head_was_rebuilt() {
+    let dir = g2_dir("headless-rebuilt");
+    let main = old_style_main(&dir);
+    let head = std::fs::read(&main[0]).unwrap();
+    std::fs::remove_file(&main[0]).unwrap();
+    good_extra(&dir, 8_000);
+    let o = try_unrar_outcome(&dir, None).expect("the extra unpacked");
+    let only: std::collections::HashSet<PathBuf> = o
+        .packed
+        .iter()
+        .flat_map(|g| g.volumes.iter().cloned())
+        .collect();
+    assert!(!only.is_empty(), "the headless set was not recorded");
+    // The `.rev` rung's work, by hand.
+    std::fs::write(&main[0], head).unwrap();
+    let retry = try_unrar_outcome_scoped(&dir, None, Some(&only)).expect("the rebuilt set unpacks");
+    assert!(retry.packed.is_empty());
+    assert_eq!(
+        std::fs::read(dir.join("movie.mkv")).unwrap(),
+        body(80_000, 3)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// N-UNP-01 on the re-extract feed's last rung: a headless main set and
+/// a small broken extra both left. `record_leftovers` seeded only from
+/// `.rar` names, so it recorded the extra (tolerated) and dropped the
+/// main set.
+#[test]
+fn record_leftovers_names_a_headless_main_set_beside_a_broken_extra() {
+    let dir = g2_dir("leftovers-headless");
+    let main = old_style_main(&dir);
+    std::fs::remove_file(&main[0]).unwrap();
+    broken_extra(&dir, 8_000);
+
+    let mut names: Vec<String> = record_leftovers(&dir, false, None)
+        .into_iter()
+        .map(|g| g.what)
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["extra".to_string(), "movie".to_string()]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The lexical half of the trap: `movie.r00` sorts before `movie.rar`
+/// (`'0' < 'a'`), and an old-style set must still lead from `.rar`.
+#[test]
+fn first_rar_volume_leads_an_old_style_set_from_its_rar() {
+    let v: Vec<PathBuf> = ["movie.r01", "movie.r00", "movie.rar"]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    assert_eq!(first_rar_volume(&v), Some(PathBuf::from("movie.rar")));
+    let headless: Vec<PathBuf> = ["movie.r01", "movie.r00"]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    assert_eq!(
+        first_rar_volume(&headless),
+        Some(PathBuf::from("movie.r00"))
+    );
+}

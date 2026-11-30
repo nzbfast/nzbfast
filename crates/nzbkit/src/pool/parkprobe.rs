@@ -50,6 +50,18 @@ pub(super) fn ladder_exhausted(cfg: &PoolConfig, bounces: u32) -> bool {
     cfg.outage_budget.is_some() && bounces >= cfg.cap_probe_bounces
 }
 
+/// Who the yield election counts. F-22: under a live target only
+/// ADMITTED workers can dial, so the election counts those - a parked
+/// ordinal counted as alive once let the sole admitted worker yield to a
+/// fleet that could not probe.
+pub(super) fn electorate<'a>(cfg: &PoolConfig, shared: &'a Shared, idx: usize) -> &'a AtomicUsize {
+    if cfg.live_target.is_some() {
+        &shared.admitted[idx]
+    } else {
+        &shared.alive[idx]
+    }
+}
+
 /// The park-and-probe tail shared by the CAPACITY refusal and the hard
 /// connect outage (issue #16 machinery, generalised): the caller has
 /// decided this server is not granting sessions right now for a reason
@@ -61,6 +73,11 @@ pub(super) fn ladder_exhausted(cfg: &PoolConfig, bounces: u32) -> bool {
 /// parked workers exit and `seal_run` can reach a truthful terminal.
 /// Both the park loop and the ladder select on `finished`, so a dead
 /// server never holds a FINISHED run open (§34/A15).
+///
+/// `down`: the caller parked because its OWN connects kept failing (the
+/// connect-error arm), not on a capacity refusal. Such a parker also
+/// rejoins when the server grants any fresh session after it parked
+/// (B006, see `AuthState::granted`); a capacity yielder does not.
 pub(super) async fn park_or_probe(
     cfg: &PoolConfig,
     ctx: ServerCtx,
@@ -68,20 +85,23 @@ pub(super) async fn park_or_probe(
     finished: &mut tokio::sync::watch::Receiver<bool>,
     bounces: &mut u32,
     connect_failures: &mut u32,
+    down: bool,
 ) -> DialStep {
     // Subscribe BEFORE claiming the yield: an event published between
     // the claim and the subscription must still wake this parker.
     let mut sub = shared.auth[ctx.idx].episode.subscribe();
     let entry_gen = sub.borrow().1;
-    // F-22: under a live target only ADMITTED workers can dial, so the
-    // election counts those - a parked ordinal counted as alive once
-    // let the sole admitted worker yield to a fleet that could not probe.
-    let electorate = if cfg.live_target.is_some() {
-        &shared.admitted[ctx.idx]
-    } else {
-        &shared.alive[ctx.idx]
-    };
-    if shared.auth[ctx.idx].claim_yield(electorate) {
+    // Read before the claim for the same reason: a grant landing
+    // between the two must still count as after this park.
+    let entry_granted = shared.auth[ctx.idx].granted.load(Ordering::Acquire);
+    let electorate = electorate(cfg, shared, ctx.idx);
+    // Never the elected prober (`*bounces > 0`, N-ENG-03 sibling): a
+    // live target that raised `admitted` while the prober slept its
+    // backoff let it win a yield and park still holding the role, and
+    // every newly admitted worker that then missed the yield found the
+    // role taken with `bounces == 0` and quit. The prober walks its
+    // ladder to a verdict.
+    if *bounces == 0 && shared.auth[ctx.idx].claim_yield(electorate) {
         // Park, don't die (issue #16): a ghost-session
         // lease clears in minutes, and a fleet that
         // exited leaves the reopened server to one
@@ -103,16 +123,49 @@ pub(super) async fn park_or_probe(
                 (CapEpisode::Reopened, g) if g > entry_gen => true,
                 // A leftover Dead is as final as a fresh one: the
                 // prober exhausted its horizon for this server.
-                (CapEpisode::Dead, _) => return DialStep::Quit,
+                // The yield is given back on the way out (B004 review):
+                // a Dead that leaves `yielded` over-counting makes every
+                // later `claim_yield` on this server fail, which under a
+                // live target turns the next admitted workers into
+                // stand-down quitters instead of parkers.
+                (CapEpisode::Dead, _) => {
+                    shared.auth[ctx.idx].yielded.fetch_sub(1, Ordering::SeqCst);
+                    return DialStep::Quit;
+                }
                 (CapEpisode::Idle | CapEpisode::Probing | CapEpisode::Reopened, _) => false,
             };
-            if rejoin {
+            // B006: a connect-outage parker's siblings proved the server
+            // reachable again by being granted a session after it parked.
+            // ONE parker per grant (the CAS on `grant_claimed`), and on a
+            // one-dial ladder below: the arm that parks it is also where a
+            // surplus worker over-asking a cap enforced by RST lands - the
+            // NORMAL case on an over-planned account - so waking every
+            // down-parker on every sibling redial, each with a fresh
+            // five-dial ladder, was a standing dial herd against a
+            // provider already at its cap.
+            let granted_wake = down && {
+                let a = &shared.auth[ctx.idx];
+                let g = a.granted.load(Ordering::Acquire);
+                let c = a.grant_claimed.load(Ordering::Acquire);
+                g > entry_granted
+                    && c < g
+                    && a.grant_claimed
+                        .compare_exchange(c, g, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+            };
+            if rejoin || granted_wake {
                 shared.auth[ctx.idx].yielded.fetch_sub(1, Ordering::SeqCst);
                 // A fresh ladder for the rejoin: the pre-park failures
                 // were the episode's, not this worker's, and carrying
                 // them over would bounce a rejoining worker straight
-                // back into the park on its first unlucky dial.
-                *connect_failures = 0;
+                // back into the park on its first unlucky dial. EXCEPT
+                // on a grant wake, which proves only that a SIBLING got
+                // in: one more refused dial and this worker re-parks.
+                *connect_failures = if rejoin {
+                    0
+                } else {
+                    cfg.max_connect_attempts.saturating_sub(1)
+                };
                 // One `watch` send wakes EVERY parker at once, and they
                 // all used to dial on the same tick. Stagger them, from
                 // zero, so the first back in is not delayed.
@@ -133,6 +186,36 @@ pub(super) async fn park_or_probe(
             // 250 ms slice as run_over/backoff_or_finish.
             if shared.draining.load(Ordering::Acquire) {
                 return DialStep::Quit;
+            }
+            // B004 (18 Nov 2026 sweep), two ways the server's non-parked
+            // workers can all leave without publishing an episode event,
+            // either of which stranded the parkers - holding
+            // `workers_live` above zero so `seal_run` never ran. Polled
+            // here so every present and future exit is covered.
+            //
+            // A spent prepaid block is permanent for the run: nothing
+            // this parker could dial would be allowed to read a body.
+            if shared.over_budget(ctx.idx) {
+                shared.auth[ctx.idx].yielded.fetch_sub(1, Ordering::SeqCst);
+                return DialStep::Quit;
+            }
+            // Orphaned: every worker left in the electorate is a parker
+            // (the serving fleet bowed out at the session-attempt ceiling,
+            // say, in a race the bow-out's own Dead publish missed). ONE
+            // parker rejoins per release - the CAS admits one - and it
+            // then serves, walks its own ladder out, or becomes the
+            // prober on its next refusal; each of those reaches a
+            // terminal. Only while `yielded` covers the whole electorate,
+            // so a live non-parked worker always keeps the parkers parked.
+            if shared.auth[ctx.idx]
+                .yielded
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |y| {
+                    (y > 0 && electorate.load(Ordering::SeqCst) <= y).then(|| y - 1)
+                })
+                .is_ok()
+            {
+                *connect_failures = 0;
+                return DialStep::Retry;
             }
             tokio::select! {
                 r = sub.changed() => {

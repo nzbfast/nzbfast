@@ -71,13 +71,24 @@ impl Daemon {
         // under it too: read outside, a resume landing in between was
         // computed away and the queue stuck paused with nothing saying so.
         //
-        // Going offline drops the deadline, as it always has. Coming back
-        // online drops it only when it RESUMES - a
-        // pause that is still standing afterwards was decided after the
-        // outage began (`take_pause_cancel_timer` revoked the claim), and
-        // a "pause for 60 minutes" taken offline must still lift on its
-        // own clock rather than become indefinite (27 Oct 2026 sweep F3).
-        // An offline-owned pause has no deadline to keep: going offline
+        // Going offline drops the deadline only when it CLAIMS the pause
+        // (the queue was running, so there is no deadline worth keeping).
+        // A timed pause already standing when the outage began is not
+        // offline's to claim and keeps its clock: it used to be cleared
+        // here too, and since coming back online leaves an unclaimed
+        // pause standing, "pause for 60 minutes" then became a pause
+        // nothing ever lifted (20 Nov 2026 sweep, daemon-state-3). If
+        // that clock runs out while offline the queue reads unpaused
+        // with `offline` still holding it shut - a state `mode=resume`
+        // reaches too, and the job runner's start gate refuses every
+        // pick while offline whatever the pause flag says.
+        // Coming back online drops it only when it RESUMES - a pause
+        // that is still standing afterwards is one offline never owned:
+        // either it predates the outage, or it was decided during it
+        // (`take_pause_cancel_timer` revoked the claim), and a "pause for
+        // 60 minutes" in either case must still lift on its own clock
+        // rather than become indefinite (27 Oct 2026 sweep F3). An
+        // offline-owned pause has no deadline to keep: going offline
         // cleared it, and every later timed pause revokes the claim.
         {
             let mut until = self.pause_until.lock_ok();
@@ -88,7 +99,7 @@ impl Daemon {
             );
             self.paused.store(paused, Ordering::Relaxed);
             self.paused_by_offline.store(by_offline, Ordering::Relaxed);
-            if want_offline || !paused {
+            if (want_offline && by_offline) || !paused {
                 *until = None;
             }
         }
@@ -317,5 +328,63 @@ fn offline_swap_hook(d: &Arc<Daemon>, want_offline: bool) {
     if let Some((open, release)) = hit {
         open.wait();
         release.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Sweep 20 Nov 2026 daemon-state-3: a TIMED pause taken before the
+    /// outage. Going offline does not claim it (the queue was not
+    /// running), so coming back online leaves it paused - and its
+    /// deadline must still be there, or "pause for 60 minutes" turns
+    /// into a pause nothing ever lifts. The deadline is written by hand
+    /// rather than through `timed_pause`, so no auto-resume worker is
+    /// spawned to disturb the worker census `daemon_shutdown`'s tests
+    /// hold under their own gate.
+    #[test]
+    fn a_timed_pause_from_before_the_outage_keeps_its_deadline() {
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let _rt = rt.enter();
+        let dir =
+            std::env::temp_dir().join(format!("nzbfast-idle-timed-before-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let d = crate::testutil::test_daemon(&dir);
+        let deadline = Instant::now() + Duration::from_secs(3_600);
+        d.paused.store(true, Ordering::Relaxed);
+        *d.pause_until.lock_ok() = Some(deadline);
+
+        d.set_offline(true);
+        assert!(d.paused.load(Ordering::Relaxed));
+        assert!(
+            !d.paused_by_offline.load(Ordering::Relaxed),
+            "a pause already standing is not offline's to claim"
+        );
+        assert_eq!(
+            *d.pause_until.lock_ok(),
+            Some(deadline),
+            "going offline dropped a deadline it did not own"
+        );
+        d.set_offline(false);
+        assert!(d.paused.load(Ordering::Relaxed), "still the user's pause");
+        assert_eq!(
+            *d.pause_until.lock_ok(),
+            Some(deadline),
+            "the timed pause became indefinite across the outage"
+        );
+
+        // Control: a pause offline DID claim still resumes and leaves no
+        // deadline behind.
+        *d.pause_until.lock_ok() = None;
+        d.paused.store(false, Ordering::Relaxed);
+        d.set_offline(true);
+        assert!(d.paused_by_offline.load(Ordering::Relaxed));
+        assert!(d.pause_until.lock_ok().is_none());
+        d.set_offline(false);
+        assert!(!d.paused.load(Ordering::Relaxed));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -170,3 +170,144 @@ it. `entry_count` still answers the sub-stream count. Found by the 9 Nov
 2026 sweep (section C). Tested from `crates/nzbkit-base/src/nameprobe.rs`,
 `sevenz_file_after_a_mid_block_empty_entry_is_extracted`, for the reason
 item 2 gives; against the old span it extracts two of the three files.
+
+## 9. `src/reader.rs` - an empty streamed entry is CRC-checked too
+
+`BlockDecoder::for_each_entries` wrapped an entry in `BoundedReader` +
+`Crc32VerifyingReader` only when `file.has_stream && file.size > 0`, so a
+zero-length entry that HAS a stream got the bare empty reader and its
+declared CRC was never compared - and nzbfast's 7z password probe, handed
+that reader for an encrypted empty entry, read the first wrong password
+as one that opens the archive (Gemini4 sweep VC-10, 10 Nov 2026). The
+gate is now `file.has_stream`, so the verifying reader compares the CRC
+of nothing against the declaration (item 5 made it do that for a
+zero-length stream), and any nonzero declared CRC is refused.
+
+THIS IS ONLY HALF OF THE FIX, and the half that is safe alone: a
+`BoundedReader` of length 0 still returns `Ok(0)` without reading a byte
+from the AES decoder, so an empty entry carries no evidence about the
+password either way. The other half lives in nzbfast, in
+`crates/nzbfast-unpack/src/rarfix/passwords.rs`: the key probe and
+`sevenz_encrypted_entry_names` skip entries of size 0, so the probe
+always tests a password against real ciphertext. Neither half is
+complete without the other; keep both on the next bump.
+
+## 10. `src/reader.rs` - at most 64 coders in a folder
+
+`read_block` bounded a folder's coder count only by the header's own
+length, and `build_decode_stack` and `read_encoded_header` wrap one
+`Box<dyn Read>` per coder with no cap of their own (the 32 in
+`build_decode_stack2` covers only that path). A stored header of a
+couple of MiB declaring 60,000 to 230,000 chained Delta or Copy coders
+therefore built that many nested boxes, and their recursive drop
+overflowed the 2 MiB `nzb-7z-chase` thread's stack: SIGABRT of the whole
+daemon, again on resume. An AES coder at the end of a header folder's
+chain got the same build past nzbfast's packed-header probe, whose
+one-coder rule runs after its AES check. The bind-pair and packed-stream
+scans over such a folder were O(N^2) on top. The parse now refuses more
+than 64 coders per folder (`MAX_CODERS_PER_FOLDER`), the same ceiling
+7-Zip's own folder parser applies, so no archive 7-Zip writes or reads
+is refused. Found by the 18 Nov 2026 Mythos sweep (B172). Tested from
+`crates/nzbkit-base/src/nameprobe.rs`,
+`sevenz_parse_refuses_more_than_64_coders_in_a_folder`, for the reason
+item 2 gives; against the old parse the 65-coder case opens Ok.
+
+## 11. `src/reader.rs` - a closure's stop ends the walk across blocks
+
+`ArchiveReader::for_each_entries` discarded the `bool` the per-block
+decoder returns, so a closure answering `Ok(false)` ("stop") was honoured
+only inside one block and re-entered for the first entry of every later
+block. nzbfast's 7z password probe (`nzbfast-unpack`
+`rarfix/passwords.rs`, `sevenz_password_check_capped`) stops after its
+first data entry: on a non-solid encrypted set it therefore read up to
+its 64 MiB cap once PER BLOCK and took its verdict from the LAST block,
+so a key proven by a small checked first entry could come back Unknown,
+Unverifiable or Fails. The loop now returns as soon as a block reports a
+stop. Every other in-tree caller returns only `Ok(true)` or an error, so
+nothing relied on the old walk. Found by the 18 Nov 2026 Mythos sweep
+(B173). Tested from `crates/nzbkit-base/src/nameprobe.rs`,
+`sevenz_walk_stops_across_blocks_when_the_closure_says_so`, for the
+reason item 2 gives; against the old loop the stopping walk sees both
+blocks.
+
+## 12. `src/reader.rs` - every sub-stream must belong to a file
+
+`read_files_info` refused more streamed files than sub-streams but not
+FEWER. A sub-stream no file claimed left its block at
+`block_first_file_index == 0` in `calculate_stream_map`, which then
+passed the files-range check, and `for_each_entries` decoded that block
+into `files[0]` a second time: a second write over the first file's
+target in `sevenz_pass`, a duplicate child slot in `sevenz_run`. It now
+refuses the mismatch ("fewer streamed files than sub-streams"), as 7-Zip
+does. The check runs in `read_files_info` and not in
+`calculate_stream_map`, so the header-without-kFilesInfo path of item 4
+is untouched. Found by the 19 Nov 2026 Neon sweep (N-UNP-23). Tested
+from `crates/nzbkit-base/src/nameprobe.rs`,
+`fewer_streamed_files_than_substreams_is_refused`; against the old
+reader the archive opens and yields `a.bin` twice.
+
+## 13. `src/reader.rs` - folder CRCs reach their files whatever kSubStreamsInfo says
+
+Two halves of one defect. `read_sub_streams_info` copied a single-stream
+folder's CRC (kUnpackInfo -> kCRC) into the per-file view only inside
+`if nid == K_CRC`, so it happened only when kSubStreamsInfo ALSO carried
+a kCRC. A valid non-solid archive keeps every CRC in kUnpackInfo, has
+nothing left to declare in kSubStreamsInfo and omits that kCRC, so every
+file came out `has_crc = false`: the one-pass direct mapper
+(`crates/nzbkit/src/extract/sevenz_map.rs`) then delivered those bytes
+with no CRC check at all, and the password probe
+(`nzbfast-unpack` `rarfix/passwords.rs`) read a verifiable encrypted
+archive as unverifiable. The walk now runs whether or not the kCRC is
+there. And kSubStreamsInfo itself is OPTIONAL: 7-Zip's reader defaults
+it to one sub-stream per folder, sized and CRC'd by the folder, where
+this reader refused such an archive ("streams but no subStreamsInfo").
+`read_files_info` now parses an empty section (`kEnd` alone) when none
+was given, which is that default built by the same code as a declared
+one. A header with no kFilesInfo keeps its zero-sub-stream blocks (item
+4). Found by the 19 Nov 2026 Neon sweep (N-UNP-25, P1, and its sibling).
+Tested from `crates/nzbkit-base/src/nameprobe.rs`,
+`folder_crcs_reach_the_files_when_substreams_declare_no_crc` (against the
+old reader both files read `has_crc = false`) and
+`an_archive_without_substreams_info_opens_with_its_folder_crcs` (the old
+reader refuses the open; the test also extracts byte-exact and proves a
+flipped payload byte is caught).
+
+## 14. `src/reader.rs` - several sub-streams need their kSize
+
+A block declaring more than one sub-stream (kNumUnpackStream) with kSize
+omitted fell through to the single-size arm and advanced one slot instead
+of N, shifting every later block's size onto the wrong file and leaving
+the last ones at 0 bytes (a silent truncation when there is no CRC).
+7-Zip's writer always emits kSize in that case and its reader refuses the
+header without it; so does this one now. Found by the 19 Nov 2026 Neon
+sweep (N-UNP-24). Tested from `crates/nzbkit-base/src/nameprobe.rs`,
+`substreams_without_their_sizes_are_refused`; against the old reader the
+archive opens with sizes `[26, 0]`.
+
+## 15. `src/reader.rs` - counts are bounded by what the header can carry, and nothing is reserved from a count
+
+Every header count was bounded only by the header's raw length (`limit`)
+and several were then reserved up front, infallibly. A packed header
+decodes to at most 2 MiB (`nameprobe`'s `SEVENZ_END_MAX`) out of a few
+hundred bytes, so: `reserve_exact(num_blocks)` took ~272 MiB (2 Mi
+blocks of 136 bytes) before reading block 0, the files vector ~200 MiB
+(plus its stream map and every caller's index), one complex coder
+declaring two million out-streams 32 MiB of bind pairs, and the
+pack-size and sub-stream vectors tens of MiB more. Now:
+
+- a block costs at least three header bytes and a file at least two (its
+  name's terminator; every writer emits kName), so `num blocks` is
+  bounded by a third of the header and `num files` by half;
+- a folder may declare at most 64 in- and 64 out-streams
+  (`MAX_STREAMS_PER_FOLDER`), 7-Zip's own ceiling;
+- blocks, pack sizes, pack CRCs and sub-stream sizes are PUSHED as they
+  are read, so a count the header cannot back fails on a short read
+  having allocated only what it parsed, and the sub-stream CRC vectors
+  are sized only after kSize has paid for the count;
+- the files vector is reserved fallibly.
+
+Found by the 19 Nov 2026 Neon sweep (N-UNP-26, P1). Tested from
+`crates/nzbkit-base/src/nameprobe.rs`,
+`counts_beyond_what_the_header_can_carry_are_refused_by_name`: each of
+the three declarations fits the old bound and is refused by name now;
+with each old bound restored in turn, the matching assertion fails.

@@ -165,7 +165,7 @@ pub fn copy_file_cow(src: &Path, dst: &Path) -> io::Result<u64> {
         return Ok(sf.metadata()?.len());
     }
 
-    stream_copy(&mut sf, &mut df)
+    copy_file_streaming(&mut sf, &mut df)
 }
 
 /// APFS clone onto a destination this function has ALREADY claimed:
@@ -275,7 +275,7 @@ fn clone_file_into(src: &File, dst: &File) -> bool {
 /// moves its offset (a refused clone does neither). Neither is seeked
 /// here, so a future caller that hands this a used descriptor gets what
 /// it asked for rather than a silent rewind.
-fn stream_copy(src: &mut File, dst: &mut File) -> io::Result<u64> {
+pub fn copy_file_streaming(src: &mut File, dst: &mut File) -> io::Result<u64> {
     use std::io::{Read as _, Write as _};
     let mut buf = vec![0u8; 1 << 20];
     let mut total = 0u64;

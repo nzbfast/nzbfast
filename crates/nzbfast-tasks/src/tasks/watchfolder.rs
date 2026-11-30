@@ -26,12 +26,21 @@ const WATCH_REJECT_DIR: &str = "rejected";
 /// skipped, symlinked directories are not followed (cycle safety), and
 /// the walk stops 6 levels down so a runaway tree costs stats, not the
 /// pass.
-fn watch_scan(root: &std::path::Path, recursive: bool) -> Vec<(PathBuf, String)> {
+///
+/// `None` when the ROOT itself could not be listed - a share that is not
+/// mounted this pass, a folder that went away, a permission fault. That
+/// is not the same answer as an empty folder: an empty listing says the
+/// files are gone, an unreadable root says nothing about them at all, and
+/// the pass must not prune on it (30 Nov 2026 sweep A8). A SUBFOLDER that
+/// will not list is still skipped quietly, as before.
+fn watch_scan(root: &std::path::Path, recursive: bool) -> Option<Vec<(PathBuf, String)>> {
     let mut out = Vec::new();
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
     while let Some((dir, depth)) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) if depth == 0 => return None,
+            Err(_) => continue,
         };
         for e in entries.flatten() {
             let p = e.path();
@@ -63,7 +72,7 @@ fn watch_scan(root: &std::path::Path, recursive: bool) -> Vec<(PathBuf, String)>
             out.push((p, category));
         }
     }
-    out
+    Some(out)
 }
 
 /// Move a rejected .nzb into `<root>/rejected/`, with a `.why.txt`
@@ -434,9 +443,24 @@ async fn watch_pass(
     // the thread for the pass (there is no await anywhere
     // inside it).
     crate::persist::blocking_db(|| {
+        // A root that could not be listed - most often a share that is
+        // not mounted for this pass - tells the pass nothing, so it does
+        // NOTHING: no ingest, no settle bookkeeping and, above all, no
+        // prune below. Pruning on it read every kept file as deleted,
+        // saved watch_seen.json empty, and re-ingested the whole folder
+        // the moment the share came back (30 Nov 2026 sweep A8). Quiet,
+        // because the poll repeats every few seconds while it lasts.
+        let Some(listed) = watch_scan(&dir, recursive) else {
+            tracing::debug!(
+                target: "watch",
+                "{} could not be listed - skipping this pass, nothing pruned",
+                dir.display()
+            );
+            return;
+        };
         {
             let mut this_pass = std::collections::HashMap::new();
-            for (p, category) in watch_scan(&dir, recursive) {
+            for (p, category) in listed {
                 // A file that already failed is skipped until
                 // its mtime or size changes (re-saving it is
                 // the user's retry).
@@ -450,6 +474,22 @@ async fn watch_pass(
                 // reads - and never lands in watch_failed as an
                 // "already queued" warning it does not deserve.
                 if watch_seen.get(&p).is_some_and(|(t, l, _)| (*t, *l) == sig) {
+                    continue;
+                }
+                // Already failed and unchanged since: skipped, and
+                // BEFORE the completeness read. This test used to sit
+                // below it, so every file on the failed list - a
+                // truncated drop, a rejected one, an "already queued"
+                // file on a share that refuses the unlink - was read
+                // whole on every 5 s pass only to be skipped, over an
+                // SMB/NFS share as often as not (30 Nov 2026 sweep
+                // item 17). Same signature, same answer: re-saving the
+                // file is still the user's retry.
+                if d.watch_failed
+                    .lock_ok()
+                    .get(&p)
+                    .is_some_and(|(t, l, _, _)| (*t, *l) == sig)
+                {
                     continue;
                 }
                 // Completeness is now the gate, and stillness
@@ -488,13 +528,6 @@ async fn watch_pass(
                             p.display()
                         );
                     }
-                    continue;
-                }
-                if d.watch_failed
-                    .lock_ok()
-                    .get(&p)
-                    .is_some_and(|(t, l, _, _)| (*t, *l) == sig)
-                {
                     continue;
                 }
                 if let Ok(bytes) = std::fs::read(&p) {
@@ -755,6 +788,7 @@ async fn watch_pass(
 #[cfg(test)]
 mod tests {
     use super::{WATCH_REJECT_DIR, quarantine_rejected};
+    use crate::MutexExt;
 
     /// The 31 Aug 2026 rename-occupancy census: the ladder above is
     /// looking for a FREE name, and `Path::exists` answers whether one
@@ -950,5 +984,166 @@ mod tests {
              zero-byte reject is what the ladder then steps past for good"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 30 Nov 2026 sweep A8: one pass over a watch root that cannot be
+    /// listed - an SMB/NFS share that is not mounted right now - prunes
+    /// neither the keep-mode seen set nor the failed list.
+    ///
+    /// Before the fix every `p.exists()` came back false on such a pass,
+    /// `watch_seen.json` was saved empty, and when the share returned
+    /// every kept .nzb read as new: re-downloaded, or a flood of "already
+    /// downloaded" warnings. A file that is really gone from a folder that
+    /// DID list is still pruned, which is the second half here.
+    #[tokio::test]
+    async fn an_unlistable_watch_root_prunes_nothing() {
+        let base =
+            std::env::temp_dir().join(format!("nzbfast-watch-unmounted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let spool = base.join("spool");
+        std::fs::create_dir_all(&spool).unwrap();
+        let root = base.join("share");
+        std::fs::create_dir_all(&root).unwrap();
+        let kept = root.join("kept.nzb");
+        let failed = root.join("failed.nzb");
+        std::fs::write(&kept, b"<nzb></nzb>").unwrap();
+        std::fs::write(&failed, b"not an nzb").unwrap();
+
+        let d = crate::testutil::test_daemon(&spool);
+        let seen_path = spool.join("watch_seen.json");
+        let sig = super::watch_sig(&kept).expect("sig");
+        let mut watch_seen = std::collections::HashMap::new();
+        watch_seen.insert(kept.clone(), (sig.0, sig.1, "sha".to_string()));
+        let fsig = super::watch_sig(&failed).expect("sig");
+        d.watch_failed_insert(
+            failed.clone(),
+            (fsig.0, fsig.1, "rejected".to_string(), String::new()),
+        );
+        let mut prev_pass = std::collections::HashMap::new();
+
+        // The share is not there for one pass.
+        let away = base.join("share.unmounted");
+        std::fs::rename(&root, &away).unwrap();
+        super::watch_pass(
+            &d,
+            root.clone(),
+            false,
+            &mut prev_pass,
+            &mut watch_seen,
+            &seen_path,
+        )
+        .await;
+        assert!(
+            watch_seen.contains_key(&kept),
+            "an unlistable root emptied the keep-mode seen set"
+        );
+        assert!(
+            !seen_path.exists(),
+            "watch_seen.json was saved on a pass that could see nothing"
+        );
+        assert!(
+            d.watch_failed.lock_ok().contains_key(&failed),
+            "an unlistable root emptied the failed list"
+        );
+
+        // ...it comes back, and the kept file is still recognised. Then a
+        // real delete from a folder that lists is pruned as it always was.
+        std::fs::rename(&away, &root).unwrap();
+        std::fs::remove_file(&kept).unwrap();
+        std::fs::remove_file(&failed).unwrap();
+        super::watch_pass(
+            &d,
+            root.clone(),
+            false,
+            &mut prev_pass,
+            &mut watch_seen,
+            &seen_path,
+        )
+        .await;
+        assert!(
+            !watch_seen.contains_key(&kept),
+            "a file deleted from a listable folder was kept in the seen set"
+        );
+        assert!(
+            !d.watch_failed.lock_ok().contains_key(&failed),
+            "a file deleted from a listable folder was kept in the failed list"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 30 Nov 2026 sweep item 17: a file already on the failed list, and
+    /// unchanged since, is skipped before anything reads it.
+    ///
+    /// The skip used to sit below the completeness read, so every failed
+    /// file was read whole on every pass. What made that visible from
+    /// outside is the relabel: an entry the pass did not need to look at
+    /// was read, found to have no closing tag, and - once two passes had
+    /// seen the same signature - rewritten from its real reason to
+    /// "truncated". On unix the second half proves the read itself is
+    /// gone: a failed file the daemon cannot open keeps its reason too.
+    #[tokio::test]
+    async fn a_failed_file_is_skipped_before_it_is_read() {
+        let base =
+            std::env::temp_dir().join(format!("nzbfast-watch-failskip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let spool = base.join("spool");
+        std::fs::create_dir_all(&spool).unwrap();
+        let root = base.join("watch");
+        std::fs::create_dir_all(&root).unwrap();
+        let failed = root.join("failed.nzb");
+        std::fs::write(&failed, b"not an nzb").unwrap();
+        let unreadable = root.join("unreadable.nzb");
+        std::fs::write(&unreadable, b"<nzb></nzb>").unwrap();
+
+        let d = crate::testutil::test_daemon(&spool);
+        let seen_path = spool.join("watch_seen.json");
+        for p in [&failed, &unreadable] {
+            let s = super::watch_sig(p).expect("sig");
+            d.watch_failed_insert(p.clone(), (s.0, s.1, "rejected".to_string(), String::new()));
+        }
+        #[cfg(unix)]
+        let unix_arm = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+            // A root runner reads through the mode bits; that arm then
+            // proves nothing and is skipped rather than read as a pass.
+            std::fs::read(&unreadable).is_err()
+        };
+        #[cfg(not(unix))]
+        let unix_arm = false;
+
+        let mut prev_pass = std::collections::HashMap::new();
+        let mut watch_seen = std::collections::HashMap::new();
+        // Two passes: the second is the one that sees a settled signature.
+        for _ in 0..2 {
+            super::watch_pass(
+                &d,
+                root.clone(),
+                false,
+                &mut prev_pass,
+                &mut watch_seen,
+                &seen_path,
+            )
+            .await;
+        }
+        let reason = |p: &std::path::Path| d.watch_failed.lock_ok().get(p).map(|v| v.2.clone());
+        assert_eq!(
+            reason(&failed).as_deref(),
+            Some("rejected"),
+            "an unchanged failed file was read again and relabelled"
+        );
+        if unix_arm {
+            assert_eq!(
+                reason(&unreadable).as_deref(),
+                Some("rejected"),
+                "an unchanged failed file was opened again"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o644));
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

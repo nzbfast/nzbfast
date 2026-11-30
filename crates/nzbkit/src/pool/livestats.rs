@@ -261,6 +261,12 @@ pub(super) const MISSING_BURST: u64 = 25;
 /// means the pool is fighting slow articles hard enough to show.
 pub(super) const RACE_BURST: u64 = 12;
 
+/// The whole seconds a burst window judged at `now` covered (B016): the
+/// span its marker, dated at the window's opening, claims.
+pub(super) fn burst_span_secs(opened: u64, now: u64) -> u64 {
+    (now.saturating_sub(opened) / 1000).max(1)
+}
+
 /// Unix milliseconds now, or 0 if the clock is before the epoch.
 ///
 /// Wall-clock and not monotonic on purpose: these stamps are laid on
@@ -698,6 +704,12 @@ impl LiveStats {
     /// thing it measures. A poisoned ring is not worth a panic in a
     /// download worker, so it is simply skipped.
     pub fn note(&self, idx: usize, kind: &'static str, detail: impl Into<String>) {
+        self.note_at(idx, kind, detail, now_ms());
+    }
+
+    /// [`Self::note`] dated `at_ms` rather than now: a burst marker is
+    /// placed where its window OPENED (B016).
+    fn note_at(&self, idx: usize, kind: &'static str, detail: impl Into<String>, at_ms: u64) {
         let Some(host) = self.servers.get(idx).map(|s| s.host.clone()) else {
             return;
         };
@@ -708,7 +720,7 @@ impl LiveStats {
             ring.pop_front();
         }
         ring.push_back(PoolEvent {
-            at_ms: now_ms(),
+            at_ms,
             host,
             kind,
             detail: detail.into(),
@@ -720,6 +732,11 @@ impl LiveStats {
     /// (duplicate racing). Same ring, empty host; the dashboard shows
     /// these without a server name.
     pub fn note_run(&self, kind: &'static str, detail: impl Into<String>) {
+        self.note_run_at(kind, detail, now_ms());
+    }
+
+    /// [`Self::note_run`] dated `at_ms` (B016, as [`Self::note_at`]).
+    pub(super) fn note_run_at(&self, kind: &'static str, detail: impl Into<String>, at_ms: u64) {
         let Ok(mut ring) = self.events.lock() else {
             return;
         };
@@ -727,7 +744,7 @@ impl LiveStats {
             ring.pop_front();
         }
         ring.push_back(PoolEvent {
-            at_ms: now_ms(),
+            at_ms,
             host: String::new(),
             kind,
             detail: detail.into(),
@@ -760,24 +777,59 @@ impl LiveStats {
         if now.saturating_sub(opened) < BURST_WINDOW_MS {
             return;
         }
-        // Window closed; one racer re-anchors it and judges the burst.
+        self.close_missing_window(idx, opened, now);
+    }
+
+    /// Close server `idx`'s missing window opened at `opened` and judge
+    /// it: [`Self::note_missing_burst`] once a later miss finds it past
+    /// [`BURST_WINDOW_MS`], [`Self::flush_bursts`] at the end of the run;
+    /// one racer wins the re-anchoring CAS and judges.
+    ///
+    /// B016 (18 Nov 2026 sweep): a window used to be judged only by the
+    /// NEXT miss after it closed, and labelled "in the last 10 seconds"
+    /// whenever that came. So a burst that ended inside one window was
+    /// never reported (the run's last misses have no successor), and 30
+    /// misses followed by one more twenty minutes later were reported,
+    /// at the later moment, as a ten-second burst. Now the marker is
+    /// placed where the window OPENED and says the span it covered, and
+    /// the trailing window is judged when the run drains. (A first
+    /// version dropped a window judged late; review pointed out that lost
+    /// a real burst followed by quiet, which is worse than a long label.)
+    fn close_missing_window(&self, idx: usize, opened: u64, now: u64) {
+        let Some(s) = self.servers.get(idx) else {
+            return;
+        };
         if s.missing_note_at
             .compare_exchange(opened, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
         {
             return;
         }
+        let count = s.articles_missing.load(Ordering::Relaxed);
         let since = count.saturating_sub(s.missing_at_note.swap(count, Ordering::Relaxed));
         if since >= MISSING_BURST {
-            self.note(
+            let secs = burst_span_secs(opened, now);
+            self.note_at(
                 idx,
                 "missing",
                 format!(
-                    "{since} articles missing from this server in the last \
-                     {} seconds",
-                    BURST_WINDOW_MS / 1000
+                    "{since} articles missing from this server in the {secs} seconds from here"
                 ),
+                opened,
             );
+        }
+    }
+
+    /// Judge every server's open missing window now, whatever its age
+    /// (a late one is dated where it opened) - the end-of-run half of
+    /// B016, called when the pool drains.
+    pub(super) fn flush_bursts(&self) {
+        let now = now_ms();
+        for (idx, s) in self.servers.iter().enumerate() {
+            let opened = s.missing_note_at.load(Ordering::Relaxed);
+            if opened != 0 {
+                self.close_missing_window(idx, opened, now);
+            }
         }
     }
 

@@ -121,7 +121,7 @@
                                 <RadioButton x:Name="SplitSize" GroupName="split" Checked="OnSplitChanged" />
                                 <TextBox x:Name="VolumeSizeBox" Margin="28,0,0,0" LostFocus="OnVolumeSizeCommitted" />
                                 <RadioButton x:Name="SplitCount" GroupName="split" Checked="OnSplitChanged" />
-                                <NumberBox x:Name="VolumeCountBox" Margin="28,0,0,0" Minimum="1" Maximum="9999"
+                                <NumberBox x:Name="VolumeCountBox" Margin="28,0,0,0" Minimum="2" Maximum="9999"
                                            SpinButtonPlacementMode="Compact" ValueChanged="OnVolumeCountChanged" />
 
                                 <ComboBox x:Name="CompressionBox" HorizontalAlignment="Stretch" Margin="0,6,0,0"
@@ -161,7 +161,7 @@
                                                 Orientation="Horizontal" Spacing="4" />
                                 </Grid>
                                 <RadioButton x:Name="RecByCount" GroupName="precovery" Checked="OnRecoveryModeChanged" />
-                                <NumberBox x:Name="RecCountBox" Margin="28,0,0,0" Minimum="0" Maximum="65535"
+                                <NumberBox x:Name="RecCountBox" Margin="28,0,0,0" Minimum="0" Maximum="32768"
                                            SpinButtonPlacementMode="Compact" ValueChanged="OnRecoveryCountChanged" />
                                 <RadioButton x:Name="RecBySize" GroupName="precovery" Checked="OnRecoveryModeChanged" />
                                 <TextBox x:Name="RecSizeBox" Margin="28,0,0,0" LostFocus="OnRecoverySizeCommitted" />

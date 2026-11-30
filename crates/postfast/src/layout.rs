@@ -238,6 +238,11 @@ pub enum GenError {
     /// directory, so one overwrites the other and the expectation could
     /// not say which won.
     RecoveryNameCollidesWithSibling(String),
+    /// The companion sidecar's name (`[companion] sfv_name` / `nfo_name`)
+    /// equals a posted payload or recovery file's. The sidecar is written
+    /// last, so it overwrote that file on disk and the expectation carried
+    /// two entries under one name (Gemini 4 sweep PF-26).
+    CompanionNameCollides(String),
 }
 
 impl std::fmt::Display for GenError {
@@ -292,6 +297,12 @@ impl std::fmt::Display for GenError {
                  a [source] file named the same as the set it would be covered by (or as \
                  another recovery file, under F6's competing set) is two files under one \
                  name on the wire"
+            ),
+            Self::CompanionNameCollides(n) => write!(
+                f,
+                "the companion file {n:?} has the name of a file already in the post (the \
+                 payload or the recovery set), so writing it replaces that file and the \
+                 expected tree names two files as one; choose another companion name"
             ),
             Self::RecoveryNameCollidesWithSibling(n) => write!(
                 f,
@@ -602,6 +613,11 @@ fn build(
     // the recovery files joined.
     let companion = companion::build(profile, &all[..payload_files]);
     if let Some(c) = &companion {
+        // Against EVERYTHING posted so far - payload, split parts and the
+        // recovery files just pushed - not the payload alone (PF-26).
+        if all.iter().any(|s| s.rel == c.name) {
+            return Err(GenError::CompanionNameCollides(c.name.clone()));
+        }
         all.push(assemble::SourceFile {
             rel: c.name.clone(),
             base: c.name.clone(),
@@ -1106,7 +1122,16 @@ fn refuse_unimplemented_planes(p: &Profile) -> Result<(), GenError> {
             "nothing yet: a sidecar over an archive lists VOLUME names, and a successful              unpack spends the volumes, so what the sidecar names is absent from the end              state by construction. The expectation has to say what that means first",
         ));
     }
-    if p.recovery.kind == RecoveryKind::None && p.recovery != Default::default() {
+    // A P10 decoy is the one selection that needs no set:
+    // `crate::recovery::build` builds a set-less decoy on purpose, as the
+    // purest form of the row, so it is cleared before the comparison
+    // and everything else still has to bring a set (Mythos 18 Nov sweep
+    // B154).
+    let selected = crate::profile::Recovery {
+        decoy: None,
+        ..p.recovery.clone()
+    };
+    if p.recovery.kind == RecoveryKind::None && selected != Default::default() {
         return Err(no(
             "[recovery] with kind = \"none\"".into(),
             "nothing: a recovery selection needs a set to carry it, so set kind = \"par2\"",
@@ -1271,6 +1296,34 @@ article_bytes = 1024
         );
     }
 
+    /// Gemini 4 sweep PF-26: the companion sidecar's name is checked
+    /// against everything posted, so it cannot replace a payload file, and
+    /// a hostile FileDesc name cannot be one of the set's own file names.
+    #[test]
+    fn a_companion_or_hostile_name_on_a_posted_name_is_refused() {
+        // (A sidecar on a PAYLOAD name the schema already refuses.)
+        let text = "[layout]\nname = \"t\"\nseed = 1\n\n\
+                    [source]\nfiles = [{ name = \"movie.bin\", bytes = 24000 }]\n\n\
+                    [recovery]\nkind = \"par2\"\nredundancy_pct = 10\n\n\
+                    [companion]\nsfv = true\nsfv_name = \"movie.par2\"\n";
+        let e = generate(&Profile::parse(text).expect("test profile parses"))
+            .expect_err("a sidecar on the index's name");
+        assert!(
+            matches!(e, GenError::CompanionNameCollides(ref n) if n == "movie.par2"),
+            "got {e}"
+        );
+        let text = "[layout]\nname = \"t\"\nseed = 1\n\n\
+                    [source]\nfiles = [{ name = \"movie.bin\", bytes = 24000 }]\n\n\
+                    [recovery]\nkind = \"par2\"\nredundancy_pct = 10\n\
+                    hostile_names = [\"movie.par2\"]\n";
+        let e = generate(&Profile::parse(text).expect("test profile parses"))
+            .expect_err("a hostile name on the index's name");
+        assert!(
+            e.to_string().contains("recovery set's own files"),
+            "got {e}"
+        );
+    }
+
     /// Every article decodes back to the source bytes at the offset it
     /// claims, so the layout the mock serves really is the payload.
     #[test]
@@ -1339,6 +1392,36 @@ article_bytes = 1024
         assert!(l.chaos.missing.is_empty());
         assert!(l.chaos.corrupt.is_empty());
         assert!(l.second.is_empty());
+    }
+
+    /// Mythos 18 Nov sweep B154: a P10 decoy with no real set beside it
+    /// is the shape `recovery::build` documents as reachable and tests
+    /// directly, and the refusal below stopped the one public entry
+    /// point from ever reaching it. A decoy is the one recovery
+    /// selection that needs no set; anything else beside `kind = "none"`
+    /// is still refused.
+    #[test]
+    fn a_decoy_with_no_set_generates_through_the_public_entry_point() {
+        const DECOY: &str = "[recovery]\ndecoy = { name = \"extras.par2\", bytes = 3072 }\n";
+        let l = built(&format!("{BASELINE}\n{DECOY}"));
+        let par2: Vec<&str> = l
+            .files
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .filter(|n| n.ends_with(".par2"))
+            .collect();
+        assert_eq!(par2, vec!["extras.par2"], "exactly the decoy is posted");
+        assert!(
+            l.expect.files.iter().any(|(n, _)| n == "extras.par2"),
+            "the decoy arrives"
+        );
+
+        // The exemption is the decoy's alone: a decoy beside another
+        // set-less selection is still refused by name.
+        let p = Profile::parse(&format!("{BASELINE}\n{DECOY}zero_byte_member = true\n"))
+            .expect("profile parses");
+        let msg = generate(&p).expect_err("must be refused").to_string();
+        assert!(msg.contains("recovery selection needs a set"), "{msg}");
     }
 
     /// Every plane a later stage owns is refused by name. Silently

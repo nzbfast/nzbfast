@@ -321,3 +321,24 @@ async fn a_bracketed_ipv6_proxy_address_is_dialled() {
         );
     }
 }
+
+/// NP-11: a `bind_ip` written in its IPv4-mapped spelling passes the
+/// kill switch (which compares canonically) and must then dial the IPv4
+/// target it means. Uncanonicalized, the family filter read it as v6 and
+/// dropped every A record, so an IPv4-only provider was undialable.
+#[tokio::test]
+async fn an_ipv4_mapped_bind_ip_dials_an_ipv4_provider() {
+    let srv = MockServer::start(std::collections::HashMap::new(), Chaos::default()).await;
+    let mut sc = srv.server_config();
+    sc.host = "127.0.0.1".into();
+    sc.bind_ip = Some("::ffff:127.0.0.1".into());
+    let (conn, _) = Connection::connect(&sc)
+        .await
+        .expect("the mapped spelling is the v4 bind it means");
+    conn.quit().await;
+    assert_eq!(
+        parse_bind_ip(" ::ffff:10.8.0.2 ").unwrap(),
+        "10.8.0.2".parse::<std::net::IpAddr>().unwrap()
+    );
+    assert!(parse_bind_ip("not-an-ip").is_err());
+}

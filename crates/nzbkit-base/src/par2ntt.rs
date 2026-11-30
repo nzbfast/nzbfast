@@ -727,7 +727,7 @@ fn leaf_dense(
     // (-20-25%), wall 4.21-4.64 -> 3.51-4.00 against turbo's 12.4
     // (the review's `ntt-layout.patch`, 5 Sep 2026).
     let pack_enabled = gf16::PreparedSources::enabled()
-        && std::env::var("NZBFAST_NTT_PLANAR").ok().as_deref() != Some("0")
+        && planar_knob_on()
         && w.is_multiple_of(32)
         && !cptrs.is_empty()
         // A FULL leaf: all 256 convolution sources plus x0 at the 512-word
@@ -1117,6 +1117,14 @@ fn eval(
             std::sync::atomic::Ordering::Relaxed,
         );
     }
+}
+
+/// `NZBFAST_NTT_PLANAR` read ONCE. It was read per leaf transform, inside
+/// `FlatPlan::transform`, through the process-wide environment lock
+/// (Gemini 4 sweep PF-11); every other knob in this module is cached.
+fn planar_knob_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NZBFAST_NTT_PLANAR").ok().as_deref() != Some("0"))
 }
 
 #[cfg(test)]

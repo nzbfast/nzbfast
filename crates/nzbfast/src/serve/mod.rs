@@ -22,8 +22,8 @@ use crate::MutexExt;
 // `serve::ServeOpts` path in the bin and in `crates/nzbfast-ffi` alive.
 pub use nzbfast_daemon::{
     HTTP_IDLE_TICK, RunStop, SLOW_STORAGE_PAUSE_DEFAULT, STOP_BASELINE, STOP_EPOCH, ServeOpts,
-    arm_embedded_stop, census_daemon, epoch_secs, live_aux_threads, live_daemons, parse_size,
-    request_stop, spawn_aux, stop_notify,
+    arm_embedded_stop, census_daemon, epoch_secs, live_aux_threads, live_daemons, parse_byte_size,
+    parse_size, request_stop, spawn_aux, stop_notify,
 };
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};

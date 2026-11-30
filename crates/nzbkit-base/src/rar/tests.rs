@@ -334,6 +334,225 @@ fn v5_bases_flag_a_self_contradictory_chain() {
     assert!(map.contradiction, "disagreeing neighbours must be reported");
 }
 
+/// EE-05: crafted store headers whose first piece claims nearly
+/// `u64::MAX` bytes of a 499-byte file. The forward step's add fits, so
+/// the second piece got a base of `u64::MAX - 500`, and the router's
+/// `base + piece_off` and the settle tiling's `at += len` then wrapped.
+/// The map must call such a chain contradictory instead of placing it.
+#[test]
+fn v5_bases_refuse_a_piece_that_overruns_its_file_or_u64() {
+    fn piece(split_before: bool, split_after: bool, data_len: u64) -> FileEntry {
+        FileEntry {
+            name: "x.bin".into(),
+            unpacked_size: 499,
+            method: Method::Store,
+            encrypted: false,
+            crypt: None,
+            file_crc: None,
+            hash: None,
+            is_dir: false,
+            size_unknown: false,
+            split_before,
+            split_after,
+            data_off: 0,
+            data_len,
+        }
+    }
+    let m0 = VolumeMapper::synthetic(u64::MAX, vec![piece(false, true, u64::MAX - 500)]);
+    let m1 = VolumeMapper::synthetic(1000, vec![piece(true, false, 1000)]);
+    let map = ArchiveMap::resolve_indexed(&[(0, &m0), (1, &m1)]);
+    assert!(
+        map.contradiction,
+        "a piece past its file's end placed: {:?}",
+        map.bases
+    );
+    // The same overflow on a packed piece, which is not measured against
+    // `unpacked_size` - only the u64 wrap is a contradiction there.
+    let mut p0 = piece(false, true, u64::MAX - 500);
+    let mut p1 = piece(true, false, 1000);
+    p0.method = Method::Compressed;
+    p1.method = Method::Compressed;
+    let m0 = VolumeMapper::synthetic(u64::MAX, vec![p0]);
+    let m1 = VolumeMapper::synthetic(1000, vec![p1]);
+    let map = ArchiveMap::resolve_indexed(&[(0, &m0), (1, &m1)]);
+    assert!(
+        map.contradiction,
+        "a wrapping piece placed: {:?}",
+        map.bases
+    );
+}
+
+/// B051 (18 Nov 2026 sweep): the link pass's name test is by index,
+/// not a re-count per entry. These pin that the ANSWER did not move.
+fn split_piece(name: &str, split_before: bool, split_after: bool, off: u64, len: u64) -> FileEntry {
+    FileEntry {
+        name: name.into(),
+        unpacked_size: 1_000,
+        method: Method::Store,
+        encrypted: false,
+        crypt: None,
+        file_crc: None,
+        hash: None,
+        is_dir: false,
+        size_unknown: false,
+        split_before,
+        split_after,
+        data_off: off,
+        data_len: len,
+    }
+}
+
+#[test]
+fn resolve_indexed_links_a_name_only_when_unique_on_both_sides() {
+    // A unique split name links: the second piece gets the first's length.
+    let m0 = VolumeMapper::synthetic(1_000, vec![split_piece("a.bin", false, true, 0, 400)]);
+    let m1 = VolumeMapper::synthetic(1_000, vec![split_piece("a.bin", true, true, 0, 300)]);
+    let map = ArchiveMap::resolve_indexed(&[(0, &m0), (1, &m1)]);
+    assert_eq!(map.bases.get(&(1, 0)), Some(&400), "{:?}", map.bases);
+    assert!(!map.contradiction);
+
+    // Duplicated in volume A: no link, so the continuation has no base.
+    let m0d = VolumeMapper::synthetic(
+        1_000,
+        vec![
+            split_piece("a.bin", false, true, 0, 400),
+            split_piece("a.bin", false, true, 400, 100),
+        ],
+    );
+    let map = ArchiveMap::resolve_indexed(&[(0, &m0d), (1, &m1)]);
+    assert_eq!(map.bases.get(&(1, 0)), None, "{:?}", map.bases);
+
+    // Duplicated in volume B: no link either.
+    let m1d = VolumeMapper::synthetic(
+        1_000,
+        vec![
+            split_piece("a.bin", true, true, 0, 300),
+            split_piece("a.bin", true, true, 300, 100),
+        ],
+    );
+    let map = ArchiveMap::resolve_indexed(&[(0, &m0), (1, &m1d)]);
+    assert_eq!(map.bases.get(&(1, 0)), None, "{:?}", map.bases);
+    assert_eq!(map.bases.get(&(1, 1)), None, "{:?}", map.bases);
+
+    // A B-side match that does not continue (no split_before) starts a
+    // new file at 0 and must not be linked to A's piece.
+    let m1n = VolumeMapper::synthetic(1_000, vec![split_piece("a.bin", false, true, 0, 300)]);
+    let map = ArchiveMap::resolve_indexed(&[(0, &m0), (1, &m1n)]);
+    assert_eq!(map.bases.get(&(1, 0)), Some(&0), "{:?}", map.bases);
+    assert!(
+        !map.contradiction,
+        "an unlinked new file read as a contradiction"
+    );
+
+    // Not adjacent: no link across the gap.
+    let map = ArchiveMap::resolve_indexed(&[(0, &m0), (2, &m1)]);
+    assert_eq!(map.bases.get(&(1, 0)), None, "{:?}", map.bases);
+}
+
+/// Two parsed volumes that both declare RAR5 volume number u64::MAX
+/// sort adjacent, and the adjacency test added 1 to that number
+/// unchecked - a panic under the routing lock wherever overflow checks
+/// are on (20 Nov 2026 sweep wire-parsers-3). There is no volume after
+/// u64::MAX, so the pair is simply not adjacent.
+#[test]
+fn resolve_indexed_survives_a_declared_volume_number_of_u64_max() {
+    let m0 = VolumeMapper::synthetic(1_000, vec![split_piece("a.bin", false, true, 0, 400)]);
+    let m1 = VolumeMapper::synthetic(1_000, vec![split_piece("a.bin", true, true, 0, 300)]);
+    let map = ArchiveMap::resolve_indexed(&[(u64::MAX, &m0), (u64::MAX, &m1)]);
+    assert_eq!(map.bases.get(&(1, 0)), None, "{:?}", map.bases);
+    // The top pair that IS adjacent still links.
+    let map = ArchiveMap::resolve_indexed(&[(u64::MAX - 1, &m0), (u64::MAX, &m1)]);
+    assert_eq!(map.bases.get(&(1, 0)), Some(&400), "{:?}", map.bases);
+}
+
+/// B051: 50,000 crafted split_after headers with long shared-prefix
+/// names. The re-count per entry was n^2 = 2.5 * 10^9 200-byte compares
+/// per resolve, under the routing lock. The bound is generous on
+/// purpose - the indexed pass is milliseconds - so load cannot make it
+/// flake. NEGATIVE CONTROL, run: the old per-entry count blows through
+/// it.
+#[test]
+fn resolve_indexed_is_linear_in_crafted_split_headers() {
+    let prefix = "x".repeat(190);
+    let n = 50_000u64;
+    let a: Vec<FileEntry> = (0..n)
+        .map(|i| split_piece(&format!("{prefix}{i:010}"), false, true, i, 0))
+        .collect();
+    let last = format!("{prefix}{:010}", n - 1);
+    let m0 = VolumeMapper::synthetic(n, a);
+    let m1 = VolumeMapper::synthetic(1_000, vec![split_piece(&last, true, true, 0, 10)]);
+    let started = std::time::Instant::now();
+    let map = ArchiveMap::resolve_indexed(&[(0, &m0), (1, &m1)]);
+    let took = started.elapsed();
+    assert!(
+        took < std::time::Duration::from_secs(20),
+        "resolve took {took:?}"
+    );
+    assert_eq!(
+        map.bases.get(&(1, 0)),
+        Some(&0),
+        "the one real pair still links"
+    );
+}
+
+/// B048 (18 Nov 2026 sweep): a volume of encrypted store entries each
+/// carrying a FRESH salt made the mapper run one PBKDF2 per entry inside
+/// the parse loop (2^24 rounds each at the format's ceiling), under the
+/// extractor's routing lock. The mapper now derives for at most
+/// `MAPPER_KDF_BUDGET` distinct (salt, count) pairs per volume and maps
+/// the rest with their verdict moved to finish. Check-less entries, so
+/// no check can veto and every entry would otherwise be derived.
+/// NEGATIVE CONTROL, run: with the budget lifted the count reads 16.
+#[test]
+fn rar5_mapper_derives_for_a_bounded_number_of_distinct_salts() {
+    let files: Vec<fixtures::EncFile> = (0..16u8)
+        .map(|i| {
+            let mut f = fixtures::encrypt_file("b048 poster", b"0123456789", 40 + i);
+            f.no_check = true;
+            f
+        })
+        .collect();
+    let names: Vec<String> = (0..16).map(|i| format!("f{i:02}.bin")).collect();
+    let pieces: Vec<_> = files
+        .iter()
+        .zip(&names)
+        .map(|(f, n)| (n.as_str(), f, 0..f.cipher.len(), false, false))
+        .collect();
+    let vol = fixtures::rar5_volume_enc(&pieces, None);
+    let before = crate::rarcrypt::KDF_RUNS.with(|n| n.get());
+    let mut m = VolumeMapper::with_password(vol.len() as u64, Some("b048 mapper only".into()));
+    m.feed(0, &vol);
+    let runs = crate::rarcrypt::KDF_RUNS.with(|n| n.get()) - before;
+    assert_eq!(m.blocker, None, "a deferred entry must stay mappable");
+    assert_eq!(m.entries.len(), 16);
+    assert!(
+        runs <= 2,
+        "{runs} KDFs run under the parse loop for 16 salts"
+    );
+}
+
+/// B048's control: the veto the budget keeps. An honest single-salt set
+/// under a WRONG password still answers BadPassword at map time, however
+/// many entries repeat the salt.
+#[test]
+fn rar5_wrong_password_on_a_single_salt_set_still_vetoes() {
+    let f = fixtures::encrypt_file("b048 right", b"single-salt payload", 77);
+    let names: Vec<String> = (0..6).map(|i| format!("s{i}.bin")).collect();
+    let pieces: Vec<_> = names
+        .iter()
+        .map(|n| (n.as_str(), &f, 0..f.cipher.len(), false, false))
+        .collect();
+    let vol = fixtures::rar5_volume_enc(&pieces, None);
+    let mut m = VolumeMapper::with_password(vol.len() as u64, Some("b048 wrong".into()));
+    m.feed(0, &vol);
+    assert_eq!(m.blocker, Some(MapBlocker::BadPassword));
+    // ...and the right one maps every entry.
+    let mut m = VolumeMapper::with_password(vol.len() as u64, Some("b048 right".into()));
+    m.feed(0, &vol);
+    assert_eq!(m.blocker, None);
+    assert_eq!(m.entries.len(), 6);
+}
+
 #[test]
 fn v4_single_and_split() {
     let data = payload(120_000, 5);
@@ -2423,4 +2642,37 @@ fn v5_extra_record_sizes_past_u32_are_refused_on_every_target() {
         ),
         _ => panic!("expected a file block"),
     }
+}
+
+/// A RAR5 file copy (`rar -oi`) or hard link (`rar -oh`) reads as an
+/// empty stored entry with a non-zero size, and its bytes are another
+/// member's - so the mapper stops on it with `LinkEntry` and the set goes
+/// to the disk pass that writes it (30 Nov 2026 ruling on sweep A17). A
+/// symlink keeps the handling it had: no blocker of its own. The stored
+/// file ahead of the link is still mapped, which is what the cost claim
+/// rests on - a set without such an entry never sees the arm at all.
+#[test]
+fn a_file_copy_or_hard_link_entry_stops_the_mapper() {
+    use fixtures::Rar5Piece::{File, Redirect};
+    let data = payload(4_000, 7);
+    for kind in [RAR5_REDIR_FILE_COPY, RAR5_REDIR_HARD_LINK] {
+        let vol = fixtures::rar5_volume_with_links(&[
+            File("a.bin", &data),
+            Redirect("b.bin", kind, "a.bin", data.len() as u64),
+        ]);
+        let mut m = VolumeMapper::new(vol.len() as u64);
+        m.feed(0, &vol);
+        assert_eq!(
+            m.blocker,
+            Some(MapBlocker::LinkEntry),
+            "redirection type {kind}"
+        );
+        assert_eq!(m.entries[0].name, "a.bin");
+    }
+    // Unix symlink (1): unchanged - no LinkEntry.
+    let vol =
+        fixtures::rar5_volume_with_links(&[File("a.bin", &data), Redirect("l", 1, "a.bin", 0)]);
+    let mut m = VolumeMapper::new(vol.len() as u64);
+    m.feed(0, &vol);
+    assert_ne!(m.blocker, Some(MapBlocker::LinkEntry));
 }

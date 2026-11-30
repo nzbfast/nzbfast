@@ -169,6 +169,8 @@ pub(super) fn note_dupefill(f: &crate::get::dupefill::FillReport) {
 /// which was at 472 of the size gate's 500-line ceiling on 31 Aug
 /// 2026, and this is one subject. Nothing about the ordering moved - the caller still
 /// invokes it between the read-back and the damage census.
+///
+/// Returns `(incomplete, derrs)` with what the pass proved taken off both.
 #[expect(clippy::too_many_arguments)]
 pub(super) async fn fill_from_duplicates(
     sets: &[Arc<nzbkit::par2::Par2Set>],
@@ -187,9 +189,10 @@ pub(super) async fn fill_from_duplicates(
     cancel: Option<&crate::repair::SideCancel>,
     reports: &mut [(usize, nzbkit::live::SlotReport)],
     incomplete: usize,
-) -> usize {
+    derrs: u64,
+) -> (usize, u64) {
     if donor_nzbs.is_empty() {
-        return incomplete;
+        return (incomplete, derrs);
     }
     let mut incomplete = incomplete;
     let plain: Vec<ServerConfig> = servers.iter().map(|(c, _)| c.clone()).collect();
@@ -229,6 +232,14 @@ pub(super) async fn fill_from_duplicates(
     // fails on an article count, which is the one outcome that
     // would make borrowing pointless in the case M31 exists for.
     incomplete = incomplete.saturating_sub(filled.whole_files_proved(slots));
+    // B085 (18 Nov 2026 sweep): and the decode/write errors on the files
+    // it proved, which the clean arm fails on exactly as it fails on
+    // `incomplete` - see `errors_proved`. A CRC-bad article the donor
+    // posting healed byte-exact is not damage any more, and both of the
+    // caller's readers (the clean arm's verdict and the late pass's
+    // `net`) must see the corrected figure; before this it still failed
+    // the job.
+    let derrs = derrs.saturating_sub(filled.errors_proved(slots));
     note_dupefill(&filled);
-    incomplete
+    (incomplete, derrs)
 }

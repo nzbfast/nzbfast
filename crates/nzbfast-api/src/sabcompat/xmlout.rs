@@ -67,9 +67,17 @@ fn plural_to_single<'a>(kw: &str, def_kw: &'a str) -> &'a str {
 /// TEXT rather than an attribute, a quote needs no escaping to be
 /// well-formed. Matching the reflex instead of the source would put
 /// `&quot;` in every job name that carries one.
+///
+/// What XML 1.0 cannot carry at all is DROPPED first (AIU-05), the rule
+/// [`super::esc_xml`] states: one C0 control byte in a job name (they
+/// come from NZB subjects and filenames verbatim) made the whole queue
+/// document not well-formed for every client that parses it, and an
+/// escape such as `&#1;` is equally illegal. Python's `escape` has no
+/// such step, so this is a deliberate divergence from SAB in the one
+/// place SAB's own output is broken.
 fn xml_name(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
+    for c in s.chars().filter(|&c| super::xml_char_ok(c)) {
         match c {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),

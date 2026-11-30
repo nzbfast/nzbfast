@@ -83,6 +83,11 @@ void pf_session_free(struct pf_session *s);
 /**
  * Install the wake callback. Pass a NULL `f` to remove it.
  *
+ * Replacing or removing the wake is a FENCE: this returns only once no
+ * other thread is still inside the callback it replaced, so the old
+ * `ctx` may be released the moment it returns. A call made from inside
+ * the callback does not wait for that same call.
+ *
  * # Safety
  * `s` is a live session. `f`, if non-null, is a valid function
  * pointer, and `ctx` stays valid until the wake is replaced or the

@@ -26,14 +26,12 @@ static SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// What the worker takes off its queue.
 ///
-/// [`Task::Fence`] carries no work. It is a marker a test drops into
-/// the queue and then waits for: the queue is FIFO and one thread
-/// drains it, so an acknowledged fence means every task sent before it
-/// ran to the END of its iteration. See [`drained`].
+/// [`Task::Fence`] carries no work. It is a marker dropped into the
+/// queue and then waited for: the queue is FIFO and one thread drains
+/// it, so an acknowledged fence means every task sent before it ran to
+/// the END of its iteration. See [`flush`] and [`drained`].
 enum Task {
     Dispose(PathBuf),
-    /// Constructed only by [`drained`], which is `cfg(test)`.
-    #[cfg_attr(not(test), expect(dead_code))]
     Fence(mpsc::Sender<()>),
 }
 
@@ -151,12 +149,32 @@ fn sender() -> &'static mpsc::Sender<Task> {
 /// restating them here in prose.
 #[cfg(test)]
 pub(super) fn drained() {
+    assert!(
+        flush(std::time::Duration::from_secs(120)),
+        "the trash worker never reached the fence"
+    );
+}
+
+/// Wait up to `deadline` for the worker to reach the end of every
+/// disposal queued so far (a refused one stays staged and is logged by
+/// the worker). True when it did, or when nothing was ever staged in this
+/// process (the worker is started lazily, so a run that parked nothing
+/// pays nothing and starts no thread here).
+///
+/// The production half of [`drained`] (sweep 18 Nov 2026 B108): the
+/// worker is a detached thread, so a process that exits after a sweep
+/// took the queue with it, and every file it had parked stayed in a
+/// hidden `.nzbfast-trash` - neither deleted nor in the Trash, while the
+/// log had already said it was cleaned up.
+pub(super) fn flush(deadline: std::time::Duration) -> bool {
+    let Some(tx) = SENDER.get() else {
+        return true;
+    };
     let (ack, done) = mpsc::channel();
-    sender()
-        .send(Task::Fence(ack))
-        .expect("the trash worker is gone");
-    done.recv_timeout(std::time::Duration::from_secs(120))
-        .expect("the trash worker never reached the fence");
+    if tx.send(Task::Fence(ack)).is_err() {
+        return false;
+    }
+    done.recv_timeout(deadline).is_ok()
 }
 
 /// Re-arm the leftover drain for `root`: the next [`stage`] into it

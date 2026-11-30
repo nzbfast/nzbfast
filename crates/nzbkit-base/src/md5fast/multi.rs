@@ -731,9 +731,66 @@ impl Md5Lanes {
 
 #[cfg(target_arch = "x86_64")]
 impl LanesVec {
+    // Fused creation feeds one long, equally sized slice per live member.
+    // MD5 lanes never mix, so a temporarily idle lane can compute a dummy
+    // chain for the whole run and recover its original state just once.
+    #[cfg(windows)]
+    #[target_feature(enable = "avx2")]
+    unsafe fn absorb_equal_blocks(&mut self, chunks: &[&[u8]; 8]) -> bool {
+        use std::arch::x86_64::*;
+
+        let Some(&first) = chunks.iter().find(|chunk| !chunk.is_empty()) else {
+            return false;
+        };
+        let len = first.len();
+        if len < 1024 || !len.is_multiple_of(64) {
+            return false;
+        }
+        let mut bases = [first.as_ptr(); 8];
+        let mut active = [0i32; 8];
+        for (j, chunk) in chunks.iter().enumerate() {
+            if !chunk.is_empty() {
+                if chunk.len() != len || self.pending_len[j] != 0 {
+                    return false;
+                }
+                bases[j] = chunk.as_ptr();
+                active[j] = -1;
+            }
+        }
+        // SAFETY: each base addresses a slice of exactly len readable bytes,
+        // including the valid substitute for every empty lane. Each iteration
+        // consumes a complete 64-byte block. State rows and mask are 32 bytes.
+        unsafe {
+            let mask = _mm256_loadu_si256(active.as_ptr().cast());
+            let saved = self
+                .state
+                .map(|row| _mm256_loadu_si256(row.as_ptr().cast()));
+            let mut st = saved;
+            let mut words = [_mm256_setzero_si256(); 16];
+            for off in (0..len).step_by(64) {
+                let ptrs = bases.map(|p| p.add(off));
+                transpose_blocks(&ptrs, &mut words);
+                compress8(&mut st, &words);
+            }
+            for (w, row) in self.state.iter_mut().enumerate() {
+                let used = _mm256_blendv_epi8(saved[w], st[w], mask);
+                _mm256_storeu_si256(row.as_mut_ptr().cast(), used);
+            }
+        }
+        for (total, chunk) in self.total.iter_mut().zip(chunks) {
+            *total += chunk.len() as u64;
+        }
+        true
+    }
+
     #[target_feature(enable = "avx2")]
     unsafe fn update_avx2(&mut self, chunks: [&[u8]; 8]) {
         use std::arch::x86_64::*;
+        #[cfg(windows)]
+        // SAFETY: update_avx2 is entered only with AVX2 enabled.
+        if unsafe { self.absorb_equal_blocks(&chunks) } {
+            return;
+        }
         // Top up a pending partial block first: a lane may be fed its tail
         // in pieces smaller than 64 by a caller that split a block.
         let mut cursors: [&[u8]; 8] = chunks;
@@ -998,6 +1055,37 @@ mod tests {
             bytes / best_multi / 1e6,
             bytes / best_scalar / 1e6
         );
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn idle_md5_lanes_resume_after_long_equal_blocks() {
+        let mut lanes = Md5Lanes::new();
+        let bytes: Vec<u8> = (0..4096).map(|i| (i ^ (i >> 7)) as u8).collect();
+        let mut messages: [Vec<u8>; 8] = std::array::from_fn(|_| Vec::new());
+        for (mask, n) in [
+            (0x81, 13),
+            (0x36, 2048),
+            (0x81, 51),
+            (0xff, 4096),
+            (0x18, 7),
+        ] {
+            let parts: [&[u8]; 8] = std::array::from_fn(|i| {
+                if mask & (1 << i) != 0 {
+                    &bytes[..n]
+                } else {
+                    &[]
+                }
+            });
+            lanes.update(parts);
+            for (message, part) in messages.iter_mut().zip(parts) {
+                message.extend_from_slice(part);
+            }
+        }
+        for (lane, message) in messages.iter().enumerate() {
+            let expected: [u8; 16] = Md5::digest(message).into();
+            assert_eq!(lanes.finalize(lane), expected);
+        }
     }
 
     /// Streaming lanes: eight members of unequal lengths fed a block per

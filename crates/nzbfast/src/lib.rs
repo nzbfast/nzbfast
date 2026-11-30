@@ -1105,11 +1105,7 @@ async fn run() -> Result<()> {
         // PERSON typed, and the clamp used to be silent - `--mem-limit`
         // parses decimal, so 8M/32M/64M are all one budget. See
         // `MemBudget::from_user_limit`.
-        Some(v) => nzbkit::mem::MemBudget::from_user_limit(
-            serve::parse_size(v)
-                .ok_or_else(|| anyhow::anyhow!("--mem-limit: can't parse size {v:?}"))?,
-            "--mem-limit",
-        ),
+        Some(v) => nzbkit::mem::MemBudget::from_user_limit(mem_limit_bytes(v)?, "--mem-limit"),
         None => nzbkit::mem::MemBudget::auto(),
     };
     // The repair paths run several layers below any command's call site and
@@ -1207,13 +1203,12 @@ async fn run() -> Result<()> {
             };
             import_sab::import(&ini, out.as_deref().unwrap_or(&cli.config), force, arr)
         }
-        Command::BenchCpu { mb } => {
-            bench_cpu(mb);
-            Ok(())
-        }
+        Command::BenchCpu { mb } => bench_cpu(mb),
         Command::Sysbench { group } => sysbench_cmd(&cli.config, &group).await,
         cmd @ Command::Mockserve { .. } => mockserve_cmd(cmd).await,
-        Command::ChaosServe(cli) => chaos_serve::run(cli.opts(serve::parse_size)?).await,
+        Command::ChaosServe(cli) => {
+            chaos_serve::run(cli.opts(serve::parse_byte_size, serve::parse_size)?).await
+        }
         #[cfg(feature = "indexer")]
         Command::Index {
             group,
@@ -1244,13 +1239,15 @@ async fn run() -> Result<()> {
             par2_block_size,
             par2_base,
         } => {
-            let asize = serve::parse_size(&article_size)
+            // Both are a size of bytes, so a lowercase `b` is BYTES:
+            // `700kb` is 700,000, not the 87,500 the rate parser reads.
+            let asize = serve::parse_byte_size(&article_size)
                 .ok_or_else(|| anyhow::anyhow!("bad --article-size {article_size:?}"))?
                 as usize;
             let par2_block_size = par2_block_size
                 .as_deref()
                 .map(|v| {
-                    serve::parse_size(v)
+                    serve::parse_byte_size(v)
                         .ok_or_else(|| anyhow::anyhow!("bad --par2-block-size {v:?}"))
                 })
                 .transpose()?;
@@ -1547,6 +1544,14 @@ pub fn embedded_serve_opts(
     }
 }
 
+/// `--mem-limit` in bytes. A memory budget is a QUANTITY of bytes, never
+/// a rate, so it goes through the byte parser: `--mem-limit 2gb` is two
+/// gigabytes, where the rate parser read a lowercase `b` as BITS and
+/// handed the engine a quarter of a gigabyte without a word.
+fn mem_limit_bytes(v: &str) -> Result<u64> {
+    serve::parse_byte_size(v).ok_or_else(|| anyhow::anyhow!("--mem-limit: can't parse size {v:?}"))
+}
+
 /// The budget an embedded host gets, in one place because TWO callers
 /// need the identical answer: [`embedded_init`] publishes the process
 /// budget before the engine thread exists, and [`embedded_serve_opts`]
@@ -1628,5 +1633,51 @@ mod config_arg_tests {
             e.to_string().contains("not inline JSON"),
             "clap surfaced the wrong error: {e}"
         );
+    }
+}
+
+#[cfg(test)]
+mod byte_size_flag_tests {
+    use clap::Parser as _;
+
+    fn cli(args: &[&str]) -> super::Cli {
+        // `expect` needs only the ERROR to be Debug; `Cli` holds an
+        // `--apikey` and deliberately has no Debug, so no `expect_err`.
+        super::Cli::try_parse_from(args).expect("clap must accept these flags")
+    }
+
+    /// `--min-free 10gb --quota 100gb` is ten and a hundred gigaBYTES.
+    /// The rate parser read the lowercase `b` as bits and gave a 1.25 GB
+    /// floor and a 12.5 GB quota, silently. NEGATIVE CONTROL, run: with
+    /// `serve_opts`'s `size` closure back on `serve::parse_size`, the
+    /// first assert reads 1,250,000,000 and fails.
+    #[test]
+    fn serve_min_free_and_quota_read_lowercase_b_as_bytes() {
+        let c = cli(&["nzbfast", "serve", "--min-free", "10gb", "--quota", "100gb"]);
+        let opts =
+            super::run_cmds::serve_opts(c.command, nzbkit::mem::MemBudget::with_total(1 << 30))
+                .expect("serve flags must resolve");
+        assert_eq!(opts.min_free, Some(10_000_000_000));
+        assert_eq!(opts.quota, Some(100_000_000_000));
+        // The upper-case and bare spellings were always bytes, and stay so.
+        let c = cli(&["nzbfast", "serve", "--min-free", "10G", "--quota", "100GB"]);
+        let opts =
+            super::run_cmds::serve_opts(c.command, nzbkit::mem::MemBudget::with_total(1 << 30))
+                .expect("serve flags must resolve");
+        assert_eq!(opts.min_free, Some(10_000_000_000));
+        assert_eq!(opts.quota, Some(100_000_000_000));
+    }
+
+    /// `--mem-limit 100mb` is a hundred megaBYTES, through clap and the
+    /// function `run` resolves the flag with. NEGATIVE CONTROL, run: with
+    /// `mem_limit_bytes` on `serve::parse_size`, it reads 12,500,000.
+    #[test]
+    fn mem_limit_reads_lowercase_b_as_bytes() {
+        let c = cli(&["nzbfast", "--mem-limit", "100mb", "probe"]);
+        let v = c.mem_limit.expect("--mem-limit is a global flag");
+        assert_eq!(super::mem_limit_bytes(&v).ok(), Some(100_000_000));
+        assert_eq!(super::mem_limit_bytes("10gb").ok(), Some(10_000_000_000));
+        assert_eq!(super::mem_limit_bytes("2G").ok(), Some(2_000_000_000));
+        assert!(super::mem_limit_bytes("lots").is_err());
     }
 }

@@ -329,7 +329,16 @@ pub fn facts(b: &[u8]) -> Option<crate::media::MediaFacts> {
         };
         let body = pos + id_len + size_len;
         let end = match size {
-            Some(s) => body.checked_add(usize::try_from(s).ok()?)?,
+            // Saturated, never bailed on (B024, 18 Nov 2026 sweep): the
+            // Segment declares the WHOLE FILE's size, so on a 32-bit
+            // target every MKV of 4 GiB or more failed this `?` and lost
+            // its whole header. An end past the buffer is already the
+            // truncation case - a descended element clamps to `b.len()`
+            // below and a leaf takes the truncated-leaf `break`.
+            Some(s) => usize::try_from(s)
+                .ok()
+                .and_then(|s| body.checked_add(s))
+                .unwrap_or(usize::MAX),
             // Unknown size: tolerated on the Segment alone, running to
             // the end of what we read.
             None if id == SEGMENT => b.len(),
@@ -589,6 +598,33 @@ mod tests {
         out.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0xFF]);
         out.extend_from_slice(&b[seg_body_at.0..seg_body_at.0 + seg_body_at.1]);
         let i = parse(&out).unwrap();
+        assert_eq!((i.width, i.height), (Some(1920), Some(800)));
+    }
+
+    /// B024 (18 Nov 2026 sweep): a Segment whose declared size does not
+    /// fit `usize` beside its offset is a file bigger than the head we
+    /// read, not a malformed one. It failed the whole probe on 32-bit
+    /// (every MKV of 4 GiB or more on armv7). The declared size is just
+    /// under the 8-byte vint maximum. That fits a 64-bit `usize` with
+    /// room to spare, so on a 64-bit host the OLD code passed this too:
+    /// the negative control is a 32-bit target only (the armv7 width
+    /// probe builds it; running it needs the emulated recipe in
+    /// CLAUDE.md). On 64-bit it pins that the saturated end still parses.
+    #[test]
+    fn a_segment_larger_than_the_address_space_still_parses() {
+        let b = sample_mkv(Some(60.0), Some((1920, 800)));
+        let ebml = el(&[0x1A, 0x45, 0xDF, 0xA3], &[]);
+        let at = ebml.len() + 4;
+        let (sz, sl) = super::read_size(&b, at).unwrap();
+        let (body, len) = (at + sl, sz.unwrap() as usize);
+        let mut out = ebml;
+        // Segment id, then an 8-byte size vint of 0x00FF_FFFF_FFFF_FFFE
+        // (not all-ones, so a KNOWN size, not the unknown marker).
+        out.extend_from_slice(&[0x18, 0x53, 0x80, 0x67]);
+        out.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE]);
+        out.extend_from_slice(&b[body..body + len]);
+        let i = parse(&out).expect("a huge declared Segment is a big file, not a bad one");
+        assert!((i.duration_secs.unwrap() - 60.0).abs() < 1.0);
         assert_eq!((i.width, i.height), (Some(1920), Some(800)));
     }
 

@@ -79,6 +79,44 @@ fn an_uncovered_companion_is_never_a_candidate() {
     );
 }
 
+/// Gemini 4 sweep EE-10: an id an EARLIER, uncovered file carries first
+/// is that file's article under the plan's first-wins rule, even when a
+/// covered file repeats it. Racing it on the covered file's behalf
+/// cancelled the uncovered file's only copy - damage no repair heals.
+#[test]
+fn a_repeated_id_owned_by_an_uncovered_file_never_races() {
+    let n = Nzb::parse(
+        r#"<?xml version="1.0"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+ <file subject='"b.sample.mkv" yEnc (1/1)' date="1700000000">
+  <groups><group>alt.binaries.test</group></groups>
+  <segments><segment bytes="1000" number="1">dup@t</segment></segments>
+ </file>
+ <file subject='"a.rar" yEnc (1/2)' date="1700000000">
+  <groups><group>alt.binaries.test</group></groups>
+  <segments>
+   <segment bytes="4000" number="1">dup@t</segment>
+   <segment bytes="4000" number="2">a2@t</segment>
+  </segments>
+ </file>
+</nzb>"#
+            .as_bytes(),
+    )
+    .unwrap();
+    let slots = vec![slot("b.sample.mkv", 1, 0), slot("a.rar", 1, 1)];
+    let set_names: std::collections::HashSet<String> =
+        [nzbkit::disk::sanitize_filename("a.rar").to_lowercase()]
+            .into_iter()
+            .collect();
+    let est = par_race_estimate(&set_names, &[], None, 4096, &slots, &[0, 1], &n);
+    assert!(est.want.contains("<a2@t>"));
+    assert!(
+        !est.want.contains("<dup@t>"),
+        "the uncovered first owner's article must stay out of the race: {:?}",
+        est.want
+    );
+}
+
 /// Review 5 Aug M2 defect 2: the damage guard charges the file's
 /// LARGEST still-possible segments at exact bytes. With 2 tiny
 /// segments done and one 400 KB straggler queued, the old average
@@ -569,7 +607,8 @@ fn a_named_but_unclaimed_slot_is_charged_to_the_set_that_names_it() {
 /// step 3 - a nonzero undercount poisons identically.
 ///
 /// The invariant that actually holds: a scan of a file written to
-/// within [`CENSUS_QUIET`] is returned but never remembered, and a
+/// within [`CENSUS_QUIET`] is never remembered (since B076 it is not
+/// even read: it counts 0 until it settles), and a
 /// quiet file's scan is remembered even when it found nothing (the
 /// index par2 genuinely has no slices - re-reading it every 200 ms
 /// tick is the cost A5 exists to remove).
@@ -676,6 +715,203 @@ fn a_busy_files_scan_is_never_cached_a_quiet_ones_is() {
     assert_eq!(e.count(&[1u8; 16], 1024), 0);
     assert_eq!(e.count(&[2u8; 16], 2048), 0);
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// B076 (18 Nov 2026 sweep): a BUSY file is not even read. The scan of
+/// a file still being written was returned-but-not-cached, so a
+/// recovery volume the prefetch was writing was read whole every 200 ms
+/// tick, once per adopted set, for the whole fetch - a multi-GB
+/// allocation outside the budget on a big ladder rung. Busy counts 0
+/// (the under-count direction); once quiet it is read exactly once, for
+/// every set at once.
+/// NEGATIVE CONTROL, run: with the busy early-return removed this
+/// counts 20 reads where it wants 0.
+#[test]
+fn a_busy_file_is_never_read_and_a_quiet_one_is_read_once_for_every_set() {
+    use super::recovery::CENSUS_READS;
+    let dir = std::env::temp_dir().join(format!("nzbfast-b076-census-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let p = dir.join("big.vol00+64.par2");
+    let f = std::fs::File::create(&p).unwrap();
+    f.set_len(1 << 20).unwrap();
+    drop(f);
+    let mut cache = CensusCache::new();
+    let reads = || CENSUS_READS.with(std::cell::Cell::get);
+    let base = reads();
+    // Re-stamped NOW before every tick, as a writer still appending
+    // would: the busy window is then per call, so a scheduler stall on a
+    // loaded box cannot age the file past it mid-loop.
+    let touch = || {
+        std::fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now())
+            .unwrap()
+    };
+    for _ in 0..20 {
+        touch();
+        assert_eq!(cached_recovery_blocks(&p, &[7u8; 16], 1024, &mut cache), 0);
+    }
+    assert_eq!(reads() - base, 0, "a busy file was read on a census tick");
+
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    std::fs::File::options()
+        .write(true)
+        .open(&p)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    for _ in 0..5 {
+        for set in [[7u8; 16], [8u8; 16]] {
+            cached_recovery_blocks(&p, &set, 1024, &mut cache);
+        }
+    }
+    assert_eq!(
+        reads() - base,
+        1,
+        "a quiet file is read once for every set and every tick"
+    );
+
+    // A stamp in the FUTURE (a skewed share) can never age past the
+    // gate; it must be read, not hidden from the census for good.
+    let q = dir.join("skewed.vol01+64.par2");
+    std::fs::write(&q, [0u8; 64]).unwrap();
+    let ahead = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&q)
+        .unwrap()
+        .set_modified(ahead)
+        .unwrap();
+    cached_recovery_blocks(&q, &[7u8; 16], 1024, &mut cache);
+    cached_recovery_blocks(&q, &[7u8; 16], 1024, &mut cache);
+    assert_eq!(
+        reads() - base,
+        2,
+        "a future-stamped file is read once and remembered"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// B078: an article charged to `errors` (decoded bad and not steered
+/// away, or failed to write) was never fed to the verifier, so neither
+/// `live_bad` nor `missing` priced it and the give-up's ceiling left the
+/// damage out. It costs what a missing article costs.
+/// NEGATIVE CONTROL, run: charging `missing` alone again reads 0.
+#[test]
+fn an_errored_article_is_charged_like_a_missing_one() {
+    let n = nzb();
+    let s = slot("a.rar", 0, 0);
+    s.errors.store(1, Ordering::Relaxed);
+    let named = [std::collections::HashSet::from(["a.rar".to_string()])];
+    let by_set = par_race_missing_blocks_by_set(&[4096], &[Some(0)], &named, &[s], &[0], &n);
+    let missing = par_race_missing_blocks_by_set(
+        &[4096],
+        &[Some(0)],
+        &named,
+        &[slot("a.rar", 0, 1)],
+        &[0],
+        &n,
+    );
+    assert!(missing[0] > 0);
+    assert_eq!(
+        by_set, missing,
+        "an errored article must cost what a missing one does"
+    );
+}
+
+/// B078: an NZB-named bootstrap volume's slices are CAPTURED at
+/// activation (`recovery_blocks_seen`) and the same file sits on disk
+/// under its `.volNN+MM.par2` name, where the dir walk counted it again -
+/// on a post whose only parity on hand was that volume, the 2x margin
+/// was silently 1x. The par2-main slots' own files are left out of the
+/// walk now.
+/// NEGATIVE CONTROL, run: with the `own` filter removed, `on_hand`
+/// reads the bootstrap's slices twice.
+#[test]
+fn the_bootstrap_volume_on_disk_is_not_counted_on_top_of_its_capture() {
+    let dir = std::env::temp_dir().join(format!("nzbfast-b078-boot-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let member = dir.join("m.bin");
+    let data: Vec<u8> = (0..64 * 4096u32)
+        .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
+        .collect();
+    std::fs::write(&member, &data).unwrap();
+    let made = nzbkit::par2gen::create_into(
+        &dir,
+        &[nzbkit::par2gen::Member {
+            name: "m.bin".into(),
+            path: member.clone(),
+        }],
+        "m",
+        &nzbkit::par2gen::Par2Spec {
+            redundancy_pct: 50,
+            block_size: Some(4096),
+        },
+    )
+    .expect("par2gen builds the set");
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    for name in &made {
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join(name))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+    let index = made.iter().find(|n| !n.contains(".vol")).expect("an index");
+    let mut vols: Vec<PathBuf> = made
+        .iter()
+        .filter(|n| n.contains(".vol"))
+        .map(|n| dir.join(n))
+        .collect();
+    vols.sort_by_key(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0));
+    assert!(
+        vols.len() >= 2,
+        "the fixture needs a bootstrap and another volume: {made:?}"
+    );
+    let boot = vols[0].clone();
+    let index_bytes = std::fs::read(dir.join(index)).unwrap();
+    let boot_bytes = std::fs::read(&boot).unwrap();
+    let verifier = nzbkit::live::LiveVerifier::new(1);
+    let sets = verifier
+        .activate(&[&index_bytes, &boot_bytes])
+        .expect("activates");
+    let seen = sets[0].recovery_blocks_seen;
+    assert!(seen > 0, "the bootstrap's slices are captured");
+    let id = sets[0].recovery_set_id;
+    let mut each = CensusCache::new();
+    let disk_total: usize = vols
+        .iter()
+        .map(|p| cached_recovery_blocks(p, &id, 4096, &mut each))
+        .sum();
+    let pre = std::sync::Mutex::new(Vec::new());
+    let n = nzb();
+    let mut cache = CensusCache::new();
+    let tails = census_sets(
+        &verifier,
+        &[],
+        &[],
+        &n,
+        &pre,
+        Some(&dir),
+        std::slice::from_ref(&boot),
+        &mut cache,
+    );
+    assert_eq!(
+        tails[0].on_hand, disk_total,
+        "every slice counted exactly once: the bootstrap from its capture, the rest off disk"
+    );
+    let mut cache = CensusCache::new();
+    let unfiltered = census_sets(&verifier, &[], &[], &n, &pre, Some(&dir), &[], &mut cache);
+    assert_eq!(
+        unfiltered[0].on_hand,
+        disk_total + seen,
+        "without the slots' own files the walk counts the bootstrap twice (the pre-B078 figure)"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

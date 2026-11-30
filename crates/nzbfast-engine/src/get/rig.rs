@@ -872,7 +872,21 @@ pub(super) fn replay_or_adopt_restored(
             });
         } else {
             if let Err(e) = extractor.seed_slot(seed.slot, &seed.name, seed.size, &seed.spans) {
-                warn!(target: "resume", "adopting {} failed: {e}", seed.name);
+                // NOT a quiet `continue` (Gemini 4 sweep EE-17, 10 Nov
+                // 2026). The plan already struck these articles off as
+                // journal-complete, so the slot reads `remaining == 0,
+                // missing == 0` and, with no writer, no census arm can
+                // see the bytes are not there: a set-less post completed
+                // rc=0 without the file. Booked as MISSING instead, so the
+                // census counts the file short and repair (or the job's
+                // failure) answers for it, as for an article no server had.
+                let lost = adopt_failure_articles(seed);
+                warn!(
+                    target: "resume",
+                    "adopting {} failed: {e} - its {lost} restored article(s) count as missing",
+                    seed.name
+                );
+                slots[seed.slot].missing.fetch_add(lost, Ordering::Relaxed);
                 continue;
             }
             verifier.seed_pre_spans(seed.slot, &seed.spans);
@@ -882,6 +896,94 @@ pub(super) fn replay_or_adopt_restored(
         }
     }
     pending
+}
+
+/// How many of a seed's articles the plan struck off as journal-complete,
+/// for booking them missing when the adopt fails (EE-17): its distinct
+/// article ids, and never zero, because the plan struck at least one or
+/// there would be no seed - and zero is the green this exists to stop.
+fn adopt_failure_articles(seed: &nzbkit::journal::SlotSeed) -> usize {
+    let ids: std::collections::HashSet<&str> = seed
+        .article_ids
+        .iter()
+        .map(|a| &**a)
+        .filter(|a| !a.is_empty())
+        .collect();
+    ids.len().max(1)
+}
+
+#[cfg(test)]
+mod adopt_failure_tests {
+    use super::*;
+
+    /// EE-17: an adopt that fails leaves the slot SHORT, never complete.
+    #[test]
+    fn a_failed_adopt_books_its_articles_missing() {
+        let d =
+            std::env::temp_dir().join(format!("nzbfast-get-rig-adoptfail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // A DIRECTORY where the restored file should be: the writer
+        // cannot open it, so `seed_slot` fails.
+        std::fs::create_dir_all(d.join("movie.bin")).unwrap();
+        let slot = Arc::new(FileSlot {
+            hint: "movie.bin".into(),
+            hint_is_posted_name: true,
+            yenc_votes: Default::default(),
+            name_choice: Default::default(),
+            is_par2_main: false,
+            sample_skipped: false,
+            par2_name_demoted: Default::default(),
+            par2_sniffed: Default::default(),
+            total_segments: 2,
+            posted_bytes: 0,
+            // The plan struck both articles as journal-complete.
+            remaining: 0.into(),
+            missing: 0.into(),
+            errors: Default::default(),
+            deferred: Default::default(),
+            abandoned: Default::default(),
+            capture: std::sync::Mutex::new(None),
+        });
+        let a: Arc<str> = Arc::from("<a@t>");
+        let b: Arc<str> = Arc::from("<b@t>");
+        let restored = nzbkit::journal::Restored {
+            seeds: vec![nzbkit::journal::SlotSeed {
+                slot: 0,
+                name: "movie.bin".into(),
+                size: 2000,
+                spans: vec![(0, 1000), (1000, 1000)],
+                sources: Vec::new(),
+                article_ids: vec![a, b],
+            }],
+            ..Default::default()
+        };
+        // extractor-anchor-gate: this root must REFUSE the adopt and write
+        // nothing; the test reads the slot's missing count, never bytes.
+        let ex = Arc::new(nzbkit::extract::Extractor::new(&d, 1, true));
+        let verifier = Arc::new(nzbkit::live::LiveVerifier::with_partials_cap(1, 1 << 20));
+        let journal = Arc::new(
+            nzbkit::journal::Journal::open(&d.join("j"), b"<nzb/>")
+                .unwrap()
+                .0,
+        );
+        let _ = replay_or_adopt_restored(
+            &restored,
+            std::slice::from_ref(&slot),
+            false,
+            &ex,
+            &verifier,
+            &d,
+            &journal,
+        );
+        assert!(ex.slot_path(0).is_none(), "the premise: the adopt failed");
+        assert_eq!(
+            slot.missing.load(Ordering::Relaxed),
+            2,
+            "both struck articles must count as missing, or the census reads the slot complete"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 #[cfg(test)]

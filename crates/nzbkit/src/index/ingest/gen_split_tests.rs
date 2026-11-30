@@ -886,3 +886,81 @@ fn the_gen_depth_drop_total_keeps_rising_on_an_index_that_already_counted() {
     );
     teardown(&dir, ix);
 }
+
+/// Below the sibling cap, a batch whose lowest-part ids are exactly
+/// those that minted an existing marked sibling, but which disagrees
+/// with it on a higher part (a reinjected part 2 only a second server
+/// carries), used to Mint that sibling's own key. The caller's
+/// `ON CONFLICT ... DO UPDATE ... RETURNING id` then returned the
+/// sibling with no prior files in hand: its segments were overwritten
+/// with a mix of the two postings and its aggregates counted twice
+/// (bug sweep 18 Nov 2026, B053). The batch now gets a row of its own
+/// and the sibling is untouched.
+#[test]
+fn a_contradicted_sibling_is_never_minted_onto() {
+    let dir = std::env::temp_dir().join(format!("nzbfast-genmint-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut ix = Index::open(&dir.join("index.db")).unwrap();
+    let batch = |ids: [&str; 3]| -> Vec<OverEntry> {
+        ids.iter()
+            .enumerate()
+            .map(|(i, id)| {
+                entry(
+                    &format!("\"Mix.S01E01.mkv\" yEnc ({}/3)", i + 1),
+                    "mix@x",
+                    id,
+                    1000,
+                )
+            })
+            .collect()
+    };
+    ix.ingest("alt.test", &batch(["p1@x", "p2@x", "p3@x"]), 1000)
+        .unwrap();
+    ix.ingest("alt.test", &batch(["a1@x", "a2@x", "a3@x"]), 2000)
+        .unwrap();
+    let sibling: (i64, String) = ix
+        .db
+        .query_row(
+            "SELECT id, poster FROM releases WHERE poster LIKE '%' || ?1 || '%'",
+            [POSTER_GEN_MARK],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let state = |ix: &Index, rid: i64| -> (i64, i64, Vec<String>) {
+        let (files, bytes): (i64, i64) = ix
+            .db
+            .query_row(
+                "SELECT files, total_bytes FROM releases WHERE id=?1",
+                [rid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let segs = ix
+            .db
+            .query_row(
+                "SELECT segments FROM files WHERE release_id=?1",
+                [rid],
+                |r| r.get::<_, crate::index::SegList>(0),
+            )
+            .unwrap()
+            .0;
+        (files, bytes, segs.into_iter().map(|s| s.1).collect())
+    };
+    let before = state(&ix, sibling.0);
+    assert_eq!(before.0, 1);
+    // The same lowest part as the sibling, a different part 2.
+    ix.ingest("alt.test", &batch(["a1@x", "b2@x", "a3@x"]), 3000)
+        .unwrap();
+    assert_eq!(
+        state(&ix, sibling.0),
+        before,
+        "the sibling must keep its own posting and its own aggregates"
+    );
+    let rows: i64 = ix
+        .db
+        .query_row("SELECT COUNT(*) FROM releases", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 3, "the new posting gets a row of its own");
+    teardown(&dir, ix);
+}

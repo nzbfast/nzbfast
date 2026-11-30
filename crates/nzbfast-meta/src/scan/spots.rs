@@ -172,7 +172,8 @@ pub async fn spot_resolve_pass(
                 let Some(mid) = msgids.get(idx) else { break };
                 let sent = match nzbkit::spot::fetch_spot_nzb(conn.as_mut().unwrap(), mid).await {
                     Ok((sx, bytes)) => tx.send(SpotFetch::Got { idx, sx, bytes }).await,
-                    Err(_) => {
+                    Err(e) => {
+                        let charge = charges_a_try(&e);
                         // Drop the session on ANY fetch error. A BODY
                         // that died mid-read still owes us the rest of
                         // its dot-stuffed payload, so the next command
@@ -184,7 +185,7 @@ pub async fn spot_resolve_pass(
                         // 1.1% failure rate, and it is now the whole
                         // answer to a dead connection.
                         conn = None;
-                        tx.send(SpotFetch::Failed { idx }).await
+                        tx.send(SpotFetch::Failed { idx, charge }).await
                     }
                 };
                 if sent.is_err() {
@@ -233,10 +234,14 @@ pub async fn spot_resolve_pass(
                 connect_err = Some(e);
                 continue;
             }
-            SpotFetch::Failed { idx } => {
+            SpotFetch::Failed { idx, charge } => {
+                // An uncharged failure still feeds the breaker: a link
+                // that keeps dying is exactly what it is there to end.
                 consecutive_failures += 1;
                 sum.failed += 1;
-                ix.spot_nzb_failed(&pending[idx].msgid)?;
+                if charge {
+                    ix.spot_nzb_failed(&pending[idx].msgid)?;
+                }
             }
             SpotFetch::Got { idx, sx, bytes } => {
                 consecutive_failures = 0;
@@ -292,7 +297,10 @@ pub async fn spot_resolve_pass(
                                 }
                             }
                         }
-                        SpotPromotion::Upgraded(_) => sum.upgraded += 1,
+                        // A merge into a row that already existed is an
+                        // upgrade for the tally, and is never STATed: its
+                        // completeness is the scanner's (B061).
+                        SpotPromotion::Upgraded(_) | SpotPromotion::Merged(_) => sum.upgraded += 1,
                         SpotPromotion::Unusable => sum.unusable += 1,
                     },
                     // Inflated but unparseable: deterministic, so the
@@ -341,9 +349,80 @@ pub(crate) enum SpotFetch {
     },
     Failed {
         idx: usize,
+        /// Does this failure count against the spot's `nzb_tried` cap?
+        /// See [`charges_a_try`].
+        charge: bool,
     },
     /// A worker could not open a session and has retired.
     NoConnection(String),
+}
+
+/// Does a failed spot fetch count against the spot's three tries
+/// (`SPOT_NZB_TRIES`)? Nothing ever resets that counter, so a charge is
+/// a third of a permanent write-off, and it used to be made for ANY
+/// error - a link that flapped mid-pass, a read that timed out, a
+/// session the server closed - which say nothing about the spot. Three
+/// laps of a flapping link and the newest spots, whose payloads were
+/// intact, never became cards (bug sweep 20 Nov 2026, indexer-3).
+///
+/// So the SESSION's failures are not charged: an I/O error, a closed
+/// connection, a timeout, a session-state refusal (480 / 412, where the
+/// server never looked the article up), a server-side failure answered
+/// to an article command (400 "service unavailable", 500, 502 "backend
+/// down" or 503 - the server's state, not the article's verdict), and an `IdMismatch` (a pipeline desync, which
+/// says nothing about the spot either). Everything else still is - a
+/// 430 / 451 (`head`/`body` answering `None`), unparseable or oversized
+/// spot XML, an uninflatable payload, and any other status line an
+/// article command did not expect, 501 included (a syntax error, which
+/// a spot's own malformed message-id causes on every lap) - because those are the shapes a
+/// genuinely dead or hostile spot takes, and an uncharged one would be
+/// fetched again every lap for ever.
+///
+/// What this does NOT cover:
+///
+/// - a backend outage behind a live frontend that answers 430 for
+///   everything. On the wire that is the same answer as a removed
+///   article, so it is still charged; telling them apart needs a health
+///   probe or a try count that ages, which is a design decision for the
+///   index (`nzbkit::index::spots`), not this pass. Left open.
+/// - the other side of the same trade: an uncharged failure is now
+///   unbounded. A spot whose article makes the server hang, drop the
+///   connection or answer 5xx EVERY time (a per-article fault that only
+///   looks like a session one) is retried newest-first every lap for
+///   ever, and a block of them at the head of the queue can trip the
+///   breaker every lap and stall the resolver. There is no second, slow
+///   cap for uncharged failures yet; it would need a column beside
+///   `nzb_tried` in that same table.
+pub(super) fn charges_a_try(e: &nzbkit::spot::SpotError) -> bool {
+    use nzbkit::nntp::NntpError;
+    match e {
+        nzbkit::spot::SpotError::Nntp(n) => {
+            !(matches!(
+                n,
+                NntpError::Io(_)
+                    | NntpError::Closed
+                    | NntpError::Timeout
+                    | NntpError::IdMismatch { .. }
+            ) || n.session_refusal().is_some()
+                || server_side_failure(n))
+        }
+        _ => true,
+    }
+}
+
+/// An article command answered with a status that is the SERVER's state
+/// rather than a verdict on the article: 400 (service unavailable,
+/// RFC 3977 3.2.1), 500, 502 or 503. Not 501, the syntax-error answer,
+/// which the spot's own message-id can cause. See [`charges_a_try`].
+fn server_side_failure(n: &nzbkit::nntp::NntpError) -> bool {
+    let nzbkit::nntp::NntpError::Unexpected { cmd, line } = n else {
+        return false;
+    };
+    if !matches!(cmd.as_str(), "HEAD" | "BODY" | "ARTICLE" | "STAT") {
+        return false;
+    }
+    let code: u16 = line.get(..3).and_then(|c| c.parse().ok()).unwrap_or(0);
+    matches!(code, 400 | 500 | 502 | 503)
 }
 
 /// One STAT, sent and read: `Ok(true)` if the article is there.

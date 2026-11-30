@@ -213,9 +213,12 @@ pub(super) fn no_writers_and_no_prospect(
 /// Is the run whose writers the hub is still holding IN the queue -
 /// being picked, downloading, or running its tail?
 ///
-/// This is the premise the live `/stream` route is open ON. Byte-serving
-/// the pipeline needs no key because a player cannot send one and the
-/// bytes are only ever the download in front of you; a FINISHED
+/// This is the premise the live `/stream` route is open ON, on an
+/// install with no dashboard login (with one, the route refuses every
+/// caller without a key, a token or a session before it gets here -
+/// `serve/http.rs`'s `route_stream`). Byte-serving the pipeline needs
+/// no key because a player cannot send one and the bytes are only ever
+/// the download in front of you; a FINISHED
 /// download is a different thing, and takes the key-or-token gate
 /// [`super::serve_finished_from_disk`] applies, because nzo_ids are
 /// enumerable and the library is not the caller's to walk.

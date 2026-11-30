@@ -1151,7 +1151,7 @@ impl Index {
             Ok(CorrOutcome::Suggested)
         })();
         match &out {
-            Ok(_) => self.db.execute_batch("RELEASE corr_apply")?,
+            Ok(_) => self.release_savepoint("corr_apply")?,
             Err(_) => {
                 let _ = self
                     .db
@@ -1724,7 +1724,7 @@ impl Index {
     /// lane from the one it wore before it was ever named. Exists ONLY
     /// for corr-applied rows; exact-leg names are relay facts and are
     /// not touched by correlation code.
-    pub fn revoke_pre_name(&mut self, rid: i64) -> rusqlite::Result<bool> {
+    pub fn revoke_pre_name(&self, rid: i64) -> rusqlite::Result<bool> {
         let row = self
             .db
             .prepare_cached(&format!(

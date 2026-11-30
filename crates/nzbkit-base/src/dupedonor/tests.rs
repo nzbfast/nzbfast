@@ -1321,3 +1321,17 @@ fn part_filled_names_only_the_blocks_a_donor_half_served() {
         "a re-opened block is a fresh empty assembly, not a part-served one"
     );
 }
+
+/// NP-09: `bytes=` attributes are the donor NZB's word, and a sum past
+/// u64 must neither panic (debug, fuzz) nor wrap below the saturating
+/// prefix sums the anchor arithmetic subtracts from.
+#[test]
+fn an_overflowing_encoded_total_neither_panics_nor_wraps() {
+    let enc = [u64::MAX, 7, 9];
+    let want = [Span { off: 0, len: 10 }];
+    let anchor = Some(SegAnchor { index: 0, off: 0 });
+    let _ = candidate_segments_anchored(&enc, 100, &want, 10, anchor);
+    let _ = candidate_segments_anchored(&enc, 100, &want, 10, None);
+    let order = ask_order(&enc, 100, &want, &[2, 1, 0]);
+    assert_eq!(order.len(), 3);
+}

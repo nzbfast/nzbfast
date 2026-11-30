@@ -133,6 +133,11 @@ pub struct HistUndoRow {
     pub nzb_path: PathBuf,
     /// The retained link, under `<spool>/undo/`.
     pub held: PathBuf,
+    /// The record owed a move to the completed folder when it was
+    /// deleted. A mover lane that pops a tombstoned record clears that
+    /// owed move for good, so the restore has to raise it again and
+    /// hand the record back to the mover (18 Nov 2026 sweep B090).
+    pub move_was_pending: bool,
 }
 
 /// One delete request's worth of rows, spent as a unit.
@@ -238,6 +243,7 @@ impl Daemon {
             nzo_id: g.nzo_id.clone(),
             nzb_path: g.nzb_path.clone(),
             held: dest,
+            move_was_pending: g.move_pending,
         })
     }
 
@@ -355,6 +361,7 @@ impl Daemon {
         let mut out = HistUndoOutcome::default();
         let mut back: Vec<(usize, Arc<Mutex<Job>>)> = Vec::new();
         let mut names: Vec<String> = Vec::new();
+        let mut owe_move: Vec<Arc<Mutex<Job>>> = Vec::new();
         for row in batch.rows {
             if self.id_is_live(&row.nzo_id) {
                 out.failed.push(format!(
@@ -374,7 +381,17 @@ impl Daemon {
             // row carrying early copies never got a token in the first
             // place (`retain_hist_for_undo`), so `early_take` found
             // nothing to take.
-            row.job.lock_ok().tombstone = false;
+            {
+                let mut g = row.job.lock_ok();
+                g.tombstone = false;
+                // B090: the owed move survives the round trip. Raised
+                // under the same hold that lifts the tombstone, so the
+                // flag persisted below is the restored one.
+                if row.move_was_pending && g.state == JobState::Completed {
+                    g.move_pending = true;
+                    owe_move.push(row.job.clone());
+                }
+            }
             let _ = std::fs::remove_file(&row.held);
             names.push(row.name.clone());
             out.restored.push(row.nzo_id.clone());
@@ -385,7 +402,26 @@ impl Daemon {
         }
         let jobs: Vec<Arc<Mutex<Job>>> = back.iter().map(|(_, j)| j.clone()).collect();
         self.history_restore(back);
-        if !self.history_upsert(&jobs) && !self.history_compact() {
+        #[cfg(any(test, feature = "test-support"))]
+        super::storecut::hist_undo_gap(self);
+        // Back in history first, so the lane finds the record where it
+        // looks. A second enqueue of an Arc already queued is harmless
+        // (`mover_enqueue`'s doc).
+        for job in &owe_move {
+            self.mover_enqueue(job);
+        }
+        // Present-checked, under the same `HIST_IO` hold a delete's
+        // tombstone takes (30 Nov 2026 sweep). The raw `history_upsert`
+        // checked nothing, so a delete of a restored row between
+        // `history_restore` above and this append left the upsert as the
+        // LAST line for the id, after its tombstone, and the row came back
+        // at the next start - H6, in `history_upsert_if_present`'s words.
+        // `Absent` is that delete having won, and is not a refusal.
+        // The compaction a refusal falls back to writes from memory, so it
+        // cannot resurrect a row the delete has already taken out.
+        if self.history_upsert_present(&jobs) == crate::histstore::HistWrite::Refused
+            && !self.history_compact()
+        {
             // Both refused: a data folder this daemon cannot write at
             // all. The rows ARE back and a live daemon carries on with
             // them - what was lost is their survival across a restart,
@@ -471,5 +507,133 @@ impl Daemon {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod owed_move_tests {
+    use super::*;
+
+    /// B090 (18 Nov 2026 sweep): a Completed row still owed its move to
+    /// the completed folder is deleted, a mover lane pops it while it is
+    /// tombstoned (which clears the owed move for good), and Undo brings
+    /// it back. The restored row must owe the move again and be back on
+    /// the mover's queue - before, it came back as a clean Completed row
+    /// that nothing would ever move.
+    #[test]
+    fn an_undone_delete_still_owes_its_move() {
+        let dir =
+            std::env::temp_dir().join(format!("nzbfast-histundo-move-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = crate::testutil::test_daemon(&dir);
+        let out = crate::naming::out_dir(&d).join("Owed.Move");
+        std::fs::create_dir_all(&out).unwrap();
+        let nzb = dir.join("owed.nzb");
+        std::fs::write(&nzb, b"<nzb/>").unwrap();
+        let job = Arc::new(Mutex::new(crate::testutil::job(serde_json::json!({
+            "nzo_id": "nzo-owed",
+            "name": "Owed.Move",
+            "nzb_path": nzb.to_string_lossy(),
+            "out_dir": out.to_string_lossy(),
+            "state": "Completed",
+        }))));
+        job.lock_ok().move_pending = true;
+        d.history.lock_ok().push(job.clone());
+
+        // The delete: capture the undo row, tombstone, take it out.
+        let row = {
+            let g = job.lock_ok();
+            d.retain_hist_for_undo(0, &job, &g).expect("an undo window")
+        };
+        job.lock_ok().tombstone = true;
+        d.history.lock_ok().retain(|j| !Arc::ptr_eq(j, &job));
+        // The lane pops it while tombstoned.
+        assert!(!d.mover_process(&job));
+        assert!(!job.lock_ok().move_pending, "fixture: the lane cleared it");
+        d.mover_q.lock_ok().clear();
+
+        let batch = HistUndoBatch {
+            token: "t".into(),
+            at: unix_now(),
+            rows: vec![row],
+        };
+        let out_come = d.spend_hist_undo(batch);
+        assert_eq!(out_come.restored, vec!["nzo-owed".to_string()]);
+        assert!(
+            job.lock_ok().move_pending,
+            "the restored row lost its owed move"
+        );
+        assert!(
+            d.mover_q.lock_ok().iter().any(|j| Arc::ptr_eq(j, &job)),
+            "the restored row is not back on the mover's queue"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 30 Nov 2026 sweep: a delete that lands between the Undo putting a
+    /// row back into history and writing it to the store keeps its
+    /// tombstone LAST, so the row stays deleted across a restart.
+    ///
+    /// The Undo republished with the raw `history_upsert`, which checks
+    /// nothing, so the upsert landed after the second delete's tombstone
+    /// and replay brought the row back - the H6 shape
+    /// `history_upsert_if_present` exists to close.
+    #[test]
+    fn a_delete_inside_the_undo_republish_window_stays_deleted() {
+        let dir =
+            std::env::temp_dir().join(format!("nzbfast-histundo-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = crate::testutil::test_daemon(&dir);
+        let out = crate::naming::out_dir(&d).join("Undo.Race");
+        std::fs::create_dir_all(&out).unwrap();
+        let nzb = dir.join("race.nzb");
+        std::fs::write(&nzb, b"<nzb/>").unwrap();
+        let job = Arc::new(Mutex::new(crate::testutil::job(serde_json::json!({
+            "nzo_id": "nzo-race",
+            "name": "Undo.Race",
+            "nzb_path": nzb.to_string_lossy(),
+            "out_dir": out.to_string_lossy(),
+            "state": "Completed",
+        }))));
+        d.history.lock_ok().push(job.clone());
+        assert!(d.history_upsert(std::slice::from_ref(&job)));
+
+        // The first delete, the one the Undo reverses.
+        let row = {
+            let g = job.lock_ok();
+            d.retain_hist_for_undo(0, &job, &g).expect("an undo window")
+        };
+        job.lock_ok().tombstone = true;
+        d.history.lock_ok().retain(|j| !Arc::ptr_eq(j, &job));
+        assert!(d.history_tombstone(&["nzo-race".to_string()]));
+
+        // The second delete, landing in the window: memory first, then
+        // the tombstone, the order every delete path takes.
+        let victim = job.clone();
+        crate::storecut::on_hist_undo_gap(move |d| {
+            d.history.lock_ok().retain(|j| !Arc::ptr_eq(j, &victim));
+            assert!(d.history_tombstone(&["nzo-race".to_string()]));
+        });
+        let out_come = d.spend_hist_undo(HistUndoBatch {
+            token: "t".into(),
+            at: unix_now(),
+            rows: vec![row],
+        });
+        crate::storecut::disarm();
+        assert_eq!(out_come.restored, vec!["nzo-race".to_string()]);
+        assert!(
+            d.history.lock_ok().is_empty(),
+            "fixture: the second delete took the row out of memory"
+        );
+
+        let replayed: Vec<String> = d.history_replay().0.into_iter().map(|j| j.nzo_id).collect();
+        assert!(
+            !replayed.contains(&"nzo-race".to_string()),
+            "the Undo's upsert landed after the delete's tombstone, so the \
+             deleted row comes back at the next start"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

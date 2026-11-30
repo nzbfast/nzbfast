@@ -520,3 +520,57 @@ fn a_dangling_symlink_at_the_backup_slot_is_never_written_through() {
         "no backup at the next slot"
     );
 }
+
+/// Gemini 4 sweep PF-01: the fast loaders frame a file by its recovery
+/// headers' UNVERIFIED lengths. A RecvSlic whose length is damaged so its
+/// false end lands on a later packet swallows every critical packet in
+/// between, and nothing hashed fails to say so: the set parsed with no
+/// Main ("You must specify a Recovery file.") over a volume
+/// par2cmdline's `+1` resync reads cleanly. Both verify loads (the
+/// seeking one at the default level, the deferring one under `-q`) and
+/// the repair load must reach the criticals.
+#[test]
+fn a_damaged_recovery_length_does_not_hide_the_critical_packets() {
+    let dir = scratch("sweep-vr-pf01");
+    write(&dir, "data.bin", &noise(40_000, 0x91));
+    create(&dir, &["-c2", "-n1", "set.par2", "data.bin"]);
+    std::fs::remove_file(dir.join("set.par2")).unwrap();
+    let vols = par2_files(&dir);
+    assert_eq!(vols.len(), 1, "one volume: {vols:?}");
+    let vol = vols[0].clone();
+    let path = dir.join(&vol);
+    let mut bytes = std::fs::read(&path).unwrap();
+
+    // The packet starts, by the declared lengths of an undamaged file.
+    let mut starts = Vec::new();
+    let mut at = 0usize;
+    while at + 64 <= bytes.len() {
+        assert_eq!(&bytes[at..at + 8], MAGIC, "packet stream");
+        starts.push(at);
+        at += u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap()) as usize;
+    }
+    let kind = |s: usize| bytes[s + 48..s + 64].to_vec();
+    let first_rs = *starts
+        .iter()
+        .find(|&&s| kind(s) == b"PAR 2.0\0RecvSlic")
+        .expect("a recovery packet");
+    let last = *starts.last().unwrap();
+    assert!(
+        starts
+            .iter()
+            .any(|&s| s > first_rs && s < last && kind(s) == b"PAR 2.0\0Main\0\0\0\0"),
+        "the fixture needs a Main packet behind the first recovery packet"
+    );
+    // Its false end is the last packet's start: everything between, the
+    // critical packets included, sits inside its claimed span.
+    let swallow = (last - first_rs) as u64;
+    bytes[first_rs + 8..first_rs + 16].copy_from_slice(&swallow.to_le_bytes());
+    std::fs::write(&path, &bytes).unwrap();
+
+    for args in [&["v", vol.as_str()][..], &["v", "-q", vol.as_str()][..]] {
+        let (code, text) = parfast(&dir, args);
+        assert_eq!(code, 0, "{args:?}:\n{text}");
+    }
+    let (code, text) = parfast(&dir, &["r", vol.as_str()]);
+    assert_eq!(code, 0, "repair:\n{text}");
+}

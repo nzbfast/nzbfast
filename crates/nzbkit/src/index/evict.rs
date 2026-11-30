@@ -29,6 +29,18 @@ impl Index {
         policy: &EvictPolicy,
         protected: &Protected,
     ) -> rusqlite::Result<EvictReport> {
+        self.evict_to_paged(target_bytes, policy, protected, EVICT_ID_PAGE)
+    }
+
+    /// [`Self::evict_to`] with the candidate id page as a parameter, so a
+    /// test can make a small fixture cross page boundaries.
+    fn evict_to_paged(
+        &self,
+        target_bytes: u64,
+        policy: &EvictPolicy,
+        protected: &Protected,
+        id_page: usize,
+    ) -> rusqlite::Result<EvictReport> {
         let before = self.db_bytes()?;
         let live_before = self.live_bytes()?;
         // 0 = unlimited. Do this before anything else touches the db.
@@ -120,6 +132,22 @@ impl Index {
         // Set at every exit that is NOT "we got under the low water mark".
         // Reconciled against the real size once the loop is done.
         let mut blocked = false;
+        // ONE SORT PER ID PAGE, not per batch (bug sweep 18 Nov 2026,
+        // B052). No index can serve the ladder's leading CASE, so every
+        // candidate read is a scan-and-sort of `releases`; it used to run
+        // once per EVICT_PAGE-row batch, with the payload subquery over
+        // `files` (LENGTH of every segments blob) in its select list.
+        // Now the read carries ids and sort keys only, EVICT_ID_PAGE of
+        // them at a time, and the payload is measured only for the rows
+        // about to be weighed. The batches themselves, the per-batch
+        // re-measure and the byte-accurate stop point are unchanged: the
+        // rows go in the same order as before, and only where a batch
+        // boundary falls can move when protected rows interleave (a batch
+        // is now EVICT_PAGE deletable rows rather than EVICT_PAGE rows
+        // read).
+        let mut page: std::collections::VecDeque<i64> = std::collections::VecDeque::new();
+        let mut page_exhausted = false;
+        let mut payloads: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
         loop {
             guard += 1;
             if guard > 100_000 {
@@ -133,49 +161,74 @@ impl Index {
             }
             let need = effective - low as f64;
 
-            let page: Vec<(i64, String, i64)> = {
-                let mut stmt = self.db.prepare_cached(&sql)?;
-                let mut binds: Vec<&dyn rusqlite::ToSql> =
-                    params.iter().map(|b| b.as_ref()).collect();
-                let lim = EVICT_PAGE as i64;
-                let off = offset as i64;
-                binds.push(&lim);
-                binds.push(&off);
-                stmt.query_map(binds.as_slice(), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                    .collect::<rusqlite::Result<_>>()?
-            };
             if page.is_empty() {
-                blocked = true;
-                break; // nothing left we are allowed to touch
+                if page_exhausted {
+                    blocked = true;
+                    break; // every remaining candidate is protected, or none left
+                }
+                let rows = self.evict_candidate_page(&sql, &params, id_page, offset)?;
+                if rows.is_empty() {
+                    blocked = true;
+                    break; // nothing left we are allowed to touch
+                }
+                page_exhausted = rows.len() < id_page;
+                for (id, key, _kind) in rows {
+                    if prot_ids.contains(&id) || prot_keys.contains(key.as_str()) {
+                        // Survives, and stays in the table - so the next
+                        // page must start past it or we would re-read it
+                        // forever.
+                        offset += 1;
+                    } else {
+                        page.push_back(id);
+                    }
+                }
+                continue;
             }
-            let exhausted = page.len() < EVICT_PAGE;
 
+            let window: Vec<i64> = page.iter().take(EVICT_PAGE).copied().collect();
+            let unknown: Vec<i64> = window
+                .iter()
+                .copied()
+                .filter(|id| !payloads.contains_key(id))
+                .collect();
+            payloads.extend(self.evict_payloads(&unknown)?);
             let mut ids: Vec<i64> = Vec::new();
             let mut payload = 0f64;
-            let mut skipped = 0usize;
-            for (id, key, pl) in &page {
-                if prot_ids.contains(id) || prot_keys.contains(key.as_str()) {
-                    // Survives, and stays in the table - so the next page
-                    // must start past it or we would re-read it forever.
-                    skipped += 1;
-                    continue;
-                }
+            for id in &window {
                 ids.push(*id);
-                payload += (*pl).max(0) as f64;
+                // A row another connection deleted meanwhile weighs nothing.
+                payload += payloads.get(id).copied().unwrap_or(0).max(0) as f64;
                 if payload * scale >= need {
                     break;
                 }
             }
-            offset += skipped;
-            if ids.is_empty() {
-                if exhausted {
-                    blocked = true;
-                    break; // every remaining candidate is protected
+            for _ in 0..ids.len() {
+                if let Some(id) = page.pop_front() {
+                    payloads.remove(&id);
                 }
-                continue; // whole page was protected; offset advanced
             }
 
-            removed += self.prune_batch(&ids)?;
+            // A failed delete is an error, not a floor (B058, bug sweep
+            // 18 Nov 2026): it used to read as an empty batch, and the
+            // daemon blamed protection or the database's own floor for a
+            // full disk. The rows earlier batches - and earlier chunks of
+            // this one - removed are committed, so a failure after some
+            // progress stops HERE with them counted (the caller still has
+            // a compact to schedule and a ledger to charge), and only a
+            // failure before any is returned as the error.
+            let (n, failed) = self.prune_batch_or_fail(&ids);
+            removed += n;
+            if let Some(e) = failed {
+                if removed == 0 {
+                    return Err(e);
+                }
+                tracing::warn!(
+                    target: "index",
+                    "size cap: a delete failed after {removed} rows were removed, \
+                     stopping this pass: {e}"
+                );
+                break;
+            }
             let after = self.live_bytes()? as f64;
             if payload > 0.0 {
                 scale = ((measured - after) / payload).clamp(1.0, 4.0);
@@ -255,32 +308,26 @@ impl Index {
         let mut offset = 0usize;
         let mut examined = 0usize;
         'walk: loop {
-            let page: Vec<(i64, String, i64, String)> = {
-                let mut stmt = self.db.prepare_cached(&sql)?;
-                let mut binds: Vec<&dyn rusqlite::ToSql> =
-                    params.iter().map(|b| b.as_ref()).collect();
-                let lim = EVICT_PAGE as i64;
-                let off = offset as i64;
-                binds.push(&lim);
-                binds.push(&off);
-                stmt.query_map(binds.as_slice(), |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                })?
-                .collect::<rusqlite::Result<_>>()?
-            };
+            let page = self.evict_candidate_page(&sql, &params, EVICT_PAGE, offset)?;
             if page.is_empty() {
                 break; // ran out of candidates: the cap is not reachable
             }
             let exhausted = page.len() < EVICT_PAGE;
             offset += page.len();
-            for (id, key, pl, kind) in &page {
+            let wanted: Vec<i64> = page
+                .iter()
+                .filter(|(id, key, _)| !(prot_ids.contains(id) || prot_keys.contains(key.as_str())))
+                .map(|(id, _, _)| *id)
+                .collect();
+            let pls = self.evict_payloads(&wanted)?;
+            for (id, key, kind) in &page {
                 examined += 1;
                 if prot_ids.contains(id) || prot_keys.contains(key.as_str()) {
                     out.protected_skipped += 1;
                     continue;
                 }
                 out.rows += 1;
-                let b = (*pl).max(0) as u64;
+                let b = pls.get(id).copied().unwrap_or(0).max(0) as u64;
                 out.est_bytes += b;
                 payload += b as f64;
                 let slot = by_kind.entry(kind.clone()).or_default();
@@ -309,6 +356,49 @@ impl Index {
             v.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
             v
         };
+        Ok(out)
+    }
+
+    /// One page of [`candidate_query`]: ids and sort-key columns only,
+    /// in eviction order.
+    fn evict_candidate_page(
+        &self,
+        sql: &str,
+        params: &[Box<dyn rusqlite::ToSql>],
+        limit: usize,
+        offset: usize,
+    ) -> rusqlite::Result<Vec<(i64, String, String)>> {
+        #[cfg(test)]
+        tests::CANDIDATE_READS.with(|c| c.set(c.get() + 1));
+        let mut stmt = self.db.prepare_cached(sql)?;
+        let mut binds: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
+        let lim = limit as i64;
+        let off = offset as i64;
+        binds.push(&lim);
+        binds.push(&off);
+        stmt.query_map(binds.as_slice(), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect()
+    }
+
+    /// [`EVICT_PAYLOAD_SQL`] for exactly these releases, keyed by id. The
+    /// ids are integers from our own read, so they are interpolated.
+    fn evict_payloads(&self, ids: &[i64]) -> rusqlite::Result<std::collections::HashMap<i64, i64>> {
+        let mut out = std::collections::HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(EVICT_PAGE) {
+            let list = chunk
+                .iter()
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut stmt = self.db.prepare(&format!(
+                "SELECT r.id, {EVICT_PAYLOAD_SQL} FROM releases r WHERE r.id IN ({list})"
+            ))?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+            for row in rows {
+                let (id, pl) = row?;
+                out.insert(id, pl);
+            }
+        }
         Ok(out)
     }
 
@@ -412,7 +502,7 @@ fn candidate_query(
     let limit_ph = params.len() + 1;
     let offset_ph = params.len() + 2;
     let sql = format!(
-        "SELECT r.id, r.title_key, {EVICT_PAYLOAD_SQL}, r.kind FROM releases r
+        "SELECT r.id, r.title_key, r.kind FROM releases r
          {where_sql} ORDER BY {} LIMIT ?{limit_ph} OFFSET ?{offset_ph}",
         evict_order_sql(policy.order)
     );
@@ -624,15 +714,20 @@ const EVICT_HEADROOM_DEFAULT_PCT: u32 = 10;
 /// the low-water mark. `prune_age` uses 8000; eviction re-measures the
 /// file between batches, so it wants smaller, more frequent steps.
 ///
-/// The cost of the smaller step is that each batch re-runs the candidate
-/// query, and no index can serve the ladder's CASE expression, so that is
-/// a scan-and-sort of `releases` every time. Measured: a 266 MB / 60k-row
-/// index evicts 12_440 rows (7 batches) in 616 ms. That is fine for the
-/// scheduled maintenance pass this is; if it ever stops being fine, the
-/// fix is to fetch ids in much larger pages and pull the per-row payload
-/// only for the chunk about to be deleted - one sort per page instead of
-/// one per batch, with the byte-accurate stop point kept intact.
+/// The smaller step used to cost a candidate read per batch, and no index
+/// can serve the ladder's CASE expression, so that was a scan-and-sort of
+/// `releases` every time, with the payload subquery reading every
+/// segments blob on the way. Measured then: a 266 MB / 60k-row index
+/// evicted 12_440 rows (7 batches) in 616 ms, linear in table size per
+/// batch. The ids now come in [`EVICT_ID_PAGE`] pages and the payload is
+/// pulled only for the batch about to be weighed (bug sweep 18 Nov 2026,
+/// B052), so this constant bounds the batch, not the sort count.
 const EVICT_PAGE: usize = 2_000;
+
+/// Candidate ids read per scan-and-sort of `releases`: one sort serves
+/// this many rows' worth of batches. An id, a title key and a kind per
+/// row, so a page is a few MB at most.
+const EVICT_ID_PAGE: usize = 50_000;
 
 /// How many protected entries we are willing to push into the candidate
 /// SQL as bound `NOT IN` parameters. SQLite hard-limits a statement to
@@ -700,6 +795,131 @@ fn evict_order_sql(order: EvictOrder) -> &'static str {
 mod tests {
     use super::*;
     use crate::index::testutil::teardown;
+
+    thread_local! {
+        /// Candidate scan-and-sorts this thread has run (B052).
+        pub(super) static CANDIDATE_READS: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    /// A long-trim fixture: `n` releases spread across every ladder rung,
+    /// and the ladder order the eviction must walk.
+    fn ev_long(tag: &str, n: i64) -> (std::path::PathBuf, Index, Vec<i64>) {
+        let (dir, ix) = ev_open(tag);
+        ix.db.execute_batch("BEGIN").unwrap();
+        for i in 1..=n {
+            ev_rel(
+                &ix,
+                i,
+                if i % 3 == 0 { 0 } else { 60 },
+                i64::from(i % 2 == 0),
+                10_000 + (i * 7919) % 5_000,
+                1_000 + i,
+                "movie",
+                &format!("m:onesort {i}:2020"),
+                200,
+            );
+        }
+        ix.db.execute_batch("COMMIT").unwrap();
+        let ladder: Vec<i64> = {
+            let mut st = ix
+                .db
+                .prepare(&format!(
+                    "SELECT r.id FROM releases r ORDER BY {}",
+                    evict_order_sql(EvictOrder::Ladder)
+                ))
+                .unwrap();
+            st.query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        (dir, ix, ladder)
+    }
+
+    /// One scan-and-sort per id page, not per batch (bug sweep 18 Nov
+    /// 2026, B052): a trim needing many EVICT_PAGE batches used to re-run
+    /// the unindexable ladder sort, payload subquery and all, for every
+    /// one of them. The rows removed must still be exactly the head of
+    /// the ladder, protected rows skipped - including across id pages,
+    /// which the second case forces with a small page and protected rows
+    /// scattered through it (the offset bookkeeping the refill relies on).
+    #[test]
+    fn a_long_trim_sorts_once_per_id_page_and_keeps_the_ladder_order() {
+        const N: i64 = 7_000;
+        for (tag, id_page) in [("onesort", EVICT_ID_PAGE), ("pages", 1_500)] {
+            let (dir, ix, ladder) = ev_long(tag, N);
+            // The head of the ladder, and every 97th row after it.
+            let mut protected_ids: Vec<i64> = ladder[..5].to_vec();
+            protected_ids.extend(ladder.iter().skip(5).step_by(97).copied());
+            let prot = Protected {
+                title_keys: vec![],
+                release_ids: protected_ids.clone(),
+            };
+            let target = ix.db_bytes().unwrap() / 3;
+            CANDIDATE_READS.with(|c| c.set(0));
+            let rep = ix
+                .evict_to_paged(target, &EvictPolicy::default(), &prot, id_page)
+                .unwrap();
+            let reads = CANDIDATE_READS.with(|c| c.get());
+            assert!(
+                rep.removed > 2 * EVICT_PAGE,
+                "{tag}: the fixture must need several batches, removed {}",
+                rep.removed
+            );
+            // A fixed bound for the production page, so a regression to
+            // one read per batch (at least three here) cannot pass it.
+            let bound = if id_page == EVICT_ID_PAGE {
+                2
+            } else {
+                rep.removed.div_ceil(id_page) + 1
+            };
+            assert!(
+                reads <= bound,
+                "{tag}: {reads} candidate sorts for {} rows - one per batch again",
+                rep.removed
+            );
+            let prot_set: std::collections::HashSet<i64> = protected_ids.iter().copied().collect();
+            let left: std::collections::HashSet<i64> = ev_ids(&ix).into_iter().collect();
+            let expect_gone: Vec<i64> = ladder
+                .iter()
+                .copied()
+                .filter(|id| !prot_set.contains(id))
+                .take(rep.removed)
+                .collect();
+            assert!(prot_set.iter().all(|id| left.contains(id)), "{tag}");
+            assert!(
+                expect_gone.iter().all(|id| !left.contains(id)),
+                "{tag}: eviction must remove exactly the head of the ladder"
+            );
+            assert_eq!(left.len() as i64, N - rep.removed as i64, "{tag}");
+            teardown(&dir, ix);
+        }
+    }
+
+    /// A delete that fails AFTER earlier batches committed keeps their
+    /// count: the report says what really left, so the daemon still
+    /// schedules the compact and charges the ledger (B058).
+    #[test]
+    fn a_delete_failing_mid_trim_keeps_what_already_left() {
+        let (dir, ix, ladder) = ev_long("midfail", 7_000);
+        let poison = ladder[3_000];
+        ix.db
+            .execute_batch(&format!(
+                "CREATE TEMP TRIGGER ev_mid BEFORE DELETE ON main.releases
+                 WHEN OLD.id = {poison} BEGIN SELECT RAISE(ABORT, 'boom'); END;"
+            ))
+            .unwrap();
+        let target = ix.db_bytes().unwrap() / 3;
+        let rep = ix
+            .evict_to(target, &EvictPolicy::default(), &Protected::default())
+            .unwrap();
+        assert!(rep.removed >= EVICT_PAGE, "removed {}", rep.removed);
+        assert!(rep.needs_compact);
+        assert_eq!(ev_ids(&ix).len(), 7_000 - rep.removed);
+        assert!(ev_ids(&ix).contains(&poison));
+        teardown(&dir, ix);
+    }
 
     /// One fixture release, written straight to SQL so every column the
     /// eviction orders read (junk / complete / first_posted / total_bytes
@@ -922,6 +1142,39 @@ mod tests {
         assert_eq!(again.removed, 0);
         assert!(!again.needs_compact);
         assert_eq!(ev_ids(&ix), vec![4, 6]);
+        teardown(&dir, ix);
+    }
+
+    /// A delete that FAILS is an error, not "nothing more is
+    /// removable". `prune_batch` used to swallow the chunk error, so the
+    /// evictor subtracted the whole batch from its prediction, stopped at
+    /// "low water reached" with blocked=false, and the daemon told the
+    /// user the database's own floor or protection had stopped it - for a
+    /// full disk or a busy writer (bug sweep 18 Nov 2026, B058).
+    #[test]
+    fn a_failed_delete_is_an_error_not_a_floor() {
+        let (dir, ix) = ev_open("delfail");
+        ev_eight(&ix);
+        let target = ev_target(&ix);
+        ix.db
+            .execute_batch(
+                "CREATE TEMP TRIGGER ev_boom BEFORE DELETE ON main.releases
+                 BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+            )
+            .unwrap();
+        assert!(ix.prune_batch(&[1, 2]).is_err());
+        assert!(
+            ix.evict_to(target, &EvictPolicy::default(), &Protected::default())
+                .is_err(),
+            "a failed delete must surface, not read as a floor"
+        );
+        assert_eq!(ev_ids(&ix).len(), 8);
+        // The control: the same fixture without the fault evicts.
+        ix.db.execute_batch("DROP TRIGGER ev_boom").unwrap();
+        let rep = ix
+            .evict_to(target, &EvictPolicy::default(), &Protected::default())
+            .unwrap();
+        assert!(rep.removed > 0);
         teardown(&dir, ix);
     }
 

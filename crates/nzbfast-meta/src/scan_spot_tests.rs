@@ -435,3 +435,145 @@ async fn the_budget_still_bounds_a_fanned_out_pass() {
     assert_eq!(sum.fetched, 5);
     assert_eq!(rig.still_pending().len(), 7);
 }
+
+/// indexer-2 (bug sweep 20 Nov 2026): a `spots:<group>` mark above the
+/// server's newest article is a renumbered spool, exactly as B135 found
+/// for release groups - and the spot scan never got the reset, so its
+/// forward leg started past the server's high every pass and read
+/// nothing, silently, for ever. Controls: a mark inside the range
+/// resumes after itself, and one at the top is up to date.
+#[tokio::test]
+async fn a_spot_mark_above_the_servers_high_is_reseeded_not_up_to_date() {
+    use nzbkit::mock::OverRow;
+    let overview: Vec<OverRow> = (100..=199u64)
+        .map(|n| OverRow {
+            number: n,
+            subject: format!("Not A Spot {n}"),
+            from: "p@x".into(),
+            message_id: format!("<renumspot{n}@x>"),
+            bytes: 500,
+        })
+        .collect();
+    let srv =
+        MockServer::start_full(HashMap::new(), HashMap::new(), overview, Chaos::default()).await;
+    let sc = srv.server_config();
+    // `after` is the high-water mark the pass must leave. "realistic"
+    // is a spot-sized renumbering (an old free.pt-scale mark of 4.4M
+    // against a far smaller new numbering), which the release index's
+    // 5,000,000 slack read as a lagging frontend; "lagging" is a mark a
+    // few hundred above high, which must be left alone.
+    for (tag, before, low_before, scanned, after) in [
+        ("stale", 50_000_000u64, 49_000_000u64, 100u64, 199u64),
+        ("realistic", 4_400_000, 4_300_000, 100, 199),
+        ("lagging", 499, 100, 0, 499),
+        ("inside", 150, 100, 49, 199),
+        ("top", 199, 100, 0, 199),
+    ] {
+        let dir = crate::testscratch::ScratchDir::attach(
+            &std::env::temp_dir().join(format!("nzbfast-spotstale-{tag}-{}", std::process::id())),
+        );
+        let mut ix = nzbkit::index::Index::open(&dir.join("index.db")).unwrap();
+        let cfg = dir.join("config.json");
+        std::fs::write(
+            &cfg,
+            serde_json::json!({ "servers": [sc.clone()] }).to_string(),
+        )
+        .unwrap();
+        ix.set_high_water("spots:free.pt", &sc.host, before)
+            .unwrap();
+        ix.set_low_water("spots:free.pt", &sc.host, low_before)
+            .unwrap();
+        let sum = super::spot_scan_pass(&cfg, &mut ix, "free.pt", 1_000, 0)
+            .await
+            .unwrap();
+        assert_eq!(sum.scanned, scanned, "{tag}");
+        assert_eq!(ix.high_water("spots:free.pt", &sc.host), after, "{tag}");
+        if tag == "stale" || tag == "realistic" {
+            assert_eq!(
+                ix.low_water("spots:free.pt", &sc.host),
+                100,
+                "the old numbering's low-water mark went with it, re-seeded"
+            );
+        }
+        drop(ix);
+    }
+}
+
+/// indexer-3 (bug sweep 20 Nov 2026): a fetch the LINK failed - here a
+/// payload BODY the server cuts off mid-read and hangs up on - is not
+/// charged against the spot's three tries, so no number of flapping
+/// laps writes the spot off. Control: a spot whose article the server
+/// answers 430 for still is written off after exactly three.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_that_dies_mid_fetch_does_not_burn_a_spots_retries() {
+    let chaos = Chaos {
+        truncate: ["<nzbseg0@ftd>".to_string()].into_iter().collect(),
+        ..Chaos::default()
+    };
+    let mut rig = Rig::build("severed-fetch", 3, &[], 2, chaos).await;
+    for lap in 0..=nzbkit::index::SPOT_NZB_TRIES {
+        let sum = rig.pass(100, || false).await.unwrap();
+        assert_eq!(sum.failed, 1, "lap {lap}: the severed fetch failed");
+        assert_eq!(
+            rig.still_pending(),
+            vec![spot_id(0)],
+            "lap {lap}: a severed link must not charge the spot a retry"
+        );
+    }
+
+    let mut dead = Rig::build("gone-fetch", 3, &[0], 2, Chaos::default()).await;
+    for lap in 1..=nzbkit::index::SPOT_NZB_TRIES {
+        dead.pass(100, || false).await.unwrap();
+        let want: Vec<String> = if lap < nzbkit::index::SPOT_NZB_TRIES {
+            vec![spot_id(0)]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(dead.still_pending(), want, "lap {lap}: a 430 is charged");
+    }
+}
+
+/// Review of indexer-3: which failures count against a spot's three
+/// tries, status line by status line. A server-side answer to an article
+/// command (400, 5xx) and a pipeline desync are the session's state, not
+/// the spot's, and are not charged; a 430-shaped `Spot` error, an
+/// article-command status nothing expected, and a 501 (a syntax error,
+/// which a spot's own malformed message-id causes every lap) still are.
+#[test]
+fn a_server_side_status_or_a_desync_does_not_charge_a_spots_try() {
+    use nzbkit::nntp::NntpError;
+    use nzbkit::spot::SpotError;
+    let unexpected = |cmd: &str, line: &str| {
+        SpotError::Nntp(NntpError::Unexpected {
+            cmd: cmd.into(),
+            line: line.into(),
+        })
+    };
+    for (cmd, line) in [
+        ("BODY", "400 service temporarily unavailable"),
+        ("HEAD", "500 internal error"),
+        ("BODY", "502 backend down"),
+        ("ARTICLE", "503 program fault"),
+        ("BODY", "480 authentication required"),
+    ] {
+        assert!(
+            !super::spots::charges_a_try(&unexpected(cmd, line)),
+            "{cmd} {line} charged"
+        );
+    }
+    let desync = SpotError::Nntp(NntpError::IdMismatch {
+        expected: "<a@x>".into(),
+        line: "222 0 <b@x>".into(),
+    });
+    assert!(!super::spots::charges_a_try(&desync), "IdMismatch charged");
+    assert!(!super::spots::charges_a_try(&SpotError::Nntp(
+        NntpError::Closed
+    )));
+    // Controls: still charged.
+    assert!(super::spots::charges_a_try(&SpotError::Spot("430".into())));
+    assert!(super::spots::charges_a_try(&unexpected("BODY", "299 what")));
+    assert!(super::spots::charges_a_try(&unexpected(
+        "BODY",
+        "501 syntax error"
+    )));
+}

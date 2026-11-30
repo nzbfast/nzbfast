@@ -421,7 +421,7 @@ mod app {
     }
 
     use crate::probe_body::{
-        ListenerWatch, Verdict, dash_url, keyed_url, origin, query_value, tls_for,
+        ListenerWatch, SpawnPoll, Verdict, dash_url, keyed_url, origin, query_value, tls_for,
     };
 
     /// GET an API mode; None on any transport/JSON failure.
@@ -746,9 +746,17 @@ mod app {
     /// §98: is the nzbfast engine on `port` older than this tray - and if
     /// so, did we manage to stop it? True means the port is FREE and the
     /// caller should spawn the bundled engine on it. False means attach:
-    /// same or newer engine, a version we could not read, a daemon whose
-    /// key we do not hold, or an old engine that would not die (attaching
+    /// a listener that did not PROVE it is this install's engine
+    /// (`verdict`, from the probe the caller just made - see
+    /// `Verdict::may_stop_for_upgrade`), same or newer engine, a version
+    /// we could not read, or an old engine that would not die (attaching
     /// to it beats stranding the user engineless).
+    ///
+    /// The identity gate comes first and asks the wire nothing. A
+    /// keyless engine answers both calls below without a key, so before
+    /// it existed an `Adopted` console `serve` from another data dir,
+    /// older than this tray, was shut down and replaced (30 Nov 2026
+    /// sweep Q6).
     ///
     /// Shutdown is by authenticated API on the port it serves, which
     /// reaches the old engine wherever its binary lives. The wait is
@@ -756,7 +764,10 @@ mod app {
     /// a busy engine has taken ~30 s to wind down (TODO §98 point 2), so
     /// an impatient deadline would turn every slow-but-clean shutdown
     /// into a stranded attach. Mirrors the Mac wrapper's upgradeRestart.
-    fn upgrade_restart_if_older(port: u16, data_dir: &Path) -> bool {
+    fn upgrade_restart_if_older(port: u16, data_dir: &Path, verdict: Verdict) -> bool {
+        if !verdict.may_stop_for_upgrade() {
+            return false;
+        }
         let Some(mine) = crate::probe_body::bundled_version() else {
             return false;
         };
@@ -829,14 +840,17 @@ mod app {
                     // exes without running the installer's --quit step, so
                     // this arm used to attach to the old engine and the
                     // dashboard kept serving the previous release with no
-                    // hint. Restart it only when this tray is STRICTLY
-                    // newer and both versions were readable; anything
-                    // ambiguous - no key held (another data dir's
-                    // install), unreadable versions - attaches as always,
+                    // hint. Restart it only when it PROVED it is this
+                    // install's engine (the runtime.json token, so
+                    // `Proven`; an `Adopted` listener may be another data
+                    // dir's keyless engine, which answers version and
+                    // shutdown to anyone), this tray is STRICTLY newer and
+                    // both versions were readable. Anything else -
+                    // unproven, unreadable versions - attaches as always,
                     // and so does a NEWER running engine (downgrading a
                     // daemon someone deliberately updated ahead of the
                     // tray would be the same silent surprise in reverse).
-                    if upgrade_restart_if_older(p, data_dir) {
+                    if upgrade_restart_if_older(p, data_dir, v) {
                         // Spawn and poll where settings will bind, not the
                         // port the old engine happened to hold: the child
                         // applies `settings.json` over `--port`, so when
@@ -864,7 +878,7 @@ mod app {
                     // names, and a live engine on any OTHER port is one this
                     // tray may still attach to rather than spawn beside.
                     v if v.attachable() => {
-                        if upgrade_restart_if_older(p, data_dir) {
+                        if upgrade_restart_if_older(p, data_dir, v) {
                             // Same rule as the handoff arm above: poll the
                             // port settings will bind, not the one freed.
                             spawn_at = Some(saved.unwrap_or(p));
@@ -908,16 +922,53 @@ mod app {
         // it 15 s of 250 ms polls like the Mac wrapper.
         let t0 = Instant::now();
         let mut child = child;
+        // An answer on the port is not an answer FROM the child (18 Nov
+        // 2026 sweep B139). The child mints the key file before it binds,
+        // so a child that lost the bind and exited left the key on disk
+        // and a squatter answering in the nzbfast shape - and this loop
+        // used to arm the identity latch for whatever answered, before
+        // the message loop's own `try_wait` could notice the death. So: a
+        // dead child is a failed spawn, only a token-PROVEN answer arms
+        // the latch (the daemon writes runtime.json before it answers
+        // anything, so a healthy child proves itself), and an answer that
+        // cannot prove itself is attached to keyless if the child is
+        // still alive when the wait runs out.
+        let mut adopted = false;
         while t0.elapsed() < Duration::from_secs(15) {
-            if probe(port, data_dir).attachable() {
-                // Our own child on a port we just found free: identity
-                // is established by the spawn itself, even if its
-                // runtime.json write has not landed yet when the first
-                // probe answers.
-                crate::probe_body::record_identity_proven(true);
-                return (port, Some(child));
+            let exited = matches!(child.try_wait(), Ok(Some(_)));
+            // Probed only while the child lives - a dead one's answer is
+            // somebody else's.
+            let v = if exited {
+                Verdict::Free
+            } else {
+                probe(port, data_dir)
+            };
+            match crate::probe_body::spawn_poll(exited, v) {
+                SpawnPoll::Died => {
+                    message_box(
+                        &format!(
+                            "nzbfast exited while starting on port {port}.\n\nLast log lines:\n{}",
+                            log_tail(data_dir, 20)
+                        ),
+                        MB_ICONERROR,
+                    );
+                    std::process::exit(1);
+                }
+                // `probe` has recorded the proof itself.
+                SpawnPoll::Attach => return (port, Some(child)),
+                SpawnPoll::Unproven => adopted = true,
+                SpawnPoll::Waiting => {}
             }
             std::thread::sleep(Duration::from_millis(250));
+        }
+        if adopted && matches!(child.try_wait(), Ok(None)) {
+            // Our child is alive and something nzbfast-shaped answers, but
+            // nothing proved the two are the same: attach, keyless. The
+            // daemon refuses a keyless URL, which is strictly better than
+            // handing the key to a listener we cannot tell from an
+            // impostor (see `IdentityProof`).
+            crate::probe_body::record_identity_proven(false);
+            return (port, Some(child));
         }
         // Timed out: the daemon we started is still ours, and exiting without
         // it leaves an orphan holding the spool, the queue and a listening
@@ -1174,6 +1225,17 @@ mod app {
                 // SAFETY: FFI call carrying only a window handle, no
                 // pointers into our memory.
                 if unsafe { IsWindow(find_tray_window()) } == 0 {
+                    // The tray is gone, but its quit() stops only a
+                    // daemon it SPAWNED: an attached one (a tray that
+                    // reattached, or one relaunched over an engine that
+                    // outlived its tray) is deliberately left running by
+                    // the menu Quit - and this helper's caller, the
+                    // installer, needs the whole stack gone before it
+                    // replaces files (18 Nov 2026 sweep B141). So stop
+                    // whatever is still answering here too. After an
+                    // owned-child quit every port is Free and this costs
+                    // one refused connect per candidate.
+                    legacy_shutdown(data_dir);
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(100));
@@ -1217,8 +1279,12 @@ mod app {
                 proof(port, data_dir),
             );
             let _ = agent(2000, tls).post(&url).send_empty();
+            // 40 s, the same wind-down budget `upgrade_restart_if_older`
+            // allows: a clean shutdown drains for up to ~30 s, and this
+            // helper's caller replaces the engine's files once it returns
+            // (it waited 8 s, so a slow drain lost the race).
             let t0 = Instant::now();
-            while t0.elapsed() < Duration::from_secs(8) {
+            while t0.elapsed() < Duration::from_secs(40) {
                 if probe(port, data_dir) == Verdict::Free {
                     break;
                 }
@@ -1360,6 +1426,26 @@ mod app {
         // SAFETY: FFI call; &n points at a live local NOTIFYICONDATAW
         // with cbSize set (see nid) for the duration of the call.
         unsafe { Shell_NotifyIconW(NIM_ADD, &n) };
+    }
+
+    /// Put the icon back if the shell no longer has it (18 Nov 2026
+    /// sweep B146). An Explorer restart rebuilds the notification area
+    /// empty, and the autostart at logon can run `tray_add` before the
+    /// shell's tray exists - and this tray cannot hear the shell's
+    /// `TaskbarCreated` broadcast, because its only window is
+    /// message-only and those receive no broadcasts (the `--quit` helper
+    /// finds it by that parent, so it stays). So the one-second timer
+    /// asks instead: an `NIM_MODIFY` that changes nothing fails exactly
+    /// when the shell does not know this icon, and the icon is added
+    /// again. An `NIM_ADD` for an icon the shell does still have (a busy
+    /// shell timing the modify out) fails harmlessly on the duplicate id.
+    fn tray_ensure(hwnd: HWND) {
+        let n = nid(hwnd);
+        // SAFETY: FFI call; the NOTIFYICONDATAW local from nid, with
+        // cbSize set and no flags, lives for the duration of the call.
+        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &n) } == 0 {
+            tray_add(hwnd);
+        }
     }
 
     fn tray_remove(hwnd: HWND) {
@@ -1615,7 +1701,7 @@ mod app {
             ID_PAUSE => {
                 let paused = APP.with(|a| a.borrow().as_ref().unwrap().paused);
                 let mode = if paused { "resume" } else { "pause" };
-                if api_get(port, data_dir, mode, 2000).is_some() {
+                if crate::probe_body::api_succeeded(api_get(port, data_dir, mode, 2000).as_ref()) {
                     APP.with(|a| a.borrow_mut().as_mut().unwrap().paused = !paused);
                     // The user just changed the state; the next hover
                     // must not still describe the old one.
@@ -1633,7 +1719,8 @@ mod app {
     /// Apply one speed-limit pick, then redraw the tooltip.
     ///
     /// The calls are made in the order `limit_calls` returns them and the
-    /// run STOPS on the first that does not answer: the two-call arms
+    /// run STOPS on the first that does not SUCCEED - no reply, or a
+    /// `{"status":false}` refusal (`api_succeeded`): the two-call arms
     /// clear the governor before setting a ceiling, and going on to set a
     /// ceiling after failing to clear it would leave the governor free to
     /// overwrite it a second later - a limit that visibly refuses to
@@ -1642,15 +1729,14 @@ mod app {
     /// hover must not still describe the old one.
     fn set_limit(hwnd: HWND, port: u16, data_dir: &Path, pick: crate::probe_body::LimitPick) {
         for (name, value) in crate::probe_body::limit_calls(pick) {
-            if api_get_q(
+            let reply = api_get_q(
                 port,
                 data_dir,
                 "config",
                 &format!("&name={name}&value={value}"),
                 2000,
-            )
-            .is_none()
-            {
+            );
+            if !crate::probe_body::api_succeeded(reply.as_ref()) {
                 return;
             }
         }
@@ -1907,6 +1993,10 @@ mod app {
     /// daemon 5 s to persist and exit, then hard-kill. Attached daemons
     /// (not ours) are left running.
     fn quit(hwnd: HWND) {
+        // The timer re-adds a missing icon (`tray_ensure`), so it stops
+        // before the icon is taken down.
+        // SAFETY: FFI call carrying only a window handle and an id.
+        unsafe { KillTimer(hwnd, TIMER_CHILD) };
         tray_remove(hwnd);
         APP.with(|a| {
             let mut a = a.borrow_mut();
@@ -1990,6 +2080,7 @@ mod app {
                     0
                 }
                 WM_TIMER if wp == TIMER_CHILD => {
+                    tray_ensure(hwnd);
                     // Child-death watchdog: single-threaded try_wait poll (no
                     // handle juggling across threads).
                     let died = APP.with(|a| {
@@ -2018,11 +2109,15 @@ mod app {
                     });
                     // A restart cleared the listener proof, because the
                     // engine that had proved itself was gone. Re-arm it
-                    // once the replacement answers on the port we
+                    // once the replacement PROVES itself on the port we
                     // resolved for it - the same test `ensure_daemon`
-                    // makes after its own spawn, and for the same
-                    // reason: a child WE started, on a port we had just
-                    // found free, is identified by the spawn itself.
+                    // makes after its own spawn (18 Nov 2026 sweep B139).
+                    // Any attachable answer used to do it, on the theory
+                    // that the spawn identifies the child; it does not -
+                    // a squatter answering while the child is still
+                    // binding got the key - and it also re-armed the
+                    // keyless attach `ensure_daemon` chose on purpose.
+                    // `probe` records a Proven answer's proof itself.
                     // Done here rather than inside `restart_daemon`
                     // because that runs on the UI thread and the engine
                     // takes seconds to open its index and bind.
@@ -2035,10 +2130,8 @@ mod app {
                                 && crate::probe_body::identity_proof().is_none())
                             .then(|| (app.port, app.data_dir.clone()))
                         });
-                        if let Some((port, dir)) = need
-                            && probe(port, &dir).attachable()
-                        {
-                            crate::probe_body::record_identity_proven(true);
+                        if let Some((port, dir)) = need {
+                            let _ = probe(port, &dir);
                         }
                         recheck_attached(hwnd);
                     }
@@ -2103,16 +2196,14 @@ mod app {
         //
         // Bare paths are not flags: non-.nzb ones are filtered below and
         // a plain launch is the normal double-click case.
-        let unknown: Vec<String> = std::env::args()
-            .skip(1)
-            .filter(|a| a.starts_with('-') || a.starts_with('/'))
-            .filter(|a| {
-                !["--open", "--quit"]
-                    .iter()
-                    .any(|k| a.eq_ignore_ascii_case(k))
-            })
-            .collect();
-        if !unknown.is_empty() {
+        //
+        // `args_os`, never `args` (18 Nov 2026 sweep B148): `args` PANICS
+        // on the first argument that is not valid Unicode - a .nzb path
+        // with an unpaired UTF-16 surrogate, legal in an NTFS name - and
+        // this line ran first, so the GUI binary died with no window and
+        // nothing queued.
+        let argv: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        if crate::probe_body::has_unknown_flag(&argv) {
             // Exit silently, including for --version/--help. This is a
             // GUI-subsystem binary with no console to print to, and the
             // obvious alternative - a message box - would block forever
@@ -2149,10 +2240,7 @@ mod app {
         // narrower than the daemon's own `looks_like`, which also peels
         // wrapping quotes and brackets; argv from the registry's "%1"
         // never has them. Narrower is the safe direction.
-        let links: Vec<String> = std::env::args()
-            .skip(1)
-            .filter(|a| a.len() >= 7 && a.as_bytes()[..7].eq_ignore_ascii_case(b"nzblnk:"))
-            .collect();
+        let links: Vec<String> = crate::probe_body::nzblnk_args(&argv);
 
         let local = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
         let data_dir = PathBuf::from(local).join("nzbfast");

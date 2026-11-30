@@ -92,6 +92,9 @@ pub struct ExecutionResult {
     pub output: Vec<u8>,
     pub globals: Vec<u8>,
     pub regs: [u32; 8],
+    /// Instructions this execution ran (nzbfast-local, sweep 18 Nov 2026
+    /// B165): the caller's cumulative work budget is charged with it.
+    pub steps: u64,
 }
 
 impl Program {
@@ -415,7 +418,9 @@ impl Vm {
     fn run(&mut self, program: &Program) -> Result<ExecutionResult> {
         let mut ip = 0usize;
         let mut terminated = false;
+        let mut steps = 0u64;
         for _ in 0..MAX_INSTRUCTIONS {
+            steps += 1;
             let Some(instruction) = program.instructions.get(ip) else {
                 terminated = true;
                 break;
@@ -456,6 +461,7 @@ impl Vm {
             output,
             globals,
             regs: self.regs,
+            steps,
         })
     }
 

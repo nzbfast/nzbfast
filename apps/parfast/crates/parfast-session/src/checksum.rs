@@ -114,11 +114,18 @@ pub fn parse(text: &str, hint: Option<ChecksumFormat>) -> Result<ChecksumFile, C
     let mut lines = Vec::new();
     let mut settled: Option<ChecksumFormat> = None;
     for (n, raw) in text.lines().enumerate() {
-        let line = raw.trim_end_matches(['\r', '\n']).trim();
+        // ONLY the line ending comes off the record. `lines` takes `\n`
+        // and `\r\n`; a stray `\r` is taken here. The whole line used to
+        // be trimmed, which took a trailing space that is part of a
+        // digest-first record's NAME (18 Nov 2026 sweep, 14). The trimmed
+        // copy decides blank and comment lines and is the SFV reading,
+        // whose name LEADS the line and whose digest ends it.
+        let record = raw.trim_end_matches(['\r', '\n']);
+        let line = record.trim();
         if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
             continue;
         }
-        let first = digest_first(line);
+        let first = digest_first(record.trim_start());
         let last = sfv_shape(line);
         if settled.is_none() {
             match (&first, &last) {
@@ -197,12 +204,29 @@ pub fn parse(text: &str, hint: Option<ChecksumFormat>) -> Result<ChecksumFile, C
 /// on that line instead of being read as the other format entirely -
 /// except a line BOTH readings accept, which [`parse`] settles from the
 /// rest of the file.
+///
+/// # The record has positions, and the name is everything after them
+///
+/// `shasum` / `sha256sum` / `md5sum` write `<hex><sep><mode><name>`: ONE
+/// separator, then a one-character mode marker - `*` for binary, a space
+/// for text - then the name, byte for byte, to the end of the line. So
+/// `hex  *star.bin` is text mode over a file called `*star.bin`, and
+/// `hex   leading.bin` is text mode over ` leading.bin`. This reader used
+/// to consume EVERY space after the digest and then a star, so both of
+/// those named a different file, and a trailing space in a name was lost
+/// to the line trim in both modes (18 Nov 2026 sweep, 14). Now exactly
+/// the separator and one optional marker are consumed. A hand-written
+/// `hex name` with no marker still reads: the character after the
+/// separator is the name's own when it is not a marker.
 fn digest_first(line: &str) -> Option<(&str, &str, ChecksumFormat)> {
-    // `hex *name` / `hex  name`: digest first.
-    let (head, rest) = line.split_once(char::is_whitespace)?;
+    let split = line.find([' ', '\t'])?;
+    let (head, rest) = line.split_at(split);
     let f = digest_format(head)?;
-    let name = rest.trim_start();
-    let name = name.strip_prefix('*').unwrap_or(name);
+    let rest = &rest[1..]; // the one separator, ASCII
+    let name = rest
+        .strip_prefix('*')
+        .or_else(|| rest.strip_prefix(' '))
+        .unwrap_or(rest);
     (!name.is_empty()).then_some((name, head, f))
 }
 
@@ -291,7 +315,7 @@ pub fn digest_of(path: &Path, format: ChecksumFormat) -> std::io::Result<String>
     use md5::Digest as Md5Digest;
     use sha2::Digest as _;
 
-    let mut file = std::fs::File::open(path)?;
+    let mut file = open_ordinary(path)?;
     // 1 MiB: big enough that the syscall is not the cost and small
     // enough that a hundred of these in a queue is not a hundred MiB.
     let mut buf = vec![0u8; 1 << 20];
@@ -419,11 +443,13 @@ fn line(name: &str, digest: &str, format: ChecksumFormat) -> String {
 /// The name [`parse`] reads back from the line [`write_text`] writes for
 /// `name`, or `None` when that line does not read back as one entry.
 ///
-/// The reader is forgiving on purpose - it trims each line and skips
-/// `;` / `#` comments, because hand-edited files in the field carry
-/// stray whitespace - so a name with a leading or trailing space, a
-/// leading `;` or `#` in an SFV, a line break, or (on unix) a backslash
-/// is written fine and read back as some OTHER name or none at all. The
+/// The reader skips `;` / `#` comments and blank lines, and an SFV line
+/// is read trimmed, because its name LEADS the line and its digest ends
+/// it - so a name with a leading or trailing space or a leading `;` or
+/// `#` in an SFV, a line break in any format, or (on unix) a backslash
+/// is written fine and read back as some OTHER name or none at all. A
+/// digest-first line keeps its name byte for byte (see `digest_first`),
+/// so leading and trailing spaces survive there. The
 /// create asks this before it writes, so a file it cannot name honestly
 /// is refused up front instead of verifying as Missing (Gemini sweep M1).
 pub fn name_as_read_back(name: &str, format: ChecksumFormat) -> Option<String> {
@@ -465,8 +491,10 @@ pub fn name_as_read_back(name: &str, format: ChecksumFormat) -> Option<String> {
 /// name happens to exist, a verdict about a file nobody asked about.
 ///
 /// So the traversal rules are kept and the renaming is dropped: an
-/// absolute name, a drive or UNC prefix, and any `.`, `..` or empty
-/// component are refused outright (`None`), and every other component is
+/// absolute name, a drive or UNC prefix, and any `..` or empty component
+/// are refused outright (`None`), a `.` component is skipped (it names
+/// the directory it is in - `./payload.bin` is what `shasum` writes for
+/// an argument spelled that way), and every other component is
 /// joined onto `base` EXACTLY as the file spells it. Windows keeps its
 /// own restrictions for free - a name it cannot open simply does not
 /// open, and that is a Missing row rather than a rewrite.
@@ -486,7 +514,16 @@ pub fn resolve(base: &Path, name: &str) -> Option<PathBuf> {
     let mut out = base.to_path_buf();
     let mut any = false;
     for part in name.split(['/', '\\']) {
-        if part.is_empty() || part == "." || part == ".." {
+        // A `.` component names the directory it is in, so it is skipped:
+        // `shasum -a 256 ./payload.bin` writes `./payload.bin`, the
+        // reference tool's own check passes it, and refusing it reported
+        // a file that is right there as Missing (18 Nov 2026 sweep, 13).
+        // `..` and empty components are still refused - the first is
+        // traversal, the second is a doubled or trailing separator.
+        if part == "." {
+            continue;
+        }
+        if part.is_empty() || part == ".." {
             return None;
         }
         out.push(part);
@@ -500,6 +537,95 @@ pub fn resolve(base: &Path, name: &str) -> Option<PathBuf> {
     Some(out)
 }
 
+/// The most verify rows a job's result carries; see
+/// [`crate::job::ChecksumResult::entries_omitted`]. Far past any table a
+/// person reads, and small enough that a snapshot polled at every wake
+/// stays a few MB.
+pub const ENTRY_ROWS_CAP: usize = 10_000;
+
+/// `rows` held to [`ENTRY_ROWS_CAP`], and how many were left out.
+///
+/// Every row that is NOT OK is kept ahead of any OK one, because those are
+/// the rows the table is for; then OK rows fill what is left. The kept
+/// rows stay in the file's own order.
+pub fn cap_rows(rows: Vec<Row>) -> (Vec<Row>, usize) {
+    let mut capped = RowCap::default();
+    for row in rows {
+        capped.push(row);
+    }
+    capped.finish()
+}
+
+/// [`cap_rows`] as the rows are made, so a verify never holds more than
+/// twice [`ENTRY_ROWS_CAP`] of them however long the manifest is: the
+/// first `ENTRY_ROWS_CAP` OK rows and the first `ENTRY_ROWS_CAP` other
+/// rows, each with its place in the file. [`RowCap::finish`] keeps every
+/// non-OK row it holds and fills what is left with OK rows in order, which
+/// is the rule above exactly (Mythos sweep review: the first fix capped
+/// the rows only after building every one of them).
+#[derive(Default)]
+pub struct RowCap {
+    ok: Vec<(usize, Row)>,
+    bad: Vec<(usize, Row)>,
+    total: usize,
+}
+
+impl RowCap {
+    pub fn push(&mut self, row: Row) {
+        let at = self.total;
+        self.total += 1;
+        let into = if row.status == RowStatus::Ok {
+            &mut self.ok
+        } else {
+            &mut self.bad
+        };
+        if into.len() < ENTRY_ROWS_CAP {
+            into.push((at, row));
+        }
+    }
+
+    /// The kept rows in file order, and how many were left out.
+    pub fn finish(mut self) -> (Vec<Row>, usize) {
+        self.ok.truncate(ENTRY_ROWS_CAP - self.bad.len());
+        let mut kept: Vec<(usize, Row)> = self.ok;
+        kept.append(&mut self.bad);
+        kept.sort_by_key(|(at, _)| *at);
+        let omitted = self.total - kept.len();
+        (kept.into_iter().map(|(_, r)| r).collect(), omitted)
+    }
+}
+
+/// The largest checksum file a verify reads: 512 MiB, several million
+/// entries. The manifest is read whole and parsed into one entry per line,
+/// so an unbounded one was an unbounded allocation before any check ran.
+pub const MANIFEST_READ_CAP: u64 = 512 << 20;
+
+/// Open `path` for reading only if it is an ORDINARY FILE, judged on the
+/// handle that was opened rather than on a look at the name first.
+///
+/// A fifo OPENS by blocking until a writer appears, forever, inside a call
+/// no cancel interrupts. A `metadata` check before the open leaves a window
+/// in which a fifo swapped in for the file still blocks (Mythos sweep
+/// review of G-F10), so on unix the open itself is NON-BLOCKING, which a
+/// fifo answers at once, and the opened handle is then asked what it is.
+/// `O_NONBLOCK` changes nothing for an ordinary file's reads. Windows has
+/// no fifos a path opens this way; the handle is checked there too.
+pub fn open_ordinary(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(std::io::Error::other("not an ordinary file"))
+    }
+}
+
 /// Check every entry against the files beside `base`.
 pub fn check(file: &ChecksumFile, base: &Path) -> std::io::Result<Vec<Row>> {
     let mut rows = Vec::with_capacity(file.entries.len());
@@ -508,6 +634,18 @@ pub fn check(file: &ChecksumFile, base: &Path) -> std::io::Result<Vec<Row>> {
         // sidecar's, so it is resolved and not simply joined - but by
         // [`resolve`], which refuses what it cannot follow instead of
         // rewriting it into some other file. See there.
+        //
+        // AN ORDINARY FILE OR NOTHING. A fifo the manifest names OPENS by
+        // blocking until a writer appears, forever, inside a call no
+        // cancel interrupts and under the knob lock, so one `mkfifo`d name
+        // in an unpacked folder stopped the whole queue until relaunch
+        // (Mythos sweep 18 Nov 2026, G-F10). The create side already
+        // refuses one (`planner::expand_sources`). A socket, a device or a
+        // folder is no file to take a digest of either, so all of them are
+        // Missing. [`digest_of`] opens through [`open_ordinary`], which
+        // follows a link as any open does, so a link to an ordinary file is
+        // still checked, and decides on the OPENED handle, so a fifo swapped
+        // in after a look cannot block it.
         let (actual, status) = match resolve(base, &e.name)
             .ok_or_else(|| std::io::Error::other("unusable name"))
             .and_then(|path| digest_of(&path, file.format))
@@ -547,13 +685,19 @@ mod tests {
                     "{f:?} {ok:?}"
                 );
             }
-            for bad in ["trailing.bin ", "two\nlines.bin"] {
-                assert_ne!(
-                    name_as_read_back(bad, f).as_deref(),
-                    Some(bad),
-                    "{f:?} {bad:?}"
-                );
-            }
+            assert_ne!(
+                name_as_read_back("two\nlines.bin", f).as_deref(),
+                Some("two\nlines.bin"),
+                "{f:?}"
+            );
+            // A trailing space is part of a digest-first record's name
+            // (18 Nov 2026 sweep, 14) and is lost only where the name
+            // leads the line and a digest follows it - SFV.
+            assert_eq!(
+                name_as_read_back("trailing.bin ", f).as_deref() == Some("trailing.bin "),
+                f != ChecksumFormat::Sfv,
+                "{f:?}"
+            );
         }
         // The name LEADS an SFV line, so the line trim takes its leading
         // space; in the digest-first formats the star shields it.
@@ -789,6 +933,115 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// 18 Nov 2026 sweep, finding 14: a digest-first record is
+    /// `<hex><sep><mode><name>`, and the name is every byte after the
+    /// mode marker. These are the lines `shasum -a 256` writes in text
+    /// mode (`-t`, two spaces: the separator and a space marker) and
+    /// binary mode (`-b`, a space and a star) for three awkward names,
+    /// with both line endings.
+    #[test]
+    fn a_digest_first_name_keeps_every_byte_after_the_mode_marker() {
+        let hex = "ab".repeat(32);
+        for name in ["*star.bin", " leading.bin", "trailing.bin ", "plain.bin"] {
+            for (mode, marker) in [("text", ' '), ("binary", '*')] {
+                for ending in ["\n", "\r\n"] {
+                    let text = format!("{hex} {marker}{name}{ending}");
+                    let f = parse(&text, None).unwrap_or_else(|e| panic!("{name:?} {mode}: {e}"));
+                    assert_eq!(f.format, ChecksumFormat::Sha256, "{name:?} {mode}");
+                    assert_eq!(
+                        f.entries,
+                        vec![Entry {
+                            name: name.to_string(),
+                            digest: hex.clone()
+                        }],
+                        "{name:?} in {mode} mode, ending {ending:?}"
+                    );
+                }
+            }
+        }
+        // A hand-written line with ONE space and no marker still reads:
+        // the character after the separator is the name's own.
+        let f = parse(&format!("{hex} plain.bin\n"), None).expect("parses");
+        assert_eq!(f.entries[0].name, "plain.bin");
+    }
+
+    /// ...and the same lines CHECK against files of those names on disk,
+    /// which is the end-to-end claim: `shasum -c` passes them, so must we.
+    #[test]
+    fn a_shasum_manifest_over_awkward_names_checks_clean() {
+        let d = std::env::temp_dir().join(format!(
+            "parfast-session-ck-awkward-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("temp dir");
+        let names = ["*star.bin", " leading.bin", "trailing.bin "];
+        for name in names {
+            std::fs::write(d.join(name), name.as_bytes()).expect("file");
+        }
+        for marker in [' ', '*'] {
+            let mut text = String::new();
+            for name in names {
+                let digest = digest_of(&d.join(name), ChecksumFormat::Sha256).expect("digest");
+                text.push_str(&format!("{digest} {marker}{name}\n"));
+            }
+            let f = parse(&text, None).expect("parses");
+            let rows = check(&f, &d).expect("check");
+            assert!(
+                rows.iter().all(|r| r.status == RowStatus::Ok),
+                "marker {marker:?}: {rows:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 18 Nov 2026 sweep, finding 13: `./payload.bin` is the ordinary
+    /// spelling `shasum -a 256 ./payload.bin` writes, and it names the
+    /// file beside the manifest. Interior `.` components fold away too;
+    /// `..`, absolute names and empty components are still refused.
+    #[test]
+    fn a_dot_component_is_skipped_and_traversal_is_still_refused() {
+        let base = Path::new("base");
+        assert_eq!(
+            resolve(base, "./payload.bin"),
+            Some(base.join("payload.bin"))
+        );
+        assert_eq!(
+            resolve(base, "sub/./a.bin"),
+            Some(base.join("sub").join("a.bin"))
+        );
+        assert_eq!(resolve(base, ".\\win.bin"), Some(base.join("win.bin")));
+        for refused in [
+            "./",
+            ".",
+            "../a.bin",
+            "./../a.bin",
+            "sub/../a.bin",
+            "/abs.bin",
+            "a//b.bin",
+            "C:x.bin",
+        ] {
+            assert_eq!(resolve(base, refused), None, "{refused:?}");
+        }
+        // And end to end, in both digest-first modes.
+        let d = std::env::temp_dir().join(format!(
+            "parfast-session-ck-dot-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("temp dir");
+        std::fs::write(d.join("payload.bin"), b"payload").expect("payload");
+        let digest = digest_of(&d.join("payload.bin"), ChecksumFormat::Sha256).expect("digest");
+        for marker in [' ', '*'] {
+            let f = parse(&format!("{digest} {marker}./payload.bin\n"), None).expect("parses");
+            let rows = check(&f, &d).expect("check");
+            assert_eq!(rows[0].status, RowStatus::Ok, "marker {marker:?}: {rows:?}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// The known-answer digests, so a wiring mistake between the four
     /// implementations is caught by value and not only by round trip.
     #[test]
@@ -879,5 +1132,39 @@ mod tests {
             parse(md5, Some(ChecksumFormat::Md5)).expect("md5").format,
             ChecksumFormat::Md5
         );
+    }
+
+    /// Review item 8b (M52): `RowCap` never HOLDS more than twice the cap
+    /// however many rows it is fed, and answers what `cap_rows` over the
+    /// whole list would: every bad row kept, OK rows filling the rest, file
+    /// order. 300,000 rows with bad ones at the start, the middle and the
+    /// end.
+    #[test]
+    fn the_row_cap_holds_a_bounded_number_of_rows() {
+        let row = |i: usize| Row {
+            name: format!("f{i}"),
+            expected: String::new(),
+            actual: String::new(),
+            status: if matches!(i, 0 | 150_000 | 299_999) {
+                RowStatus::Mismatch
+            } else {
+                RowStatus::Ok
+            },
+        };
+        let mut cap = RowCap::default();
+        for i in 0..300_000 {
+            cap.push(row(i));
+            assert!(cap.ok.len() + cap.bad.len() <= 2 * ENTRY_ROWS_CAP);
+        }
+        let (kept, omitted) = cap.finish();
+        assert_eq!(kept.len(), ENTRY_ROWS_CAP);
+        assert_eq!(omitted, 300_000 - ENTRY_ROWS_CAP);
+        let bad: Vec<&str> = kept
+            .iter()
+            .filter(|r| r.status != RowStatus::Ok)
+            .map(|r| r.name.as_str())
+            .collect();
+        assert_eq!(bad, ["f0", "f150000", "f299999"]);
+        assert_eq!(kept[1].name, "f1", "file order");
     }
 }

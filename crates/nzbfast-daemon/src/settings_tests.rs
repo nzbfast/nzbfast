@@ -950,6 +950,64 @@ fn set_arr_instances_validates_kind_and_url() {
     assert_eq!(d.arr_instances.lock_ok()[0].apikey, "k");
 }
 
+/// AIU-S1 (Gemini 4 sweep, 10 Nov 2026): a SECOND instance added under
+/// an existing one's name, with a blank key, is a different server and
+/// does not inherit the first one's key - while correcting the first
+/// one's host still keeps it.
+#[test]
+fn a_second_arr_instance_under_the_same_name_gets_no_key() {
+    let (_t, d) = daemon_in("arrsteal");
+    let one = r#"[{"name":"main","kind":"sonarr","url":"http://a:8989","apikey":"key-a"}]"#;
+    set_arr_instances(&d, "arr_instances", one).unwrap();
+    let two = r#"[{"name":"main","kind":"sonarr","url":"http://a:8989","apikey":""},
+                  {"name":"main","kind":"sonarr","url":"http://b:8989","apikey":""}]"#;
+    set_arr_instances(&d, "arr_instances", two).unwrap();
+    {
+        let got = d.arr_instances.lock_ok();
+        assert_eq!(got[0].apikey, "key-a");
+        assert_eq!(got[1].apikey, "", "the new instance inherited a key");
+    }
+    // A typo'd host corrected on the only instance still keeps its key.
+    let one = r#"[{"name":"solo","kind":"radarr","url":"http://c:7878","apikey":"key-c"}]"#;
+    set_arr_instances(&d, "arr_instances", one).unwrap();
+    let moved = r#"[{"name":"solo","kind":"radarr","url":"http://cc:7878","apikey":""}]"#;
+    set_arr_instances(&d, "arr_instances", moved).unwrap();
+    assert_eq!(d.arr_instances.lock_ok()[0].apikey, "key-c");
+}
+
+/// Q5 (owner ruling, 30 Nov 2026, sweep item 54): a blank key box keeps
+/// the saved indexer key only while the URL's ORIGIN is unchanged. Moving
+/// the entry to another site with the box blank used to carry the old
+/// site's key there; it now stores none (the dashboard sees `has_key`
+/// go false and asks for it again).
+#[test]
+fn a_saved_indexer_key_stays_with_its_origin() {
+    let (_t, d) = daemon_in("idxorigin");
+    let save = |url: &str, key: &str| {
+        set_indexers(
+            &d,
+            "indexers",
+            &json!([{"name": "geek", "url": url, "apikey": key}]).to_string(),
+        )
+        .unwrap();
+        d.indexers.lock_ok()[0].apikey.clone()
+    };
+    assert_eq!(save("https://idx.example", "k1"), "k1");
+    // Same site: a path edit, case, a spelled-out default port.
+    assert_eq!(save("https://idx.example/api", ""), "k1");
+    assert_eq!(save("https://IDX.example:443/api/", ""), "k1");
+    // Another site with the box blank: no key carried.
+    assert_eq!(save("https://other.example/api", ""), "");
+    // ...and it stays gone on a return trip: it was never stored.
+    assert_eq!(save("https://idx.example/api", ""), "");
+    // A key the user types goes with the entry wherever it points.
+    assert_eq!(save("https://other.example/api", "k2"), "k2");
+    // Scheme and port are part of the origin.
+    assert_eq!(save("http://other.example/api", ""), "");
+    assert_eq!(save("https://other.example/api", "k3"), "k3");
+    assert_eq!(save("https://other.example:8443/api", ""), "");
+}
+
 /// TODO §20c: `feeds` is the one settings list whose VALUE is the
 /// credential, so the round trip is the whole design - a saved edit
 /// carries the mask back, and only the id can tell the daemon that the
@@ -1319,3 +1377,81 @@ fn the_apply_transaction_is_per_setting_name() {
 // What is asserted above is the MECHANISM the property rests on; the
 // interleave needs a barrier inside `apply_and_save`, which is
 // instrumentation this file should not add for it.
+
+// ---- B100 (18 Nov 2026 sweep): unbounded figures multiplied later ------
+
+/// `server_outage_mins` is clamped to seven days at the setter (and so in
+/// the persisted echo the engine reads) and at the seed, so a huge value
+/// cannot overflow the `* 60` it later goes through.
+#[test]
+fn a_huge_outage_budget_is_clamped_where_it_enters() {
+    let (t, d) = daemon_in("outage-clamp");
+    let (_live, echo) = apply_setting(&d, "server_outage_mins", "307445734561825861").unwrap();
+    assert_eq!(
+        echo,
+        json!(MAX_OUTAGE_MINS),
+        "the persisted echo is clamped"
+    );
+    assert_eq!(
+        d.server_outage_mins.load(Ordering::Relaxed),
+        MAX_OUTAGE_MINS
+    );
+    let (_live, echo) = apply_setting(&d, "server_outage_mins", "30").unwrap();
+    assert_eq!(echo, json!(30), "an ordinary value is untouched");
+    // A hand-edited settings.json is clamped on the way in too.
+    let path = t.0.join("hand.json");
+    std::fs::write(&path, r#"{"server_outage_mins": 18446744073709551615}"#).unwrap();
+    let seeded = crate::settings_restore::seed_server_outage_mins(&path);
+    assert_eq!(seeded.load(Ordering::Relaxed), MAX_OUTAGE_MINS);
+}
+
+/// A percentage speed limit against a huge line speed must not overflow
+/// `anchor * pct`.
+#[test]
+fn a_percentage_of_a_huge_line_speed_does_not_overflow() {
+    let (_t, d) = daemon_in("pct-overflow");
+    d.line_speed.store(u64::MAX / 2, Ordering::Relaxed);
+    let (_live, bps) = apply_setting(&d, "speedlimit", "50").unwrap();
+    assert_eq!(bps, json!(u64::MAX / 4), "{bps}");
+    // And the ordinary case keeps its exact rounding.
+    d.line_speed.store(150, Ordering::Relaxed);
+    let (_live, bps) = apply_setting(&d, "speedlimit", "50").unwrap();
+    assert_eq!(bps, json!(75));
+}
+
+/// Every byte-quantity setting reads a lowercase `b` as BYTES. The dashboard
+/// sends the typed text verbatim (`setCfg('quota', this.value)`), and the
+/// rate parser read `100gb` as gigaBITS: a 12.5 GB quota, a 1.25 GB disk
+/// floor, silently. The value that comes back is what settings.json saves.
+/// NEGATIVE CONTROL, run: with the `bytes` closures in settings.rs and
+/// settings_apply.rs back on `parse_size`, `min_free` reads 1,250,000,000.
+#[test]
+fn byte_settings_read_lowercase_b_as_bytes() {
+    let (_t, d) = daemon_in("byte-settings");
+    for (name, typed, want) in [
+        ("min_free", "10gb", 10_000_000_000u64),
+        ("quota", "100gb", 100_000_000_000),
+        ("mem_limit", "100mb", 100_000_000),
+        ("alt_max_extra_bytes", "500mb", 500_000_000),
+        ("heal_auto_max_bytes", "20gb", 20_000_000_000),
+        ("index_max_bytes", "20gb", 20_000_000_000),
+    ] {
+        let (_live, saved) = apply_setting(&d, name, typed).unwrap();
+        assert_eq!(saved, json!(want), "{name} = {typed:?}");
+        // The upper-case form the field echoes back (sizeStr) is unchanged.
+        let (_live, saved) = apply_setting(&d, name, &typed.to_uppercase()).unwrap();
+        assert_eq!(saved, json!(want), "{name} = {:?}", typed.to_uppercase());
+    }
+    assert_eq!(d.min_free.load(Ordering::Relaxed), 10_000_000_000);
+    assert_eq!(d.quota.load(Ordering::Relaxed), 100_000_000_000);
+}
+
+/// The two RATES keep the line-speed convention: `900Mb` is megabits.
+#[test]
+fn rate_settings_still_read_lowercase_b_as_bits() {
+    let (_t, d) = daemon_in("rate-settings");
+    let (_live, line) = apply_setting(&d, "line_speed", "900Mb").unwrap();
+    assert_eq!(d.line_speed.load(Ordering::Relaxed), 112_500_000, "{line}");
+    let (_live, bps) = apply_setting(&d, "speedlimit", "800Mb").unwrap();
+    assert_eq!(bps, json!(100_000_000));
+}

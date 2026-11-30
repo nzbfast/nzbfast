@@ -173,6 +173,13 @@ impl<R: Read> Read for Bcj2Reader<R> {
             }
 
             if total_read == 0 {
+                // nzbfast (README-nzbfast.md item 14): every input is dry
+                // and output is still owed. Returning `Ok(0)` here read as
+                // a clean end of stream to `ArchiveReader::read_file`, which
+                // then delivered the member silently truncated.
+                if result_size == 0 && self.uncompressed_size > 0 {
+                    return Err(error_invalid_data("bcj2 unexpected EOF"));
+                }
                 break;
             }
 
@@ -219,5 +226,22 @@ mod clamp_tests {
         assert_eq!(clamp_to_remaining(4096, 100), 100);
         assert_eq!(clamp_to_remaining(4096, 0), 0);
         assert_eq!(clamp_to_remaining(0, 1 << 40), 0);
+    }
+}
+
+/// nzbfast: README-nzbfast.md item 14 (Gemini4 sweep VC-11).
+#[cfg(test)]
+mod eof_tests {
+    use super::Bcj2Reader;
+    use crate::Read;
+
+    /// Inputs that run dry while output is still declared are a truncated
+    /// stream, not a clean end: the reader must not answer `Ok(0)`.
+    #[test]
+    fn dry_inputs_with_output_owed_are_an_error() {
+        let empty: &[u8] = &[];
+        let mut reader = Bcj2Reader::new(vec![empty, empty, empty, empty], 10);
+        let mut buf = [0u8; 16];
+        assert!(reader.read(&mut buf).is_err());
     }
 }

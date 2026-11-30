@@ -28,6 +28,17 @@ fn is_furniture_ext(hint: &str) -> bool {
     !ext.is_empty() && crate::smart::is_junk_ext(&ext)
 }
 
+/// The deleter's last check, and ONLY that (Gemini 4 sweep EE-01, 10 Nov
+/// 2026): `drop_spared_metadata` unlinks a spared slot's live on-disk
+/// path, and that path's name is the writer's or a verified rename's, not
+/// the subject the census spared. A file whose own name is not furniture
+/// is payload by definition, so it is never unlinked as metadata whatever
+/// the census decided. Whether a post may spare anything at all is still
+/// [`SpareRule`]'s question; this answers only "is this FILE furniture".
+pub(super) fn on_disk_name_is_furniture(name: &str) -> bool {
+    is_furniture_ext(name)
+}
+
 /// Issue #23's spare rule: which short files must not fail the job.
 ///
 /// One value, built once per post, because the two halves below cannot
@@ -99,6 +110,80 @@ impl SpareRule {
     pub(super) fn spares(&self, hint: &str) -> bool {
         self.any_payload && is_furniture_ext(hint)
     }
+
+    /// [`Self::spares`] asked of a SLOT, whose bytes may sit on disk
+    /// under a name the subject never mentioned (Gemini 4 sweep EE-01,
+    /// 10 Nov 2026). The writer names a file by its yEnc `name=` unless
+    /// that gives a real posted name up (GH #63), and a verified PAR2
+    /// rename moves it to its FileDesc name, so a subject `02.nfo` can be
+    /// `bonus.mkv` on disk. Spared means DELETED at finish, so both names
+    /// must read as furniture: a slot whose file is payload by its own
+    /// name is never optional, whatever its subject said. `written_as` is
+    /// `None` when no byte was ever written, which leaves the subject as
+    /// the only name there is.
+    pub(super) fn spares_slot(&self, hint: &str, written_as: Option<&str>) -> bool {
+        self.spares(hint) && written_as.is_none_or(is_furniture_ext)
+    }
+}
+
+/// The name this slot's bytes are on disk under, or will be: the
+/// writer's live name when a writer exists, otherwise the name the write
+/// path latched from the first article that arrived.
+///
+/// The identity [`SpareRule::spares_slot`] and every coverage-by-name
+/// test must be asked of (19 Nov 2026 sweep N-ENG-02).
+/// `Extractor::slot_file_info` answers only for a slot with a WRITER, so
+/// a mapped, chased, split-part or still-unknown slot read as "nothing
+/// written yet", and a subject `02.nfo` whose yEnc `name=` is
+/// `bonus.rar` was spared as furniture: its hole went into the
+/// extracted payload and the job completed at rc=0.
+///
+/// NOT folded into `slot_file_info` itself: the journal's `S` records
+/// rely on that answering only for a file that exists on disk. The
+/// third read closes the window where a writer is created between the
+/// first two (each takes the extractor's lock on its own).
+pub(crate) fn slot_known_name(extractor: &nzbkit::extract::Extractor, i: usize) -> Option<String> {
+    extractor
+        .slot_file_info(i)
+        .map(|(n, _)| n)
+        .or_else(|| extractor.pending_slot_name(i))
+        .or_else(|| extractor.slot_file_info(i).map(|(n, _)| n))
+}
+
+/// Parts the NZB's OWN listing of a file cannot deliver: part numbers
+/// between the lowest and highest it lists that no segment carries, plus
+/// listed parts that share a message-id with another part of the same
+/// file (the plan fetches each id once, so the second part has no
+/// article of its own).
+///
+/// 20 Nov 2026 sweep engine-1. Neither shape charges a counter - the
+/// parser sorts by `number` and never checks for a gap, and the plan's
+/// same-file dedup decrements `remaining` without charging `missing` -
+/// so a file listed `1, 2, 4` retires every counter to zero with one
+/// article's worth of its bytes never asked for. A plain slot is caught
+/// anyway by the coverage census ([`nzbkit::extract::Extractor::slot_uncovered`]),
+/// but a MAPPED one has no coverage answer at all, and the extractor's
+/// finish gate skips an entry whose bytes did not arrive, so a stored
+/// RAR with that hole in a member's data completed green with zeros in
+/// the extracted file. This listing is the evidence the engine already
+/// holds, so it is what the census asks.
+///
+/// Not a complete coverage test: a listing that omits the LAST part (or
+/// the first, which a mapper notices as a missing header) has no gap
+/// for this to see. Saturating, because `number` is attacker-typed.
+pub(super) fn nzb_listing_gaps(f: &nzbkit::nzb::NzbFile) -> u64 {
+    let mut numbers: Vec<u32> = f.segments.iter().map(|s| s.number).collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    let (Some(&lo), Some(&hi)) = (numbers.first(), numbers.last()) else {
+        return 0;
+    };
+    let mut ids: Vec<&str> = f.segments.iter().map(|s| s.message_id.as_str()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let span = u64::from(hi - lo) + 1;
+    let delivered = numbers.len().min(ids.len()) as u64;
+    span.saturating_sub(delivered)
 }
 
 /// The names every adopted recovery set covers, normalised the way the
@@ -477,9 +562,24 @@ pub(super) fn take_census(
             // An obfuscated slot with no usable extension is not spared -
             // we cannot tell furniture from payload, and guessing wrong
             // would hand an *arr a directory missing its video.
+            //
+            // Covered and furniture are both asked of the slot's set
+            // binding and ON-DISK name as well as of its subject (Gemini
+            // 4 sweep EE-01, 10 Nov 2026): a subject `02.nfo` the
+            // verifier bound to a FileDesc by content, or whose yEnc
+            // `name=` is `bonus.mkv`, is payload, and sparing it handed
+            // the file to `drop_spared_metadata` to unlink at rc=0. The
+            // coverage census below has always asked it this way.
             let name = nzbkit::disk::sanitize_out_name(&slot.hint).to_ascii_lowercase();
-            let covered = set_names.as_ref().is_some_and(|n| n.contains(&name));
-            if !covered && spare_rule.spares(&slot.hint) {
+            let written_as = slot_known_name(extractor, i);
+            let covered = verifier.slot_in_set(i)
+                || set_names.as_ref().is_some_and(|n| {
+                    n.contains(&name)
+                        || written_as.as_ref().is_some_and(|w| {
+                            n.contains(&nzbkit::disk::sanitize_out_name(w).to_lowercase())
+                        })
+                });
+            if !covered && spare_rule.spares_slot(&slot.hint, written_as.as_deref()) {
                 warn!(
                     target: "get",
                     "{}: {} missing of {} segment(s) - metadata the recovery set \
@@ -566,20 +666,124 @@ pub(super) fn take_census(
         && let Some(gap) = extractor.slot_uncovered(i)
         && gap > 0
         {
+            let declared_mb = extractor
+                .slot_file_info(i)
+                .map(|(_, sz)| sz)
+                .unwrap_or_default() as f64
+                / 1e6;
+            let errs = slot.errors.load(Ordering::Relaxed);
+            // 20 Nov 2026 sweep engine-4: an article that failed its CRC
+            // on every server is charged to `errors`, not `missing`, so a
+            // multi-segment furniture file short one corrupt article
+            // reaches HERE rather than the short branch above, and was
+            // failed as a size-header lie over a `.txt` while the same
+            // file with that article 430'd was spared. The gap is that
+            // lost article, so it gets the short branch's spare question,
+            // asked the same way (subject AND on-disk name, coverage by
+            // either), and a spared slot is handed to the finish-time
+            // delete like any other. A gap with NO error charged is still
+            // the size-header lie this census exists for and still fails.
+            if errs > 0 {
+                let name = nzbkit::disk::sanitize_out_name(&slot.hint).to_ascii_lowercase();
+                let known = slot_known_name(extractor, i);
+                let covered = set_names.as_ref().is_some_and(|n| {
+                    n.contains(&name)
+                        || known.as_ref().is_some_and(|w| {
+                            n.contains(&nzbkit::disk::sanitize_out_name(w).to_lowercase())
+                        })
+                });
+                if !covered && spare_rule.spares_slot(&slot.hint, known.as_deref()) {
+                    warn!(
+                        target: "get",
+                        "{}: {errs} of {} segment(s) arrived corrupt - metadata \
+                         the recovery set does not cover, so the download is \
+                         still complete",
+                        slot.hint,
+                        slot.total_segments
+                    );
+                    incomplete_spared.push(slot.hint.clone());
+                    continue;
+                }
+            }
+            incomplete += 1;
+            sparse_slots.push(slot.hint.clone());
+            if errs > 0 {
+                warn!(
+                    target: "get",
+                    "{}: {errs} of {} segment(s) arrived corrupt, and {:.1} MB \
+                     of the declared {:.1} MB was never written",
+                    slot.hint,
+                    slot.total_segments,
+                    gap as f64 / 1e6,
+                    declared_mb,
+                );
+            } else {
+                warn!(
+                    target: "get",
+                    "{}: every article arrived but {:.1} MB of the declared \
+                 {:.1} MB was never written - the post's size header and its \
+                 parts disagree",
+                    slot.hint,
+                    gap as f64 / 1e6,
+                    declared_mb,
+                );
+            }
+            continue;
+        }
+        // 20 Nov 2026 sweep engine-1: the shapes the coverage census
+        // above cannot speak for (`slot_uncovered` answers None for a
+        // mapped volume, a chase, a materialized volume, or a slot with
+        // no writer) get the one coverage evidence the engine holds for
+        // them: whether the NZB even lists every part. Same exemptions
+        // as above, and coverage asked as the short branch asks it
+        // (subject or on-disk name, or the verifier's binding), because
+        // a set that names the file is what heals it - its never-fed
+        // blocks fail its own verification. Carried into `sparse_slots`
+        // for the same reason the coverage census's finds are: outside
+        // every set, no repair can rebuild it.
+        if !reconciled.contains(&i)
+            && slot.deferred.load(Ordering::Relaxed) == 0
+            && slot.abandoned.load(Ordering::Relaxed) == 0
+            && extractor.slot_uncovered(i).is_none()
+            && let Some(f) = sniff.slot_file.get(i).and_then(|&fi| nzb.files.get(fi))
+            && nzb_listing_gaps(f) > 0
+        {
+            let gaps = nzb_listing_gaps(f);
+            let name = nzbkit::disk::sanitize_out_name(&slot.hint).to_ascii_lowercase();
+            let known = slot_known_name(extractor, i);
+            let covered = verifier.slot_in_set(i)
+                || set_names.as_ref().is_some_and(|n| {
+                    n.contains(&name)
+                        || known.as_ref().is_some_and(|w| {
+                            n.contains(&nzbkit::disk::sanitize_out_name(w).to_lowercase())
+                        })
+                });
+            if covered {
+                continue;
+            }
+            // Its own missing-segment total, so the failure summary does
+            // not report a post short nothing.
+            missing_segments += gaps;
+            total_segments += gaps;
+            if spare_rule.spares_slot(&slot.hint, known.as_deref()) {
+                warn!(
+                    target: "get",
+                    "{}: the NZB lists no article for {gaps} part(s) of it - \
+                     metadata the recovery set does not cover, so the \
+                     download is still complete",
+                    slot.hint
+                );
+                incomplete_spared.push(slot.hint.clone());
+                continue;
+            }
             incomplete += 1;
             sparse_slots.push(slot.hint.clone());
             warn!(
                 target: "get",
-                "{}: every article arrived but {:.1} MB of the declared \
-             {:.1} MB was never written - the post's size header and its \
-             parts disagree",
-                slot.hint,
-                gap as f64 / 1e6,
-                extractor
-                    .slot_file_info(i)
-                    .map(|(_, sz)| sz)
-                    .unwrap_or_default() as f64
-                    / 1e6,
+                "{}: every listed article arrived, but the NZB lists no \
+                 article for {gaps} part(s) of it, and no recovery set covers \
+                 the file",
+                slot.hint
             );
         }
     }
@@ -668,6 +872,30 @@ pub(super) fn take_census(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// N-ENG-02: a slot whose later article arrived first has no writer
+    /// yet, so `slot_file_info` says nothing - but the write path has
+    /// latched the yEnc name, and that is the name the spare rule must
+    /// ask. Once a writer exists, its name answers.
+    #[test]
+    fn a_writerless_slot_is_known_by_its_latched_name() {
+        let d = std::env::temp_dir().join(format!("nzbfast-knownname-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let ex = Arc::new(nzbkit::extract::Extractor::new(&d, 2, true));
+        ex.anchor();
+        ex.write(1, "bonus.mkv", 32_768, 16_384, &[b'v'; 16_384])
+            .unwrap();
+        assert!(
+            ex.slot_file_info(1).is_none(),
+            "precondition: no writer yet"
+        );
+        assert_eq!(slot_known_name(&ex, 1).as_deref(), Some("bonus.mkv"));
+        ex.write(0, "movie.mkv", 8_000, 0, &[b'm'; 8_000]).unwrap();
+        assert_eq!(slot_known_name(&ex, 0).as_deref(), Some("movie.mkv"));
+        drop(ex);
+        let _ = std::fs::remove_dir_all(&d);
+    }
     use std::sync::atomic::AtomicUsize;
 
     /// Issue #23's spare rule, pinned on the ONE predicate both the
@@ -1022,6 +1250,188 @@ mod tests {
         assert_eq!(c.recovery_segments, 10);
         assert_eq!(c.retention_skipped, 1);
         let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    /// Gemini 4 sweep EE-01: a subject `02.nfo` whose bytes the writer
+    /// put down under the yEnc `name=bonus.mkv` is PAYLOAD. Sparing it on
+    /// the subject alone handed `bonus.mkv` to `drop_spared_metadata`,
+    /// which unlinked it and completed the job at rc=0. It must count as
+    /// incomplete instead.
+    #[test]
+    fn a_furniture_subject_written_as_payload_is_never_spared() {
+        let n = nzb(r#"<?xml version="1.0"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+ <file subject='"movie.mkv" yEnc (1/1)' date="1700000000">
+  <groups><group>alt.binaries.test</group></groups>
+  <segments><segment bytes="10" number="1">a@t</segment></segments>
+ </file>
+ <file subject='"02.nfo" yEnc (1/2)' date="1700000000">
+  <groups><group>alt.binaries.test</group></groups>
+  <segments><segment bytes="10" number="1">b@t</segment></segments>
+ </file>
+</nzb>"#);
+        let slots = [
+            slot("movie.mkv", false, 1, 0, 0, 0),
+            slot("02.nfo", false, 2, 0, 1, 0),
+        ];
+        let r = rig("yenc-payload", &n, slots.len());
+        r.extractor.anchor();
+        r.extractor
+            .write(1, "bonus.mkv", 20_000, 0, &[b'v'; 10_000])
+            .unwrap();
+        let c = census(
+            &[srv("news.alphaprov.com")],
+            &[stat(20, true)],
+            &n,
+            &slots,
+            &r,
+            0,
+            0,
+            std::time::Duration::from_secs(1),
+        );
+        assert!(
+            c.incomplete_spared.is_empty(),
+            "a file written as payload is never spared: {:?}",
+            c.incomplete_spared
+        );
+        assert_eq!(c.incomplete, 1);
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    /// 20 Nov 2026 sweep engine-4: a multi-segment furniture file whose
+    /// middle article failed CRC on every server ends with every counter
+    /// but `errors` at zero and a gap in its plain writer. The sparse
+    /// census used to count it incomplete as a "size header lie" and
+    /// fail the job over a `.txt`, where the same file with that article
+    /// MISSING (430) is spared. Out-of-set furniture with an error is
+    /// spared the same way and handed to the finish-time delete.
+    /// Control: the identical shape on a payload name still fails.
+    /// NEGATIVE CONTROL, run: without the errors-spare arm in the sparse
+    /// branch the furniture row counts incomplete and lands in
+    /// `sparse_slots`.
+    #[test]
+    fn a_crc_failed_article_in_out_of_set_furniture_is_spared_not_a_size_lie() {
+        let n = nzb(r#"<?xml version="1.0"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+ <file subject='"movie.mkv" yEnc (1/1)' date="1700000000">
+  <groups><group>alt.binaries.test</group></groups>
+  <segments><segment bytes="10" number="1">a@t</segment></segments>
+ </file>
+</nzb>"#);
+        let run = |hint: &str, written: &str, tag: &str| {
+            let slots = [
+                slot("movie.mkv", false, 1, 0, 0, 0),
+                // Three articles, the middle one CRC-failed: errors=1,
+                // nothing missing, nothing unresolved.
+                slot(hint, false, 3, 0, 0, 1),
+            ];
+            let r = rig(tag, &n, slots.len());
+            r.extractor.anchor();
+            r.extractor
+                .write(1, written, 30_000, 0, &[b't'; 10_000])
+                .unwrap();
+            r.extractor
+                .write(1, written, 30_000, 20_000, &[b't'; 10_000])
+                .unwrap();
+            assert_eq!(
+                r.extractor.slot_uncovered(1),
+                Some(10_000),
+                "precondition: the failed article left a gap"
+            );
+            let c = census(
+                &[srv("news.alphaprov.com")],
+                &[stat(20, true)],
+                &n,
+                &slots,
+                &r,
+                1,
+                0,
+                std::time::Duration::from_secs(1),
+            );
+            let _ = std::fs::remove_dir_all(&r.dir);
+            c
+        };
+        let c = run("info.txt", "info.txt", "crc-furniture");
+        assert_eq!(
+            c.incomplete, 0,
+            "a .txt with one corrupt article fails nothing"
+        );
+        assert!(c.sparse_slots.is_empty(), "{:?}", c.sparse_slots);
+        assert_eq!(c.incomplete_spared, ["info.txt"]);
+
+        let c = run("extra.mkv", "extra.mkv", "crc-payload");
+        assert_eq!(c.incomplete, 1, "payload with a hole still fails the job");
+        assert_eq!(c.sparse_slots, ["extra.mkv"]);
+        assert!(c.incomplete_spared.is_empty());
+    }
+
+    /// 20 Nov 2026 sweep engine-1: a slot the coverage census cannot
+    /// speak for (a mapped RAR volume; here, a slot with no plain writer,
+    /// which `slot_uncovered` answers None for the same way) whose NZB
+    /// listing skips a part number, or lists one message-id under two
+    /// part numbers, retires every counter to zero with an article's
+    /// worth of bytes never asked for. It used to count complete, and a
+    /// stored RAR set with no covering PAR2 shipped a zero-filled hole at
+    /// rc=0. Control: the same slot over a contiguous listing of
+    /// distinct ids is complete.
+    /// NEGATIVE CONTROL, run: without the listing-gap branch both holed
+    /// listings count complete.
+    #[test]
+    fn a_mapped_slot_whose_nzb_skips_a_part_is_incomplete() {
+        let listing = |segs: &[(u32, &str)]| {
+            let body: String = segs
+                .iter()
+                .map(|(n, id)| format!(r#"<segment bytes="10" number="{n}">{id}</segment>"#))
+                .collect();
+            nzb(&format!(
+                r#"<?xml version="1.0"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+ <file subject='"movie.part1.rar" yEnc (1/4)' date="1700000000">
+  <groups><group>alt.binaries.test</group></groups>
+  <segments>{body}</segments>
+ </file>
+</nzb>"#
+            ))
+        };
+        let run = |n: &Arc<Nzb>, tag: &str| {
+            let total = n.files[0].segments.len();
+            let slots = [slot("movie.part1.rar", false, total, 0, 0, 0)];
+            let r = rig(tag, n, slots.len());
+            assert_eq!(r.extractor.slot_uncovered(0), None, "precondition");
+            let c = census(
+                &[srv("news.alphaprov.com")],
+                &[stat(20, true)],
+                n,
+                &slots,
+                &r,
+                0,
+                0,
+                std::time::Duration::from_secs(1),
+            );
+            let _ = std::fs::remove_dir_all(&r.dir);
+            c
+        };
+        // Part 3 absent from the listing.
+        let gap = listing(&[(1, "a@t"), (2, "b@t"), (4, "d@t")]);
+        assert_eq!(nzb_listing_gaps(&gap.files[0]), 1);
+        let c = run(&gap, "listing-gap");
+        assert_eq!(c.incomplete, 1);
+        assert_eq!(c.sparse_slots, ["movie.part1.rar"]);
+        assert_eq!(c.missing_segments, 1);
+        // Part 3 listed under part 2's id: one fetch, two parts.
+        let dup = listing(&[(1, "a@t"), (2, "b@t"), (3, "b@t")]);
+        assert_eq!(nzb_listing_gaps(&dup.files[0]), 1);
+        let c = run(&dup, "listing-dup");
+        assert_eq!(c.incomplete, 1);
+        assert_eq!(c.sparse_slots, ["movie.part1.rar"]);
+        // Control: contiguous and distinct. A part listed twice under ONE
+        // id (a benign repeat) and a part listed twice under two ids (two
+        // copies of one part) are not gaps either.
+        let whole = listing(&[(1, "a@t"), (2, "b@t"), (3, "c@t"), (3, "c2@t"), (2, "b@t")]);
+        assert_eq!(nzb_listing_gaps(&whole.files[0]), 0);
+        let c = run(&whole, "listing-whole");
+        assert_eq!(c.incomplete, 0);
+        assert!(c.sparse_slots.is_empty());
     }
 
     /// A clean job: nothing incomplete, nothing spared, and the post's

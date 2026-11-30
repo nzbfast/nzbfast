@@ -523,6 +523,47 @@ fn a_user_pause_takes_ownership_and_the_probe_stands_down() {
     assert!(!d.slow_storage.paused());
 }
 
+/// The other ordering (sweep 20 Nov 2026, daemon-state-1): a pause that
+/// was ALREADY in force when the evidence tripped. A Force job runs
+/// through a queue pause, and a user's graceful wind-down keeps the pool
+/// live for a while, so the judge can nominate under someone else's
+/// pause. Engaging there would rewrite `pause_source` to "storage" and a
+/// healed probe would then lift a pause a person or the schedule set,
+/// and drop a timed pause's deadline on the way in.
+#[test]
+fn a_pause_already_in_force_is_never_taken_over() {
+    let dir = TmpDir::new("pre-paused");
+    let d = crate::testutil::test_daemon(dir.path());
+    d.slow_storage.set_tune(tune());
+    let out = crate::naming::out_dir(&d);
+    let ev = Evidence {
+        stalled_secs: 50.0,
+        window_secs: 60.0,
+        goodput_bps: 1e6,
+        norm_bps: 100e6,
+    };
+    // A timed user pause: paused, sourced "user", deadline armed.
+    *d.pause_source.lock_ok() = "user";
+    d.paused.store(true, Ordering::Relaxed);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3_600);
+    *d.pause_until.lock_ok() = Some(deadline);
+
+    assert!(
+        !engage(&d, &ev, &out, &Probe::Slow(3_000)),
+        "a pause somebody else owns must not be engaged over"
+    );
+    assert!(!d.slow_storage.paused(), "no storage state is claimed");
+    assert_eq!(*d.pause_source.lock_ok(), "user");
+    assert_eq!(*d.pause_until.lock_ok(), Some(deadline), "deadline kept");
+
+    // And so no healed probe can lift it.
+    for _ in 0..5 {
+        assert!(!heal(&d, &Probe::Fast(3)));
+    }
+    assert!(d.paused.load(Ordering::Relaxed), "the user's pause stands");
+    assert_eq!(*d.pause_source.lock_ok(), "user");
+}
+
 /// Every tick's gating, including the one that matters most: OFFLINE.
 ///
 /// Going offline pauses the queue without touching `pause_source`, so a
@@ -792,4 +833,60 @@ fn the_named_path_is_the_running_jobs_own_output_directory() {
         .push_back(mkjob("SABnzbd_nzo_slow2", &out));
     *d.active_dl.lock_ok() = Some("SABnzbd_nzo_slow2".into());
     assert_eq!(affected_path(&d), out);
+}
+
+/// DT-09 (Gemini 4 sweep, 10 Nov 2026): ONE probe thread at a time. A
+/// probe that overran its budget is still out on its blocking thread,
+/// and every probe asked for until it lands must answer slow WITHOUT
+/// starting another - before the fix each one spawned a fresh blocking
+/// thread and buffer, and a volume stuck in kernel I/O used up the
+/// runtime's whole blocking pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wedged_probe_is_never_stacked_with_another() {
+    use std::sync::atomic::AtomicUsize;
+    let in_flight: InFlight = Arc::default();
+    let started = Arc::new(AtomicUsize::new(0));
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let budget = Duration::from_millis(50);
+
+    let s = started.clone();
+    let first = run_probe_with(&in_flight, budget, move || {
+        s.fetch_add(1, Ordering::SeqCst);
+        let _ = release_rx.recv();
+        Probe::Fast(1)
+    })
+    .await;
+    assert!(matches!(first, Probe::Slow(_)), "the wedge timed out");
+
+    for _ in 0..3 {
+        let s = started.clone();
+        let next = run_probe_with(&in_flight, budget, move || {
+            s.fetch_add(1, Ordering::SeqCst);
+            Probe::Fast(1)
+        })
+        .await;
+        assert!(matches!(next, Probe::Slow(_)));
+    }
+    assert_eq!(
+        started.load(Ordering::SeqCst),
+        1,
+        "a probe was stacked on top of one still stuck in the volume"
+    );
+
+    // The wedge lands, and the next probe is a real one again.
+    release_tx.send(()).unwrap();
+    for _ in 0..200 {
+        if !in_flight.load(Ordering::Acquire) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let s = started.clone();
+    let after = run_probe_with(&in_flight, budget, move || {
+        s.fetch_add(1, Ordering::SeqCst);
+        Probe::Fast(1)
+    })
+    .await;
+    assert!(matches!(after, Probe::Fast(1)));
+    assert_eq!(started.load(Ordering::SeqCst), 2);
 }

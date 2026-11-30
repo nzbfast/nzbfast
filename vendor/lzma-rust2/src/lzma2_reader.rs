@@ -109,7 +109,13 @@ impl<R: Read> Lzma2Reader<R> {
     /// `dict_size` is the dictionary size in bytes.
     pub fn new(inner: R, dict_size: u32, preset_dict: Option<&[u8]>) -> Self {
         let has_preset = preset_dict.as_ref().map(|a| !a.is_empty()).unwrap_or(false);
-        let lz = LzDecoder::new(get_dict_size(dict_size) as _, preset_dict);
+        // nzbfast (README-nzbfast.md item 14, Gemini4 sweep VC-14): floored
+        // at `DICT_SIZE_MIN` as `Lzma2Stream::new` already is - a 0 here
+        // built a zero-length window whose `reset` indexed `buf_size - 1`.
+        let lz = LzDecoder::new(
+            get_dict_size(dict_size.max(DICT_SIZE_MIN)) as _,
+            preset_dict,
+        );
         let rc = RangeDecoder::new_buffer(COMPRESSED_SIZE_MAX as _);
         Self {
             inner,

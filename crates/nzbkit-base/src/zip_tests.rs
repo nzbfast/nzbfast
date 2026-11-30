@@ -1527,3 +1527,142 @@ fn an_entry_count_of_65535_without_a_zip64_locator_opens() {
     assert_eq!(ar.entries().len(), N);
     assert_eq!(extract(&ar, N - 1).unwrap(), a);
 }
+
+// -- EE-03: the WinZip AE extra field is believed only on method 99 --
+
+/// One-entry container written byte by byte, so a test can put any
+/// method, flag word and extra field together - including the
+/// combinations no honest writer emits, which is the point.
+fn raw_one_entry(method: u16, flags: u16, crc: u32, data: &[u8], extra: &[u8]) -> Vec<u8> {
+    fn le16(v: u16, o: &mut Vec<u8>) {
+        o.extend_from_slice(&v.to_le_bytes());
+    }
+    fn le32(v: u32, o: &mut Vec<u8>) {
+        o.extend_from_slice(&v.to_le_bytes());
+    }
+    let name = b"a.bin";
+    let size = data.len() as u32;
+    let mut out = Vec::new();
+    out.extend_from_slice(b"PK\x03\x04");
+    le16(20, &mut out);
+    le16(flags, &mut out);
+    le16(method, &mut out);
+    le16(0, &mut out);
+    le16(0, &mut out);
+    le32(crc, &mut out);
+    le32(size, &mut out);
+    le32(size, &mut out);
+    le16(name.len() as u16, &mut out);
+    le16(extra.len() as u16, &mut out);
+    out.extend_from_slice(name);
+    out.extend_from_slice(extra);
+    out.extend_from_slice(data);
+    let cd_off = out.len() as u32;
+    let mut cd = Vec::new();
+    cd.extend_from_slice(b"PK\x01\x02");
+    le16(20, &mut cd);
+    le16(20, &mut cd);
+    le16(flags, &mut cd);
+    le16(method, &mut cd);
+    le16(0, &mut cd);
+    le16(0, &mut cd);
+    le32(crc, &mut cd);
+    le32(size, &mut cd);
+    le32(size, &mut cd);
+    le16(name.len() as u16, &mut cd);
+    le16(extra.len() as u16, &mut cd);
+    le16(0, &mut cd); // comment
+    le16(0, &mut cd); // disk
+    le16(0, &mut cd); // internal attrs
+    le32(0, &mut cd); // external attrs
+    le32(0, &mut cd); // local header offset
+    cd.extend_from_slice(name);
+    cd.extend_from_slice(extra);
+    let cd_size = cd.len() as u32;
+    out.extend_from_slice(&cd);
+    out.extend_from_slice(b"PK\x05\x06");
+    le16(0, &mut out);
+    le16(0, &mut out);
+    le16(1, &mut out);
+    le16(1, &mut out);
+    le32(cd_size, &mut out);
+    le32(cd_off, &mut out);
+    le16(0, &mut out);
+    out
+}
+
+/// A 0x9901 extra field: AE-`vendor`, AES-256, real method `real`.
+fn ae_extra(vendor: u16, real: u16) -> Vec<u8> {
+    let mut x = Vec::new();
+    x.extend_from_slice(&0x9901u16.to_le_bytes());
+    x.extend_from_slice(&7u16.to_le_bytes());
+    x.extend_from_slice(&vendor.to_le_bytes());
+    x.extend_from_slice(b"AE");
+    x.push(3);
+    x.extend_from_slice(&real.to_le_bytes());
+    x
+}
+
+/// A plaintext STORED entry that also carries an AE-2 extra field. The
+/// field means nothing off method 99, so it must not switch the CRC
+/// check off: before EE-03 it did, and a damaged entry came back `Ok`
+/// with every extractor that reads `crc_is_authoritative` agreeing.
+#[test]
+fn a_stray_ae_field_on_a_plain_entry_does_not_disarm_the_crc() {
+    let data = payload(4096, 21);
+    let z = raw_one_entry(
+        METHOD_STORE,
+        0,
+        0xDEAD_BEEF,
+        &data,
+        &ae_extra(2, METHOD_STORE),
+    );
+    let (_d, ar) = open_bytes("ee03-stray-ae", &z);
+    let ar = ar.unwrap();
+    let e = &ar.entries()[0];
+    assert!(crc_is_authoritative(e), "a stray AE field disarmed the CRC");
+    assert!(!e.is_encrypted());
+    assert!(matches!(extract(&ar, 0), Err(ZipError::BadCrc { .. })));
+}
+
+/// The stray field must not rewrite the method either: a STORED entry
+/// whose stray field claims deflate is still stored.
+#[test]
+fn a_stray_ae_field_does_not_change_the_real_method() {
+    let data = payload(512, 4);
+    let z = raw_one_entry(
+        METHOD_STORE,
+        0,
+        crc32fast::hash(&data),
+        &data,
+        &ae_extra(1, METHOD_DEFLATE),
+    );
+    let (_d, ar) = open_bytes("ee03-stray-method", &z);
+    let ar = ar.unwrap();
+    assert_eq!(real_method(&ar.entries()[0]), METHOD_STORE);
+    assert_eq!(extract(&ar, 0).unwrap(), data);
+}
+
+/// Method 99 with the encryption flag CLEAR. The bytes behind it are AE
+/// framing (salt, verifier, ciphertext, auth code), so publishing them
+/// as plaintext is publishing garbage under a success - and AE-2 zeroes
+/// the CRC, so nothing downstream would catch it. It reads as needing a
+/// key, and `entry_crypto` (shared by the disk reader, the in-stream
+/// chase and the direct map) refuses it with or without a password.
+#[test]
+fn method_99_without_the_encryption_flag_is_never_plaintext() {
+    let data = payload(256, 9);
+    let z = raw_one_entry(99, 0, 0, &data, &ae_extra(2, METHOD_STORE));
+    let (_d, ar) = open_bytes("ee03-99-noflag", &z);
+    let ar = ar.unwrap();
+    let e = &ar.entries()[0];
+    assert!(e.is_encrypted(), "method 99 must read as needing a key");
+    for pw in [None, Some("pw")] {
+        let r = extract_pw(&ar, 0, pw);
+        assert!(r.is_err(), "method 99 with flag 0 delivered ({pw:?})");
+    }
+    let data_at = ar.entry_data_offset(e).unwrap();
+    let end = data_at + e.compressed_size;
+    let r = entry_crypto(&ar.parts, e, data_at, end, Some("pw"));
+    assert!(matches!(r, Err(ZipError::Malformed(_))), "{:?}", r.err());
+}

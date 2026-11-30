@@ -748,6 +748,28 @@ impl ServerConfig {
         )
     }
 
+    /// The AUTHINFO credentials to log in with, or `None` for a server
+    /// that wants no login.
+    ///
+    /// A USERNAME is what asks for a login, not the pair (sweep 30 Nov
+    /// 2026, item 13). RFC 4643 lets a server accept `AUTHINFO USER`
+    /// alone with a 281, and an account whose password is genuinely
+    /// empty is stored as a username with no password (the SABnzbd
+    /// import and the settings form both drop an empty value). Gating
+    /// the login on BOTH halves meant such a server was dialled with no
+    /// AUTHINFO at all, so the configured username was silently ignored
+    /// and every article came back 480. The missing password is sent as
+    /// the empty string if the server does ask for one (381), which is
+    /// what an empty-password account means. An EMPTY username with no
+    /// password is not a login - nothing names an account.
+    pub fn login(&self) -> Option<(&str, &str)> {
+        match (self.username.as_deref(), self.password.as_deref()) {
+            (Some(user), Some(pass)) => Some((user, pass)),
+            (Some(user), None) if !user.is_empty() => Some((user, "")),
+            _ => None,
+        }
+    }
+
     /// May nzbfast spend this server's bytes on its OWN curiosity -
     /// connection-ladder probes, the system benchmark's provider leg,
     /// index header pulls - as opposed to the download the user asked

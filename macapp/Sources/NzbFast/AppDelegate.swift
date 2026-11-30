@@ -88,12 +88,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             // fresh install lands on a prompt for a credential it has never
             // been shown.
             windowController.showDashboard(daemon.dashboardURL)
-            let files = pendingNzbs
-            pendingNzbs = []
-            for f in files { await postNzb(f) }
-            let links = pendingLinks
-            pendingLinks = []
-            for l in links { await postNzblnk(l) }
+            await flushPending()
         case .failed(let why):
             statusItem.setStackReady(false)
             windowController.setOverlay(visible: true, text: "nzbfast couldn't start")
@@ -198,11 +193,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                     self.stackReady = true
                     self.statusItem.setStackReady(true)
                     self.windowController.showDashboard(self.daemon.dashboardURL)
+                    // What was opened while the engine was down (the alert
+                    // was up, or the restart was coming up) is posted now.
+                    // Only `startStack` flushed, so a restart that came
+                    // back dropped every parked .nzb and nzblnk link in
+                    // silence (18 Nov 2026 Mythos sweep B193).
+                    await self.flushPending()
                 }
             }
         } else {
             NSApp.terminate(nil)
         }
+    }
+
+    /// Post everything `application(_:open:)` parked while the stack was
+    /// not ready. One helper for both ways the stack comes up - the cold
+    /// start and the Restart after an engine stopped - so the two cannot
+    /// drift into one that forgets (B193). Each list is taken before it
+    /// is walked, so nothing is posted twice; an item opened while this
+    /// runs is posted straight away, because `stackReady` is already
+    /// true. A Restart that FAILS leaves the lists parked for the next
+    /// successful start.
+    private func flushPending() async {
+        let files = pendingNzbs
+        pendingNzbs = []
+        for f in files { await postNzb(f) }
+        let links = pendingLinks
+        pendingLinks = []
+        for l in links { await postNzblnk(l) }
     }
 
     /// Graceful quit (shared rule 6): stop OUR child cleanly, then go.
@@ -274,7 +292,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 for l in links { await postNzblnk(l) }
             }
         } else {
-            // Cold start: the stack is coming up; post once it answers.
+            // The stack is not up - a cold start, or an engine that
+            // stopped and is being restarted: post once it answers
+            // (`flushPending`, from either path).
             pendingNzbs.append(contentsOf: nzbs)
             pendingLinks.append(contentsOf: links)
         }
@@ -479,8 +499,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     @objc private func openDownloads() {
-        try? FileManager.default.createDirectory(at: daemon.downloadsDir, withIntermediateDirectories: true)
-        NSWorkspace.shared.open(daemon.downloadsDir)
+        let dir = daemon.effectiveDownloadsDir
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(dir)
     }
 
     @objc private func openManual() {

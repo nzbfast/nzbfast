@@ -27,17 +27,40 @@ use rars::{ArchiveReadOptions, ArchiveReader};
 /// target hunts panics and OOB in the parse and decode paths, and 8 MiB of
 /// output exercises those just as well as 64 MiB, while keeping `-timeout=10`
 /// meaningful as a genuine hang detector instead of a bomb detector.
+///
+/// 2 MiB, not 8, since 14 Nov 2026, for the same reason one codec over: the
+/// 8 MiB figure was measured on LZ, and PPMd costs several times more per
+/// output byte. The in-tree fixture `rar15_40/ppmd/farmanager170.rar`
+/// (996,166 bytes, a real solid RAR 2.9 PPMd archive of 290 files, 3.34 MB
+/// out) fits under 8 MiB whole, so every burst decoded all of it - 255 ms
+/// uninstrumented (unrar takes 170 ms; the decode is linear and per-file
+/// cost is flat), but 10-13 s on the ubuntu runner under ASan plus
+/// coverage, where `__sanitizer_cov_trace_*` sits in the PPMd inner loop.
+/// It is replayed unmutated at INITED (`MS: 0`, the largest seed, so last),
+/// and it reddened fuzz-smoke on six nightly runs of main between 2 and
+/// 10 Nov, plus dependabot PRs - same head sha green one day and red the
+/// next, so a margin flake rather than a regression. At 2 MiB its replay
+/// costs 1.39 user-s against 3.06 on the dev Mac, and INITED over the whole
+/// fixture tree keeps every edge (cov 6496 at both caps; ft about 16,490
+/// -> 16,420, 0.4%). 1 MiB was measured too and buys almost no further
+/// saving. The RAR 2.9 decoder flushes in at most 1 MiB chunks
+/// (`rar29::STREAM_CHUNK`), so one of its streams stops within about
+/// 3 MiB of output.
+///
 /// The budget is PER ARCHIVE, not per entry. It used to live inside the
 /// sink, and `open` builds a fresh sink for every member - so an archive
 /// of 400 members each decoding 8 MiB passed the cap 400 times over and
 /// produced 3.2 GiB of output, which is exactly the libFuzzer timeout the
 /// cap was lowered to 8 MiB to prevent. One counter, shared by every
 /// sink the run opens.
+const OUTPUT_CAP: usize = 2 * 1024 * 1024;
+
+/// Discards output and fails the write once the run passes `OUTPUT_CAP`.
 struct CapSink(Rc<Cell<usize>>);
 impl Write for CapSink {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.0.set(self.0.get().saturating_add(buf.len()));
-        if self.0.get() > 8 * 1024 * 1024 {
+        if self.0.get() > OUTPUT_CAP {
             return Err(std::io::Error::other("output cap"));
         }
         Ok(buf.len())

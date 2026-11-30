@@ -8,6 +8,15 @@
 use super::*;
 use crate::sync::MutexExt;
 
+/// See [`Extractor::mapped_landing`].
+#[derive(Default)]
+struct MappedLanding {
+    /// Each inner-file writer, and whether a crash-resume seeded it.
+    writers: Vec<(Arc<FileWriter>, bool)>,
+    child: Option<Arc<Extractor>>,
+    routed: Vec<usize>,
+}
+
 /// Whether clipped `[start, end)` intervals cover the complete
 /// `[0, len)` request. Coverage is normally only a handful of header,
 /// hold, and mapped-data spans, so track spans rather than allocating
@@ -909,12 +918,103 @@ impl Extractor {
     /// to force a read-back so a block left Ok in-stream by the first
     /// (good) copy of a maliciously-duplicated range is re-hashed from the
     /// bytes actually on disk.
+    ///
+    /// A MAPPED slot has no writer of its own: its article bytes land in
+    /// the inner files its entries map to (or in the child slots they are
+    /// routed to), and that is where the overlap is counted, so the
+    /// answer is taken from there too - see `mapped_landing`.
+    /// Asking only the slot's own writer answered `false` for every
+    /// one-pass slot, so a duplicated range in a store RAR set was never
+    /// re-hashed and the in-stream Ok of its FIRST copy stood over the
+    /// second copy's bytes on disk (Mythos B039).
     pub fn slot_had_rewrite(&self, slot: usize) -> bool {
-        let inner = self.inner.lock_ok();
-        inner.slots[slot]
-            .writer
-            .as_ref()
-            .is_some_and(|w| w.had_rewrite())
+        let (own, landing, chased) = {
+            let inner = self.inner.lock_ok();
+            (
+                inner.slots[slot].writer.clone(),
+                Self::mapped_landing(&inner, slot),
+                inner.slots[slot].article_conflict.is_some(),
+            )
+        };
+        // A chased slot's articles land in a frontier buffer, not a
+        // writer: a disagreement there is latched on the slot instead
+        // (N-UNP-09) and answers for it, chase forfeited or not.
+        // Off the lock: `had_rewrite` flushes a staged run first.
+        chased
+            || own.is_some_and(|w| w.had_rewrite())
+            || landing
+                .writers
+                .iter()
+                .any(|(w, seeded)| !seeded && w.had_rewrite())
+            || landing
+                .child
+                .is_some_and(|c| landing.routed.iter().any(|&cs| c.slot_had_rewrite(cs)))
+    }
+
+    /// Where a MAPPED slot's article bytes actually land: the inner-file
+    /// writers its entries map to at this level, and the child slots its
+    /// entries are routed into. Per FILE, not per byte range - an inner
+    /// file split across volumes answers for every volume that carries
+    /// part of it, which forces a read-back of that one file, exactly
+    /// what the same duplicate costs a plain (unarchived) post. Empty for
+    /// any slot that is not mapped, whose own writer is the whole answer.
+    fn mapped_landing(inner: &Inner, slot: usize) -> MappedLanding {
+        let mut out = MappedLanding::default();
+        let s = &inner.slots[slot];
+        if !matches!(s.mode, SlotMode::Rar | SlotMode::SplitPart) {
+            return out;
+        }
+        let Some(m) = s.mapper.as_ref() else {
+            // A split-part ALIAS has no mapper: its spans are fed through
+            // the set's head at logical offsets (`split_forward_span`), so
+            // its bytes land where the head's do.
+            if matches!(s.mode, SlotMode::SplitPart) {
+                let (head, _) = Self::split_target(inner, slot, 0);
+                if head != slot && inner.slots[head].mapper.is_some() {
+                    return Self::mapped_landing(inner, head);
+                }
+            }
+            return out;
+        };
+        let group = s.group.as_ref().and_then(|k| inner.groups.get(k));
+        for e in &m.entries {
+            let writer = match group {
+                Some(g) => g
+                    .out_names
+                    .get(e.name.as_str())
+                    .and_then(|o| inner.inner_writers.get(o)),
+                None => inner.inner_writers.get(sanitize_out_name(&e.name).as_str()),
+            };
+            if let Some(w) = writer
+                && !out.writers.iter().any(|(x, _)| Arc::ptr_eq(x, w))
+            {
+                // A crash-resume SEEDS an encrypted inner writer's written
+                // count without coverage (`FileWriter::seed_written`), and
+                // the replay then counts those bytes again, so its
+                // `had_rewrite` is true on every honest resume. Asked
+                // about conflicts, which the article door latches on its
+                // own; never about a rewrite.
+                let seeded = match group {
+                    Some(g) => g
+                        .out_names
+                        .get(e.name.as_str())
+                        .is_some_and(|o| inner.resumed_wire.contains_key(o)),
+                    None => inner
+                        .resumed_wire
+                        .contains_key(sanitize_out_name(&e.name).as_str()),
+                };
+                out.writers.push((w.clone(), seeded));
+            }
+            if let Some(&cs) = group.and_then(|g| g.routed.get(e.name.as_str()))
+                && !out.routed.contains(&cs)
+            {
+                out.routed.push(cs);
+            }
+        }
+        if !out.routed.is_empty() {
+            out.child = inner.child.clone();
+        }
+        out
     }
 
     /// True when two ARTICLE deliveries wrote one range of this slot with
@@ -930,12 +1030,35 @@ impl Extractor {
     /// decided by arrival order, so the job fails rather than delivering
     /// one of two different files at rc=0. `Some((offset, len))` names the
     /// first such range so the refusal can quote it.
+    ///
+    /// A mapped slot answers from where its bytes land, as
+    /// [`Self::slot_had_rewrite`] does (Mythos B039); the range is then in
+    /// that inner file's coordinates, which the refusal only quotes.
     pub fn slot_had_conflicting_rewrite(&self, slot: usize) -> Option<(u64, u64)> {
-        let inner = self.inner.lock_ok();
-        inner.slots[slot]
-            .writer
-            .as_ref()
-            .and_then(|w| w.conflicting_rewrite_span())
+        let (own, landing, chased) = {
+            let inner = self.inner.lock_ok();
+            (
+                inner.slots[slot].writer.clone(),
+                Self::mapped_landing(&inner, slot),
+                inner.slots[slot].article_conflict,
+            )
+        };
+        // The chased-slot latch first (N-UNP-09): see `slot_had_rewrite`.
+        chased
+            .or_else(|| own.and_then(|w| w.conflicting_rewrite_span()))
+            .or_else(|| {
+                landing
+                    .writers
+                    .iter()
+                    .find_map(|(w, _)| w.conflicting_rewrite_span())
+            })
+            .or_else(|| {
+                let c = landing.child?;
+                landing
+                    .routed
+                    .iter()
+                    .find_map(|&cs| c.slot_had_conflicting_rewrite(cs))
+            })
     }
 
     /// Bytes of the slot's declared file range that were never written.
@@ -1988,5 +2111,100 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("A.mkv")).unwrap(), a);
         assert_eq!(dir_files(&dir), vec!["A.mkv".to_string()]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Mythos B039: a mapped (one-pass store RAR) slot answers the
+    /// duplicate-range questions from the inner files its bytes landed
+    /// in. Three arms over one volume: a duplicate with DIFFERENT bytes
+    /// (rewrite and conflict), a duplicate with the SAME bytes (rewrite
+    /// only - a hedge's copy, harmless), and no duplicate (neither).
+    /// Run with nested routing on and off, the two routes a store
+    /// member's bytes take. NEGATIVE CONTROL, run: with both accessors
+    /// asking only the slot's own writer again, the first two arms read
+    /// false/None.
+    #[test]
+    fn a_mapped_slot_reports_a_duplicated_range_from_where_its_bytes_landed() {
+        let data = payload(200_000, 41);
+        let vol = fixtures::rar5_volume(&[("movie.mkv", 200_000, &data, false, false)]);
+        let art = 7000usize;
+        // An article wholly inside movie.mkv's data area.
+        let (s, e) = (3 * art, 4 * art);
+        for nested in [true, false] {
+            for (arm, dup) in [
+                ("conflict", Some(true)),
+                ("same", Some(false)),
+                ("none", None),
+            ] {
+                let dir = tmpdir(&format!("b039-{arm}-{}", nested as u8));
+                let ex = Extractor::new(&dir, 1, true);
+                ex.set_nested_one_pass(nested);
+                let total = vol.len() as u64;
+                for at in (0..vol.len()).step_by(art) {
+                    let end = (at + art).min(vol.len());
+                    ex.write(0, "v.rar", total, at as u64, &vol[at..end])
+                        .unwrap();
+                }
+                assert!(
+                    ex.is_mapped(0),
+                    "nested={nested} {arm}: the volume did not map"
+                );
+                if let Some(differs) = dup {
+                    let mut again = vol[s..e].to_vec();
+                    if differs {
+                        again[100] ^= 0xFF;
+                    }
+                    ex.write(0, "v.rar", total, s as u64, &again).unwrap();
+                }
+                let rewrote = ex.slot_had_rewrite(0);
+                let conflict = ex.slot_had_conflicting_rewrite(0);
+                assert_eq!(rewrote, dup.is_some(), "nested={nested} {arm}: rewrite");
+                assert_eq!(
+                    conflict.is_some(),
+                    dup == Some(true),
+                    "nested={nested} {arm}: conflict {conflict:?}"
+                );
+                drop(ex);
+                std::fs::remove_dir_all(&dir).unwrap();
+            }
+        }
+    }
+
+    /// N-UNP-12 (19 Nov 2026 Neon sweep): a stored RAR4 volume whose name
+    /// gives no index - dotless or an obfuscated non-RAR extension, so
+    /// `vol_sort_key` is `u64::MAX` and RAR4 has no volume number - is
+    /// routed by `base_for`, which answers 0 for a file-starting piece
+    /// without the group's `bases`, but every reader that WALKS `bases`
+    /// found nothing: `map_output_range` (M11 seek, the nested tail
+    /// prefetch) answered empty, and `ChildGate::routed_pieces` pinned a
+    /// nested chase on the verify gate until finish. The recompute now
+    /// seeds those pieces at base 0.
+    /// NEGATIVE CONTROL, run: without the seed the walk finds no piece.
+    #[test]
+    fn an_unindexed_rar4_volume_maps_its_output_ranges() {
+        let data = payload(200_000, 42);
+        let vol = fixtures::rar4_volume(&[("movie.mkv", 200_000, &data, false, false)]);
+        for name in ["a8f3b2c1d9e0", "a8f3b2c1d9e0.bin"] {
+            let dir = tmpdir("nunp12-unindexed-rar4");
+            let ex = Extractor::new(&dir, 1, true);
+            ex.set_nested_one_pass(false);
+            let total = vol.len() as u64;
+            let art = 7000usize;
+            for at in (0..vol.len()).step_by(art) {
+                let end = (at + art).min(vol.len());
+                ex.write(0, name, total, at as u64, &vol[at..end]).unwrap();
+            }
+            assert!(ex.is_mapped(0), "{name}: the volume did not map");
+            let pieces = ex.map_output_range("movie.mkv", 1_000, 2_000);
+            assert_eq!(pieces.len(), 1, "{name}: {pieces:?}");
+            let (slot, vs, ve, _) = pieces[0];
+            assert_eq!(slot, 0, "{name}");
+            assert_eq!(ve - vs, 1_000, "{name}");
+            assert!(
+                vol[vs as usize..ve as usize] == data[1_000..2_000],
+                "{name}: the mapped range carries the wrong bytes"
+            );
+            drop(ex);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }

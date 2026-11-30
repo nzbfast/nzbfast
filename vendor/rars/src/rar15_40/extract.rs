@@ -199,6 +199,13 @@ pub(super) struct DecoderSession<'a> {
     solid: bool,
     decoded_files: usize,
     password: Option<&'a [u8]>,
+    /// Generic-RARVM work spent by every RAR 2.9 decoder this session has
+    /// built, carried into the next one. `codec_for` builds a fresh
+    /// decoder per non-solid member and per codec switch, and the B165
+    /// budget lives in the decoder, so without this each member refilled
+    /// it. (nzbfast-local change, 19 Nov 2026, Neon sweep N-UNP-16; see
+    /// VENDORING.md.)
+    generic_vm_work: u64,
 }
 
 impl<'a> DecoderSession<'a> {
@@ -212,6 +219,7 @@ impl<'a> DecoderSession<'a> {
             solid,
             decoded_files: 0,
             password,
+            generic_vm_work: 0,
         }
     }
 
@@ -296,7 +304,16 @@ impl<'a> DecoderSession<'a> {
                 .as_ref()
                 .is_none_or(|codec| !codec.supports(file));
         if reset {
-            self.codec = Some(CodecState::new_for(file)?);
+            // A fresh decoder rather than `reset_non_solid` on the old one,
+            // as before, so no state but the work budget crosses members.
+            if let Some(CodecState::Rar29Decoder(old)) = self.codec.as_ref() {
+                self.generic_vm_work = self.generic_vm_work.max(old.generic_vm_work());
+            }
+            let mut fresh = CodecState::new_for(file)?;
+            if let CodecState::Rar29Decoder(decoder) = &mut fresh {
+                decoder.set_generic_vm_work(self.generic_vm_work);
+            }
+            self.codec = Some(fresh);
         }
         self.codec
             .as_mut()
@@ -1280,9 +1297,11 @@ impl PendingSplitRefs {
 
         let result = (|| {
             if final_file.is_stored() {
-                let expected_len = usize::try_from(final_file.unp_size).map_err(|_| {
-                    Error::InvalidHeader("RAR 1.5 split unpacked size overflows usize")
-                })?;
+                // nzbfast-local change, 10 Nov 2026 (Gemini4 sweep VC-03):
+                // a stored split is a byte copy, so its sizes stay u64; they
+                // were narrowed to usize and refused every stored member of
+                // 4 GiB or more on a 32-bit target. See VENDORING.md.
+                let expected_len = final_file.unp_size;
                 let actual_len = self.packed_size(volumes)?;
                 let expected_packed_len = if self.encrypted && self.unp_ver >= 20 {
                     expected_len.checked_add(15).map(|len| len & !15).ok_or(
@@ -1302,8 +1321,8 @@ impl PendingSplitRefs {
                     inner: &mut writer,
                     crc: &mut crc,
                 };
-                let copied = std::io::copy(&mut reader.take(expected_len as u64), &mut crc_writer)?;
-                if copied != expected_len as u64 {
+                let copied = std::io::copy(&mut reader.take(expected_len), &mut crc_writer)?;
+                if copied != expected_len {
                     return Err(Error::InvalidHeader(
                         "RAR 1.5 split stored file ended before unpacked size",
                     ));
@@ -1325,10 +1344,10 @@ impl PendingSplitRefs {
         result.map_err(|error| fragment_error.lock().unwrap().take().unwrap_or(error))
     }
 
-    fn packed_size(&self, volumes: &[Archive]) -> Result<usize> {
+    fn packed_size(&self, volumes: &[Archive]) -> Result<u64> {
         self.fragments
             .iter()
-            .try_fold(0usize, |total, &(volume_index, file_index)| {
+            .try_fold(0u64, |total, &(volume_index, file_index)| {
                 let archive = volumes
                     .get(volume_index)
                     .ok_or(Error::InvalidHeader("RAR 1.5 split volume is missing"))?;
@@ -1337,12 +1356,8 @@ impl PendingSplitRefs {
                     .nth(file_index)
                     .ok_or(Error::InvalidHeader("RAR 1.5 split entry is missing"))?;
                 total
-                    .checked_add(usize::try_from(file.pack_size).map_err(|_| {
-                        Error::InvalidHeader("RAR 1.5 split packed size overflows usize")
-                    })?)
-                    .ok_or(Error::InvalidHeader(
-                        "RAR 1.5 split packed size overflows usize",
-                    ))
+                    .checked_add(file.pack_size)
+                    .ok_or(Error::InvalidHeader("RAR 1.5 split packed size overflows"))
             })
     }
 
@@ -1424,7 +1439,9 @@ impl SplitCipher {
         }
         if unp_ver >= 29 {
             return Ok(Self::Rar30(Box::new(
-                Rar30Cipher::new(password, salt).map_err(super::map_rar30_crypto_error)?,
+                // Cached: a set whose files share a salt derives once
+                // (nzbfast-local change, 19 Nov 2026, Neon sweep N-UNP-18).
+                Rar30Cipher::new_cached(password, salt).map_err(super::map_rar30_crypto_error)?,
             )));
         }
         Err(Error::UnsupportedEncryption {
@@ -1563,6 +1580,37 @@ mod tests {
             add_size: Some(0),
             offset: 0,
         }
+    }
+
+    /// Neon sweep 19 Nov 2026 N-UNP-16: `codec_for` built a fresh
+    /// `Rar29Decoder` for every non-solid member and on every switch
+    /// between unpack versions, so the B165 generic-RARVM work budget,
+    /// which `reset_non_solid` was taught to keep, was refilled per member
+    /// anyway: N tiny non-solid members bought N budgets. The session now
+    /// carries the spent work across every rebuild.
+    #[test]
+    fn generic_vm_work_survives_codec_rebuilds() {
+        fn spent(session: &DecoderSession<'_>) -> u64 {
+            match session.codec.as_ref() {
+                Some(CodecState::Rar29Decoder(decoder)) => decoder.generic_vm_work(),
+                _ => panic!("expected a RAR 2.9 codec"),
+            }
+        }
+        let rar29 = file(b"a", 0);
+        let mut rar20 = file(b"b", 0);
+        rar20.unp_ver = 20;
+        let mut session = DecoderSession::new(false);
+        session.codec_for(&rar29).unwrap();
+        match session.codec.as_mut() {
+            Some(CodecState::Rar29Decoder(decoder)) => decoder.set_generic_vm_work(12_345),
+            _ => panic!("expected a RAR 2.9 codec"),
+        }
+        session.decoded_files += 1;
+        session.codec_for(&rar29).unwrap();
+        assert_eq!(spent(&session), 12_345, "a non-solid member rebuilt the budget");
+        session.codec_for(&rar20).unwrap();
+        session.codec_for(&rar29).unwrap();
+        assert_eq!(spent(&session), 12_345, "a codec switch rebuilt the budget");
     }
 
     fn file(name: &[u8], flags: u16) -> FileHeader {
@@ -2317,6 +2365,26 @@ mod tests {
             archive_with(vec![Block::File(second)]),
         ];
         assert_eq!(pending.packed_size(&volumes).unwrap(), 12);
+    }
+
+    /// VC-03: a stored split's packed total is a u64. Two 3 GiB fragments
+    /// sum past `u32::MAX`, which the old `usize` fold refused on a 32-bit
+    /// target ("split packed size overflows usize") for a valid archive.
+    #[test]
+    fn pending_split_refs_packed_size_is_not_narrowed_to_usize() {
+        let mut first = file(b"big.mkv", FHD_SPLIT_AFTER);
+        first.pack_size = 3 << 30;
+        let mut second = file(b"big.mkv", FHD_SPLIT_BEFORE);
+        second.pack_size = 3 << 30;
+
+        let mut pending = PendingSplitRefs::new(&first, 0, 0);
+        pending.append(&second, 1, 0).unwrap();
+        let volumes = vec![
+            archive_with(vec![Block::File(first)]),
+            archive_with(vec![Block::File(second)]),
+        ];
+        let total: u64 = pending.packed_size(&volumes).unwrap();
+        assert_eq!(total, 6u64 << 30);
     }
 
     #[derive(Default, Clone)]

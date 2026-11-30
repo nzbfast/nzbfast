@@ -188,6 +188,19 @@ public final class FfiCore: CoreClient {
         try check(json.withCString { pf_settings_set(session, $0) })
     }
 
+    /// A throwaway session with no settings and no store: by the header's own
+    /// contract its settings ARE the defaults, and with no queue store opened
+    /// its teardown writes nothing.
+    public func settingsDefaults() throws -> CoreSettings {
+        guard let fresh = pf_session_new(nil) else { throw lastErrorOrUnknown() }
+        defer { pf_session_free(fresh) }
+        guard let pointer = pf_settings_get(fresh) else {
+            throw CoreError(code: "ffi_0", message: "The engine did not answer its default settings.")
+        }
+        defer { pf_string_free(pointer) }
+        return try CoreJSON.decode(CoreSettings.self, from: String(cString: pointer))
+    }
+
     public func lastError() -> CoreError? {
         guard let json = takeString(pf_last_error(session)) else { return nil }
         return try? CoreJSON.decode(CoreError.self, from: json)

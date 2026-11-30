@@ -194,3 +194,78 @@ fn conn_target_clamps_to_one() {
     t.set(5);
     assert_eq!(t.get(), 5);
 }
+
+/// 19 Nov 2026 sweep N-ENG-06: a reservation stopped early returns
+/// promptly AND hands its unslept slice back to the shared clock. Waking
+/// the sleeper alone left the debt on `next`, and the daemon's limiter is
+/// shared by every job, so the next job's first charge sat behind
+/// minutes of a cancelled job's phantom debt.
+#[tokio::test]
+async fn a_stopped_reservation_refunds_its_debt_to_the_next_job() {
+    // 10 s of debt each for 4 workers at 100 KB/s: 40 s ahead.
+    let rl = RateLimit::new(100_000);
+    let stop = Arc::new(AtomicBool::new(false));
+    let t0 = Instant::now();
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..4 {
+        let (rl, stop) = (rl.clone(), stop.clone());
+        set.spawn(async move {
+            rl.throttle_until(1_000_000, || stop.load(Ordering::Relaxed))
+                .await
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(rl.debt_horizon() > Instant::now() + Duration::from_secs(30));
+    stop.store(true, Ordering::Relaxed);
+    while set.join_next().await.is_some() {}
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "stopped promptly: {:?}",
+        t0.elapsed()
+    );
+    assert!(
+        rl.debt_horizon() <= Instant::now() + Duration::from_millis(200),
+        "the unslept debt is refunded, so the next job starts on time"
+    );
+    // The next job's own charge is priced from now: ~0.1 s, not ~40 s.
+    let t1 = Instant::now();
+    rl.throttle(10_000).await;
+    assert!(
+        t1.elapsed() < Duration::from_secs(2),
+        "next job frozen: {:?}",
+        t1.elapsed()
+    );
+}
+
+/// The same refund when the future is DROPPED rather than stopped - a
+/// worker task aborted at `EXIT_GRACE` - and never more than the
+/// leaver's own slice: a worker that waited behind others cannot hand
+/// back their reservations.
+#[tokio::test]
+async fn a_dropped_reservation_refunds_only_its_own_slice() {
+    let rl = RateLimit::new(100_000);
+    // A 10 s reservation that runs to completion position-wise first...
+    let first = {
+        let rl = rl.clone();
+        tokio::spawn(async move { rl.throttle(1_000_000).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // ...then a 1 s one queued behind it, aborted mid-wait.
+    let second = {
+        let rl = rl.clone();
+        tokio::spawn(async move { rl.throttle(100_000).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let before = rl.debt_horizon();
+    second.abort();
+    let _ = second.await;
+    let after = rl.debt_horizon();
+    let refunded = before.saturating_duration_since(after);
+    assert!(
+        refunded >= Duration::from_millis(900) && refunded <= Duration::from_millis(1100),
+        "the aborted worker hands back its own 1 s, no more: {refunded:?}"
+    );
+    first.abort();
+    let _ = first.await;
+    assert!(rl.debt_horizon() <= Instant::now() + Duration::from_millis(200));
+}

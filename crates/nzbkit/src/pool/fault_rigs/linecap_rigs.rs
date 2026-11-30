@@ -644,7 +644,28 @@ async fn a_measured_anchor_puts_sockets_past_the_first_ceiling_on_the_wire() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_raise_that_slows_the_line_is_stepped_back_on_the_wire() {
     let (srv, ids, want) = second_ceiling_fixture_collapsing(linecap::LINE_CAP_MAX_FLEET).await;
-    let (servers, live, target) = second_ceiling_fleet(&srv, true);
+    let (mut servers, live, target) = second_ceiling_fleet(&srv, true);
+    // The SHIPPED dial stagger, not the shared fleet's zero, and this
+    // rig is the one that needs it (30 Nov 2026, unit-one-process red
+    // about 2 runs in 7). With every slot dialled at once, fifty
+    // sockets at 20 KB/s finish their 50 kB articles in the same
+    // instant every 2.6 s, so the fleet gauge is a sawtooth and the
+    // governor - ticked by the first body of each burst - reads its
+    // trough: 0.39 MB/s at the raise from a fleet moving 1.0. The
+    // step-back's baseline (the best rate since the raise) then rested
+    // on ONE later tick happening to land about a second after a burst
+    // and read 1.03; every solo trace stepped back on exactly that
+    // reading, and in both loaded one-process failures traced here the
+    // same tick read 0.87, a best the collapsed line's 0.618 sat 1.6%
+    // ABOVE the strike line of, so the 30 s window closed with no
+    // strike at all. Staggered, the sockets finish spread across the
+    // article time and the gauge reads the rate the fleet actually
+    // moves: the best is 1.105 MB/s on three ticks in a row, under one
+    // process and three such processes at once alike, and the
+    // collapsed line sits 20% under the strike line rather than on it.
+    // The line, the collapse, the grant and every assertion below are
+    // unchanged, and the rig still fails when the strike never comes.
+    servers[0].1.ramp_delay = PoolConfig::default().ramp_delay;
     let (tx, mut rx) = mpsc::channel(64);
     let fetch = tokio::spawn(async move { fetch_all_multi(&servers, ids, tx).await });
     let collect = tokio::spawn(async move {

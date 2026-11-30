@@ -27,7 +27,13 @@ where
     /// nzbfast patch 11: set when this reader is dropped with the body short of
     /// its declared end, so the connection is closed rather than reused.
     desynced: Option<Arc<AtomicBool>>,
+    /// nzbfast patch 15: sets the socket's read timeout for the drain (`None`
+    /// restores the connection's normal one).
+    read_timeout: Option<ReadTimeout>,
 }
+
+/// nzbfast patch 15: a setter for the underlying socket's read timeout.
+pub type ReadTimeout = Arc<dyn Fn(Option<Duration>) + Send + Sync>;
 
 impl<R> EqualReader<R>
 where
@@ -46,6 +52,7 @@ where
             max_drain: usize::MAX,
             max_drain_time: Duration::from_secs(u64::from(u32::MAX)),
             desynced: None,
+            read_timeout: None,
         };
 
         (r, rx)
@@ -63,6 +70,13 @@ where
         self.max_drain = max_drain;
         self.max_drain_time = max_drain_time;
         self.desynced = Some(desynced);
+        self
+    }
+
+    /// nzbfast patch 15 (see VENDORING.md): let the drain clamp each socket
+    /// read to what is left of `max_drain_time`.
+    pub fn with_read_timeout(mut self, set: ReadTimeout) -> Self {
+        self.read_timeout = Some(set);
         self
     }
 
@@ -130,6 +144,19 @@ where
             return;
         }
 
+        // nzbfast patch 15 (see VENDORING.md): a connection already marked to
+        // close (an unanswered `Expect: 100-continue`, say) gains nothing from
+        // a drain - the courtesy is keeping the socket reusable - so do not
+        // spend a worker on one.
+        if self
+            .desynced
+            .as_ref()
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
+        {
+            self.last_read_signal.send(Ok(())).ok();
+            return;
+        }
+
         // nzbfast patch 1 (see VENDORING.md): drain through a FIXED,
         // reused buffer.
         //
@@ -166,6 +193,14 @@ where
                     .ok();
                 break;
             }
+            // nzbfast patch 15: the check above runs only BETWEEN reads, and
+            // one read can block for the socket's whole 30 s timeout - so a
+            // peer that declares a body and sends none held the worker 30 s
+            // against a 2 s bound. Clamp the read to what is left.
+            if let Some(set) = &self.read_timeout {
+                let left = self.max_drain_time.saturating_sub(started.elapsed());
+                set(Some(left.max(Duration::from_millis(1))));
+            }
             let want = remaining_to_read.min(buf.len());
             let buf = &mut buf[..want];
 
@@ -187,6 +222,11 @@ where
                     remaining_to_read -= other;
                 }
             }
+        }
+        // nzbfast patch 15: a fully drained connection is reused, and its next
+        // request's header phase must see the normal timeout again.
+        if let Some(set) = &self.read_timeout {
+            set(None);
         }
     }
 }

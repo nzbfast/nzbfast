@@ -248,8 +248,13 @@ impl Extractor {
     /// [`Self::deliver_routed`], so a slot that fell back (or a child
     /// slot a merge displaced) in any window still gets its bytes.
     pub(super) fn deliver_fwd(&self, pending: Vec<FwdJob>) -> io::Result<()> {
+        // Every job runs even if one fails, and the first error is
+        // returned (N-UNP-10): each is ANOTHER article's held bytes, and
+        // a `?` on job 0 dropped the rest for good - the
+        // `flush_pending_spills` rule.
+        let mut first_err: Option<io::Error> = None;
         for j in pending {
-            let p = self.deliver_routed(
+            let p = match self.deliver_routed(
                 j.parent_slot,
                 j.vol_off,
                 &j.name,
@@ -258,7 +263,13 @@ impl Extractor {
                 &j.bytes,
                 j.repair,
                 None,
-            )?;
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                    continue;
+                }
+            };
             // A re-fed (drained-hold) forward has no caller composing
             // its Persist into an article record - surface the result
             // so the article that parked these bytes can still journal.
@@ -292,7 +303,38 @@ impl Extractor {
                 }
             }
         }
-        Ok(())
+        first_err.map_or(Ok(()), Err)
+    }
+
+    /// Re-taken after a forward's write failed NotConnected (N-UNP-10):
+    /// is `parent_slot`'s route for `name` still the destination that
+    /// just failed? A demote (`fallback_group` flips the slot to
+    /// `RarFallback`) or a merge (`merge_groups` displaces the child
+    /// slot) between resolving the route and writing abandons that
+    /// writer, and both leave a NEW route behind - one more pass of the
+    /// loop delivers there, where returning the error failed the article
+    /// and skipped the re-route. An unchanged route answers true, and the
+    /// error is real.
+    fn route_unchanged(
+        &self,
+        parent_slot: usize,
+        name: &str,
+        writer: Option<&Arc<FileWriter>>,
+        child: Option<(&Arc<Extractor>, usize)>,
+    ) -> bool {
+        let inner = self.inner.lock_ok();
+        let (map_slot, _) = Self::split_target(&inner, parent_slot, 0);
+        if !matches!(
+            inner.slots[parent_slot].mode,
+            SlotMode::Rar | SlotMode::SplitPart
+        ) {
+            return false;
+        }
+        match Self::dest_for(&inner, map_slot, name) {
+            Some(Dest::Writer(w)) => writer.is_some_and(|x| Arc::ptr_eq(x, &w)),
+            Some(Dest::Child(c, cs)) => child.is_some_and(|(x, xs)| Arc::ptr_eq(x, &c) && xs == cs),
+            None => false,
+        }
     }
 
     /// Deliver one routed span to whatever destination the routing map
@@ -313,12 +355,14 @@ impl Extractor {
     /// Writer arm below and in the child's own job loop, and an abandon
     /// in that window has already `abandon_close`d the writer (the slot's
     /// writer and its promoted `routed_plain` clone are one Arc), so the
-    /// write fails `NotConnected` - worded "parked for an external tool"
-    /// by `FileWriter::handle`, which is not what happened - and is not
-    /// re-resolved here. That error leaves `write` and the engine counts
-    /// the article as a write fault (`get::workers`: a decode error, and
-    /// its bytes never reach the verifier), so it is a lost article, not
-    /// a hole the finish gate vouches for (sweep 9 Nov 2026).
+    /// write fails `NotConnected`. Until N-UNP-10 (19 Nov 2026 Neon
+    /// sweep) that was not re-resolved: the error left `write` and the
+    /// engine counted the article as a write fault (sweep 9 Nov 2026
+    /// recorded it as a lost article rather than a vouched hole). Now a
+    /// `NotConnected` whose route has CHANGED since it was resolved
+    /// ([`Self::route_unchanged`]) takes one more pass of the loop, so it
+    /// lands in the materialized volume or the merged destination; one
+    /// whose route still stands is a real failure and is returned.
     #[expect(clippy::too_many_arguments)]
     pub(super) fn deliver_routed(
         &self,
@@ -390,21 +434,33 @@ impl Extractor {
                     // journal's `Frag::file` is out_dir-relative, so a
                     // basename test here matched nothing for a tree
                     // payload and every replayed span wrote itself back.
-                    match in_place.as_deref_mut() {
+                    let wrote = match in_place.as_deref_mut() {
                         Some(ip)
                             if !repair
                                 && ip.off == file_off
                                 && out_name_of(&self.out_dir, &w.path) == ip.file =>
                         {
-                            w.note_covered(file_off, bytes.len() as u64)?;
-                            ip.covered += bytes.len() as u64;
+                            let r = w.note_covered(file_off, bytes.len() as u64);
+                            if r.is_ok() {
+                                ip.covered += bytes.len() as u64;
+                            }
+                            r
                         }
                         // Repair keeps the plain door; see the job loop
                         // in mod.rs for both halves.
-                        _ if repair => w.write_at(file_off, bytes)?,
-                        _ => w.write_article_at(file_off, bytes)?,
+                        _ if repair => w.write_at(file_off, bytes),
+                        _ => w.write_article_at(file_off, bytes),
+                    };
+                    match wrote {
+                        Ok(()) => return Ok(Persist::No),
+                        Err(e)
+                            if e.kind() == io::ErrorKind::NotConnected
+                                && !self.route_unchanged(parent_slot, name, Some(&w), None) =>
+                        {
+                            continue;
+                        }
+                        Err(e) => return Err(e),
                     }
-                    return Ok(Persist::No);
                 }
                 Target::Child(c, cs) => {
                     // No article CRC across the boundary: these are mapped
@@ -412,7 +468,7 @@ impl Extractor {
                     // boundaries are its own.
                     // The child's out-dir is this one, so the in-place
                     // file-name test reads the same journal name.
-                    let p = c.write_impl(
+                    let p = match c.write_impl(
                         cs,
                         name,
                         size,
@@ -421,7 +477,24 @@ impl Extractor {
                         repair,
                         None,
                         in_place.as_deref_mut(),
-                    )?;
+                    ) {
+                        Ok(p) => p,
+                        // The child's writer was abandoned under it by a
+                        // demote or merge up here: re-resolve, as the
+                        // Writer arm does (N-UNP-10).
+                        Err(e)
+                            if e.kind() == io::ErrorKind::NotConnected
+                                && !self.route_unchanged(
+                                    parent_slot,
+                                    name,
+                                    None,
+                                    Some((&c, cs)),
+                                ) =>
+                        {
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
                     // Promotion probe BEFORE re-taking our lock (child and
                     // parent locks are never nested, in either order).
                     let promote = c.stable_plain_writer(cs);

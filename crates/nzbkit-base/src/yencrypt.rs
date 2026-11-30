@@ -542,13 +542,29 @@ pub fn control_encrypt_block(
     Some(out)
 }
 
+/// A control line as the poster wrote it, from the line as it came off
+/// the wire (NP-08). The article reaches this pass RAW - still
+/// dot-stuffed per RFC 3977, because the yEnc decoder after it undoes
+/// the stuffing itself - and the control alphabet includes `.`
+/// (`CONTROL_RADIX` is 253), so a salt or ciphertext line that begins
+/// with one arrives as `..`. Read as-is, that shifted the salt by a byte
+/// (one session in 253) and broke FF1 on most enciphered control lines
+/// across a long file. Only the CONTROL candidates are unstuffed; data
+/// lines pass through for the decoder exactly as they came.
+fn unstuff(line: &[u8]) -> &[u8] {
+    match line.strip_prefix(b"..") {
+        Some(_) => &line[1..],
+        None => line,
+    }
+}
+
 /// Read the session salt a control-encrypted block carries: the first
 /// 16 bytes of line 1. None = too short or a byte outside the alphabet
 /// (an unencrypted article can land here; the caller falls through).
 pub fn control_block_salt(block: &[u8]) -> Option<[u8; 16]> {
     let lines = physical_lines(block);
     let &(s, ce, _) = lines.first()?;
-    let content = &block[s..ce];
+    let content = unstuff(&block[s..ce]);
     // 16 salt bytes plus at least FF1's 2-digit minimum of ciphertext.
     if content.len() < 18 || content.starts_with(b"=ybegin") {
         return None;
@@ -571,7 +587,7 @@ pub fn control_decrypt_block(cc: &ControlCrypt, seg: u32, block: &[u8]) -> Optio
     let lines = physical_lines(block);
     let n = lines.len() as u32;
     let &(s1, ce1, le1) = lines.first()?;
-    let c1 = &block[s1..ce1];
+    let c1 = unstuff(&block[s1..ce1]);
     if c1.len() < 18 {
         return None;
     }
@@ -588,7 +604,7 @@ pub fn control_decrypt_block(cc: &ControlCrypt, seg: u32, block: &[u8]) -> Optio
     // it is the footer whatever the run did.
     while k + 1 < lines.len() {
         let (s, ce, le) = lines[k];
-        match cc.decrypt_line(seg, (k + 1) as u32, &block[s..ce]) {
+        match cc.decrypt_line(seg, (k + 1) as u32, unstuff(&block[s..ce])) {
             Some(dec) if dec.starts_with(b"=y") => {
                 out.extend_from_slice(&dec);
                 out.extend_from_slice(&block[ce..le]);
@@ -608,7 +624,7 @@ pub fn control_decrypt_block(cc: &ControlCrypt, seg: u32, block: &[u8]) -> Optio
     // block decrypts with lineIndex 4, and only 4).
     if k < lines.len() {
         let (s, ce, le) = lines[k];
-        let dec = cc.decrypt_line(seg, n, &block[s..ce])?;
+        let dec = cc.decrypt_line(seg, n, unstuff(&block[s..ce]))?;
         if !dec.starts_with(b"=y") {
             return None;
         }
@@ -907,6 +923,48 @@ mod tests {
         assert!(control_decrypt_block(&other, 7, &enc).is_none());
         // An unencrypted block is never touched (detection gate).
         assert!(control_block_salt(block).is_none());
+    }
+
+    /// NP-08: the block reaches the control pass still dot-stuffed (the
+    /// yEnc decoder after it undoes RFC 3977 stuffing itself), and `.` is
+    /// in the control alphabet. A salt starting with `.`, and any
+    /// enciphered control line that does, arrive as `..`; both must read
+    /// as the poster wrote them, and data lines must pass through raw.
+    #[test]
+    fn a_dot_stuffed_control_block_still_decrypts() {
+        fn stuff(b: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            for &(s, _, le) in &physical_lines(b) {
+                if b[s] == b'.' {
+                    out.push(b'.');
+                }
+                out.extend_from_slice(&b[s..le]);
+            }
+            out
+        }
+        let master = derive_key("test123", b"0123456789abcdef");
+        let cc = ControlCrypt::new(&master);
+        let salt = *b".BCDEFGHIJKLMNOP";
+        let block = b"=ybegin line=9 size=18 name=file.bin\r\n\
+                      ..cDEF123\r\n\
+                      ghiJKL456\r\n\
+                      =yend size=18\r\n";
+        // Find a segment whose FOOTER ciphertext also starts with a dot,
+        // so a stuffed enciphered line other than the salt is covered.
+        let (seg, enc) = (0u32..20_000)
+            .find_map(|seg| {
+                let enc = control_encrypt_block(&cc, &salt, seg, block)?;
+                let l = physical_lines(&enc);
+                (enc[l[3].0] == b'.').then_some((seg, enc))
+            })
+            .expect("some segment's footer starts with a dot");
+        let wire = stuff(&enc);
+        assert_ne!(wire, enc, "the fixture really is stuffed");
+        assert_eq!(control_block_salt(&wire), Some(salt));
+        let dec = control_decrypt_block(&cc, seg, &wire).expect("decrypts off the wire");
+        // Control lines restored; the stuffed data line left for the
+        // yEnc decoder, which unstuffs it.
+        assert_eq!(dec, stuff(block));
     }
 
     /// A control line is LENGTH-bounded, both halves. FF1's radix-253

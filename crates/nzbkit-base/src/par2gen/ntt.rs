@@ -46,6 +46,67 @@ pub(super) struct NttArms<'a> {
     pub(super) per_read: usize,
 }
 
+/// WHICH ROW THE TRANSFORM'S SELF-CHECK FOLDS AGAIN: the LAST of the
+/// batch, exponent `first + count - 1`, and never the first.
+///
+/// On every create but a `-f` extend the batch starts at exponent 0, and
+/// row 0 is the all-ones row: its coefficient is `2^0 = 1` for every
+/// source, and the transform builds it from unit coefficients at every
+/// level (a plain XOR at the leaves, `coeff(0, j) = 1` in the combine).
+/// Folding THAT row again cannot fail for a wrong twiddle, a wrong Rader
+/// kernel, a wrong coefficient table or a GF kernel that multiplies by
+/// nothing - so "probe ok" was logged and rows 1.. of every volume could
+/// ship wrong, sealed with valid MD5s, to fail only at someone's repair
+/// (18 Nov 2026 Mythos sweep B037). The last row's exponent is non-zero
+/// whenever the batch has a second row or starts past 0, which is every
+/// create that has a non-trivial row at all; a one-row batch at
+/// exponent 0 IS the all-ones row and no probe can do better there.
+///
+/// AND NEVER A ROW WHOSE EXPONENT IS A MULTIPLE OF 257 when another row
+/// exists (F48, 19 Nov 2026 parfast sweep). 65535 = 255 x 257, and at an
+/// exponent that is 0 mod 257 the 257-point dimension reads only its DC
+/// leaf, an unweighted sum: the Rader, conjugate and Cantor leaf kernels
+/// are not exercised, so a fault confined to them passed the probe again.
+/// About one create in 257 landed there (`first = 0, count = 258`); the
+/// row before it never does, since two consecutive exponents cannot both
+/// be multiples of 257.
+pub(super) fn probe_index(first: usize, count: usize) -> usize {
+    let idx = count.saturating_sub(1);
+    if idx > 0 && (first + idx).is_multiple_of(257) {
+        idx - 1
+    } else {
+        idx
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only fault: when set, every transformed row past row 0 has
+    /// one word flipped before the probe looks, which is the shape a
+    /// broken twiddle or kernel leaves (row 0 is unit coefficients and
+    /// survives any of them). Counts how often it fired, so a test can
+    /// tell the arm it meant to reach was the one that ran.
+    pub(super) static FAULT_ROWS_PAST_ZERO: std::cell::Cell<(bool, usize)> =
+        const { std::cell::Cell::new((false, 0)) };
+}
+
+/// Apply [`FAULT_ROWS_PAST_ZERO`]; nothing outside a unit-test build.
+#[inline]
+fn fault_seam(_acc: &mut [Vec<u16>]) {
+    #[cfg(test)]
+    FAULT_ROWS_PAST_ZERO.with(|f| {
+        let (on, n) = f.get();
+        if on {
+            for row in _acc.iter_mut().skip(1) {
+                if let Some(w) = row.first_mut() {
+                    *w ^= 1;
+                }
+            }
+            f.set((on, n + 1));
+        }
+    });
+}
+
 /// The mapped single-window attempt. `Ok(true)` means `acc` holds the
 /// finished rows and the caller is done.
 pub(super) fn mapped_attempt(
@@ -84,6 +145,14 @@ pub(super) fn mapped_attempt(
                 );
                 let stripes = words.div_ceil(w);
                 ntt_range::note_stripes(stripes);
+                // THIS ARM'S FOLD PHASE, in stripes drained - the unit the
+                // stripe-first transform reports in, since this arm has no
+                // window loop to count bytes in either. Until 18 Nov 2026 it
+                // reported nothing between the caller's `begin` and its
+                // `finish`, so a create's meter sat at 0% for the whole
+                // transform (finding M44, A-F12); a disagreeing probe below
+                // re-begins the phase in bytes for its fold.
+                control.begin(CreatePhase::Fold, stripes as u64);
                 struct Rows(Vec<*mut u16>);
                 // SAFETY: raw pointers into the accumulator rows; workers
                 // write disjoint column ranges only (one stripe per
@@ -168,6 +237,7 @@ pub(super) fn mapped_attempt(
                                     };
                                     dst.copy_from_slice(&out[e * len..(e + 1) * len]);
                                 }
+                                control.step(CreatePhase::Fold, 1);
                             }
                         });
                     }
@@ -181,17 +251,20 @@ pub(super) fn mapped_attempt(
                     drop(maps);
                     return Err(Par2GenError::Cancelled);
                 }
-                // The check: row `first` again, by the fold, over the
-                // same sources.
+                fault_seam(acc);
+                // The check: the batch's LAST row again (`probe_index`
+                // says why not row `first`), by the fold, over the same
+                // sources.
+                let at = probe_index(first, count);
                 let mut probe = vec![vec![0u16; words]];
                 // SAFETY: every table entry is readable for `bs` bytes
                 // (see above) and nothing writes through them.
                 let srcs: Vec<&[u8]> = (0..n_slices).map(|i| maps.block(i, bs)).collect();
                 // `None`: no honest creator `Sub` - see `fold_parallel`.
-                let c = |_: usize, i: usize| row_coeff(logs[i], first);
+                let c = |_: usize, i: usize| row_coeff(logs[i], first + at);
                 crate::par2repair::linalg::fold_parallel(&mut probe, &srcs, &c, None);
                 drop(srcs);
-                if probe[0] == acc[0] {
+                if probe[0] == acc[at] {
                     if std::env::var_os("NZBFAST_NTT_PROFILE").is_some() {
                         let r = crate::par2ntt::FlatPlan::profile_report();
                         tracing::info!(
@@ -248,6 +321,9 @@ pub(super) fn mapped_attempt(
     Ok(false)
 }
 
+#[cfg(test)]
+mod tests;
+
 /// One window's present set, in the (log, slot) form the planner takes -
 /// the slot index is the window-relative one, which is what the corpus
 /// slot and `src_of` agree on.
@@ -302,8 +378,10 @@ pub(super) fn windowed_attempt(
     );
     let stripes = words.div_ceil(w);
     let mut corpus = vec![0u8; ntt_window * bs];
-    // The check: row `first` again, by the fold, over the same
-    // windows, accumulated the same way.
+    // The check: the batch's LAST row again (`probe_index` says why not
+    // row `first`), by the fold, over the same windows, accumulated the
+    // same way.
+    let at = probe_index(first, count);
     let mut probe = vec![vec![0u16; words]];
     let mut ok = true;
     let mut windows = 0usize;
@@ -400,7 +478,7 @@ pub(super) fn windowed_attempt(
             }
         });
         let srcs: Vec<&[u8]> = (0..wn).map(|i| &corpus[i * bs..][..bs]).collect();
-        let c = |_: usize, i: usize| row_coeff(logs[w0 + i], first);
+        let c = |_: usize, i: usize| row_coeff(logs[w0 + i], first + at);
         crate::par2repair::linalg::fold_parallel(&mut probe, &srcs, &c, None);
         windows += 1;
         control.step(CreatePhase::Fold, wn as u64 * bs as u64);
@@ -411,7 +489,8 @@ pub(super) fn windowed_attempt(
     // As in the mapped arm: a part-transformed `acc` must not reach the
     // probe, which would read it as a disagreement and recompute.
     control.check()?;
-    if ok && probe[0] == acc[0] {
+    fault_seam(acc);
+    if ok && probe[0] == acc[at] {
         if std::env::var_os("NZBFAST_REPAIR_TIMING").is_some() {
             tracing::info!(
                 target: "repair-timing",

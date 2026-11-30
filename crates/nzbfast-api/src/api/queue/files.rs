@@ -119,6 +119,46 @@ pub(crate) fn listing_from<T>(
     path: Option<PathBuf>,
     mut render: impl FnMut(&crate::streamhub::JobFileRow, FileSrc<'_>) -> T,
 ) -> Option<Vec<T>> {
+    match planned_or_spool(d, nzo_id, published, path, &mut render)? {
+        Listed::Rows(rows) => Some(rows),
+        // A queued job answers from the file it was spooled from. Read
+        // on the request thread like `/jobnzb` does, and unreadable or
+        // unparseable is an empty listing rather than a 500 - the
+        // record exists, we just cannot describe it.
+        Listed::Spool(path) => Some(
+            queued_rows(&path)
+                .iter()
+                .map(|q| {
+                    let src = FileSrc::Queued {
+                        recovery: q.recovery,
+                        volume: q.volume,
+                    };
+                    render(&q.row, src)
+                })
+                .collect(),
+        ),
+    }
+}
+
+/// What [`planned_or_spool`] found for a job: rows already rendered off
+/// a plan's table, or the spool a QUEUED job is described from.
+pub(crate) enum Listed<T> {
+    Rows(Vec<T>),
+    Spool(PathBuf),
+}
+
+/// The source choice behind [`listing_from`], with the queued arm left
+/// to the caller: a caller that only needs how many files a queued job
+/// has (NZBGet's `listgroups`, every poll, for every job) asks
+/// [`queued_file_count`] rather than holding every job's rows (bug
+/// sweep 18 Nov 2026, F14). The gates are this one copy either way.
+pub(crate) fn planned_or_spool<T>(
+    d: &Arc<Daemon>,
+    nzo_id: &str,
+    published: &std::collections::HashSet<String>,
+    path: Option<PathBuf>,
+    mut render: impl FnMut(&crate::streamhub::JobFileRow, FileSrc<'_>) -> T,
+) -> Option<Listed<T>> {
     let mut planned = |r: &crate::streamhub::JobFileRow,
                        c: Option<&crate::streamhub::FileSlotCounts>| {
         render(
@@ -139,12 +179,12 @@ pub(crate) fn listing_from<T>(
                 .and_then(|i| t.slots.get(i))
                 .map(|s| crate::streamhub::FileSlotCounts::of(s))
         };
-        return Some(
+        return Some(Listed::Rows(
             t.rows
                 .iter()
                 .map(|r| planned(r, counts(r).as_ref()))
                 .collect(),
-        );
+        ));
     }
     let path = path?;
     // TODO 274 (e): a job PAST its network phase, whose table the next
@@ -165,30 +205,15 @@ pub(crate) fn listing_from<T>(
         .tail_phase(nzo_id)
         .and_then(|_| d.hub.tail_files_for(nzo_id))
     {
-        return Some(
+        return Some(Listed::Rows(
             t.rows
                 .iter()
                 .zip(t.counts.iter())
                 .map(|(r, c)| planned(r, c.as_ref()))
                 .collect(),
-        );
+        ));
     }
-    // A queued job answers from the file it was spooled from. Read on
-    // the request thread like `/jobnzb` does, and unreadable or
-    // unparseable is an empty listing rather than a 500 - the record
-    // exists, we just cannot describe it.
-    let rows = queued_rows(&path);
-    Some(
-        rows.iter()
-            .map(|q| {
-                let src = FileSrc::Queued {
-                    recovery: q.recovery,
-                    volume: q.volume,
-                };
-                render(&q.row, src)
-            })
-            .collect(),
-    )
+    Some(Listed::Spool(path))
 }
 
 /// One file of a queued job's spooled NZB, with the NZB's own
@@ -209,14 +234,27 @@ pub(crate) struct QueuedFile {
 /// re-parsed; a spool whose metadata cannot be read is never cached.
 type SpoolStamp = (std::time::SystemTime, u64);
 
-/// How many spools the parse cache holds before it starts over. A
-/// queued job's rows are its NZB's names and sizes, so an entry is a
-/// few KB per hundred files; the cap bounds a pathological queue, and
-/// clearing (rather than LRU) is enough because every entry is cheap to
-/// rebuild and a queue walk refills it in one pass.
+/// How many spools the parse cache holds. A queued job's rows are its
+/// NZB's names and sizes, so an entry is a few KB per hundred files;
+/// the cap bounds a pathological queue.
+///
+/// Reaching it evicts ONE entry, never the whole map (bug sweep 18 Nov
+/// 2026, F14). Clearing meant a queue walk over 513 spools cleared the
+/// map on its 513th insert, so the next walk missed on all 513 and
+/// re-read every spool on every poll - and a plain LRU misses on every
+/// access of a cyclic walk longer than itself just the same. The walk
+/// that runs on every poll does not lean on this map at all: it asks
+/// [`QUEUED_COUNTS`], whose entries are small enough to hold every job.
 const QUEUED_ROWS_CAP: usize = 512;
 
+/// How many spools [`QUEUED_COUNTS`] holds. An entry is a path, a stamp
+/// and one count, about 150 bytes, so this is ~10 MB at worst - a cap
+/// against a pathological queue, sized so no queue a person builds
+/// reaches it (F14: the cap is what made the 513-job walk miss).
+const QUEUED_COUNTS_CAP: usize = 65_536;
+
 type QueuedRowsCache = std::collections::HashMap<PathBuf, (SpoolStamp, Arc<Vec<QueuedFile>>)>;
+type QueuedCountsCache = std::collections::HashMap<PathBuf, (SpoolStamp, usize)>;
 
 /// Parsed queued spools, keyed by path and stamped by [`SpoolStamp`].
 ///
@@ -228,16 +266,119 @@ type QueuedRowsCache = std::collections::HashMap<PathBuf, (SpoolStamp, Arc<Vec<Q
 /// changed since it was spooled. The spool is written once at add, so
 /// the parse is memoized; a spool that is rewritten moves its stamp
 /// and is parsed again.
+///
+/// Only a SUCCESSFUL parse is cached (bug sweep 18 Nov 2026, F13). A
+/// spool whose metadata read but whose bytes did not (a permission
+/// flip, a share that dropped) used to be cached as an empty listing
+/// under its unchanged stamp, so the job listed no files until the
+/// spool happened to be rewritten. A failed read is retried on the next
+/// call; a spool that parses to zero files is still a cached answer.
 static QUEUED_ROWS: std::sync::LazyLock<Mutex<QueuedRowsCache>> =
     std::sync::LazyLock::new(Default::default);
+
+/// Each parsed spool's file count, under the same stamp and the same
+/// only-a-success rule as [`QUEUED_ROWS`]. This is the aggregate
+/// `listgroups` needs per queued job on every poll, held apart from
+/// the rows so a whole queue's worth fits (F14).
+static QUEUED_COUNTS: std::sync::LazyLock<Mutex<QueuedCountsCache>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Insert `v` for `path`, evicting one RANDOM other entry first if the
+/// map is at `cap`, so a walk longer than the cap keeps most of its
+/// hits instead of losing all of them (see [`QUEUED_ROWS_CAP`]).
+/// Random and not "the first key": the map's first key is a fixed
+/// hash slot, so evicting it chains - measured 18 Nov 2026, a second
+/// walk over 513 spools re-read 148 of them that way.
+fn insert_capped<V>(
+    cache: &mut std::collections::HashMap<PathBuf, (SpoolStamp, V)>,
+    cap: usize,
+    path: &std::path::Path,
+    stamp: SpoolStamp,
+    v: V,
+) {
+    if cache.len() >= cap && !cache.contains_key(path) {
+        use std::hash::{BuildHasher, Hasher};
+        // A fresh `RandomState` is freshly keyed, which is randomness
+        // enough to pick a victim; the O(cap) walk is paid on a miss
+        // only, beside a read and a parse of a whole NZB.
+        let r = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish() as usize;
+        if let Some(k) = cache.keys().nth(r % cache.len()).cloned() {
+            cache.remove(&k);
+        }
+    }
+    cache.insert(path.to_path_buf(), (stamp, v));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Spool reads this thread attempted - for tests that count them.
+    /// Per thread because the caches are process-wide and the unit
+    /// tests share the process.
+    static SPOOL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many spool reads this thread has attempted.
+#[cfg(test)]
+pub(crate) fn spool_reads() -> usize {
+    SPOOL_READS.with(std::cell::Cell::get)
+}
 
 fn spool_stamp(path: &std::path::Path) -> Option<SpoolStamp> {
     let m = std::fs::metadata(path).ok()?;
     Some((m.modified().ok()?, m.len()))
 }
 
+/// Read and parse one spool, and cache the answer in both maps when it
+/// parsed and its stamp was readable. None when it did not parse.
+fn parse_spool(path: &std::path::Path, stamp: Option<SpoolStamp>) -> Option<Arc<Vec<QueuedFile>>> {
+    #[cfg(test)]
+    SPOOL_READS.with(|c| c.set(c.get() + 1));
+    // Parsed with the cache lock RELEASED: a large NZB takes a while,
+    // and the cache is shared by every request thread.
+    let nzb = std::fs::read(path)
+        .ok()
+        .and_then(|b| nzbkit::nzb::Nzb::parse(&b).ok())?;
+    let rows: Arc<Vec<QueuedFile>> = Arc::new(
+        nzb.files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let kind = f.kind();
+                QueuedFile {
+                    row: crate::streamhub::job_file_row(i, f),
+                    recovery: !matches!(kind, nzbkit::nzb::FileKind::Data),
+                    volume: matches!(kind, nzbkit::nzb::FileKind::Par2Volume),
+                }
+            })
+            .collect(),
+    );
+    // Cached under the stamp read BEFORE the parse: a write landing
+    // mid-parse moves the stamp, so the next call misses and parses the
+    // new bytes rather than trusting these.
+    if let Some(stamp) = stamp {
+        insert_capped(
+            &mut QUEUED_COUNTS.lock_ok(),
+            QUEUED_COUNTS_CAP,
+            path,
+            stamp,
+            rows.len(),
+        );
+        insert_capped(
+            &mut QUEUED_ROWS.lock_ok(),
+            QUEUED_ROWS_CAP,
+            path,
+            stamp,
+            Arc::clone(&rows),
+        );
+    }
+    Some(rows)
+}
+
 /// A queued job's files off its spooled `.nzb`, parsed at most once per
-/// spool revision. Empty when the spool is unreadable or unparseable.
+/// spool revision. Empty when the spool is unreadable or unparseable,
+/// and that empty answer is not remembered (F13).
 pub(crate) fn queued_rows(path: &std::path::Path) -> Arc<Vec<QueuedFile>> {
     let stamp = spool_stamp(path);
     if let Some(stamp) = stamp
@@ -246,39 +387,22 @@ pub(crate) fn queued_rows(path: &std::path::Path) -> Arc<Vec<QueuedFile>> {
     {
         return Arc::clone(rows);
     }
-    // Parsed with the cache lock RELEASED: a large NZB takes a while,
-    // and the cache is shared by every request thread.
-    let rows: Arc<Vec<QueuedFile>> = Arc::new(
-        std::fs::read(path)
-            .ok()
-            .and_then(|b| nzbkit::nzb::Nzb::parse(&b).ok())
-            .map(|nzb| {
-                nzb.files
-                    .iter()
-                    .enumerate()
-                    .map(|(i, f)| {
-                        let kind = f.kind();
-                        QueuedFile {
-                            row: crate::streamhub::job_file_row(i, f),
-                            recovery: !matches!(kind, nzbkit::nzb::FileKind::Data),
-                            volume: matches!(kind, nzbkit::nzb::FileKind::Par2Volume),
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
-    );
-    // Cached under the stamp read BEFORE the parse: a write landing
-    // mid-parse moves the stamp, so the next call misses and parses the
-    // new bytes rather than trusting these.
-    if let Some(stamp) = stamp {
-        let mut cache = QUEUED_ROWS.lock_ok();
-        if cache.len() >= QUEUED_ROWS_CAP {
-            cache.clear();
-        }
-        cache.insert(path.to_path_buf(), (stamp, Arc::clone(&rows)));
+    parse_spool(path, stamp).unwrap_or_default()
+}
+
+/// How many files a queued job's spool lists - [`queued_rows`]' length,
+/// answered from [`QUEUED_COUNTS`] while the spool's stamp holds, so a
+/// walk over every queued job costs a stat per job and no read however
+/// deep the queue is (F14). Zero when the spool does not parse.
+pub(crate) fn queued_file_count(path: &std::path::Path) -> usize {
+    let stamp = spool_stamp(path);
+    if let Some(stamp) = stamp
+        && let Some((s, n)) = QUEUED_COUNTS.lock_ok().get(path)
+        && *s == stamp
+    {
+        return *n;
     }
-    rows
+    queued_rows(path).len()
 }
 
 /// Whether `path` has a cached parse - for tests that prove a call

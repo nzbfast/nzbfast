@@ -176,24 +176,35 @@ fn file_state(
 ///
 /// COST, per `listgroups` poll: the active job's table is already
 /// built and a tail's is frozen, so neither parses; a queued job reads
-/// `files::queued_rows`, which parses a spool once per revision. So a
-/// steady poll costs a stat per queued job, not a parse.
+/// `files::queued_file_count`, which parses a spool once per revision
+/// and then holds only the count. So a steady poll costs a stat per
+/// queued job, not a read - at any queue depth, which the rows cache
+/// alone could not promise past its 512 entries (bug sweep 18 Nov 2026,
+/// F14).
 pub(super) fn group_file_ids(
     d: &Arc<Daemon>,
     nzo_id: &str,
     nzb_path: PathBuf,
 ) -> (i64, i64, i64, i64) {
+    use crate::api::queue::files::{Listed, planned_or_spool, queued_file_count};
     let none = std::collections::HashSet::new();
-    let owed = crate::api::queue::files::listing_from(d, nzo_id, &none, Some(nzb_path), |r, s| {
-        file_state(r, s).3
-    })
-    .unwrap_or_default();
-    let n = owed.len() as i64;
+    let (n, remaining) =
+        match planned_or_spool(d, nzo_id, &none, Some(nzb_path), |r, s| file_state(r, s).3) {
+            None => (0, 0),
+            Some(Listed::Rows(owed)) => (owed.len(), owed.iter().filter(|o| **o).count()),
+            // Every file of a queued job is still owed: `file_state`'s
+            // Queued arm answers `true` whatever the row, so the count
+            // is both numbers and no row needs to be held for it.
+            Some(Listed::Spool(path)) => {
+                let n = queued_file_count(&path);
+                (n, n)
+            }
+        };
+    let (n, remaining) = (n as i64, remaining as i64);
     if n == 0 {
         return (0, 0, 0, 0);
     }
     let base = nzo_int(nzo_id) * FILE_ID_STRIDE;
-    let remaining = owed.iter().filter(|o| **o).count() as i64;
     (base + 1, base + n, n, remaining)
 }
 

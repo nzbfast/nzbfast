@@ -29,7 +29,7 @@
 //! to read every intact shard of a damaged volume anyway, so a range
 //! cannot shrink that read - it can only say which volumes to open.
 
-use super::{RrRepair, UnpackOutcome, collect_rar_volumes, rr_repair_volume_in, try_unrar_outcome};
+use super::{RrRepair, UnpackOutcome, collect_rar_volumes, rr_repair_volume_in};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
@@ -98,6 +98,16 @@ impl DamageHint {
         self.files.is_empty()
     }
 
+    /// The files the PAR2 set covers, in the sanitized lowercase form
+    /// [`super::vouch::judge`] compares volume names in - the same set
+    /// the engine's re-extract arm vouches leftovers with.
+    pub(crate) fn covered_names(&self) -> std::collections::HashSet<String> {
+        self.files
+            .keys()
+            .map(|n| nzbkit::disk::sanitize_filename(n).to_lowercase())
+            .collect()
+    }
+
     /// The verdict for a volume on disk. Name match is exact; a length
     /// mismatch downgrades a named file to `Unknown`.
     pub(crate) fn verdict(&self, path: &Path) -> Verdict {
@@ -141,14 +151,36 @@ pub(crate) struct RrPassStats {
     pub bytes_skipped: u64,
     /// Why the pass ended before its last volume, if it did.
     pub stopped: Option<RrStopped>,
+    /// Sets (groups) the pass started on.
+    pub groups_opened: usize,
+    /// Sets whose pass ended at a volume it could not repair. A failed
+    /// set ends ITS walk only: a broken `aaa-proof.rar` sorting before the
+    /// release must not leave the release's volumes unread, and the
+    /// extraction's own leftover judgement decides whether a set that
+    /// stayed packed was a decoy or the payload (sweep 18 Nov 2026 B121).
+    pub failed_groups: usize,
+}
+
+impl RrPassStats {
+    /// Is there nothing left that an extraction after this pass could
+    /// save? True when the pass walked away from a wedged volume (issue
+    /// 115's clock bound ends the whole pass, so later sets were never
+    /// read), or when every set it opened failed. One failed set beside
+    /// one that repaired is NOT this - that is the decoy shape, and
+    /// vetoing the rung on it failed a fully repairable release.
+    pub(crate) fn no_set_saved(&self) -> bool {
+        self.hard_failures > 0
+            && (self.stopped == Some(RrStopped::Wedged) || self.failed_groups >= self.groups_opened)
+    }
 }
 
 /// Why an RR pass ended early - issue 115.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RrStopped {
-    /// A volume carried a record that could not repair it. The pass's
-    /// verdict is already "could not save the set" whatever the volumes
-    /// after it do, so reading them only spends the time.
+    /// A volume carried a record that could not repair it. That SET's
+    /// verdict is already "could not save the set" whatever its volumes
+    /// after it do, so reading them only spends the time; other sets in
+    /// the directory still get their pass (B121).
     Unrepairable,
     /// The owner cancelled (the job was deleted).
     Cancelled,
@@ -338,13 +370,15 @@ pub(crate) fn rr_groups(volumes: &[PathBuf]) -> std::collections::BTreeMap<Strin
 /// [`try_rar_rr_repair`](super::try_rar_rr_repair)). With a hint,
 /// volumes it proves intact are skipped and counted in `skipped`.
 ///
-/// The pass ENDS EARLY, with the reason in `stopped`, on three things
-/// (issue 115): the first volume whose record could not repair it - both
-/// callers read any hard failure as "could not save the set", so every
-/// volume after it was read for nothing, on a set that by this rung is
-/// usually far past saving - a `cancel`, and a volume that outlives
-/// [`volume_deadline`]. Each volume is repaired on a [`VolumeWorker`], so
-/// the last two hold even when the repair itself never returns.
+/// A SET'S walk ends early on the first volume whose record could not
+/// repair it (issue 115): that set cannot be saved, so every volume after
+/// it was read for nothing, on a set that by this rung is usually far
+/// past saving. The pass then moves on to the next set (B121), and
+/// `stopped` says a set was abandoned. The WHOLE pass ends early on a
+/// `cancel` and on a volume that outlives [`volume_deadline`]. Each
+/// volume is repaired on a [`VolumeWorker`], so those two hold even when
+/// the repair itself never returns. [`RrPassStats::no_set_saved`] is how
+/// a caller reads the result.
 pub(crate) fn rr_repair_volumes(
     dir: &Path,
     volumes: &[PathBuf],
@@ -364,6 +398,7 @@ pub(crate) fn rr_repair_volumes(
         // per GROUP: the group is one set under one password, so its RAR 5
         // key derives once there rather than once per volume (see
         // `rr_repair_volume_in`).
+        stats.groups_opened += 1;
         let worker = match VolumeWorker::start(
             dir.to_path_buf(),
             owned,
@@ -373,8 +408,9 @@ pub(crate) fn rr_repair_volumes(
             Err(e) => {
                 warn!(target: "repair", "✘ recovery-record repair could not start a worker: {e}");
                 stats.hard_failures += 1;
+                stats.failed_groups += 1;
                 stats.stopped = Some(RrStopped::Unrepairable);
-                break;
+                continue 'groups;
             }
         };
         for path in group {
@@ -421,8 +457,10 @@ pub(crate) fn rr_repair_volumes(
                 VolumeWait::Done(Err(e)) => {
                     warn!(target: "repair", "✘ {name} - {e}");
                     stats.hard_failures += 1;
+                    stats.failed_groups += 1;
                     stats.stopped = Some(RrStopped::Unrepairable);
-                    break 'groups;
+                    // This set only; the next one still gets its pass.
+                    continue 'groups;
                 }
                 VolumeWait::Cancelled => {
                     info!(target: "repair", "{name} - recovery-record repair cancelled");
@@ -445,7 +483,8 @@ pub(crate) fn rr_repair_volumes(
     if stats.stopped == Some(RrStopped::Unrepairable) {
         info!(
             target: "repair",
-            "stopped the recovery-record pass at the first volume it could not repair"
+            "stopped the recovery-record pass of {} set(s) at the first volume each could not repair",
+            stats.failed_groups
         );
     }
     stats
@@ -505,7 +544,42 @@ pub fn try_rar_rr_repair_hinted_why(
     hint: Option<&DamageHint>,
     cancel: Option<&crate::streamhub::SideCancel>,
 ) -> std::result::Result<(), Option<String>> {
-    try_rar_rr_repair_hinted_outcome(dir, password, hint, cancel).map(|_| ())
+    let outcome = try_rar_rr_repair_hinted_outcome(dir, password, hint, cancel, None)?;
+    // With a PAR2 verdict in hand its names are the vouched set, exactly
+    // as the engine's re-extract arm judges the same directory: an
+    // uncovered leftover is then a decoy unless it outweighs the release.
+    // Without one only the size rule applies (review of B118).
+    let covered = hint
+        .filter(|h| !h.is_empty())
+        .map(DamageHint::covered_names);
+    // The ladder answers `Ok` as soon as ANY group produced, so `Ok` here
+    // used to mean "a sample unpacked" as readily as "the release did":
+    // the two engine callers read it as the RAR volumes proven, and a job
+    // whose main set was still packed beside a repaired sample settled
+    // Completed, with any bomb verdict on that set dropped (sweep 18 Nov
+    // 2026 B118). Judged here, by the size rule `unpack_named_rar` holds
+    // the same outcome to, so every caller of this form inherits it. No
+    // PAR2 set is in scope, so nothing is vouched: a smaller leftover
+    // keeps the decoy tolerance it always had. `Locked` passes, as it
+    // does on the engine's own re-extract arm.
+    use super::vouch::{VouchVerdict, failure_sentence, judge, main_payload_sentence};
+    match judge(&outcome.packed, covered.as_ref(), outcome.largest_produced) {
+        VouchVerdict::Tolerated(_) | VouchVerdict::Locked(_) => Ok(()),
+        VouchVerdict::MainPayload { names, reason } => {
+            warn!(
+                target: "repair",
+                "the recovery-record pass let a smaller set unpack, but the main payload is \
+                 still packed: {}",
+                names.join(", ")
+            );
+            Err(Some(
+                reason.unwrap_or_else(|| main_payload_sentence(&names)),
+            ))
+        }
+        VouchVerdict::Failed { names, reason } => {
+            Err(Some(reason.unwrap_or_else(|| failure_sentence(&names))))
+        }
+    }
 }
 
 /// [`try_rar_rr_repair_hinted_why`] that keeps the extraction's
@@ -516,16 +590,32 @@ pub fn try_rar_rr_repair_hinted_why(
 /// that still failed in `packed`, and `()` threw that list away - so a
 /// repaired sample beside a still-broken release read as the level
 /// unpacked (bug sweep 9 Nov 2026, A13).
+///
+/// `only` scopes BOTH halves - the volumes the pass opens and the groups
+/// the extraction retries - to the groups holding those volumes (every
+/// group when `None`), for the leftovers of a run that already produced
+/// something: re-running the whole directory would unpack the groups
+/// that produced a second time, colliding with their own output. See
+/// [`crate::rarfix::try_unrar_outcome_scoped`] and
+/// `unpack::retry_leftovers_after_rr`.
 pub(crate) fn try_rar_rr_repair_hinted_outcome(
     dir: &Path,
     password: Option<&str>,
     hint: Option<&DamageHint>,
     cancel: Option<&crate::streamhub::SideCancel>,
+    only: Option<&std::collections::HashSet<PathBuf>>,
 ) -> std::result::Result<UnpackOutcome, Option<String>> {
     let volumes = match collect_rar_volumes(dir) {
-        Ok(volumes) if !volumes.is_empty() => volumes,
+        Ok(volumes) => volumes
+            .into_iter()
+            .filter(|v| only.is_none_or(|o| o.contains(v)))
+            .collect::<Vec<_>>(),
         _ => return Err(None),
     };
+    if volumes.is_empty() {
+        return Err(None);
+    }
+    let extract = || super::try_unrar_outcome_scoped(dir, password, only);
     let hint = hint.filter(|h| !h.is_empty());
     info!(
         target: "repair",
@@ -566,12 +656,18 @@ pub(crate) fn try_rar_rr_repair_hinted_outcome(
     let nothing_done = stats.rewritten == 0
         && stats.intact == 0
         && (stats.skipped.is_empty() || stats.no_record > 0);
-    if nothing_done || stats.hard_failures > 0 {
+    if nothing_done || stats.no_set_saved() {
         warn!(target: "repair", "recovery-record repair could not save the set");
         return Err(None);
     }
-    let first = try_unrar_outcome(dir, password);
-    if first.is_ok() {
+    let first = extract();
+    // An `Ok` that left a group packed is not the end of the rung when
+    // the hint skipped volumes: the ladder answers `Ok` as soon as ANY
+    // group produced, so a sample unpacking used to return here before
+    // the second pass could repair the main set's volume the hint wrongly
+    // vouched for (B118). Only a clean `Ok` - nothing left packed - ends
+    // the rung early.
+    if first.as_ref().is_ok_and(|o| o.packed.is_empty()) {
         return first;
     }
     // Nothing was skipped, so there is no second pass to run and no
@@ -591,6 +687,10 @@ pub(crate) fn try_rar_rr_repair_hinted_outcome(
     if stats.skipped.is_empty() {
         return first;
     }
+    // A first attempt that produced SOMETHING keeps it: the second pass
+    // retries only what it left packed, so the groups that produced are
+    // neither unpacked twice nor forgotten.
+    let banked = first.ok();
     // Deliberately NOT `return first` here, even on a named
     // reason. This rung has a SECOND attempt below and the control flow
     // is unchanged by §249 item 1 - only the reason it carries out is
@@ -613,13 +713,57 @@ pub(crate) fn try_rar_rr_repair_hinted_outcome(
          skipped volume(s) too",
         stats.skipped.len()
     );
-    let second = rr_repair_volumes(dir, &stats.skipped, password, None, cancel);
+    // Only the skipped volumes of what is still PACKED: a release that
+    // already unpacked beside a tolerated sample gains nothing from
+    // re-reading its own vouched volumes, and that is minutes a set.
+    let rescan: Vec<PathBuf> = match &banked {
+        Some(b) => {
+            let left: std::collections::HashSet<&PathBuf> =
+                b.packed.iter().flat_map(|g| g.volumes.iter()).collect();
+            stats
+                .skipped
+                .iter()
+                .filter(|p| left.contains(p))
+                .cloned()
+                .collect()
+        }
+        None => stats.skipped.clone(),
+    };
+    if rescan.is_empty() {
+        return banked.ok_or(None);
+    }
+    let second = rr_repair_volumes(dir, &rescan, password, None, cancel);
     if (second.rewritten == 0 && second.intact == 0)
-        || second.hard_failures > 0
+        || second.no_set_saved()
         || second.stopped == Some(RrStopped::Cancelled)
     {
         warn!(target: "repair", "recovery-record repair could not save the set");
-        return Err(None);
+        // What the first attempt DID unpack is still on disk and still
+        // judged by the caller; refusing it outright would read a
+        // produced sample as nothing at all.
+        return banked.ok_or(None);
     }
-    try_unrar_outcome(dir, password)
+    let Some(banked) = banked else {
+        return extract();
+    };
+    let leftovers: std::collections::HashSet<PathBuf> = banked
+        .packed
+        .iter()
+        .flat_map(|g| g.volumes.iter().cloned())
+        .collect();
+    match super::try_unrar_outcome_scoped(dir, password, Some(&leftovers)) {
+        Ok(retry) => Ok(UnpackOutcome {
+            spent: banked.spent.into_iter().chain(retry.spent).collect(),
+            packed: retry.packed,
+            largest_produced: banked.largest_produced.max(retry.largest_produced),
+        }),
+        // A leftover's own refusal (a bomb verdict) does not undo what
+        // the first attempt delivered: the banked outcome still names the
+        // leftover, and the caller's judgement decides what it means.
+        Err(Some(w)) => {
+            warn!(target: "repair", "retrying the still-packed set(s) refused: {w}");
+            Ok(banked)
+        }
+        Err(None) => Ok(banked),
+    }
 }

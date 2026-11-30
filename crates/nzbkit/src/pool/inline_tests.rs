@@ -438,6 +438,60 @@ async fn futile_scan_throttles_before_retrying() {
     assert_eq!(&*w.id, "<fresh>");
 }
 
+/// B003 (18 Nov 2026 sweep): the endgame ladder branch is for REFUSAL
+/// evidence, and a retention seed is not one. Every article older than
+/// a retention-limited server's window is born with that server's
+/// `tried_430` bit, so in the endgame each healthy in-flight article was
+/// dup-raced at once on every other server, with none of the fan-out's
+/// age floor, saturation or block-account gates - a copy, not a verdict.
+/// Control: the same article after a REAL 430 from a fourth server is
+/// still ladder-picked, so TODO 146's verdict throughput is kept.
+#[tokio::test]
+async fn a_retention_seed_does_not_make_an_endgame_ladder_probe() {
+    let mk = |host: &str, retention_days: u32| {
+        let mut sc = crate::pool::unit_tests::server(host);
+        sc.retention_days = retention_days;
+        (sc, PoolConfig::default())
+    };
+    // A is retention-limited; B, C and D are unlimited.
+    let servers = vec![mk("a", 10), mk("b", 0), mk("c", 0), mk("d", 0)];
+    let reqs: Vec<ArticleReq> = (0..3)
+        .map(|i| {
+            let mut r = ArticleReq::fresh(format!("<r{i}>"));
+            r.age_days = 100;
+            r
+        })
+        .collect();
+    let (shared, _) = Shared::new(reqs, &servers);
+    let w = shared
+        .queue
+        .try_lock()
+        .expect("test owns the queue")
+        .pop_front()
+        .expect("queued");
+    assert_eq!(w.tried_430, 0b0001, "the shape this pins: born seeded");
+    // In flight on C, healthy: nobody has refused it.
+    shared.register_inflight(&w, 2);
+    assert!(
+        shared
+            .pick_dup(1, 0b0010, 0b0010, 0, Pipeline::payload(0), 0)
+            .is_none(),
+        "a seeded, never-refused article is payload, not a ladder probe"
+    );
+    // Control: D really 430s it. Now it is walking, and B probes it.
+    shared
+        .inflight
+        .lock_ok()
+        .get_mut("<r0>")
+        .expect("inflight")
+        .tried_430 |= 0b1000;
+    shared.bump_inflight_gen(); // a real refusal moves the map (N6 gate)
+    let d = shared
+        .pick_dup(1, 0b0010, 0b0010, 0, Pipeline::payload(0), 0)
+        .expect("a real refusal still rides the ladder");
+    assert!(d.ladder, "and the pick is marked as one");
+}
+
 /// M2c.4 endgame fan-out: with few articles left, a 430-laddering
 /// in-flight article is raced by every untried backbone at once -
 /// no rate/staleness preconditions - while the fill gate, the
@@ -1803,4 +1857,72 @@ async fn drain_signals_graceful_and_leaves_the_queue_intact() {
     let dead = QueueControl::default();
     assert!(!dead.drain());
     assert!(!dead.is_draining());
+}
+
+/// 19 Nov 2026 sweep N-ENG-04: the futile-scan throttle window answers
+/// as the scan that armed it. Within the window a waiting cross-job
+/// hand-over, or a scan that only found PARKED work, hands out no
+/// duplicate; the shortcut used to go straight to `pick_dup`. The
+/// control is the same window with neither: the endgame ladder pick is
+/// still dispatched, so the throttle keeps its purpose.
+#[tokio::test]
+async fn the_futile_scan_window_honours_handoff_and_parked_work() {
+    use crate::pool::handoff::ConnBudget;
+    use crate::pool::nextwork::SCAN_PARKED;
+    let budget = ConnBudget::new();
+    let lease = budget.lease("b", 1);
+    let mut servers: Vec<_> = ["a", "b", "c"]
+        .iter()
+        .map(|h| (crate::pool::unit_tests::server(h), PoolConfig::default()))
+        .collect();
+    servers[1].1.lease = Some(lease.clone());
+    let (shared, _) = Shared::new(vec![ArticleReq::fresh("<r0>")], &servers);
+    let _lives: Vec<_> = (0..3).map(|i| WorkerLife::birth(&shared, i)).collect();
+    // Enough bodies on B that a hand-over leaves its floor standing.
+    shared.alive[1].store(5, Ordering::Relaxed);
+    // In flight on A and really refused by C: an endgame ladder probe B
+    // would take on the merits.
+    let mut w = shared.queue.lock().await.pop_front().expect("queued");
+    w.tried_430 |= 0b100;
+    shared.register_inflight(&w, 0);
+    shared.bump_inflight_gen();
+    let ctx = ctx_for(&servers, 1);
+    let (tx, _rx) = mpsc::channel(8);
+
+    // A parked-only scan armed the window.
+    shared.scan_futile[1].store(shared.run_ms() | SCAN_PARKED, Ordering::Relaxed);
+    assert!(
+        next_work(&shared, ctx, &tx, Pipeline::payload(0))
+            .await
+            .is_none(),
+        "a window armed by parked work hands out no duplicate"
+    );
+
+    // A successor parked on B's lease, past queue-dry.
+    let held = lease.acquire().await;
+    let l2 = lease.clone();
+    let waiter = tokio::spawn(async move { l2.acquire().await });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    *shared.tail_started.lock_ok() = Some(Instant::now());
+    assert!(
+        shared.want_handoff(1),
+        "precondition: a hand-over is wanted"
+    );
+    shared.scan_futile[1].store(shared.run_ms(), Ordering::Relaxed);
+    assert!(
+        next_work(&shared, ctx, &tx, Pipeline::payload(0))
+            .await
+            .is_none(),
+        "a wanted hand-over outranks the duplicate inside the window too"
+    );
+    drop(held);
+    drop(waiter.await.unwrap());
+
+    // Control: neither, same window - the probe is still dispatched.
+    assert!(!shared.want_handoff(1));
+    shared.scan_futile[1].store(shared.run_ms(), Ordering::Relaxed);
+    let d = next_work(&shared, ctx, &tx, Pipeline::payload(0))
+        .await
+        .expect("the window still hands out the ladder probe");
+    assert!(d.ladder);
 }

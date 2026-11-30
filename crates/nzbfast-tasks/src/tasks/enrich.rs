@@ -1110,6 +1110,16 @@ pub fn spawn_predb_feed(daemon: &Arc<Daemon>) {
                     info!(target: "predb", "{named} indexed release(s) named from {tried} pre line(s)");
                 }
                 if daemon2.indexing_pause_reason().is_some() {
+                    // The sweep above may have named releases the
+                    // watchlist is waiting for; offer them before
+                    // standing down, or a stand-down that outlasts the
+                    // matcher's buffer drops them (Gemini 4 sweep
+                    // 10 Nov 2026, DT-26).
+                    if let Some((hits, dropped)) =
+                        daemon2.with_index_mut(|ix| Some(ix.take_watch_hits()))
+                    {
+                        instant_arrivals(&daemon2, hits, dropped, now);
+                    }
                     continue;
                 }
                 if let Some((_, named)) = daemon2

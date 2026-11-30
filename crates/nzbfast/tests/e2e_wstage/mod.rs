@@ -126,6 +126,14 @@ const WINDOW_ENV: (&str, &str) = ("NZBFAST_WRITE_COALESCE_KB", "4096");
 /// constant there would be moving the thing under test.
 const RUN_ENV: (&str, &str) = ("NZBFAST_WRITE_COALESCE_RUN_KB", "64");
 
+/// The fetch->decode channel depth the REAL-LINE leg dials (articles),
+/// the floor `mem::Budget::channel_depth` clamps the override to. It is
+/// what makes that leg's precondition hold by arithmetic rather than by
+/// the box being quiet, and why is at
+/// [`the_window_declines_to_arm_at_a_real_lines_rate`]. Only that leg
+/// takes it: the armed leg WANTS the window to arm.
+const SLOW_PIPE_ENV: (&str, &str) = ("NZBFAST_CHANNEL_DEPTH", "8");
+
 /// Spans this run staged, read out of its own `[write-window]` line.
 ///
 /// **PANICS WHEN THE LINE IS ABSENT, and that is deliberate.** An absent
@@ -237,10 +245,15 @@ async fn a_forfeited_chase_keeps_its_resume_mark_with_the_window_armed() {
 
 /// One kill-and-resume leg, parameterized by the only two things that
 /// decide whether the window ARMS: how big an article is and how fast
-/// they arrive. Both legs below run the same 48 MB single-file corpus
-/// through the same SIGKILL and the same clause-5 arithmetic, and the
-/// only difference between them is the regime - which is the comparison
-/// round 44's arming rule is a claim about.
+/// they arrive. Both legs below run a single-file corpus through the
+/// same SIGKILL and the same clause-5 arithmetic, and the only
+/// difference between them is the regime - which is the comparison
+/// round 44's arming rule is a claim about. The corpus SIZE is a
+/// parameter only so the slow leg can stay inside a sane wall at the
+/// rate it now dials (see that leg); it decides nothing about arming,
+/// being many run caps either way. `pipe_env` is extra environment for
+/// both runs, beside [`WINDOW_ENV`]; the slow leg bounds the client's
+/// pipeline through it.
 ///
 /// One file, so every article feeds one writer and the arming probe sees
 /// the whole fleet's rate. No PAR2 and no container: the writer under
@@ -257,9 +270,19 @@ struct KillLeg {
     slack: usize,
 }
 
-async fn kill_leg(tag: &str, article_bytes: usize, delay_ms: u64, conns: u32) -> KillLeg {
+async fn kill_leg(
+    tag: &str,
+    corpus_bytes: usize,
+    article_bytes: usize,
+    delay_ms: u64,
+    conns: u32,
+    pipe_env: &[(&'static str, &'static str)],
+) -> KillLeg {
+    let env: Vec<(&'static str, &'static str)> = std::iter::once(WINDOW_ENV)
+        .chain(pipe_env.iter().copied())
+        .collect();
     let mut fx = Fixture::new(tag);
-    let data = payload(48 << 20, 91);
+    let data = payload(corpus_bytes, 91);
     fx.add_file("winkill.bin", &data, article_bytes);
     let total = fx.articles.len() as u64;
     let srv = MockServer::start(
@@ -282,8 +305,9 @@ async fn kill_leg(tag: &str, article_bytes: usize, delay_ms: u64, conns: u32) ->
     let run1_log = {
         let (cfg, nzb, out) = (cfg.clone(), nzb.clone(), out.clone());
         let served2 = served.clone();
+        let env = env.clone();
         tokio::task::spawn_blocking(move || {
-            let run = run_get_spawn(&cfg, &nzb, &out, &[WINDOW_ENV], &[], conns, 4);
+            let run = run_get_spawn(&cfg, &nzb, &out, &env, &[], conns, 4);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             let journal = out.join(".nzbfast.journal");
             while served2.load(Ordering::Relaxed) < total * 2 / 5
@@ -316,7 +340,7 @@ async fn kill_leg(tag: &str, article_bytes: usize, delay_ms: u64, conns: u32) ->
     // Run 2: resume to a clean, byte-exact finish.
     let (run2_log, ok) = {
         let (cfg, nzb, out) = (cfg.clone(), nzb.clone(), out.clone());
-        tokio::task::spawn_blocking(move || run_get(&cfg, &nzb, &out, &[WINDOW_ENV]))
+        tokio::task::spawn_blocking(move || run_get(&cfg, &nzb, &out, &env))
             .await
             .unwrap()
     };
@@ -399,7 +423,7 @@ async fn kill_leg(tag: &str, article_bytes: usize, delay_ms: u64, conns: u32) ->
 /// measured cost of the feature and not headroom to spend.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_kill_with_the_window_armed_refetches_only_the_gap() {
-    let leg = kill_leg("winkill", 250_000, 12, 8).await;
+    let leg = kill_leg("winkill", 48 << 20, 250_000, 12, 8, &[]).await;
     // THE ARMING PROOF, on the run whose SIGKILL is under test. Run 1 is
     // stopped between two instructions and prints no summary, so this
     // reads the in-flight latch line; run 2's summary is asserted too,
@@ -419,13 +443,55 @@ async fn a_kill_with_the_window_armed_refetches_only_the_gap() {
 /// the fix round 44 actually took, and the one the leg above cannot see
 /// because its fixture arms either way.
 ///
-/// The same corpus at a REAL LINE'S per-file rate: 48 KB articles over
-/// four connections at 40 ms each, about 1.6 MB/s to the one file, so a
-/// 100 ms bound carries ~160 KB against the 1 MiB a run wants. The
-/// window is configured ON and must decline to arm, which is exactly
-/// what makes the write path byte-for-byte the one round 41 shipped in
-/// the regime where round 23 found the write call nowhere near the
-/// critical path.
+/// A 16 MB corpus at a REAL LINE'S per-file rate: 16 KB articles over
+/// four connections at 80 ms each, 0.8 MB/s to the one file, so a 100 ms
+/// bound carries ~80 KB against the 1 MiB a run wants. The window is
+/// configured ON and must decline to arm, which is exactly what makes
+/// the write path byte-for-byte the one round 41 shipped in the regime
+/// where round 23 found the write call nowhere near the critical path.
+///
+/// **THE PRECONDITION IS HELD BY ARITHMETIC, NOT BY A QUIET BOX** (30 Nov
+/// 2026). The arming probe counts bytes reaching the WRITER, not bytes
+/// on the wire, so the number that decides this leg is not the line
+/// rate but the most bytes the client can hand the writer inside one
+/// bound - and after any pause in the decode/write path, that is the
+/// whole backlog the readers pulled meanwhile. This leg used to dial
+/// 48 KB articles at 40 ms with the shipped, budget-derived channel
+/// depth (256 articles on a dev box): 4.8 MB/s rather than the 1.6 its
+/// comment claimed, a run in 22 articles, and room for ten times that
+/// in the channel alone. Measured on the dev Mac at load1 16-57 it failed
+/// 4 of 20 on f94d588938 and 2 of 20 on 94432966df, every failure an
+/// armed window (so it was never a regression), and a failing run's
+/// mem-floor line read `channel 11` MB against `channel 2` on a pass.
+/// Slowing the line alone (48 KB at 240 ms, 0.8 MB/s) still failed 2 of
+/// 20, both arming a few seconds into run 2 after a stretch of near-zero
+/// write rate: a write-path stall of a second or more is real on a box
+/// at load 20-30, and no line rate outruns an unbounded backlog.
+///
+/// So [`SLOW_PIPE_ENV`] floors the fetch->decode channel at 8 articles,
+/// and the readers then back up into the sockets instead. The most the
+/// writer can be handed in one bound, after a stall of ANY length, is
+/// then the channel (8) + one article per decode thread (4) + one
+/// partial read per connection (4) + each connection's pipelining window
+/// sitting answered in its socket (4 x 4 in run 1, 4 x 3 in run 2) + what
+/// a server sleeping 80 ms per article can send inside 100 ms (2 per
+/// connection, 8): 40 articles, 640,000 bytes, against the 1,048,576 a
+/// run takes. Raising `NZBFAST_WRITE_COALESCE_MAX_AGE_MS` (the
+/// bound-ladder instrument [`RUN_ENV`] documents, here run upward to
+/// model a slower box) shows the margin: the old leg failed 4 of 4 at
+/// 250 ms, this one passes at 1,000 ms. The corpus is 16 MB rather than
+/// 48 MB only to keep the wall near 25 s at this rate; it is still
+/// sixteen run caps. The shipped run cap and age bound are untouched -
+/// they are the thing under test - and so is every assertion below.
+/// Negative control: `NZBFAST_WRITE_COALESCE_RUN_KB=32`, a run this rate
+/// CAN fill inside a bound, reds the run-1 latch assertion.
+///
+/// What this does NOT say about production: with the shipped channel
+/// depth, a write-path stall followed by a drain arms a file on a slow
+/// line, because the probe sees the drain and not the line. The window
+/// ships off (`COALESCE_CAP_DEFAULT` = 0), so nothing default reaches
+/// that, and whether the probe should measure arrivals instead is a
+/// design question for whoever turns the window back on.
 ///
 /// **THE ASSERTION IS AN ABSENCE, SO IT IS GUARDED FROM BOTH SIDES.**
 /// [`armed_spans`] panics when the summary line is missing entirely -
@@ -436,10 +502,10 @@ async fn a_kill_with_the_window_armed_refetches_only_the_gap() {
 /// ever reaches the refetch budget round 44 blew.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_window_declines_to_arm_at_a_real_lines_rate() {
-    let leg = kill_leg("winkillslow", 48_000, 40, 4).await;
+    let leg = kill_leg("winkillslow", 16 << 20, 16_000, 80, 4, &[SLOW_PIPE_ENV]).await;
     assert!(
         !leg.run1_log.contains("write window ARMED on a file"),
-        "a file armed at about 1.6 MB/s, which is a run's worth of bytes nowhere \
+        "a file armed at about 0.8 MB/s, which is a run's worth of bytes nowhere \
          near one age bound - the arming probe is not doing what round 44 shipped \
          it to do:\n{}",
         leg.run1_log

@@ -75,14 +75,14 @@ public class SweepFixTests
 
     [Fact]
     public void AQueueStoreThatOpensCarriesNoError() =>
-        Assert.Null(Shell(new MockCore()).QueueStoreError);
+        Assert.Null(Shell(new MockCore(clock: false)).QueueStoreError);
 
     // ---- A30: a settings write leaves the queue's own fields alone ----
 
     [Fact]
     public void ASettingsWriteKeepsTheQueuesConcurrencyAndPostAction()
     {
-        var core = new MockCore();
+        var core = new MockCore(clock: false);
         var shell = Shell(core);
 
         shell.Queue.SetConcurrency(3);
@@ -110,7 +110,7 @@ public class SweepFixTests
     [Fact]
     public void WritingTheValueAlreadyHeldRaisesNothing()
     {
-        var shell = Shell(new MockCore());
+        var shell = Shell(new MockCore(clock: false));
         var raised = 0;
         shell.Settings.PropertyChanged += (_, _) => raised++;
 
@@ -123,7 +123,7 @@ public class SweepFixTests
     [Fact]
     public void ReassertingAutoOffKeepsACustomThreadCount()
     {
-        var shell = Shell(new MockCore());
+        var shell = Shell(new MockCore(clock: false));
 
         // A count that CANNOT be the processor count, which is what turning Auto
         // off picks: with 4 here the test passed with the fix reverted on any
@@ -140,7 +140,7 @@ public class SweepFixTests
     [Fact]
     public void ATypedValueThatNormalisesToTheHeldOneStillRefreshesThePage()
     {
-        var core = new MockCore();
+        var core = new MockCore(clock: false);
         var shell = Shell(core);
         Assert.Equal(0, shell.Settings.MemoryMb);
         var before = core.GetSettings();
@@ -171,7 +171,7 @@ public class SweepFixTests
     [InlineData(3)]
     public void EveryControlOfABatchHandlerCanChange(int touched)
     {
-        var vm = Shell(new MockCore()).Settings;
+        var vm = Shell(new MockCore(clock: false)).Settings;
         var boxes = new bool[4];
         var syncing = false;
         void Sync()
@@ -216,7 +216,7 @@ public class SweepFixTests
     [Fact]
     public void ClosingNeedsConfirmationOnlyWhileAJobIsRunningOrPaused()
     {
-        var core = new MockCore();
+        var core = new MockCore(clock: false);
         var shell = Shell(core);
         Assert.False(shell.CloseNeedsConfirmation);
 
@@ -237,7 +237,7 @@ public class SweepFixTests
     [Fact]
     public void VerifyThenRepairFiresForAVerifyFirstSeenAlreadyDone()
     {
-        var core = new MockCore();
+        var core = new MockCore(clock: false);
         var verify = new VerifyViewModel(core);
         verify.Open(@"D:\sets\damaged.par2", autoRepair: true);
 
@@ -263,7 +263,7 @@ public class SweepFixTests
 
     private static VerifyViewModel Ended(JobState state, JobKind kind, Verdict verdict)
     {
-        var verify = new VerifyViewModel(new MockCore());
+        var verify = new VerifyViewModel(new MockCore(clock: false));
         verify.Open(@"D:\sets\a.par2", autoRepair: false);
 
         // The real core's shape (parfast_session runner, Outcome::failed): the
@@ -333,7 +333,7 @@ public class SweepFixTests
     [Fact]
     public void TheMockTitlesItsJobsAsTheCoreDoes()
     {
-        var core = new MockCore();
+        var core = new MockCore(clock: false);
         var shell = Shell(core);
         shell.Verify.Open(@"D:\sets\damaged.par2", autoRepair: false);
         core.Advance(TimeSpan.FromMilliseconds(100));
@@ -346,7 +346,7 @@ public class SweepFixTests
     [Fact]
     public void CancellingAFinishedJobLeavesItAsItFinished()
     {
-        var core = new MockCore();
+        var core = new MockCore(clock: false);
         var verify = new VerifyViewModel(core);
         verify.Open(@"D:\sets\clean.par2", autoRepair: false);
         for (var i = 0; i < 60 && core.QueueSnapshot().Jobs.Any(j => !j.IsFinished); i++)
@@ -381,7 +381,7 @@ public class SweepFixTests
     [InlineData(5.0, false)]
     public void AProgressSheetWithWarningsIsNotAutoClosed(double percent, bool warns)
     {
-        var core = new MockCore();
+        var core = new MockCore(clock: false);
         var shell = new ShellViewModel(core, new ImmediateDispatcher(), new NullShellHost(), null,
             _ => (256L * 1024 * 1024, DateTimeOffset.UnixEpoch, false));
         shell.Settings.AutoCloseProgress = true;
@@ -423,7 +423,7 @@ public class SweepFixTests
     {
         // Exit 6: a member the Main packet declares has no FileDesc. The set may
         // have every block it needs and still not be repairable.
-        var verify = new VerifyViewModel(new MockCore());
+        var verify = new VerifyViewModel(new MockCore(clock: false));
         verify.Options.RenameOnly = true;
         verify.Open(@"D:\sets\a.par2", autoRepair: false);
         verify.Apply(new QueueSnapshot
@@ -490,7 +490,7 @@ public class SweepFixTests
     [Fact]
     public void ARepairSurveyWithNoFolderStillNamesTheSetAndItsFolder()
     {
-        var shell = Shell(new MockCore());
+        var shell = Shell(new MockCore(clock: false));
         shell.Verify.Open(@"D:\sets\holiday.par2", autoRepair: false);
         shell.Mode = Mode.Verify;
 

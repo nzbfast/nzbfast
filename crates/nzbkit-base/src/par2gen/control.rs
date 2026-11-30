@@ -35,8 +35,9 @@
 //!   whichever of the scan's four arms ran.
 //! * [`RepairPhase::Fold`] - the recovery arithmetic, in bytes of input
 //!   block fed (the direct fold and the copied-window transform) or in
-//!   stripes drained (the stripe-first transform, which has no window
-//!   loop to count bytes in). Re-entered once per fold BATCH of a
+//!   stripes drained (the stripe-first and the mapped transforms, which
+//!   have no window loop to count bytes in; the mapped one reported
+//!   nothing at all until 18 Nov 2026). Re-entered once per fold BATCH of a
 //!   multi-pass create, which re-sizes the phase - that is the
 //!   documented re-entry [`RepairPhase`] already allows for a slabbed
 //!   solve.
@@ -206,6 +207,10 @@ pub struct CreateControl {
     /// Bytes of `Verify` the sink HAS been told, so the two lanes'
     /// lesser can be forwarded to an add-only meter as increments.
     verify_forwarded: Arc<std::sync::atomic::AtomicU64>,
+    /// The previous generation's volumes the last create through this
+    /// control judged stale - see [`Self::stale_volumes`]. Shared by
+    /// clones, like the counters above.
+    stale: Arc<Mutex<Vec<super::stale::StaleVolume>>>,
 }
 
 impl std::fmt::Debug for CreateControl {
@@ -228,7 +233,24 @@ impl CreateControl {
             chain: Arc::default(),
             verify_blocks: Arc::default(),
             verify_forwarded: Arc::default(),
+            stale: Arc::default(),
         }
+    }
+
+    /// The earlier volumes of the set that the last finished create
+    /// through this control found disagreeing with what it wrote, in name
+    /// order, each with whether it was removed (finding M03 of the 18 Nov
+    /// 2026 Mythos sweep; the rule is `par2gen::stale`'s module doc). Empty
+    /// after an extension, a no-clobber create, a failed create, and a
+    /// re-create that found nothing stale. A caller prints one line per
+    /// entry; the engine prints nothing.
+    pub fn stale_volumes(&self) -> Vec<super::stale::StaleVolume> {
+        self.stale.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Record what a create's commit swept (see [`Self::stale_volumes`]).
+    pub(super) fn set_stale_volumes(&self, swept: Vec<super::stale::StaleVolume>) {
+        *self.stale.lock().unwrap_or_else(|p| p.into_inner()) = swept;
     }
 
     /// This control with the digest cache the calling thread's entry point
@@ -269,6 +291,17 @@ impl CreateControl {
     pub(super) fn gate(&self) -> Result<(), Par2GenError> {
         self.inner
             .gate_if_held()
+            .map_err(|_| Par2GenError::Cancelled)
+    }
+
+    /// [`gate`](Self::gate) that also gives up once `stop` is set - see
+    /// `RepairControl::gate_unless` (the streamed create's drop, F15).
+    pub(super) fn gate_unless(
+        &self,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), Par2GenError> {
+        self.inner
+            .gate_unless(stop)
             .map_err(|_| Par2GenError::Cancelled)
     }
 
@@ -418,10 +451,15 @@ impl CreateControl {
         if self.is_active() || std::env::var("NZBFAST_CREATE_CONTROL").as_deref() != Ok("on") {
             return self.clone();
         }
-        CreateControl::new(
-            Some(Arc::new(|_: RepairPhase, _: u64, _: u64| {})),
-            Some(PauseGate::new()),
-        )
+        CreateControl {
+            // The caller's own report, so the arm cannot hide what a
+            // re-create removed.
+            stale: Arc::clone(&self.stale),
+            ..CreateControl::new(
+                Some(Arc::new(|_: RepairPhase, _: u64, _: u64| {})),
+                Some(PauseGate::new()),
+            )
+        }
     }
 }
 
@@ -431,14 +469,37 @@ impl CreateControl {
 /// # Why a partial set is worse than no set
 ///
 /// A fresh create writes its volumes to their FINAL names with no temp
-/// file (only a name that is already taken is staged - see below), and
-/// the critical packets are patched into them LAST (see
-/// [`super::volwrite::backfill_critical`]), so a create killed in the
-/// middle leaves files that carry a placeholder critical block: they
-/// name no member, they verify against nothing, and the next tool to
-/// look at the directory finds a recovery set that is real enough to
-/// try and broken enough to fail. That is the promise stated on
-/// [`Par2GenError::Cancelled`], and this is what keeps it.
+/// file (only a name that is already taken is staged, or every name on a
+/// re-create - see below), and the critical packets are patched into them
+/// LAST (see [`super::volwrite::backfill_critical`]), so a create stopped
+/// in the middle leaves files that are not yet a set: recovery packets
+/// sealed under the real set id, and either the placeholder critical block
+/// or, on a volume written after the member hashes landed, the real one.
+/// The next tool to look at the directory finds a recovery set that is
+/// real enough to try and broken enough to fail. That is the promise
+/// stated on [`Par2GenError::Cancelled`], and this is what keeps it.
+///
+/// # A killed re-create
+///
+/// What the trail CANNOT keep is a create that is killed (SIGKILL, an OOM
+/// kill, power loss) rather than one that returns or unwinds: nothing runs
+/// to remove the files. Two things bound what such a kill leaves (finding
+/// M18 of the 18 Nov 2026 Mythos sweep, which measured a killed `-r25`
+/// re-create over an intact `-r5` set of the same set id stopping that set
+/// verifying, exit 6, until the new-named files were deleted):
+///
+/// * the placeholder's Main, FileDesc and IFSC packets carry a deliberately
+///   WRONG packet MD5 (`super::packets::unseal_placeholder`), so a
+///   placeholder volume names
+///   no member and verifies against nothing - every reader drops a packet
+///   whose MD5 fails, and the backfill writes the sealed real ones;
+/// * on a RE-CREATE (`stage_all`, set by [`CreateTrail::recreating`]) even
+///   the fresh names are staged, so until the commit renames them the only
+///   files a kill can leave are hidden `.tmp` names no reader takes (the
+///   commit's own rename pass is the one window left - see `commit`). Without
+///   this, a volume written after the hashes landed carries the NEW
+///   generation's real FileDesc and IFSC under the OLD set id, and sits
+///   beside the intact set it was going to replace.
 ///
 /// # Not only a cancel: any failure (9 Nov 2026)
 ///
@@ -486,7 +547,11 @@ impl CreateControl {
 /// it, and every other name is opened `O_EXCL` on its final name first -
 /// so a fresh create writes its volumes exactly where it always
 /// did, at today's cost - and a name that turns out to be TAKEN is
-/// written under a hidden name instead. [`CreateTrail::commit`] renames
+/// written under a hidden name instead. A RE-CREATE, a run that found an
+/// earlier index or same-base volume before it started
+/// ([`CreateTrail::recreating`]), stages EVERY name, for the killed-run
+/// reason in the first section; it costs one rename per volume at the
+/// commit and no sync, since a fresh name replaces nothing. [`CreateTrail::commit`] renames
 /// the staged files over their final names only once the whole set is
 /// written, backfilled and synced. Until then nothing that was there
 /// before the run has been opened for write, and any failure unlinks only
@@ -551,8 +616,23 @@ pub(super) struct CreateTrail {
     /// The one name an overwriting run stages WHATEVER is on disk - the
     /// index, which is what a reader starts from and so is the file that
     /// must never sit under its final name half-written. Every other name
-    /// is staged only when something is already there. See the type's doc.
+    /// is staged only when something is already there, or when the run is
+    /// a RE-CREATE (`stage_all`). See the type's doc.
     index: Option<String>,
+    /// A re-create: an overwriting run that found an earlier index or
+    /// same-base volume in the directory. Every name it writes is staged,
+    /// not only the taken ones - see "A killed re-create" in the type doc.
+    stage_all: bool,
+    /// The same-base volumes that were in the directory when the run
+    /// started (`super::stale::same_base_volumes`), the only candidates
+    /// [`CreateTrail::commit`]'s stale-volume sweep may consider.
+    prior: Vec<String>,
+    /// The generation the commit sweeps the previous one against, armed by
+    /// the create once its own critical block is final - and only for a
+    /// non-extension create ([`CreateTrail::settle_generation`]).
+    sweep: Mutex<Option<super::stale::Generation>>,
+    /// What the sweep judged stale, for [`CreateControl::stale_volumes`].
+    swept: Mutex<Vec<super::stale::StaleVolume>>,
 }
 
 /// One file this run created (keyed by its final name in the output
@@ -665,17 +745,53 @@ pub(super) fn staging_seq_for_tests() -> u64 {
 
 /// The hidden name `name`'s bytes are written under until the commit. See
 /// the type's doc ("Staging names") for why this shape and no other.
+///
+/// # Never longer than the name it stands for can be (M39, 18 Nov 2026)
+///
+/// The wrapping adds the dot, the pid, the sequence and `.tmp` - a dozen
+/// bytes or more - so a legal base name within that distance of the
+/// 255-byte `NAME_MAX` (APFS, ext4 and the rest; NTFS counts UTF-16 units,
+/// of which a name never has more than it has UTF-8 bytes) made a staging
+/// name the filesystem refused, and a re-create of a set it had just
+/// written failed "File name too long". When the whole would pass
+/// [`STAGING_NAME_MAX`], the `name` part is cut at a character boundary and
+/// marked with a `~`: `.<prefix>~.<pid>-<n>.tmp`. The pid and sequence
+/// keep it unique. The SHAPE a reader recognises a leftover by - a leading
+/// dot, `.<digits>-<digits>.tmp` at the end - is unchanged, but the NAME
+/// it stood for is not readable back from a cut one: the CLI's own-output
+/// guard (`parfast::create::is_own_output`) matches a staged-for part
+/// against `<base>.par2` and the volume grammar, so it carries a separate
+/// arm for a `~`-cut prefix of either. A new reader that keys a leftover
+/// on the name it stood for needs the same arm.
 fn staging_path(dir: &Path, name: &str) -> PathBuf {
-    dir.join(format!(
-        ".{name}.{}-{}.tmp",
+    let run = format!(
+        ".{}-{}.tmp",
         std::process::id(),
         STAGING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ))
+    );
+    dir.join(staging_name(name, &run))
+}
+
+/// The longest file name, in bytes, a staging name may take.
+const STAGING_NAME_MAX: usize = 255;
+
+/// `.{name}{run}`, with `name` cut and marked `~` if the whole would pass
+/// [`STAGING_NAME_MAX`]. See [`staging_path`].
+fn staging_name(name: &str, run: &str) -> String {
+    if 1 + name.len() + run.len() <= STAGING_NAME_MAX {
+        return format!(".{name}{run}");
+    }
+    let mut keep = STAGING_NAME_MAX.saturating_sub(2 + run.len());
+    while keep > 0 && !name.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    format!(".{}~{run}", &name[..keep])
 }
 
 impl Default for CreateTrail {
-    /// Overwriting, which is what every engine caller and
-    /// par2cmdline's own default do.
+    /// Overwriting, which is what every engine caller does. (Not
+    /// par2cmdline, which refuses every create over an existing set -
+    /// see [`super::CreatePlan::no_clobber`].)
     fn default() -> Self {
         CreateTrail::new(false)
     }
@@ -689,7 +805,107 @@ impl CreateTrail {
             names: Mutex::new(std::collections::HashMap::new()),
             no_clobber,
             index: None,
+            stage_all: false,
+            prior: Vec::new(),
+            sweep: Mutex::new(None),
+            swept: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Look at `dir` BEFORE anything is written: an overwriting run that
+    /// finds `<base>.par2` or any same-base volume there is a RE-CREATE, so
+    /// it stages every file it writes (type doc, "A killed re-create") and
+    /// remembers which volumes were there, the only ones its commit may
+    /// later judge stale (`super::stale`). A no-clobber trail does neither:
+    /// it replaces nothing and removes nothing.
+    pub(super) fn recreating(self, dir: &Path, base: &str) -> Self {
+        if self.no_clobber {
+            return self;
+        }
+        let prior = super::stale::same_base_volumes(dir, base);
+        let index_there = dir.join(format!("{base}.par2")).symlink_metadata().is_ok();
+        CreateTrail {
+            stage_all: index_there || !prior.is_empty(),
+            prior,
+            ..self
+        }
+    }
+
+    /// The previous generation, once this create's critical block is final
+    /// (`set_id` and `critical`, the bytes the set will carry). An
+    /// EXTENSION (`first_exponent > 0`) refuses here if the index it is
+    /// extending at `dir/index` describes different content; any other
+    /// overwriting create arms the commit's sweep of stale same-base
+    /// volumes. Both rules are `super::stale`'s module doc.
+    pub(super) fn settle_generation(
+        &self,
+        dir: &Path,
+        index: &str,
+        first_exponent: usize,
+        set_id: [u8; 16],
+        critical: &[u8],
+    ) -> Result<(), Par2GenError> {
+        if self.no_clobber {
+            return Ok(());
+        }
+        let generation = super::stale::Generation::of(set_id, critical);
+        if first_exponent > 0 {
+            return generation.refuse_changed_extension(&dir.join(index));
+        }
+        *self.sweep.lock().unwrap_or_else(|p| p.into_inner()) = Some(generation);
+        Ok(())
+    }
+
+    /// An extension's EARLY refusal, from the set id alone, before a byte
+    /// of the set is written: an index under a different set id is not the
+    /// set this run would extend (`super::stale`).
+    pub(super) fn refuse_foreign_extension(
+        &self,
+        dir: &Path,
+        index: &str,
+        first_exponent: usize,
+        set_id: [u8; 16],
+    ) -> Result<(), Par2GenError> {
+        if self.no_clobber || first_exponent == 0 {
+            return Ok(());
+        }
+        super::stale::Generation::id_only(set_id).refuse_changed_extension(&dir.join(index))
+    }
+
+    /// What the commit's sweep judged stale (empty before a commit, and
+    /// after any create that did not arm it).
+    pub(super) fn swept(&self) -> Vec<super::stale::StaleVolume> {
+        self.swept.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// The sweep, run by [`CreateTrail::commit`] once the INDEX has
+    /// landed: every volume that was in the directory before the run, that
+    /// this run did not write, and that [`super::stale::Generation::is_stale`]
+    /// condemns, is removed and reported. `ours` is every name this run
+    /// wrote. See `super::stale`'s module doc for why it is after the
+    /// index and not before.
+    fn sweep_stale(&self, dir: &Path, ours: &std::collections::HashSet<String>) {
+        let Some(generation) = self.sweep.lock().unwrap_or_else(|p| p.into_inner()).take() else {
+            return;
+        };
+        let mut swept = Vec::new();
+        for name in self.prior.iter().filter(|n| !ours.contains(*n)) {
+            let path = dir.join(name);
+            if !generation.is_stale(&path) {
+                continue;
+            }
+            // The one removal of a file this run did NOT create, and only of
+            // one `stale::Generation::is_stale` condemned: the previous
+            // generation of THIS set (same base, same set id, nothing foreign
+            // in it) whose descriptors disagree with the set that has just
+            // been committed over it.
+            let error = std::fs::remove_file(&path).err().map(|e| e.to_string());
+            swept.push(super::stale::StaleVolume {
+                name: name.clone(),
+                error,
+            });
+        }
+        *self.swept.lock().unwrap_or_else(|p| p.into_inner()) = swept;
     }
 
     /// Write `index` under a staging name WHETHER OR NOT anything is there,
@@ -763,12 +979,16 @@ impl CreateTrail {
     /// twice.
     pub(super) fn create(&self, dir: &Path, name: &str) -> std::io::Result<SetMember> {
         let owned = self.path_of_owned(name);
-        let index = owned.is_none() && !self.no_clobber && self.index.as_deref() == Some(name);
-        let mut staged = index;
+        // Staged whatever is on disk: the index always, and on a re-create
+        // every name (type doc, "A killed re-create").
+        let always = owned.is_none()
+            && !self.no_clobber
+            && (self.stage_all || self.index.as_deref() == Some(name));
+        let mut staged = always;
         // Whether committing this file replaces one that was there before
-        // the run (`Noted::replaces`). The index asks; a volume is staged
-        // only BECAUSE something was there, below.
-        let mut replaces = index && dir.join(name).symlink_metadata().is_ok();
+        // the run (`Noted::replaces`). A name staged `always` asks; any other
+        // volume is staged only BECAUSE something was there, below.
+        let mut replaces = always && dir.join(name).symlink_metadata().is_ok();
         // A bound on minting staging names, so a directory that answers
         // `AlreadyExists` to everything cannot spin this forever.
         let mut minted = 0u32;
@@ -830,6 +1050,16 @@ impl CreateTrail {
                     staged = true;
                     replaces = true;
                 }
+                // A STAGING name that cannot be opened is reported as itself:
+                // the caller names the FINAL path in its error, and until
+                // 18 Nov 2026 a staging name past NAME_MAX read as "the final
+                // name is too long" (finding M39).
+                Err(e) if staged && owned.is_none() => {
+                    return Err(std::io::Error::new(
+                        e.kind(),
+                        format!("{e} (writing its staging file {})", path.display()),
+                    ));
+                }
                 r => break (path, r?),
             }
         };
@@ -877,21 +1107,29 @@ impl CreateTrail {
     ///
     /// # In three passes, and only the third changes anything
     ///
-    /// 1. SYNC every staged file (`sync_data`, as the stripe-first arm does
-    ///    for its volumes), so a crash after a rename cannot leave a final
-    ///    name over bytes the disk never received. Only staged files: a
-    ///    fresh create's volumes were written in place and are not renamed,
-    ///    and are no more synced than they ever were.
+    /// 1. SYNC every staged file that REPLACES one, and the index
+    ///    (`sync_data`, as the stripe-first arm does for its volumes), so a
+    ///    crash after a rename cannot leave a final name over bytes the disk
+    ///    never received where good bytes used to be. A fresh name is not
+    ///    synced, staged (a re-create's) or not (a fresh create's, written in
+    ///    place): it replaces nothing, and is no more synced than it ever was.
     /// 2. PROBE every destination again ([`probe_replaceable`], patiently),
     ///    so a lock or a read-only bit that appeared during the run refuses
     ///    the commit before anything has moved.
-    /// 3. RENAME, the volumes first and the INDEX LAST, each patiently.
+    /// 3. RENAME, a re-create's fresh volumes first, then the volumes that
+    ///    replace a file, and the INDEX LAST, each patiently.
+    ///
+    /// Then, with the index landed, the previous generation's disagreeing
+    /// volumes are swept (`sweep_stale`, `super::stale`), which removes
+    /// only files no reader of the new set can use.
     ///
     /// # A failure before anything has moved: whose files go
     ///
-    /// A failure in 1 or 2, or on the FIRST rename, has changed nothing that
-    /// was there before the run. What happens next depends on whether the
-    /// commit would have replaced anything:
+    /// A failure in 1 or 2, or on any rename before the first one that
+    /// REPLACES a file, has changed nothing that was there before the run
+    /// (a fresh volume that has landed sits on a name nothing was under, and
+    /// is still this run's to take back). What happens next depends on
+    /// whether the commit would have replaced anything:
     ///
     /// * A RE-CREATE (at least one staged file replaces a file that existed
     ///   before the run - `Noted::replaces`): [`CommitFailure::Untouched`].
@@ -911,13 +1149,18 @@ impl CreateTrail {
     /// renamed:
     ///
     /// * the previous index is still under `<base>.par2` (it is renamed
-    ///   last), and its own set id still says which volumes are its: the
-    ///   `k` it lost are now the NEW set's files, which a verify starting
-    ///   from the old index skips as another set's, so the old set has
-    ///   lost exactly those `k` volumes' recovery blocks and nothing else;
-    /// * the new set has every volume under its final name (the fresh ones
-    ///   were written there, the `k` renamed ones are there, the rest are
-    ///   still under their staging names) and its index under its staging
+    ///   last), and the `k` volumes it lost are now the NEW set's files.
+    ///   Under a different set id a verify starting from the old index skips
+    ///   them as another set's, so the old set has lost exactly those `k`
+    ///   volumes' recovery blocks and nothing else. Under the SAME set id
+    ///   (a member edited past its first 16 KiB at the same length,
+    ///   `super::stale`) they are another generation of the old set, and a
+    ///   reader that cannot tell the generations apart sees conflicting
+    ///   descriptors. That window is the one this ordering cannot close; it
+    ///   lasts as long as the renames do;
+    /// * the new set has its `k` renamed volumes under their final names, a
+    ///   fresh create's fresh ones where they were written, and the rest
+    ///   still under their staging names, with its index under its staging
     ///   name - a reader handed one of its volumes still names it, since
     ///   every volume carries the critical packets;
     /// * the staging names left are hidden `.<name>.<pid>-<n>.tmp` files
@@ -945,12 +1188,30 @@ impl CreateTrail {
             .filter(|(_, n)| n.staged)
             .map(|(name, _)| name.clone())
             .collect();
-        // The volumes in name order (a stable report), the index LAST.
-        staged.sort_by_key(|name| (self.index.as_deref() == Some(name.as_str()), name.clone()));
+        // A re-create's FRESH volumes first, then the volumes that replace
+        // a file, each group in name order (a stable report), the index
+        // LAST. Fresh first because landing one replaces nothing: until the
+        // first REPLACING rename lands, a failure can still take back every
+        // file this run wrote and leave the previous set exactly as it was.
+        staged.sort_by_key(|name| {
+            (
+                self.index.as_deref() == Some(name.as_str()),
+                names[name].replaces,
+                name.clone(),
+            )
+        });
         let replacing = staged.iter().any(|n| names[n].replaces);
+        // Every name this run wrote, before the landed ones leave the map:
+        // the stale-volume sweep at the end must never judge one of them.
+        let ours: std::collections::HashSet<String> = names.keys().cloned().collect();
         // The one place a failed commit is classified (see the doc above).
-        let fail = |names: &std::collections::HashMap<String, Noted>, k: usize, what: String| {
-            if k == 0 && replacing {
+        // `k` staged files have landed, `replaced` of them over a file that
+        // was there before the run.
+        let fail = |names: &std::collections::HashMap<String, Noted>,
+                    k: usize,
+                    replaced: usize,
+                    what: String| {
+            if replaced == 0 && replacing {
                 return CommitFailure::Untouched(Par2GenError::Other(format!(
                     "the recovery set could not be moved into place, so nothing was changed \
                      and the set it would have replaced is whole: {what}"
@@ -968,6 +1229,13 @@ impl CreateTrail {
             )))
         };
         for name in &staged {
+            // A re-create's FRESH volumes are staged too, and are not synced
+            // here: nothing is renamed over by them, so a crash leaves them
+            // exactly as unsynced as a fresh create's in-place volumes always
+            // were (pass 1 of the doc above).
+            if !names[name].replaces && self.index.as_deref() != Some(name.as_str()) {
+                continue;
+            }
             let from = &names[name].path;
             if let Err(e) = std::fs::OpenOptions::new()
                 .write(true)
@@ -976,6 +1244,7 @@ impl CreateTrail {
             {
                 return Err(fail(
                     &names,
+                    0,
                     0,
                     format!("syncing {} failed: {e}", from.display()),
                 ));
@@ -987,10 +1256,12 @@ impl CreateTrail {
                 return Err(fail(
                     &names,
                     0,
+                    0,
                     format!("{} cannot be replaced: {e}", to.display()),
                 ));
             }
         }
+        let mut replaced = 0usize;
         for (k, name) in staged.iter().enumerate() {
             let from = names[name].path.clone();
             let to = dir.join(name);
@@ -1008,15 +1279,27 @@ impl CreateTrail {
                 patiently(|| std::fs::rename(&from, &to))
             };
             let Err(e) = landed else {
-                // Landed: it is the set's finished file now, so it leaves
-                // the trail - nothing later may remove it, because the file
-                // it replaced is already gone.
-                names.remove(name);
+                // Landed over a file that was there: it is the set's finished
+                // file now, so it leaves the trail - nothing later may remove
+                // it, because the file it replaced is already gone.
+                if names[name].replaces {
+                    replaced += 1;
+                    names.remove(name);
+                    continue;
+                }
+                // Landed on a FRESH name: it replaced nothing, so it stays
+                // this run's own file, now at its final name, and a failure
+                // before any replacing rename still takes it back.
+                if let Some(n) = names.get_mut(name) {
+                    n.path = to;
+                    n.staged = false;
+                }
                 continue;
             };
             return Err(fail(
                 &names,
                 k,
+                replaced,
                 format!(
                     "renaming {} to {} failed: {e}",
                     from.display(),
@@ -1024,6 +1307,10 @@ impl CreateTrail {
                 ),
             ));
         }
+        // The set is whole and its index has landed, so the previous
+        // generation's disagreeing volumes may go now and not before
+        // (`super::stale`'s module doc, "Why after the commit").
+        self.sweep_stale(dir, &ours);
         Ok(())
     }
 
@@ -1579,8 +1866,8 @@ mod tests {
     }
 
     /// The control arm of the test above: the DEFAULT trail still writes
-    /// over what is there, which is what every engine caller and
-    /// par2cmdline itself do - but since 9 Nov 2026 it does so by STAGING,
+    /// over what is there, which is what every engine caller does - but
+    /// since 9 Nov 2026 it does so by STAGING,
     /// so the file it would replace is never opened for write and a cancel
     /// takes back only the staging file. Until then this test asserted the
     /// open had TRUNCATED the previous file and that the cancel then removed
@@ -1722,6 +2009,86 @@ mod tests {
             .expect_err("no-clobber must refuse whatever staging says");
         assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e:?}");
         assert!(trail.noted().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A RE-CREATE stages even the names nothing is under (finding M18 of
+    /// the 18 Nov 2026 Mythos sweep): a kill before the commit must leave
+    /// no new file under a final name beside the set it was replacing. The
+    /// control is the same fresh name in a directory with no earlier set,
+    /// which is written in place as it always was.
+    #[test]
+    fn a_recreate_stages_even_its_fresh_names() {
+        let dir = trail_dir("recreate-fresh");
+        std::fs::write(dir.join("set.par2"), b"the previous index").expect("write");
+        let trail = CreateTrail::default()
+            .staging("set.par2")
+            .recreating(&dir, "set");
+        let mut m = trail.create(&dir, "set.vol00+01.par2").expect("open");
+        std::io::Write::write_all(&mut m, b"v").expect("write");
+        drop(m);
+        let before = listing(&dir);
+        assert!(
+            !before.contains(&"set.vol00+01.par2".to_string()),
+            "a re-create wrote a fresh volume under its final name: {before:?}"
+        );
+        assert!(before.iter().any(|n| n.ends_with(".tmp")), "{before:?}");
+        trail.settle(&dir, Ok(())).expect("commit");
+        assert_eq!(
+            listing(&dir),
+            vec!["set.par2".to_string(), "set.vol00+01.par2".to_string()]
+        );
+
+        let empty = trail_dir("recreate-control");
+        let fresh = CreateTrail::default()
+            .staging("set.par2")
+            .recreating(&empty, "set");
+        drop(fresh.create(&empty, "set.vol00+01.par2").expect("open"));
+        assert_eq!(listing(&empty), vec!["set.vol00+01.par2".to_string()]);
+        fresh.unlink_all();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    /// M39: a staging name never passes NAME_MAX, however long the name it
+    /// stands for, and keeps the shape a leftover is recognised by.
+    #[test]
+    fn a_staging_name_never_passes_name_max() {
+        let run = ".4294967295-18446744073709551615.tmp";
+        assert_eq!(staging_name("set.par2", run), format!(".set.par2{run}"));
+        for len in [200, 230, 240, 250, 255, 300] {
+            // Multi-byte characters, so the cut has to find a boundary.
+            let name: String = "\u{e9}".repeat(len / 2) + "x".repeat(len % 2).as_str();
+            let got = staging_name(&name, run);
+            assert!(got.len() <= STAGING_NAME_MAX, "{len}: {} bytes", got.len());
+            assert!(got.starts_with('.') && got.ends_with(run), "{got}");
+            if 1 + name.len() + run.len() > STAGING_NAME_MAX {
+                assert!(got.contains('~'), "{got}");
+            }
+        }
+    }
+
+    /// ...and through a real create: a base name whose files fit NAME_MAX
+    /// but whose staging names did not creates AND re-creates. Before the
+    /// fix the re-create failed "File name too long", naming the final
+    /// path. 236 bytes of base plus `.vol00+01.par2` is 250.
+    #[test]
+    fn a_long_base_name_recreates() {
+        let dir = trail_dir("long-base");
+        let path = dir.join("m.bin");
+        std::fs::write(&path, vec![7u8; 30_000]).expect("member");
+        let members = [super::super::Member {
+            name: "m.bin".into(),
+            path,
+        }];
+        let base = "b".repeat(236);
+        let plan = super::super::CreatePlan::ENGINE;
+        let first = super::super::create_into_exact(&dir, &members, &base, Some(4096), 1, plan)
+            .expect("a fresh create");
+        let again = super::super::create_into_exact(&dir, &members, &base, Some(4096), 1, plan)
+            .expect("the re-create of the same set");
+        assert_eq!(first, again);
+        assert!(listing(&dir).iter().all(|n| !n.ends_with(".tmp")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

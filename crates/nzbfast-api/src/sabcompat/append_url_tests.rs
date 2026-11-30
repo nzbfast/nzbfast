@@ -294,3 +294,58 @@ fn an_append_rejected_by_the_pre_queue_script_keeps_its_parameters() {
     drop(d);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// AIU-06 (b): a URL add in the LEGACY order
+/// `[NZBFilename, Category, Priority, AddToTop, Content]` keeps its
+/// category. The URL arm read the v13+ slot [2], which is the integer
+/// Priority here, and filed the job uncategorised.
+#[test]
+fn a_legacy_url_append_keeps_its_category() {
+    let dir = scratch("legacycat");
+    let d = test_daemon(&dir);
+    d.cats.lock_ok().insert("movies".to_string());
+    let (url, t) = serve_once(one_file_nzb("legacy-seg"));
+    let params: Vec<Value> = json!(["Legacy.Url.nzb", "movies", 0, false, url])
+        .as_array()
+        .unwrap()
+        .clone();
+    let id = jr_append(&d, &params, "").as_i64().expect("an integer id");
+    assert_ne!(id, 0, "the URL add must be accepted");
+    t.join().unwrap();
+    let cat = d
+        .queue
+        .lock_ok()
+        .iter()
+        .find(|j| nzo_int(&j.lock_ok().nzo_id) == id)
+        .map(|j| j.lock_ok().category.clone());
+    drop(d);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(cat.as_deref(), Some("movies"));
+}
+
+/// AIU-06 (a): `config` lists the custom categories too, as the SAB
+/// facade's `get_cats` does, so an *arr's Test() finds a category made
+/// in the dashboard before any job has run under it.
+#[test]
+fn jr_config_lists_custom_categories() {
+    let dir = scratch("jrcfgcats");
+    let d = test_daemon(&dir);
+    let custom: nzbkit::categories::CustomCategory =
+        serde_json::from_value(json!({"slug": "anime", "name": "Anime"})).expect("category");
+    d.custom_categories.write().unwrap().push(custom);
+    let v = jr_config(&d, &mut None);
+    drop(d);
+    let _ = std::fs::remove_dir_all(&dir);
+    let names: Vec<&str> = v
+        .as_array()
+        .expect("an array")
+        .iter()
+        .filter(|e| {
+            e["Name"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("Category") && n.ends_with(".Name"))
+        })
+        .filter_map(|e| e["Value"].as_str())
+        .collect();
+    assert!(names.contains(&"anime"), "{names:?}");
+}

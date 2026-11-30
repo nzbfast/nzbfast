@@ -1274,3 +1274,148 @@ fn a_cancel_during_a_claimed_publish_takes_the_publish_as_the_answer() {
     assert!(repair_temps(&dir).is_empty(), "{:?}", repair_temps(&dir));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Sweep 18 Nov 2026 B121: one unrepairable volume in ANY group ended
+/// the RR pass for every group and vetoed the rung. A junk
+/// `aaa-proof.rar` sorting first left the release's volumes unread; one
+/// sorting after left them rewritten and then refused before the
+/// extraction ran. Either way a fully repairable release failed "could
+/// not save the set". Per-group now; the extraction's leftover judgement
+/// decides what the broken sibling means.
+#[test]
+fn a_broken_sibling_group_does_not_veto_a_repairable_set() {
+    for junk in ["aaa-proof.rar", "zzz-proof.rar"] {
+        let dir = temp_dir(&format!("b121-{junk}"));
+        let data = payload(100_000, 2246822519);
+        let vols = write_rr_set(&dir, &data);
+        damage(&vols[1]);
+        // `Rar!` magic so it reads as a volume, then nothing parseable.
+        let mut bytes = b"Rar!\x1a\x07\x01\x00".to_vec();
+        bytes.extend(std::iter::repeat_n(0xa5u8, 4096));
+        std::fs::write(dir.join(junk), &bytes).unwrap();
+        assert_the_fixture_is_really_damaged(&dir);
+        let mut all = vols.clone();
+        all.push(dir.join(junk));
+        let stats = rr_repair_volumes(&dir, &all, None, None, None);
+        assert_eq!(
+            stats.failed_groups, 1,
+            "{junk}: the junk set is the test: {stats:?}"
+        );
+        assert!(
+            stats.rewritten >= 1,
+            "{junk}: the release was repaired: {stats:?}"
+        );
+        assert!(!stats.no_set_saved(), "{junk}: {stats:?}");
+        // The rung end to end, on a freshly damaged copy.
+        damage(&vols[1]);
+        assert_eq!(
+            try_rar_rr_repair_hinted_why(&dir, None, None, None),
+            Ok(()),
+            "{junk}"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("inner/data.bin")).unwrap(),
+            data,
+            "{junk}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    // Control: the same two-group directory with the release damaged
+    // past its record still refuses.
+    let dir = temp_dir("b121-control");
+    let data = payload(100_000, 2246822519);
+    let vols = write_rr_set(&dir, &data);
+    damage_past_the_record(&vols[1]);
+    let mut bytes = b"Rar!\x1a\x07\x01\x00".to_vec();
+    bytes.extend(std::iter::repeat_n(0xa5u8, 4096));
+    std::fs::write(dir.join("aaa-proof.rar"), &bytes).unwrap();
+    assert!(try_rar_rr_repair_hinted_why(&dir, None, None, None).is_err());
+    assert!(!dir.join("inner").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sweep 18 Nov 2026 B118, the judgement half: the public `_why` form
+/// mapped the ladder's `Ok` to `Ok(())`, and the ladder answers `Ok` as
+/// soon as ANY group produced. A small sample whose damage the records
+/// repaired, beside a main set with no record that stayed damaged, read
+/// as repaired, and both engine callers settled the job Completed with
+/// the release still packed.
+#[test]
+fn the_public_rr_form_refuses_a_main_set_left_packed_beside_a_repaired_sample() {
+    let dir = temp_dir("b118-judge");
+    let data = payload(100_000, 2246822519);
+    let vols = rf::compressed_volume_set_with_recovery(
+        &[Member::unix(b"inner/data.bin", &data)],
+        64 * 1024,
+        None,
+    );
+    let mut main = Vec::new();
+    for (i, bytes) in vols.iter().enumerate() {
+        let p = dir.join(format!("main.part{:02}.rar", i + 1));
+        std::fs::write(&p, bytes).unwrap();
+        main.push(p);
+    }
+    damage(&main[1]);
+    let small = payload(4_000, 374761393);
+    let sample = dir.join("sample.rar");
+    std::fs::write(
+        &sample,
+        rf::compressed_archive_with_recovery(&[Member::unix(b"sample.bin", &small)], Some(20)),
+    )
+    .unwrap();
+    damage(&sample);
+    let got = try_rar_rr_repair_hinted_why(&dir, None, None, None);
+    assert!(
+        matches!(&got, Err(Some(w)) if w.contains("main")),
+        "a still-packed main set must not read as repaired: {got:?}"
+    );
+    // The sample DID unpack - the refusal is about the main set.
+    assert_eq!(std::fs::read(dir.join("sample.bin")).unwrap(), small);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sweep 18 Nov 2026 B118, the early-return half: with a sample beside
+/// the release, `first.is_ok()` ended the hinted rung before its second
+/// pass over the volumes the hint had (wrongly) vouched for, so the
+/// release stayed packed. The second pass runs now, and retries only
+/// what the first attempt left packed.
+#[test]
+fn a_wrong_hint_is_still_corrected_when_a_sample_unpacked_first() {
+    let dir = temp_dir("b118-hint");
+    let data = payload(100_000, 2246822519);
+    let vols = write_rr_set(&dir, &data);
+    damage(&vols[2]);
+    let small = payload(4_000, 374761393);
+    let sample = dir.join("sample.rar");
+    std::fs::write(
+        &sample,
+        rf::compressed_archive_with_recovery(&[Member::unix(b"sample.bin", &small)], Some(20)),
+    )
+    .unwrap();
+    // The hint vouches for EVERY release volume, the damaged one too.
+    let mut hint = DamageHint::default();
+    for v in &vols {
+        hint.insert(
+            v.file_name().unwrap().to_str().unwrap(),
+            size(v),
+            Vec::new(),
+        );
+    }
+    assert_eq!(
+        try_rar_rr_repair_hinted_why(&dir, None, Some(&hint), None),
+        Ok(())
+    );
+    assert_eq!(std::fs::read(dir.join("inner/data.bin")).unwrap(), data);
+    assert_eq!(std::fs::read(dir.join("sample.bin")).unwrap(), small);
+    let leftovers: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains("sample") && n != "sample.rar" && n != "sample.bin")
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "the sample is unpacked once: {leftovers:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

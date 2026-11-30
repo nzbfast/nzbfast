@@ -311,6 +311,12 @@ pub fn spawn_probe7z(daemon: &Arc<Daemon>, config: &std::path::Path) {
                 .map(|t| t.as_secs() as i64)
                 .unwrap_or(0);
             while tokens >= PROBE7Z_ARTICLES_MAX as f64 {
+                // The tick's gate is asked once; a burst must still stand
+                // down for a download that starts or an Offline pressed
+                // inside it (Gemini 4 sweep 10 Nov 2026, DT-26).
+                if d.offline.load(Ordering::Relaxed) || d.started_at.lock_ok().is_some() {
+                    break;
+                }
                 let Some(cand) =
                     d.with_index(|ix| ix.probe7z_pick(now, 1).ok()?.into_iter().next())
                 else {

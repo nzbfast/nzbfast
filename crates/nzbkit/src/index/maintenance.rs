@@ -5,6 +5,11 @@
 use super::claims::norm_msgid;
 use super::*;
 
+/// How long one [`Index::prune_size`] call may spend deleting. It runs on
+/// the writer after every gated group scan, so it gets the same order of
+/// budget the reapers do; what it leaves is picked up by the next scan.
+const PRUNE_SIZE_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// One member row of a split-container set, as `split_merge_group`
 /// reads it.
 struct SplitMember {
@@ -121,6 +126,18 @@ impl Index {
     ) -> rusqlite::Result<usize> {
         let name = name.trim();
         if name.is_empty() || !crate::release::stem_is_a_name(name) {
+            return Ok(0);
+        }
+        // A name the claims layer could never apply is no answer for a
+        // repost either: `identity::decide_name` refuses a path or a
+        // hidden-file name on every lookup, and filed at a strong tier
+        // it would block the weaker lanes that could answer properly.
+        // Guarded here rather than at each caller, the same rule
+        // `record_name_claim` applies (19 Nov 2026 sweep N-IDX-04).
+        if name.contains(['/', '\\'])
+            || name.starts_with('.')
+            || crate::release::sanitize_name(name).is_empty()
+        {
             return Ok(0);
         }
         let mut read = self
@@ -353,59 +370,109 @@ impl Index {
     /// scan re-adds the rest, so the cost is one sibling file, not the
     /// release. Returns rows removed.
     pub fn prune_size(&self, min: u64, max: u64) -> rusqlite::Result<usize> {
+        self.prune_size_until(min, max, std::time::Instant::now() + PRUNE_SIZE_BUDGET)
+    }
+
+    /// [`Self::prune_size`] against a caller's deadline. The remainder of
+    /// a prune that runs out of budget is left for the next call, which is
+    /// idempotent: the candidates are still out of bounds.
+    pub(super) fn prune_size_until(
+        &self,
+        min: u64,
+        max: u64,
+        deadline: std::time::Instant,
+    ) -> rusqlite::Result<usize> {
         // Set once an orphan sweep has completed on this index under the
         // current (transactional) shape - see the gate below.
         const ORPHAN_SWEEP_STAMP: &str = "orphan_sweep_done_v1";
-        // One transaction: releases.id has no AUTOINCREMENT, so SQLite
-        // reuses max(rowid)+1 - exactly the just-pruned oversize ids. As
-        // separate autocommit statements, a crash (or the n>0 gate)
-        // between delete and sweep left orphan files rows that the next
-        // ingest's recycled id ADOPTED: wrong counts/complete flag, and
-        // make_nzb synthesized an NZB from another release's segments.
-        let tx = self.db.unchecked_transaction()?;
-        let mut n = 0;
+        // CHUNKED, through the reapers' delete (bug sweep 18 Nov 2026,
+        // B054). This used to be one `DELETE ... WHERE total_bytes ...`
+        // per bound inside one transaction, with no row bound and no
+        // clock: setting a min_size gate on a multi-million-release
+        // index made the next group scan delete every match in ONE
+        // statement - minutes of held write lock at the ~0.3 ms a row
+        // schema.rs measures, past every other writer's 10 s
+        // busy_timeout. `prune_batch_until` sizes chunks to ~100 ms and
+        // reads the clock between them.
+        //
+        // It also deletes each chunk's `files` and `pre_corr` rows in
+        // the chunk's own transaction, which is what keeps the
+        // recycled-rowid hazard closed without the old single
+        // transaction: releases.id has no AUTOINCREMENT, so SQLite
+        // reuses max(rowid)+1 - exactly the just-pruned oversize ids -
+        // and an orphan files row left by a delete would be ADOPTED by
+        // the next ingest's recycled id (wrong counts, and make_nzb
+        // synthesizing another release's segments). No committed state
+        // here has such an orphan.
+        //
+        // The candidate reads are ranges on idx_rel_size, and LIMITed:
+        // the deadline stops the deletes long before this many rows on
+        // any real index, so a larger page would only be read and
+        // thrown away.
+        const PAGE: i64 = 20_000;
+        let mut n = 0usize;
+        let mut arms: Vec<(&str, i64)> = Vec::new();
         if max > 0 {
-            n += tx.execute("DELETE FROM releases WHERE total_bytes > ?1", [max as i64])?;
+            arms.push((
+                "SELECT id FROM releases WHERE total_bytes > ?1 LIMIT ?2",
+                max as i64,
+            ));
         }
         if min > 0 {
-            n += tx.execute(
-                "DELETE FROM releases WHERE total_bytes < ?1 AND NOT EXISTS (
+            arms.push((
+                "SELECT id FROM releases WHERE total_bytes < ?1 AND NOT EXISTS (
                      SELECT 1 FROM files WHERE release_id = releases.id
                      AND (CASE WHEN nsegs > 0 THEN nsegs
-                               ELSE seg_count(segments) END) < total_parts)",
-                [min as i64],
-            )?;
+                               ELSE seg_count(segments) END) < total_parts)
+                 LIMIT ?2",
+                min as i64,
+            ));
+        }
+        for (sql, bound) in arms {
+            let ids: Vec<i64> = self
+                .db
+                .prepare_cached(sql)?
+                .query_map(rusqlite::params![bound, PAGE], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let (removed, _, failed) = self.prune_batch_until_or_fail(&ids, deadline);
+            n += removed;
+            if let Some(e) = failed {
+                // Surfaced, as the single statement this replaced did;
+                // the chunks before it are committed and the next call
+                // resumes on the rest.
+                return Err(e);
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
         }
         // The sweep below is two anti-joins, and the `files` half reads
         // every row of the biggest table in the index (through
         // UNIQUE(release_id,filename), so an index walk rather than a
-        // table scan - still O(files)). It runs on the WRITER
-        // connection once per gated group scan, where the prune usually
-        // matches nothing, so gate it: sweep when this call deleted
-        // something, or when the stamp says no sweep has yet completed
-        // on this index.
+        // table scan - still O(files)). It is the ONE-TIME historical
+        // repair for orphans left behind by the autocommit era described
+        // above and by the n>0 gate that shipped with it, and the stamp
+        // records that it has run. It used to re-run whenever a call
+        // deleted something too, which was the O(files) walk on the
+        // writer after every pruning group scan; the chunked deletes
+        // above take their own children with them, so a deleting prune
+        // no longer has orphans of its own to sweep (B054).
         //
-        // That stamp is the crash recovery, not a substitute for it. It
-        // is written inside this same transaction as the sweep, so the
-        // only committed states are "swept and stamped" and "neither":
-        // a crash or a rollback anywhere in between leaves it absent and
-        // the next call sweeps unconditionally. The hazard the
-        // unconditional shape guarded needs an orphan to outlive a
-        // COMMITTED delete, and no state reachable from here has one
-        // without the stamp being missing too. Its absence on an
-        // existing index is also what buys the single historical-repair
-        // pass, for orphans left behind by the autocommit era described
-        // above (and by the n>0 gate that shipped with it).
-        let swept_before = tx
+        // The stamp is written inside the sweep's own transaction, so the
+        // only committed states are "swept and stamped" and "neither": a
+        // crash or a rollback anywhere in between leaves it absent and
+        // the next call sweeps again.
+        let swept_before = self
+            .db
             .query_row("SELECT 1 FROM kv WHERE k=?1", [ORPHAN_SWEEP_STAMP], |_| {
                 Ok(())
             })
             .optional()?
             .is_some();
-        if n == 0 && swept_before {
-            tx.commit()?;
-            return Ok(0);
+        if swept_before {
+            return Ok(n);
         }
+        let tx = self.db.unchecked_transaction()?;
         tx.execute(
             "DELETE FROM files WHERE release_id NOT IN (SELECT id FROM releases)",
             [],
@@ -462,11 +529,32 @@ impl Index {
     /// transaction. Files first so no orphan is left if we crash between;
     /// the `rel_fts_ad` trigger keeps FTS in sync on the releases delete.
     /// Returns rows removed from `releases`.
+    #[cfg(test)]
     pub(super) fn prune_batch(&self, ids: &[i64]) -> rusqlite::Result<usize> {
+        // The `Result` form, which the tests drive; the evictor calls
+        // `prune_batch_or_fail` so a failure after some progress still
+        // reports the rows that left.
+        //
         // Unbudgeted: the size-cap evictor re-measures the file between
         // batches and has to know the batch it asked for actually left.
+        // So a failed chunk is an ERROR here, not a short count: the
+        // evictor has no cursor to resume from, and swallowing it made a
+        // full disk or a busy writer read as "nothing more is removable"
+        // (bug sweep 18 Nov 2026, B058; a regression from b9fa0d1ab2).
+        let (removed, failed) = self.prune_batch_or_fail(ids);
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(removed),
+        }
+    }
+
+    /// [`Self::prune_batch`] that keeps the rows a failed run DID remove:
+    /// chunks before the failing one are committed, and a caller that
+    /// drops them on the error loses its own accounting of them.
+    pub(super) fn prune_batch_or_fail(&self, ids: &[i64]) -> (usize, Option<rusqlite::Error>) {
         let no_budget = std::time::Instant::now() + std::time::Duration::from_secs(86_400);
-        Ok(self.prune_batch_until(ids, no_budget).0)
+        let (removed, _, failed) = self.prune_batch_until_or_fail(ids, no_budget);
+        (removed, failed)
     }
 
     /// The same delete, bounded in TIME rather than in rows: chunked, with
@@ -492,6 +580,22 @@ impl Index {
         ids: &[i64],
         deadline: std::time::Instant,
     ) -> (usize, usize) {
+        let (removed, done, failed) = self.prune_batch_until_or_fail(ids, deadline);
+        if let Some(e) = failed {
+            // The reapers resume from their cursor, so a short count is
+            // all they need; the cause is still worth a line.
+            tracing::debug!(target: "index", "prune chunk failed, resuming later: {e}");
+        }
+        (removed, done)
+    }
+
+    /// [`Self::prune_batch_until`], also handing back the error that
+    /// stopped the run early, if one did.
+    fn prune_batch_until_or_fail(
+        &self,
+        ids: &[i64],
+        deadline: std::time::Instant,
+    ) -> (usize, usize, Option<rusqlite::Error>) {
         // What one chunk should take. Small enough that overshooting the
         // caller's deadline by a whole chunk is not worth noticing, large
         // enough that the per-transaction overhead stays in the noise.
@@ -510,11 +614,12 @@ impl Index {
         while done < ids.len() {
             let take = chunk.min(ids.len() - done);
             let started = std::time::Instant::now();
-            let Ok(n) = self.prune_chunk(&ids[done..done + take]) else {
+            let n = match self.prune_chunk(&ids[done..done + take]) {
+                Ok(n) => n,
                 // A busy or interrupted chunk stops the run rather than
                 // spinning on it: the ids are still there, and the caller's
                 // cursor has not moved past them.
-                break;
+                Err(e) => return (removed, done, Some(e)),
             };
             removed += n;
             done += take;
@@ -528,7 +633,7 @@ impl Index {
                 break;
             }
         }
-        (removed, done)
+        (removed, done, None)
     }
 
     /// One chunk of [`Self::prune_batch_until`], in one transaction.
@@ -1316,7 +1421,7 @@ impl Index {
                 // cluster key
                 // (research/SHATTER-FOLD-STARVATION-2026-09-01.md).
                 let unit = pace.unit_start();
-                let cands: Vec<String> = {
+                let mut cands: Vec<String> = {
                     let mut stmt = self.db.prepare_cached(
                         "SELECT DISTINCT stem FROM releases
                           WHERE id>?1 AND id<=?2 AND junk>=70 AND pre_title=''
@@ -1326,16 +1431,30 @@ impl Index {
                     stmt.query_map([cursor, hi], |r| r.get(0))?
                         .collect::<rusqlite::Result<_>>()?
                 };
-                pace.unit_end(unit);
+                // A read, not a unit of work: it must not spend the
+                // slice's guaranteed first fold (N-IDX-01).
+                pace.scan_end(unit);
+                // Stem order, so the resume point below means the same
+                // thing to the next call.
+                cands.sort_unstable();
+                let resume = self.fold_resume_get(SHATTER_RESUME, cursor);
+                let mut last_done: Option<String> = None;
                 for stem in cands {
+                    if resume.as_deref().is_some_and(|r| stem.as_str() <= r) {
+                        continue;
+                    }
                     if crate::release::stem_is_a_name(&stem) || !seen.insert(stem.clone()) {
+                        last_done = Some(stem);
                         continue;
                     }
                     if !pace.room() {
                         // No time for this stem's own first step. Same
                         // park as the deadline arm just below - the
                         // cursor stays at the substride start, so the
-                        // remainder is revisited.
+                        // remainder is revisited, from the resume point.
+                        if let Some(done) = &last_done {
+                            self.fold_resume_set(SHATTER_RESUME, cursor, done)?;
+                        }
                         break 'pass;
                     }
                     let (g, n, complete) = self.shatter_fold_stem(&stem, now, &pace)?;
@@ -1347,9 +1466,18 @@ impl Index {
                         // revisits the remainder (already-folded groups
                         // rescan to nothing) - advancing it would orphan
                         // the unfolded rows forever, since the cursor
-                        // never returns below its park.
+                        // never returns below its park. The resume point
+                        // stays BEFORE this stem, which is unfinished.
+                        if let Some(done) = &last_done {
+                            self.fold_resume_set(SHATTER_RESUME, cursor, done)?;
+                        }
                         break 'pass;
                     }
+                    // Fully handled, folded or refused: a singleton dark
+                    // stem refuses without changing a row, so without
+                    // this a sub-stride of them dearer than one slice
+                    // was re-walked from the top for ever (N-IDX-01).
+                    last_done = Some(stem);
                 }
                 // Clamp to the surviving maximum for the same
                 // delete-and-recreate interleaving `par2_sidecar_fold`
@@ -1359,6 +1487,7 @@ impl Index {
                         .query_row("SELECT COALESCE(MAX(id),0) FROM releases", [], |r| r.get(0))?;
                 cursor = hi.min(survived);
                 self.kv_set("shatter_fold_cursor", &cursor.to_string())?;
+                self.fold_resume_clear(SHATTER_RESUME)?;
                 // Caught up two ways, and the second one matters: `hi`
                 // reached the top this call started from, OR the rows above
                 // `hi` are GONE because this fold deleted them, so
@@ -1485,7 +1614,7 @@ impl Index {
         pace: &super::foldpace::FoldPace,
     ) -> rusqlite::Result<(usize, usize, bool)> {
         let unit = pace.unit_start();
-        let names: Vec<String> = {
+        let mut names: Vec<String> = {
             let mut stmt = self.db.prepare_cached(
                 "SELECT DISTINCT f.filename
                    FROM releases r JOIN files f ON f.release_id=r.id
@@ -1495,7 +1624,9 @@ impl Index {
             stmt.query_map([stem], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?
         };
-        pace.unit_end(unit);
+        // A read, not a unit of work (N-IDX-01).
+        pace.scan_end(unit);
+        names.sort_unstable();
         let (mut groups, mut folded) = (0usize, 0usize);
         for name in names {
             if !pace.room() {
@@ -1695,7 +1826,11 @@ impl Index {
             .into_iter()
             .filter(|m| absorbed.contains(&m.id))
             .collect();
-        let bytes: u64 = merged.values().map(|v| v.1).sum();
+        // The per-part counts are the raw, untrusted OVER (or spot NZB)
+        // figures the segments blob keeps; ingest caps the per-file total
+        // with `file_bytes`, and this third writer must too or one part
+        // at 2^63 stores a NEGATIVE size (bug sweep 18 Nov 2026, B056).
+        let bytes: i64 = super::ingest::file_bytes(merged.values().map(|v| v.1));
         let seg_blob = segcodec::encode(
             &merged
                 .iter()
@@ -1737,14 +1872,7 @@ impl Index {
         tx.execute(
             "UPDATE files SET total_parts=?2, bytes=?3, segments=?4, nsegs=?5
               WHERE release_id=?1 AND filename=?6",
-            rusqlite::params![
-                keep,
-                total_parts.max(need),
-                bytes as i64,
-                seg_blob,
-                nsegs,
-                fname
-            ],
+            rusqlite::params![keep, total_parts.max(need), bytes, seg_blob, nsegs, fname],
         )?;
         // Stale audit rows: fragment suggestions die with the rows,
         // and the kept row's were scored against one article's size.
@@ -1816,14 +1944,14 @@ impl Index {
               WHERE id=?1",
             rusqlite::params![
                 keep,
-                bytes as i64,
+                bytes,
                 nsegs >= need,
                 has_par2,
                 fp,
                 fs,
                 nsegs,
                 need,
-                junk_score(stem, &p, bytes, false),
+                junk_score(stem, &p, bytes as u64, false),
                 pmin,
                 pmax,
                 pck,
@@ -1989,23 +2117,7 @@ impl Index {
         loop {
             let hi = cursor.saturating_add(SUB_STRIDE).min(top);
             let ids: Vec<i64> = {
-                let mut stmt = self.db.prepare_cached(
-                    // first_seen (when WE indexed it) is the settle clock, not
-                    // first_posted (the post's own age). During history backfill
-                    // every post is old by definition, so gating only on
-                    // first_posted reaped releases still being assembled across
-                    // scan slices. Require BOTH: settled by post age AND known to
-                    // the index for the settle window.
-                    "SELECT id FROM releases
-                     WHERE id > ?1 AND id <= ?2
-                       AND junk >= 50 AND first_posted > 0 AND first_posted < ?3
-                       AND first_seen > 0 AND first_seen < ?3
-                       AND title_key NOT IN (SELECT key FROM wall_hidden)
-                       AND EXISTS (SELECT 1 FROM files f
-                                   WHERE f.release_id = releases.id
-                                     AND (CASE WHEN f.nsegs > 0 THEN f.nsegs
-                                               ELSE seg_count(f.segments) END) < f.total_parts)",
-                )?;
+                let mut stmt = self.db.prepare_cached(PRUNE_STALE_PARTIALS_SQL)?;
                 stmt.query_map([cursor, hi, cutoff], |r| r.get(0))?
                     .collect::<rusqlite::Result<_>>()?
             };
@@ -2502,3 +2614,36 @@ impl Index {
 
 #[cfg(test)]
 mod tests;
+
+/// [`Index::prune_stale_partials`]'s selection, one copy for the call
+/// site and `plan_tests` both.
+///
+/// `first_seen` (when WE indexed it) is the settle clock, not
+/// `first_posted` (the post's own age). During history backfill every
+/// post is old by definition, so gating only on `first_posted` reaped
+/// releases still being assembled across scan slices. Require BOTH:
+/// settled by post age AND known to the index for the settle window.
+///
+/// `NOT INDEXED` and `ORDER BY id` are both load-bearing (19 Nov 2026
+/// sweep N-IDX-02). Once `deep_stats` has given `idx_rel_seen` and
+/// `idx_rel_posted` stat4 histograms - and a rowid key never has one -
+/// the planner prefers a time index over the rowid range whenever the
+/// `< cutoff` band is narrow, which makes every 8,000-id stride walk the
+/// whole band and returns the ids in time order, so the reaper's
+/// "park on the last id that went" cursor skips the unvisited tail.
+/// `NOT INDEXED` only suppresses indexes on `releases` itself; the
+/// subqueries keep their own indexes on `wall_hidden` and `files`.
+pub(crate) const PRUNE_STALE_PARTIALS_SQL: &str = "SELECT id FROM releases NOT INDEXED
+     WHERE id > ?1 AND id <= ?2
+       AND junk >= 50 AND first_posted > 0 AND first_posted < ?3
+       AND first_seen > 0 AND first_seen < ?3
+       AND title_key NOT IN (SELECT key FROM wall_hidden)
+       AND EXISTS (SELECT 1 FROM files f
+                   WHERE f.release_id = releases.id
+                     AND (CASE WHEN f.nsegs > 0 THEN f.nsegs
+                               ELSE seg_count(f.segments) END) < f.total_parts)
+     ORDER BY id";
+
+/// `shatter_fold`'s resume point inside a parked sub-stride: the last
+/// stem it fully handled. See `foldpace`'s `fold_resume_get`.
+const SHATTER_RESUME: &str = "shatter_fold_resume";

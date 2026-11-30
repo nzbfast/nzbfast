@@ -56,7 +56,9 @@ pub struct FileSlot {
     /// itself did not write. `get::workers::clamp_to_declared_size`
     /// falls back to it when an article's `=ybegin size=` is contradicted
     /// by that same article's `=ypart` range (TODO 118.2: a poster seen
-    /// 20 Sep 2026 writes a fresh random `size=` on every article).
+    /// 20 Sep 2026 writes a fresh random `size=` on every article), and
+    /// since 30 Nov 2026 caps even a consistent `size=` at twice it, so a
+    /// part declaring a terabyte range is not written a terabyte in.
     pub posted_bytes: u64,
     pub remaining: std::sync::atomic::AtomicUsize,
     pub missing: std::sync::atomic::AtomicUsize,

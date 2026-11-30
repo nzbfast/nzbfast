@@ -466,13 +466,22 @@ async fn unauthenticated_stream_cannot_start_parked_job() {
             assert!(head.contains("401"), "{bad} was not refused: {head}");
         }
         // The no-id playlist is "whatever is downloading now", not a job:
-        // no token opens it. (`/m3u/` normalizes to `/m3u`, which is a
-        // 404; `/m3u//` is the spelling that really reaches the handler
-        // with an empty id, which is the guard being pinned.)
-        let (head, _) = http_raw(port, &format!("/m3u//?t={tok}"), "");
+        // no token opens it. `/m3u/` and `/m3u` both reach the empty-id
+        // handler (the router trims the trailing slash, and until 30 Nov
+        // 2026 routed neither spelling, so only `/m3u//` got in); a 401
+        // from each is the guard being pinned, and the keyed control
+        // below proves the handler, not a 404, answered.
+        for spelling in ["/m3u/", "/m3u"] {
+            let (head, _) = http_raw(port, &format!("{spelling}?t={tok}"), "");
+            assert!(
+                head.contains("401"),
+                "a job token opened the no-id playlist at {spelling}: {head}"
+            );
+        }
+        let (head, _) = http_raw(port, "/m3u/?apikey=sesame", "");
         assert!(
-            head.contains("401"),
-            "a job token opened the no-id playlist: {head}"
+            head.contains("200"),
+            "the keyed no-id playlist was not reached: {head}"
         );
 
         // The tokened URL is the play trigger: fire it (the response only

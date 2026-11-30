@@ -33,9 +33,9 @@ encoder_*.cc not compiled) — we only need decode + CRC.
 
 Local patches
 -------------
-The tree is NO LONGER a pristine snapshot. Two defects are patched in
-place, across four files, and a re-sync must re-apply both or re-check
-that upstream has fixed them:
+The tree is NO LONGER a pristine snapshot. Three defects are patched in
+place, across six files, and a re-sync must re-apply all three or
+re-check that upstream has fixed them:
 
 - src/decoder_neon64.cc and src/decoder_neon.cc, 2 Sep 2026. Both ARM
   decode kernels loaded a whole 16-byte vector (`vld1q_u8` /
@@ -95,6 +95,28 @@ that upstream has fixed them:
   each case at the END of its own heap block; it runs on the x86 CI
   runners and pins every kernel that runner can reach. NOT yet reported
   upstream.
+
+- src/platform.cc (cpu_supports_neon, cpu_supports_rvv) and src/crc.cc
+  (the FreeBSD/OpenBSD getauxval shim), 10 Nov 2026. All three called
+  `elf_aux_info` into an UNINITIALISED stack `unsigned long` and ignored
+  its return, so a failed call left stack garbage as the HWCAP mask and
+  could select a SIMD kernel the CPU lacks. Each is now zero-initialised
+  and reads 0 (no feature) on a nonzero return. FreeBSD/OpenBSD ARM and
+  RISC-V only, none of which this fleet builds; syntax only, not run.
+  Gemini4 sweep VC-21. NOT yet reported upstream.
+
+  Its neighbour, NOT patched here: the SSE and AVX2 decoders' compress
+  step (`decoder_sse_base.h`, `decoder_avx2_base.h`) does `p -= popcnt`
+  before adding the store offset back, which on chunk 0 FORMS a pointer
+  up to 64 bytes before `dest` (C++ pointer-arithmetic UB, though never
+  dereferenced there). Gemini4 sweep VC-22 was deferred: the equivalent
+  monotonic rewrite touches every x86 kernel variant, and none of the
+  AVX2/VBMI2 paths can be run on the arm64 dev boxes to prove it.
+
+  The Rust side owns the matching LLP64 bound: the kernels compute in
+  `long`, 32 bits on 64-bit Windows, so `yenc_simd.rs` hands them at most
+  `KERNEL_MAX_LEN` (1 GiB) per call - `crc32_raw` in chained pieces, and a
+  longer article body goes to the scalar oracle (VC-20).
 
 Pruned: nothing beyond the .git/.github metadata. The tree is small (~950 KB);
 tool/ (CLI + bench sources, not compiled by us) and crcutil-1.0/ were kept.

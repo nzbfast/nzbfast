@@ -111,7 +111,11 @@ impl RefinedTcpStream {
     {
         let stream: Stream = stream.into();
 
-        let (read, write) = (stream.try_split()?, stream);
+        // nzbfast patch 22: the READ half keeps the accepted handle and the
+        // write half takes the dup, so a [`Connection::share`] of the accepted
+        // socket is a handle on exactly what the reads block in (the drain's
+        // timeout clamp, patch 15).
+        let (write, read) = (stream.try_split()?, stream);
 
         let read = RefinedTcpStream {
             stream: read,
@@ -164,5 +168,65 @@ impl Write for RefinedTcpStream {
 
     fn flush(&mut self) -> IoResult<()> {
         self.stream.flush()
+    }
+}
+
+/// nzbfast patch 22: the drop-drain clamps `SO_RCVTIMEO` through a handle taken
+/// at accept, and that only bounds anything if it is the handle the READ half
+/// blocks in. On Windows a dup is not (windows-unit, 18 Nov 2026: the 2 s drain
+/// bound held for 30 s), so the read half must keep the accepted handle.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{TcpListener, TcpStream};
+    use std::time::{Duration, Instant};
+
+    fn accepted() -> (Connection, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (sock, _) = l.accept().unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        (Connection::from(sock), peer)
+    }
+
+    impl RefinedTcpStream {
+        fn raw_handle(&self) -> u64 {
+            match &self.stream {
+                Stream::Http(c) => c.raw_handle(),
+                #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
+                Stream::Https(_) => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn the_read_half_is_the_handle_a_share_taken_at_accept_names() {
+        let (sock, _peer) = accepted();
+        let drain = sock.share();
+        let (read, write) = RefinedTcpStream::new(sock).unwrap();
+        assert_eq!(read.raw_handle(), drain.raw_handle());
+        assert_ne!(write.raw_handle(), drain.raw_handle());
+    }
+
+    /// The behaviour that handle identity buys, on every platform: a short
+    /// timeout set through the share bounds a read on the read half against a
+    /// peer that sends nothing.
+    #[test]
+    fn a_timeout_set_through_the_share_bounds_the_read_half() {
+        let (sock, _peer) = accepted();
+        let drain = sock.share();
+        let (mut read, _write) = RefinedTcpStream::new(sock).unwrap();
+        drain
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let t = Instant::now();
+        let mut buf = [0u8; 16];
+        assert!(read.read(&mut buf).is_err(), "a silent peer sent nothing");
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "the read waited {:?}: the clamp missed the read half",
+            t.elapsed()
+        );
     }
 }

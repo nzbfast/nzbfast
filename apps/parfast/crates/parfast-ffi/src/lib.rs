@@ -51,6 +51,175 @@ use parfast_session::settings::{PostQueueAction, Settings};
 pub struct pf_session {
     session: Session,
     last_error: Mutex<Option<(String, String)>>,
+    /// Where the host's wake lives, and the fence that makes REMOVING it
+    /// mean something; see [`WakeSlot`].
+    wake: Arc<WakeSlot>,
+}
+
+/// The host's current wake, and how many calls into it are in flight.
+///
+/// The session rings a wake OUTSIDE its own lock (a handler may call
+/// straight back in), so a ring that read the callback just before the
+/// host removed it still ran it AFTER `pf_session_set_wake(s, NULL, ..)`
+/// returned - into a context, or on Windows a marshalled delegate, the
+/// host had every right to have released by then (Gemini 4 sweep PF-15).
+/// Every ring goes through [`WakeSlot::ring`], and every CHANGE
+/// ([`WakeSlot::set`], removal or replacement) waits for the calls already
+/// inside the PREVIOUS callback to come out.
+///
+/// # Replacement is a fence too, and two removers do not wait on each other
+///
+/// Until the Mythos sweep of 18 Nov 2026 (G-F14) only removal waited, while
+/// the header promised `ctx` need only live "until the wake is replaced":
+/// a ring that had copied the old pair still called it after
+/// `pf_session_set_wake(s, f2, ctx2)` returned. And two threads each
+/// removing the wake from inside their own callback each waited for the
+/// other's call to finish, forever. So every installation has a
+/// GENERATION, a ring counts itself against the generation it called, and
+/// a change waits only for calls of earlier generations - so a stream of
+/// new rings cannot starve it. A change made from INSIDE a callback does
+/// not wait for calls whose thread is itself parked in a change (that is
+/// the cycle); a change made from outside every callback waits for all of
+/// them ([`WakeState::busy`]). A call that changes the wake FROM INSIDE its own
+/// callback cannot wait for itself, so it waits for the others; it is
+/// therefore not a fence against the call it is made from, which the
+/// header says.
+struct WakeSlot {
+    state: Mutex<WakeState>,
+    idle: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct WakeState {
+    current: Option<(extern "C" fn(*mut std::ffi::c_void), WakeCtx)>,
+    /// The generation `current` was installed as.
+    generation: u64,
+    /// Calls inside a callback right now, by the generation they called.
+    in_flight: std::collections::BTreeMap<u64, usize>,
+    /// Of those, the calls whose thread is parked inside [`WakeSlot::set`]
+    /// right now, by generation. Such a call cannot come out until that
+    /// `set` returns, so no other `set` waits for it.
+    parked: std::collections::BTreeMap<u64, usize>,
+}
+
+impl WakeState {
+    /// Calls of generation `<= upto` a `set` must still wait for.
+    ///
+    /// ONLY A CALLER THAT IS ITSELF PARKED may skip the parked calls. A
+    /// parked call is a callback that will run MORE host code once its own
+    /// `set` returns, so a host thread outside every callback that skipped
+    /// it returned while that callback was still using the old `ctx`: C in
+    /// a slow callback, B changing the wake from inside the callback and
+    /// parked on C, then A outside calling `set(None)` - when C finished,
+    /// A returned beside B's still-running callback (reproduced 27 times
+    /// in 30 by the Mythos sweep's reviewer). Skipping is only needed to
+    /// break the cycle between callers that are each inside a callback,
+    /// which is why it is allowed exactly there.
+    fn busy(&self, upto: u64, caller_parked: bool) -> usize {
+        let sum = |m: &std::collections::BTreeMap<u64, usize>| -> usize {
+            m.range(..=upto).map(|(_, n)| *n).sum()
+        };
+        let parked = if caller_parked { sum(&self.parked) } else { 0 };
+        sum(&self.in_flight).saturating_sub(parked)
+    }
+}
+
+fn bump(m: &mut std::collections::BTreeMap<u64, usize>, generation: u64, up: bool) {
+    let n = m.entry(generation).or_insert(0);
+    if up {
+        *n += 1;
+    } else {
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            m.remove(&generation);
+        }
+    }
+}
+
+thread_local! {
+    /// The wake calls this thread is inside right now, each as the SLOT it
+    /// belongs to (its address) and its generation. The slot is what makes
+    /// a generation mean anything: two sessions number their generations
+    /// independently, so a bare number let a thread inside session A's
+    /// call pass for one of session B's parked calls and skip B's fence
+    /// (19 Nov 2026 sweeps N-APP-05 / F27). The address cannot be reused
+    /// under a live entry: `pf_session_set_wake` and every ring hold an
+    /// `Arc<WakeSlot>` for the whole call.
+    static IN_WAKE: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl WakeSlot {
+    fn new() -> Arc<WakeSlot> {
+        Arc::new(WakeSlot {
+            state: Mutex::new(WakeState::default()),
+            idle: std::sync::Condvar::new(),
+        })
+    }
+
+    /// This slot's identity in `IN_WAKE`: its address.
+    fn id(&self) -> usize {
+        std::ptr::from_ref(self).addr()
+    }
+
+    fn ring(&self) {
+        let (target, generation) = {
+            let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let Some((f, ctx)) = g.current.as_ref() else {
+                return;
+            };
+            let target = (*f, WakeCtx(ctx.ptr()));
+            let generation = g.generation;
+            bump(&mut g.in_flight, generation, true);
+            (target, generation)
+        };
+        IN_WAKE.with(|v| v.borrow_mut().push((self.id(), generation)));
+        (target.0)(target.1.ptr());
+        IN_WAKE.with(|v| {
+            v.borrow_mut().pop();
+        });
+        let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        bump(&mut g.in_flight, generation, false);
+        self.idle.notify_all();
+    }
+
+    /// Install `to`, or remove the wake with `None`, and return only once
+    /// no OTHER thread is still inside a callback installed before it
+    /// (other than one parked in a `set` of its own, and that exception
+    /// only for a caller that is inside a callback too).
+    ///
+    /// "Inside a callback" means one of THIS slot's. A caller inside
+    /// another session's callback waits like any outside caller, which is
+    /// what the fence promises; the one shape that costs is two sessions'
+    /// callbacks each changing the OTHER's wake at the same moment, which
+    /// waits forever where it used to return beside a running callback.
+    fn set(&self, to: Option<(extern "C" fn(*mut std::ffi::c_void), WakeCtx)>) {
+        // Only THIS slot's calls: a call of another slot's is not one this
+        // fence may skip (N-APP-05).
+        let id = self.id();
+        let mine: Vec<u64> = IN_WAKE.with(|v| {
+            v.borrow()
+                .iter()
+                .filter(|(slot, _)| *slot == id)
+                .map(|(_, g)| *g)
+                .collect()
+        });
+        let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        g.current = to;
+        let upto = g.generation;
+        g.generation += 1;
+        for &m in &mine {
+            bump(&mut g.parked, m, true);
+        }
+        // A waiter elsewhere may have been waiting on exactly the calls
+        // this thread has just parked.
+        self.idle.notify_all();
+        while g.busy(upto, !mine.is_empty()) > 0 {
+            g = self.idle.wait(g).unwrap_or_else(|p| p.into_inner());
+        }
+        for &m in &mine {
+            bump(&mut g.parked, m, false);
+        }
+    }
 }
 
 /// The host's wake function: no arguments but its own context, no
@@ -210,6 +379,15 @@ pub unsafe extern "C" fn pf_session_new(settings_json: *const c_char) -> *mut pf
         // corrupt preferences file must not be an app that will not
         // launch. The defaults are used instead.
         let settings = text.and_then(|t| Settings::from_json(t).ok());
+        // The host's open-file soft limit, raised toward the hard one as
+        // the `parfast` CLI and `nzbfast` do at startup. A GUI launched by
+        // launchd starts at 256, and a repair's patch pass holds a
+        // descriptor per damaged member at once, so a release of a few
+        // hundred damaged volumes failed "Too many open files" (18 Nov
+        // 2026 Mythos sweep B030). Here, at the one door every host
+        // enters through, and not in `Session::new`, which the core's
+        // own tests build by the hundred. Nothing on Windows.
+        nzbkit::disk::raise_fd_limit();
         Some(Session::new(settings))
     }) else {
         return std::ptr::null_mut();
@@ -217,6 +395,7 @@ pub unsafe extern "C" fn pf_session_new(settings_json: *const c_char) -> *mut pf
     let handle = Box::new(pf_session {
         session,
         last_error: Mutex::new(None),
+        wake: WakeSlot::new(),
     });
     // SAFETY note for readers: this is a plain leak of a Box, undone by
     // `pf_session_free`. No `unsafe` is needed for it.
@@ -239,6 +418,11 @@ pub unsafe extern "C" fn pf_session_free(s: *mut pf_session) {
     // `pf_session_new`, has not been freed, and that no other thread is
     // using it - which is what makes reclaiming the Box sound.
     let handle = unsafe { Box::from_raw(s) };
+    // The wake goes FIRST and is fenced: a worker outlives the session
+    // (this frees, it does not join), and its next ring must not reach
+    // the host's context after this call returns (PF-15).
+    handle.session.set_wake(None);
+    handle.wake.set(None);
     // Contained: the session's `Drop` writes the queue store one last
     // time, and I/O is exactly where an unexpected panic would come from.
     // The handle is gone either way, so there is no session to record it
@@ -247,6 +431,11 @@ pub unsafe extern "C" fn pf_session_free(s: *mut pf_session) {
 }
 
 /// Install the wake callback. Pass a NULL `f` to remove it.
+///
+/// Replacing or removing the wake is a FENCE: this returns only once no
+/// other thread is still inside the callback it replaced, so the old
+/// `ctx` may be released the moment it returns. A call made from inside
+/// the callback does not wait for that same call.
 ///
 /// # Safety
 /// `s` is a live session. `f`, if non-null, is a valid function
@@ -263,12 +452,14 @@ pub unsafe extern "C" fn pf_session_set_wake(
         return;
     };
     match f {
-        None => h.session.set_wake(None),
+        None => {
+            h.session.set_wake(None);
+            h.wake.set(None);
+        }
         Some(f) => {
-            let ctx = WakeCtx(ctx);
-            h.session.set_wake(Some(Arc::new(move || {
-                f(ctx.ptr());
-            })));
+            h.wake.set(Some((f, WakeCtx(ctx))));
+            let slot = Arc::clone(&h.wake);
+            h.session.set_wake(Some(Arc::new(move || slot.ring())));
         }
     }
 }
@@ -630,8 +821,15 @@ pub unsafe extern "C" fn pf_plan_preview(
         return std::ptr::null_mut();
     };
     contain(Some(h), std::ptr::null_mut(), || {
-        match planner::preview(&spec) {
-            Ok(p) => out(serde_json::to_string(&p).unwrap_or_else(|_| "{}".to_string())),
+        // Under the SESSION'S settings, so the volumes the pane lists are
+        // priced under the memory budget the job will run under rather
+        // than whatever the last job published (Mythos sweep M42, G-F6).
+        match planner::preview_under(&spec, &h.session.settings()) {
+            Ok(mut p) => {
+                // Clamped to what the hosts decode (N-APP-04).
+                p.bound_for_wire();
+                out(serde_json::to_string(&p).unwrap_or_else(|_| "{}".to_string()))
+            }
             Err(e) => {
                 h.fail(e.code, e.message);
                 std::ptr::null_mut()
@@ -912,6 +1110,197 @@ mod tests {
         s
     }
 
+    /// Gemini 4 sweep PF-15: removing the wake waits for a call already
+    /// inside it, so a host may release the context the moment
+    /// `pf_session_set_wake(s, NULL, ..)` returns. A callback that removes
+    /// its own wake does not wait for itself.
+    #[test]
+    fn removing_the_wake_fences_a_call_in_flight() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        static ENTERED: AtomicBool = AtomicBool::new(false);
+        static LEFT: AtomicBool = AtomicBool::new(false);
+        extern "C" fn slow(_ctx: *mut std::ffi::c_void) {
+            ENTERED.store(true, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            LEFT.store(true, Ordering::SeqCst);
+        }
+        let slot = WakeSlot::new();
+        slot.set(Some((slow, WakeCtx(std::ptr::null_mut()))));
+        let ringer = Arc::clone(&slot);
+        let t = std::thread::spawn(move || ringer.ring());
+        while !ENTERED.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        slot.set(None);
+        assert!(LEFT.load(Ordering::SeqCst), "set(None) returned mid-call");
+        t.join().unwrap();
+
+        static SLOT: std::sync::OnceLock<Arc<WakeSlot>> = std::sync::OnceLock::new();
+        static RAN: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn removes_itself(_ctx: *mut std::ffi::c_void) {
+            RAN.fetch_add(1, Ordering::SeqCst);
+            SLOT.get().unwrap().set(None);
+        }
+        let own = SLOT.get_or_init(WakeSlot::new);
+        own.set(Some((removes_itself, WakeCtx(std::ptr::null_mut()))));
+        own.ring();
+        own.ring();
+        assert_eq!(
+            RAN.load(Ordering::SeqCst),
+            1,
+            "removed, so the second ring is silent"
+        );
+    }
+
+    /// Mythos sweep 18 Nov 2026, G-F14: REPLACING the wake is a fence over
+    /// the old callback, as removing it is. The header lets a host release
+    /// the old `ctx` once the replacement returns, and a ring that had
+    /// copied the old pair used to run it after that.
+    #[test]
+    fn replacing_the_wake_fences_a_call_in_flight() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static ENTERED: AtomicBool = AtomicBool::new(false);
+        static LEFT: AtomicBool = AtomicBool::new(false);
+        extern "C" fn slow(_ctx: *mut std::ffi::c_void) {
+            ENTERED.store(true, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            LEFT.store(true, Ordering::SeqCst);
+        }
+        extern "C" fn quick(_ctx: *mut std::ffi::c_void) {}
+        let slot = WakeSlot::new();
+        slot.set(Some((slow, WakeCtx(std::ptr::null_mut()))));
+        let ringer = Arc::clone(&slot);
+        let t = std::thread::spawn(move || ringer.ring());
+        while !ENTERED.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        slot.set(Some((quick, WakeCtx(std::ptr::null_mut()))));
+        assert!(
+            LEFT.load(Ordering::SeqCst),
+            "the replacement returned while the old callback was still running"
+        );
+        t.join().unwrap();
+        // And a ring after the replacement runs the new function, which a
+        // fence that waited on EVERY call (not just the old generation's)
+        // would also get right but could be starved by.
+        slot.ring();
+    }
+
+    /// The review of the Mythos sweep's M54: a host thread OUTSIDE every
+    /// callback waits even for a call that is parked in a change of its
+    /// own, because that call runs more host code once its change returns.
+    /// C sits in a slow callback; B changes the wake from inside the
+    /// callback and parks on C; A, outside, removes the wake. A must not
+    /// return before B's callback has finished with the old `ctx`.
+    #[test]
+    fn a_removal_from_outside_waits_for_a_callback_parked_in_its_own_change() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        static SLOT: std::sync::OnceLock<Arc<WakeSlot>> = std::sync::OnceLock::new();
+        static ENTERED: AtomicUsize = AtomicUsize::new(0);
+        static B_PARKING: AtomicBool = AtomicBool::new(false);
+        static B_DONE: AtomicBool = AtomicBool::new(false);
+        extern "C" fn f1(_ctx: *mut std::ffi::c_void) {
+            if ENTERED.fetch_add(1, Ordering::SeqCst) == 0 {
+                // C: slow, so B parks on it.
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            } else {
+                // B: changes the wake from inside, then keeps using ctx.
+                B_PARKING.store(true, Ordering::SeqCst);
+                SLOT.get().unwrap().set(None);
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                B_DONE.store(true, Ordering::SeqCst);
+            }
+        }
+        let slot = SLOT.get_or_init(WakeSlot::new);
+        slot.set(Some((f1, WakeCtx(std::ptr::null_mut()))));
+        let c = std::thread::spawn(|| SLOT.get().unwrap().ring());
+        while ENTERED.load(Ordering::SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        let b = std::thread::spawn(|| SLOT.get().unwrap().ring());
+        while !B_PARKING.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        // Let B reach its wait inside `set`.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        slot.set(None);
+        assert!(
+            B_DONE.load(Ordering::SeqCst),
+            "the removal returned while a parked callback was still running"
+        );
+        c.join().unwrap();
+        b.join().unwrap();
+    }
+
+    /// Mythos sweep 18 Nov 2026, G-F14: two threads each removing the wake
+    /// from inside their own callback do not wait on each other. Each one's
+    /// call is parked in its own removal, so neither can finish first, and
+    /// the old fence waited for the other's call forever.
+    #[test]
+    fn two_callbacks_removing_the_wake_at_once_do_not_deadlock() {
+        static SLOT: std::sync::OnceLock<Arc<WakeSlot>> = std::sync::OnceLock::new();
+        static BOTH_IN: std::sync::Barrier = std::sync::Barrier::new(2);
+        extern "C" fn removes(_ctx: *mut std::ffi::c_void) {
+            // Both rings are inside the callback before either removes.
+            BOTH_IN.wait();
+            SLOT.get().unwrap().set(None);
+        }
+        let slot = SLOT.get_or_init(WakeSlot::new);
+        slot.set(Some((removes, WakeCtx(std::ptr::null_mut()))));
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..2 {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                SLOT.get().unwrap().ring();
+                let _ = tx.send(());
+            });
+        }
+        for _ in 0..2 {
+            rx.recv_timeout(std::time::Duration::from_secs(10))
+                .expect("two self-removing callbacks deadlocked");
+        }
+    }
+
+    /// 19 Nov 2026 sweeps N-APP-05 / F27: a thread inside ONE slot's
+    /// callback that changes ANOTHER slot's wake waits for that other
+    /// slot's call in flight. `IN_WAKE` held bare generations, so a thread
+    /// inside A's generation-1 call removing B's wake counted itself as one
+    /// of B's parked generation-1 calls and returned at once, beside B's
+    /// callback still running on the old `ctx`.
+    #[test]
+    fn a_callback_of_one_slot_changing_another_slot_waits_for_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static A: std::sync::OnceLock<Arc<WakeSlot>> = std::sync::OnceLock::new();
+        static B: std::sync::OnceLock<Arc<WakeSlot>> = std::sync::OnceLock::new();
+        static B_ENTERED: AtomicBool = AtomicBool::new(false);
+        static B_LEFT: AtomicBool = AtomicBool::new(false);
+        static SAW_B_LEFT: AtomicBool = AtomicBool::new(false);
+        extern "C" fn slow_b(_ctx: *mut std::ffi::c_void) {
+            B_ENTERED.store(true, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            B_LEFT.store(true, Ordering::SeqCst);
+        }
+        extern "C" fn a_removes_b(_ctx: *mut std::ffi::c_void) {
+            B.get().unwrap().set(None);
+            SAW_B_LEFT.store(B_LEFT.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+        let a = A.get_or_init(WakeSlot::new);
+        let b = B.get_or_init(WakeSlot::new);
+        // Both slots at the same generation, which is the collision.
+        a.set(Some((a_removes_b, WakeCtx(std::ptr::null_mut()))));
+        b.set(Some((slow_b, WakeCtx(std::ptr::null_mut()))));
+        let t = std::thread::spawn(|| B.get().unwrap().ring());
+        while !B_ENTERED.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        a.ring();
+        assert!(
+            SAW_B_LEFT.load(Ordering::SeqCst),
+            "removing B's wake from inside A's callback returned while B's ran"
+        );
+        t.join().unwrap();
+    }
+
     /// A panic inside a call is an error answer, never an abort - and
     /// it says `internal`, so a host can tell it from a refusal.
     #[test]
@@ -919,6 +1308,7 @@ mod tests {
         let h = pf_session {
             session: Session::new(None),
             last_error: Mutex::new(None),
+            wake: WakeSlot::new(),
         };
         let got = contain(Some(&h), PF_ERR_REFUSED, || -> i32 {
             panic!("a deliberate test panic")

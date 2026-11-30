@@ -39,7 +39,11 @@
 //!
 //! Root only: pool files are the root's slots. A nested chase charges
 //! the same chain budget, and the root slots feeding it are what park -
-//! its holds are counted, its group is found through the child.
+//! its holds are counted, its group is found through the child. That
+//! park is taken only while the chase PROGRESS trim is on, because the
+//! re-evaluation's trim above reaches this level's chases and not a
+//! child's: with nothing to release the nested holds, a park only
+//! throttles (see `chased_root_slots`).
 
 use super::*;
 use crate::sync::MutexExt;
@@ -205,7 +209,23 @@ impl Extractor {
 
     /// Root slots whose articles feed a live chase: every slot of a
     /// group with a RAR chase or in 7z chase mode, and every slot of a
-    /// group whose routed inner files feed a chasing child.
+    /// group whose routed inner files feed a chasing child - the last
+    /// only while the chase PROGRESS trim is on.
+    ///
+    /// A park is only worth its throttle while something releases the
+    /// holds as the engine advances, which is what refreshes the
+    /// allowance. At this level that is `trim_live_chases` in
+    /// `park_reeval`; for a CHILD's chase it is the child's own progress
+    /// pass, and nothing else - `trim_live_chases` walks this level's
+    /// chases only, and the child's `chase_span` trims only on a breach.
+    /// With the progress trim off (the shipped default) a parked nested
+    /// set therefore saw its holds rise to 7/8 of the cap, its allowance
+    /// fall to zero, and its last eighth arrive one article at a time
+    /// until the breach trim ran, cycle after cycle (Mythos B042) - for
+    /// no saving at all: `research/NESTED-CHASE-HOLDS-2026-09-20.md`
+    /// measured park-on against `NZBFAST_NO_HOLDS_PARK=1` on this shape
+    /// at the same holds peak, forfeit and disk, the chase worker taking
+    /// twice as long.
     fn chased_root_slots(inner: &Inner) -> Vec<usize> {
         let mut out: Vec<usize> = Vec::new();
         for g in inner.groups.values() {
@@ -217,6 +237,8 @@ impl Extractor {
                     .iter()
                     .any(|&s| matches!(inner.slots[s].mode, SlotMode::SevenZ));
             let via_child = !own
+                && inner.rar_trim_on
+                && inner.chase_progress_trim_on
                 && !g.routed.is_empty()
                 && inner.child.as_ref().is_some_and(|c| {
                     let routed: Vec<usize> = g.routed.values().copied().collect();

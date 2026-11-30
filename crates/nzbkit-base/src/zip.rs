@@ -678,6 +678,9 @@ pub(crate) const METHOD_BZIP2: u16 = 12;
 /// decoding it costs no new code in the binary that was not there
 /// already.
 pub(crate) const METHOD_LZMA: u16 = 14;
+/// WinZip AE (method 99): the entry is AES-encrypted and its REAL
+/// compression method lives in the 0x9901 extra field.
+pub(crate) const METHOD_WINZIP_AES: u16 = 99;
 
 /// The largest LZMA dictionary a zip entry may declare. The field is a
 /// hostile u32 from a downloaded header, so an absurd declaration is
@@ -738,6 +741,24 @@ pub fn method_supported(m: u16) -> bool {
 pub(crate) fn lzma_window_bytes(dict_size: u32, uncompressed_size: u64) -> u64 {
     let eff = dict_size.min(u32::try_from(uncompressed_size).unwrap_or(u32::MAX));
     (u64::from(eff).max(4096) + 15) & !15
+}
+
+/// The literal-table bytes an LZMA1 decoder allocates whole when it is
+/// built, out of its props byte alone: `0x300` two-byte probabilities for
+/// each of `1 << (lc + lp)` contexts, from 1.5 KiB to 6 MiB (props 44:
+/// lc 8, lp 4). A props byte above 224 is refused by `lzma-rust2`, but is
+/// costed as the maximum rather than nothing, so a caller summing several
+/// coders can never be talked down by an invalid one (the A9 rule in
+/// `nameprobe`). The one copy of this rule: the 7z gates in `nameprobe`
+/// and the method-14 budget charge below both read it.
+/// (19 Nov 2026 Neon sweep, N-UNP-27.)
+pub(crate) fn lzma1_literal_bytes(props: u8) -> u64 {
+    let (lc, lp) = if props <= 224 {
+        (u32::from(props % 9), u32::from(props / 9 % 5))
+    } else {
+        (8, 4)
+    };
+    (2 * 0x300u64) << (lc + lp)
 }
 
 /// An `LzmaReader` that holds a [`crate::mem::LzmaDictCharge`] for its
@@ -824,7 +845,10 @@ pub(crate) fn decoder_with<'a, R: std::io::Read + 'a>(
             // output, sequential decode). The disk read has no such lower
             // rung and asks with `Wait`, because the gauge is process-wide
             // and a refusal there fails a valid archive.
-            let window = lzma_window_bytes(dict_size, e.uncompressed_size);
+            // The literal tables too (N-UNP-27): up to 6 MiB per decoder,
+            // allocated when it is built, which the window alone missed.
+            let window =
+                lzma_window_bytes(dict_size, e.uncompressed_size) + lzma1_literal_bytes(props[0]);
             let charge = match admit {
                 DictAdmit::Wait => crate::mem::charge_lzma_dict_waiting(window),
                 DictAdmit::TryOnce => crate::mem::charge_lzma_dict(window).ok_or_else(|| {
@@ -961,8 +985,14 @@ impl Entry {
     /// question "does this need a password", not "is this refused" - the
     /// wording it carried before [`Archive::read_entry_to_with`] learned
     /// to decrypt.
+    ///
+    /// Method 99 answers yes whatever the flag says (EE-03): its bytes
+    /// are WinZip AE framing, so a method-99 entry with bit 0 clear is
+    /// not plaintext, and saying it was made every "is this encrypted"
+    /// gate wave its salt, verifier, ciphertext and auth code through
+    /// as output. [`entry_crypto`] then refuses the inconsistent shape.
     pub fn is_encrypted(&self) -> bool {
-        self.flags & 0x0001 != 0
+        self.flags & 0x0001 != 0 || self.method == METHOD_WINZIP_AES
     }
 
     /// The entry's declared uncompressed size - what a successful
@@ -1484,6 +1514,16 @@ pub fn entry_crypto<S: Source>(
     end: u64,
     password: Option<&str>,
 ) -> Result<EntryCrypto, ZipError> {
+    // EE-03: method 99 IS the AE scheme. Without its extra field there
+    // is no strength or real method to decode with, and without the
+    // encryption flag the entry contradicts itself; either way no
+    // cipher choice here is honest, so refuse rather than fall through
+    // to ZipCrypto or to plaintext.
+    if e.method == METHOD_WINZIP_AES && (e.aes.is_none() || e.flags & 0x0001 == 0) {
+        return Err(ZipError::Malformed(
+            "AES entry without its AE extra field or encryption flag",
+        ));
+    }
     if !e.is_encrypted() {
         return Ok(EntryCrypto {
             head: 0,
@@ -2020,7 +2060,11 @@ pub fn parse_central_directory<S: Source + ?Sized>(
             if body_at + len > extra.len() {
                 break;
             }
-            if tag == 0x9901 && len >= 7 {
+            // EE-03: the AE field is believed on a method-99 entry and
+            // nowhere else. On any other method it describes nothing,
+            // and believing it let a plaintext entry switch its own CRC
+            // check off (AE-2 `skips_crc`) and rename its own method.
+            if tag == 0x9901 && len >= 7 && method == METHOD_WINZIP_AES {
                 let body = &extra[body_at..body_at + len];
                 // vendor version u16, vendor id "AE", strength u8,
                 // real method u16.

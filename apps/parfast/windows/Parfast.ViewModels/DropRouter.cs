@@ -27,7 +27,12 @@ public enum DropTarget
 /// </remarks>
 public static class DropRouter
 {
-    private static readonly string[] ChecksumExtensions = [".sfv", ".md5", ".sha1", ".sha256", ".sha512"];
+    // The formats the core reads (ChecksumFormat::from_extension) and the mac app
+    // routes (AppModel.checksumExtensions). ".sha512" was here too, a format the
+    // core has no reader for, so a dropped .sha512 opened the Checksums pane as
+    // an SFV the core then refused (18 Nov 2026 Mythos sweep, M55); it is a
+    // plain source now, as on the mac.
+    private static readonly string[] ChecksumExtensions = [".sfv", ".md5", ".sha1", ".sha256"];
 
     public static bool IsPar2(string path) =>
         PathUtil.Extension(path).Equals(".par2", StringComparison.OrdinalIgnoreCase);

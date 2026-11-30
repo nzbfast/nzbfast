@@ -1452,6 +1452,21 @@ fn canonical_codes(lengths: &[u8]) -> Result<Vec<Option<HuffmanCode>>> {
     Ok(codes)
 }
 
+/// nzbfast-local change, 10 Nov 2026 (Gemini4 sweep VC-06): `base_offset`
+/// is the absolute output position of the retained window's first byte,
+/// and it only grew, so a solid stream whose cumulative output crossed
+/// `usize::MAX` - 4 GiB on a 32-bit target - refused a valid archive with
+/// "output size overflows". Each member entry point now REBASES first
+/// (`rebase_origin`): positions are only ever compared with one another
+/// and filter origins are member-relative, so subtracting one constant from
+/// all of them is invisible. Production rebases past half the address
+/// space; the test build rebases at every member so the suite covers it.
+/// See VENDORING.md.
+#[cfg(not(test))]
+const ORIGIN_REBASE_AT: usize = usize::MAX / 2;
+#[cfg(test)]
+const ORIGIN_REBASE_AT: usize = 0;
+
 #[derive(Debug, Clone)]
 pub struct Rar20Decoder {
     bits: BitReader,
@@ -1496,7 +1511,15 @@ impl Rar20Decoder {
         }
     }
 
+    /// See `ORIGIN_REBASE_AT`. Called first by every member entry point.
+    fn rebase_origin(&mut self) {
+        if self.base_offset > ORIGIN_REBASE_AT {
+            self.base_offset = 0;
+        }
+    }
+
     pub fn decode_member(&mut self, input: &[u8], output_size: usize) -> Result<Vec<u8>> {
+        self.rebase_origin();
         let start = self.current_pos();
         let target = start
             .checked_add(output_size)
@@ -1532,6 +1555,7 @@ impl Rar20Decoder {
         output_size: usize,
         out: &mut impl Write,
     ) -> Result<()> {
+        self.rebase_origin();
         let start = self.current_pos();
         let target = start
             .checked_add(output_size)
@@ -1618,13 +1642,21 @@ impl Rar20Decoder {
 
         let level_lengths = Self::read_level_lengths(&mut self.bits)?;
         let level_decoder = Huffman::from_lengths(&level_lengths)?;
+        // Only the `table_size` prefix is read and committed, as the
+        // reference's `memcpy(UnpOldTable20, Table, TableSize)` does: the
+        // entries past it keep what an earlier, larger table left there,
+        // because a later keep-tables block with that larger size adds its
+        // deltas to them. Repeat runs are clamped to the prefix too, by
+        // handing `fill_levels` the prefix slice (the reference's
+        // `I<TableSize`).
         let mut new_levels = [0u8; OLD_LEVEL_COUNT];
+        let new_prefix = &mut new_levels[..table_size];
         let mut pos = 0usize;
         while pos < table_size {
             let symbol = level_decoder.decode(&mut self.bits)?;
             match symbol {
                 0..=15 => {
-                    new_levels[pos] = (self.levels[pos].wrapping_add(symbol as u8)) & 0x0f;
+                    new_prefix[pos] = (self.levels[pos].wrapping_add(symbol as u8)) & 0x0f;
                     pos += 1;
                 }
                 16 => {
@@ -1632,22 +1664,22 @@ impl Rar20Decoder {
                         return Err(Error::InvalidData("RAR 2.0 table repeat at start"));
                     }
                     let count = 3 + self.bits.read_bits(2)? as usize;
-                    let value = new_levels[pos - 1];
-                    fill_levels(&mut new_levels, &mut pos, count, value)?;
+                    let value = new_prefix[pos - 1];
+                    fill_levels(new_prefix, &mut pos, count, value)?;
                 }
                 17 => {
                     let count = 3 + self.bits.read_bits(3)? as usize;
-                    fill_levels(&mut new_levels, &mut pos, count, 0)?;
+                    fill_levels(new_prefix, &mut pos, count, 0)?;
                 }
                 18 => {
                     let count = 11 + self.bits.read_bits(7)? as usize;
-                    fill_levels(&mut new_levels, &mut pos, count, 0)?;
+                    fill_levels(new_prefix, &mut pos, count, 0)?;
                 }
                 _ => return Err(Error::InvalidData("RAR 2.0 invalid level symbol")),
             }
         }
 
-        self.levels = new_levels;
+        self.levels[..table_size].copy_from_slice(&new_levels[..table_size]);
         if self.audio_block {
             for channel in 0..self.channels {
                 let start = channel * AUDIO_COUNT;
@@ -2915,6 +2947,23 @@ mod tests {
             decoder.decode_member(&first_packed, first.len()).unwrap(),
             first
         );
+        assert_eq!(
+            decoder.decode_member(&second_packed, second.len()).unwrap(),
+            second
+        );
+    }
+
+    #[test]
+    fn solid_stream_survives_a_window_origin_near_the_address_limit() {
+        // VC-06: see the rar29 twin of this test.
+        let first = b"rar20 multi member solid seed ".repeat(512);
+        let second = b"rar20 multi member solid seed with middle tail ".repeat(128);
+        let mut encoder = Rar20Encoder::new();
+        let first_packed = encoder.encode_member(&first).unwrap();
+        let second_packed = encoder.encode_member(&second).unwrap();
+        let mut decoder = Rar20Decoder::new();
+        assert_eq!(decoder.decode_member(&first_packed, first.len()).unwrap(), first);
+        decoder.base_offset = usize::MAX - first.len();
         assert_eq!(
             decoder.decode_member(&second_packed, second.len()).unwrap(),
             second
@@ -4194,6 +4243,59 @@ mod tests {
             "packed member crc32 {:08x}, {} bytes",
             crc32(&packed),
             packed.len()
+        );
+    }
+
+    /// The reference copies only the `TableSize` prefix of a freshly read
+    /// table into the old table (`memcpy(UnpOldTable20, Table, TableSize)`)
+    /// and stops a repeat run at `TableSize`, so a keep-tables block with a
+    /// SMALLER table leaves the entries past it as the earlier, larger block
+    /// left them. A later keep-tables block with the larger size adds its
+    /// deltas to those entries, so losing them decodes a valid archive wrong
+    /// (audio 2ch -> LZ keep -> audio 2ch keep).
+    #[test]
+    fn keep_tables_block_preserves_old_levels_past_its_table_size() {
+        // Level code: symbols 0..=15 five bits long, symbol 18 one bit long.
+        let mut level_lengths = [0u8; LEVEL_COUNT];
+        level_lengths[..16].fill(5);
+        level_lengths[18] = 1;
+        let level_codes = codes_for(&level_lengths);
+
+        let mut bits = BitWriter::default();
+        bits.write_bits(0b01, 2); // LZ block, keep previous tables.
+        for &len in &level_lengths {
+            bits.write_bits(u32::from(len), 4);
+        }
+        // Delta 0 for the first 370 entries, then a zero run of 11 that
+        // starts 4 entries below TABLE_COUNT and would overrun it by 7.
+        for _ in 0..TABLE_COUNT - 4 {
+            write_code(&mut bits, &level_codes, 0);
+        }
+        write_code(&mut bits, &level_codes, 18);
+        bits.write_bits(0, 7);
+        bits.write_bits(0, 32); // slack so a peek never runs dry.
+        let packed = bits.finish();
+
+        let mut decoder = Rar20Decoder::new();
+        // What an earlier audio block with two channels left behind.
+        decoder.levels[..TABLE_COUNT].copy_from_slice(&full_main_lengths());
+        decoder.levels[TABLE_COUNT..AUDIO_COUNT * 2].fill(7);
+        decoder.bits.append(&packed);
+        decoder.read_code_length_tables().unwrap();
+
+        assert!(!decoder.audio_block);
+        assert_eq!(
+            &decoder.levels[..TABLE_COUNT - 4],
+            &full_main_lengths()[..TABLE_COUNT - 4]
+        );
+        assert!(decoder.levels[TABLE_COUNT - 4..TABLE_COUNT]
+            .iter()
+            .all(|&len| len == 0));
+        assert!(
+            decoder.levels[TABLE_COUNT..AUDIO_COUNT * 2]
+                .iter()
+                .all(|&len| len == 7),
+            "entries past the block's table size must keep their old values"
         );
     }
 }

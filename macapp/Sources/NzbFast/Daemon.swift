@@ -52,7 +52,23 @@ final class Daemon {
     /// persistence moves to a file there - UserDefaults reaches the real
     /// preference store whatever $HOME says, and a remembered REAL port
     /// is an attach (and §98 upgrade-restart) waiting to happen.
-    private(set) var port: Int = {
+    private(set) var port: Int {
+        get { stateLock.withLock { _port } }
+        set { stateLock.withLock { _port = newValue } }
+    }
+    /// Storage behind `port`, and behind every other field this class
+    /// reads from more than one thread: `child`, `spawnedByUs`,
+    /// `identityProven` and `deliberateStop` are read and written from
+    /// cooperative-pool tasks (`start`, `waitUntilUp`, `stop`,
+    /// `recheckListener`), from the main queue (the termination handler)
+    /// and from a global queue (`QuitWatchdog` reading
+    /// `childPidForEmergencyKill`). Unsynchronised, a retain of `child` on
+    /// one thread racing its `nil` store on another is a use-after-free,
+    /// not merely a stale read (Gemini4 sweep AIU-23). Each accessor takes
+    /// `stateLock` for the one load or store; touch the underscored
+    /// storage directly ONLY while already holding it, since NSLock is not
+    /// recursive.
+    private var _port: Int = {
         guard let root = testRoot else {
             return UserDefaults.standard.integer(forKey: "daemonPort")
         }
@@ -72,9 +88,17 @@ final class Daemon {
             UserDefaults.standard.set(p, forKey: "daemonPort")
         }
     }
-    private(set) var child: Process?
+    private(set) var child: Process? {
+        get { stateLock.withLock { _child } }
+        set { stateLock.withLock { _child = newValue } }
+    }
+    private var _child: Process?
     /// True when THIS app launched the engine - only then may quit stop it.
-    private(set) var spawnedByUs = false
+    private(set) var spawnedByUs: Bool {
+        get { stateLock.withLock { _spawnedByUs } }
+        set { stateLock.withLock { _spawnedByUs = newValue } }
+    }
+    private var _spawnedByUs = false
     /// Did the last successful probe PROVE the listener's identity, via
     /// the runtime.json token challenge? Legacy adoption - an
     /// nzbfast-shaped reply with no runtime.json to hold it to - attaches
@@ -83,13 +107,33 @@ final class Daemon {
     /// listener whose identity is only a reply shape hands any local
     /// port-squatter daemon control and, through `mode=server_secret`,
     /// the provider password (Codex sweep 10 Aug M10). A child we
-    /// spawned ourselves is covered by `spawnedByUs` instead.
-    private(set) var identityProven = false
+    /// spawned ourselves is held to the same proof: a healthy one writes
+    /// `runtime.json` before it answers anything, so it proves itself on
+    /// its first reply (19 Nov 2026 Neon sweep N-API-02).
+    private(set) var identityProven: Bool {
+        get { stateLock.withLock { _identityProven } }
+        set { stateLock.withLock { _identityProven = newValue } }
+    }
+    private var _identityProven = false
     /// May a URL we build carry the stored API key? See `identityProven`.
     /// Unproven-and-not-ours means keyless calls: the engine refuses
     /// them (harmless), and the dashboard prompts rather than being
     /// handed the key.
-    private var keyBearingAllowed: Bool { identityProven || spawnedByUs }
+    ///
+    /// Proof ONLY, and not `identityProven || spawnedByUs` as it was
+    /// until 19 Nov 2026 (Neon sweep N-API-02, the macOS twin of the
+    /// Windows tray's B139). `spawnedByUs` says we launched a child, not
+    /// that the listener on the port IS that child: a child that lost the
+    /// bind to a squatter, or one that has exited while its termination
+    /// handler still waits on the main queue, left the flag up and the
+    /// key going to whatever answered. It also overrode every
+    /// `clearIdentityProof`, so `recheckListener` could not disarm the
+    /// key for a spawned engine, which `StatusItem` relies on.
+    private var keyBearingAllowed: Bool { Daemon.keyBearing(proven: identityProven) }
+    /// The rule above as a pure function, so it reads in one place and
+    /// the test target can pin it. `spawnedByUs` is deliberately not an
+    /// argument.
+    static func keyBearing(proven: Bool) -> Bool { proven }
     /// Forget that the listener proved itself, because the generation
     /// that proved it is over.
     ///
@@ -202,7 +246,11 @@ final class Daemon {
     }
     /// Set before any stop we initiate, so terminationHandler can tell a
     /// crash from a requested exit.
-    private var deliberateStop = false
+    private var deliberateStop: Bool {
+        get { stateLock.withLock { _deliberateStop } }
+        set { stateLock.withLock { _deliberateStop = newValue } }
+    }
+    private var _deliberateStop = false
     /// Set for good once stop() begins. spawn() refuses past this point,
     /// so a quit that lands mid-startup can't have start() bring up a
     /// fresh engine AFTER the stop already swept - that engine would
@@ -275,7 +323,10 @@ final class Daemon {
     /// spawned, readable from the watchdog's background thread. Nil when
     /// attached - an attached engine is never ours to kill, even then.
     var childPidForEmergencyKill: pid_t? {
-        guard spawnedByUs, let c = child, c.isRunning else { return nil }
+        // One locked read of the pair, so the watchdog's thread sees a
+        // consistent owner and child.
+        let (ours, c) = stateLock.withLock { (_spawnedByUs, _child) }
+        guard ours, let c, c.isRunning else { return nil }
         return c.processIdentifier
     }
 
@@ -324,6 +375,25 @@ final class Daemon {
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return nil }
         return Daemon.savedPort(inSettings: obj)
+    }
+
+    /// Where finished downloads actually land: the dashboard's saved
+    /// `out_dir` when there is one, else the folder this wrapper passes
+    /// as `--out`. The engine applies settings.json's `out_dir` over the
+    /// flag at startup (bootstrap.rs `apply_saved_settings`), so "Open
+    /// Downloads Folder" opening `downloadsDir` regardless showed an
+    /// empty folder to anyone who had moved their downloads (Gemini4
+    /// sweep AIU-28b). A relative or empty value is not one the engine
+    /// would have used either way, so it falls back.
+    var effectiveDownloadsDir: URL {
+        let settings = dataDir.appendingPathComponent("settings.json")
+        if let data = try? Data(contentsOf: settings),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let dir = obj["out_dir"] as? String, dir.hasPrefix("/")
+        {
+            return URL(fileURLWithPath: dir, isDirectory: true)
+        }
+        return downloadsDir
     }
 
     /// Pull a usable port out of a decoded settings.json. Split out so the
@@ -593,10 +663,33 @@ final class Daemon {
             let v = nums.map(String.init).joined(separator: ".")
             return beta > 0 ? "\(v) beta \(beta)" : v
         }
+        /// Exactly three numeric components and an empty-or-numeric beta,
+        /// or nil - the same rule as the Windows tray's
+        /// `probe_body::EngineVersion::parse` (pinned there by
+        /// `unreadable_versions_refuse_to_parse`). An unreadable side
+        /// means ATTACH, never restart, so this must refuse rather than
+        /// guess: `compactMap` read "1.10.1-dev" as 1.10 and an unreadable
+        /// beta as 0, which could order a running engine as older than
+        /// the bundle and upgrade-restart it (Gemini4 sweep AIU-28a).
         static func parse(_ semver: String, beta: String) -> EngineVersion? {
-            let nums = semver.split(separator: ".").compactMap { Int($0) }
-            guard !nums.isEmpty else { return nil }
-            return EngineVersion(nums: nums, beta: Int(beta) ?? 0)
+            let parts = semver.split(separator: ".", omittingEmptySubsequences: false)
+            guard parts.count == 3 else { return nil }
+            var nums: [Int] = []
+            for part in parts {
+                let t = part.trimmingCharacters(in: .whitespaces)
+                guard !t.isEmpty, t.allSatisfy({ $0.isASCII && $0.isNumber }), let n = Int(t)
+                else { return nil }
+                nums.append(n)
+            }
+            let b = beta.trimmingCharacters(in: .whitespaces)
+            let serial: Int
+            if b.isEmpty {
+                serial = 0
+            } else {
+                guard b.allSatisfy({ $0.isASCII && $0.isNumber }), let n = Int(b) else { return nil }
+                serial = n
+            }
+            return EngineVersion(nums: nums, beta: serial)
         }
         static func < (a: EngineVersion, b: EngineVersion) -> Bool {
             for i in 0..<max(a.nums.count, b.nums.count) {
@@ -634,6 +727,28 @@ final class Daemon {
               let v = obj["nzbfast"] as? String
         else { return nil }
         return EngineVersion.parse(v, beta: obj["beta"] as? String ?? "")
+    }
+
+    /// §98's decision, pure so it can be read without a socket: restart
+    /// the engine on the port for an upgrade only when it is STRICTLY
+    /// older than the bundle AND it proved it is this app's engine.
+    ///
+    /// "Proved" is `identityProven`, the runtime.json token challenge -
+    /// the engine wrote the token into THIS app's data directory, so it
+    /// is this install's engine. An `.adopted` listener (nzbfast-shaped,
+    /// no runtime.json naming the port) is not: the only guard here used
+    /// to be that a KEYED daemon refuses the keyless `mode=version`, so
+    /// `remoteVersion` came back nil - and a KEYLESS one (another
+    /// install's, `NZBFAST_OPEN=1`, a Docker container publishing the
+    /// port) answered both calls, got a `mode=shutdown`, and was replaced
+    /// by this app's engine over a different config and queue (18 Nov
+    /// 2026 Mythos sweep B194). `stop()` got the same gate for the same
+    /// class (AIU-27). What this gives up: an engine of the app's own so
+    /// old it writes no runtime.json is attached rather than upgraded,
+    /// which is the outcome the comment at the call site already calls
+    /// right for anything ambiguous.
+    static func shouldUpgrade(mine: EngineVersion, running: EngineVersion, proven: Bool) -> Bool {
+        proven && running < mine
     }
 
     /// §98: the running engine is OLDER than the one in this bundle -
@@ -766,15 +881,16 @@ final class Daemon {
             // because this arm attached to the old engine and never
             // compared versions (localhost kept serving the previous
             // release with no hint). Restart it only when the bundle is
-            // STRICTLY newer and both versions were readable; anything
+            // STRICTLY newer, both versions were readable AND the engine
+            // proved it is this app's own (`shouldUpgrade`); anything
             // ambiguous - unreadable Info.plist, a daemon whose key we
-            // do not hold (another data dir's install) - attaches as it
-            // always did. A newer RUNNING engine also just attaches:
+            // do not hold (another data dir's install), a keyless one
+            // that never proved itself - attaches as it always did. A newer RUNNING engine also just attaches:
             // downgrading a daemon someone deliberately updated ahead of
             // the app would be the same silent surprise in reverse.
             if let mine = Daemon.bundledVersion(),
                let running = await remoteVersion(),
-               running < mine
+               Daemon.shouldUpgrade(mine: mine, running: running, proven: identityProven)
             {
                 NSLog(
                     "nzbfast: engine on :%d is v%@, bundle carries v%@ - upgrade restart",
@@ -886,6 +1002,9 @@ final class Daemon {
     /// quit land inside spawn's filesystem window: stop() saw no child,
     /// the app exited, and the process p.run() had just forked kept
     /// serving headless until the next launch adopted it.
+    ///
+    /// It also guards every field `port`'s comment lists (AIU-23): those
+    /// accessors take it for each load and store.
     private let stateLock = NSLock()
 
     private func spawn() throws {
@@ -951,19 +1070,28 @@ final class Daemon {
             try? log.close()
             guard let self else { return }
             DispatchQueue.main.async {
-                guard self.child === proc else {
+                // The identity check and both clears are ONE critical
+                // section, so a replacement published from another thread
+                // between them cannot be cleared as if it were this corpse.
+                //
+                // `spawnedByUs` is cleared with it: the child this flag
+                // vouched for is gone, and `keyBearingAllowed` reads it:
+                // left true, a keyed URL built between this callback and
+                // the user's Restart would carry the master key toward a
+                // port nothing of ours holds any more. `engineIsOurs` in
+                // AppDelegate exists precisely because this clear happens
+                // here.
+                let owned: Bool = self.stateLock.withLock {
+                    guard self._child === proc else { return false }
+                    self._child = nil
+                    self._spawnedByUs = false
+                    return true
+                }
+                guard owned else {
                     // A later generation already owns the field. This is
                     // a corpse's callback: say nothing, touch nothing.
                     return
                 }
-                self.child = nil
-                // The child this flag vouched for is gone, and
-                // `keyBearingAllowed` reads it: left true, a keyed URL
-                // built between this callback and the user's Restart
-                // would carry the master key toward a port nothing of
-                // ours holds any more. `engineIsOurs` in AppDelegate
-                // exists precisely because this clear happens here.
-                self.spawnedByUs = false
                 // The engine that proved itself is gone. A fresh listener
                 // on the same port is a different generation and has to
                 // prove itself again before this wrapper hands it the API
@@ -988,19 +1116,69 @@ final class Daemon {
                 domain: "nzbfast", code: 1,
                 userInfo: [NSLocalizedDescriptionKey: "quit already in progress"])
         }
-        child = p
-        spawnedByUs = true
+        // Already under `stateLock`: the storage, not the accessors.
+        _child = p
+        _spawnedByUs = true
         stateLock.unlock()
     }
 
+    /// One poll of `waitUntilUp`, as a pure function (the Windows tray's
+    /// `spawn_poll`, B139).
+    enum SpawnPoll: Equatable {
+        /// The child is gone: a failed spawn, whoever answers the port.
+        case died
+        /// The listener proved it holds our `runtime.json` token.
+        case attach
+        /// Something nzbfast-shaped answers but nothing proves it is the
+        /// child. Remembered, and attached to KEYLESS only if the child is
+        /// still alive when the wait runs out.
+        case unproven
+        /// Nothing usable yet.
+        case waiting
+    }
+    static func spawnPoll(exited: Bool, verdict: ProbeVerdict?) -> SpawnPoll {
+        if exited { return .died }
+        switch verdict {
+        case .proven: return .attach
+        case .adopted: return .unproven
+        default: return .waiting
+        }
+    }
+
     /// Poll mode=version every 250 ms until the daemon answers.
+    ///
+    /// An answer on the port is not an answer FROM the child (19 Nov 2026
+    /// Neon sweep N-API-02). The child mints the key file before it binds,
+    /// so one that lost the bind to a squatter exits and leaves an
+    /// nzbfast-shaped answer on the port, and this loop used to accept
+    /// that unproven `.adopted` reply BEFORE checking whether the child
+    /// was still alive. So: the child's death is checked first and is a
+    /// failed spawn; only a `.proven` reply is up; an unproven one is
+    /// attached to keyless if, and only if, the child is still running
+    /// when the window closes (a child that cannot write `runtime.json`
+    /// still runs, and reaping it would be worse than a keyless attach).
     func waitUntilUp(timeout: TimeInterval) async -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
+        var adopted = false
         while Date() < deadline {
-            if await isNzbfast(port: port, timeout: 0.25) { return true }
-            // A child that died during startup will never answer.
-            if spawnedByUs, let c = child, !c.isRunning { return false }
+            let exited = spawnedByUs && child.map { !$0.isRunning } == true
+            // Probed only while the child lives - a dead one's answer is
+            // somebody else's.
+            let verdict = exited ? nil : await probe(port: port, timeout: 0.25)
+            switch Daemon.spawnPoll(exited: exited, verdict: verdict) {
+            case .died: return false
+            case .attach: return true
+            case .unproven: adopted = true
+            case .waiting: break
+            }
             try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+        if adopted, spawnedByUs, child?.isRunning == true {
+            // `identityProven` is false, so every URL stays keyless: the
+            // engine refuses them, which beats handing the key to a
+            // listener we cannot tell from an impostor.
+            Self.log.notice("spawn: port \(self.port, privacy: .public) answered unproven - attaching keyless")
+            return true
         }
         return false
     }
@@ -1038,7 +1216,18 @@ final class Daemon {
             var req = URLRequest(url: apiURL("shutdown"))
             req.httpMethod = "POST"
             req.timeoutInterval = 2
-            if bundleOrphanPIDs().isEmpty == false {
+            // The POST goes to `port`, so the engine on `port` has to BE
+            // one of the bundle orphans - not merely coexist with one.
+            // Gated on the roster alone, a user's own CLI or Homebrew
+            // daemon that this app had attached to was shut down whenever
+            // any bundle engine happened to be alive elsewhere (Gemini4
+            // sweep AIU-27). `runtime.json` is the engine's own record of
+            // the pid that bound the port; an engine too old to write one
+            // gets no POST, and the signal sweep below - which is keyed on
+            // the bundle path - still stops a real orphan.
+            let orphans = bundleOrphanPIDs()
+            let portOwner = (runtimeFile(forPort: port)?["pid"] as? Int).map { pid_t($0) }
+            if let owner = portOwner, orphans.contains(owner) {
                 _ = try? await Daemon.loopback.data(for: req)
                 for _ in 0..<50 {
                     if bundleOrphanPIDs().isEmpty { break }
@@ -1049,6 +1238,11 @@ final class Daemon {
         defer { stopBundleOrphans() }
         guard spawnedByUs, let c = child, c.isRunning else { return }
         deliberateStop = true
+        // The key now rides on proof alone (`keyBearingAllowed`), so a
+        // transient silence that cleared it just before Quit would send a
+        // keyless shutdown, draw a 401 from a keyed child and cost the 5 s
+        // wait plus a SIGKILL. One re-proof first keeps the graceful exit.
+        if !identityProven { _ = await probe(port: port, timeout: 0.5) }
         var req = URLRequest(url: apiURL("shutdown"))
         req.httpMethod = "POST"
         req.timeoutInterval = 2
@@ -1224,7 +1418,20 @@ final class Daemon {
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         var body = Data()
         body.append("--\(boundary)\r\n".data(using: .utf8)!)
-        body.append("Content-Disposition: form-data; name=\"name\"; filename=\"\(file.lastPathComponent)\"\r\n".data(using: .utf8)!)
+        // The header value is quoted, and the engine's multipart reader
+        // (httputil::multipart_file) ends the filename at the first `"`
+        // and the header block at the first blank line - so a macOS name
+        // carrying a quote lost everything after it, `.nzb` and a
+        // `{{password}}` included, and a CR/LF split the part header
+        // early (Gemini4 sweep AIU-26). Substitute rather than escape:
+        // the reader honours no escapes. `nzbname` is deliberately NOT
+        // sent instead, because the engine reads its presence as "an
+        // *arr added this" (origin.rs `origin_of`).
+        let headerName = file.lastPathComponent
+            .replacingOccurrences(of: "\"", with: "'")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+        body.append("Content-Disposition: form-data; name=\"name\"; filename=\"\(headerName)\"\r\n".data(using: .utf8)!)
         body.append("Content-Type: application/x-nzb\r\n\r\n".data(using: .utf8)!)
         body.append(bytes)
         body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)

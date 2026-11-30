@@ -435,6 +435,25 @@ impl PauseGate {
             guard = self.wake.wait(guard).unwrap_or_else(|p| p.into_inner());
         }
     }
+
+    /// [`Self::gate`] that waits at most `limit`: `Some` with the gate's
+    /// answer, or `None` when it is still paused when the time is up. For
+    /// a parked thread that ALSO answers to a stop the gate does not know
+    /// about (`RepairControl::gate_unless`).
+    fn gate_for(&self, limit: std::time::Duration) -> Option<bool> {
+        let guard = self.lock();
+        let (guard, _) = self
+            .wake
+            .wait_timeout_while(guard, limit, |st| st.paused && !st.cancelled)
+            .unwrap_or_else(|p| p.into_inner());
+        if guard.cancelled {
+            Some(false)
+        } else if guard.paused {
+            None
+        } else {
+            Some(true)
+        }
+    }
 }
 
 /// One phase's counter: the `(done, total)` a [`ProgressSink`] is told
@@ -804,6 +823,30 @@ impl RepairControl {
         match self.gate.as_ref() {
             Some(g) if g.held() => self.gate(),
             _ => Ok(()),
+        }
+    }
+
+    /// [`gate_if_held`](Self::gate_if_held) that also gives up, as
+    /// `Err(Cancelled)`, once `stop` is set - for a worker whose OWNER
+    /// may be dropped while the caller's gate is paused. The gate belongs
+    /// to the caller, so the owner may not cancel it to free its worker;
+    /// it sets `stop`, and the park notices within one poll interval.
+    pub(crate) fn gate_unless(
+        &self,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), super::RepairError> {
+        let Some(g) = self.gate.as_ref().filter(|g| g.held()) else {
+            return Ok(());
+        };
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return Err(super::RepairError::Cancelled);
+            }
+            match g.gate_for(std::time::Duration::from_millis(20)) {
+                Some(true) => return Ok(()),
+                Some(false) => return Err(super::RepairError::Cancelled),
+                None => {}
+            }
         }
     }
 

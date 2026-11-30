@@ -198,7 +198,7 @@ fn sig_url_for(url: &str) -> String {
 /// a setting anything on the network can reach.
 pub(super) fn check_manifest_serial(d: &Arc<Daemon>, m: &Value) -> Result<(), String> {
     use std::sync::atomic::Ordering;
-    let seen = d.update_serial_seen.load(Ordering::Relaxed);
+    let mut seen = d.update_serial_seen.load(Ordering::Acquire);
     // Spelled into every refusal rather than left to the docs. A user who
     // hits this has a dashboard saying "check failed" and no other thread
     // to pull, and the settings file is the only reset there is; a
@@ -212,10 +212,49 @@ pub(super) fn check_manifest_serial(d: &Arc<Daemon>, m: &Value) -> Result<(), St
             d.settings_path.display()
         )
     };
-    match serial_ratchet(seen, m) {
-        SerialStep::Advance(serial) => {
-            d.update_serial_seen.store(serial, Ordering::Relaxed);
-            save_setting(&d.settings_path, "update_serial_seen", json!(serial));
+    // A COMPARE-AND-SWAP LOOP, not a load then a store (bug sweep
+    // 20 Nov 2026, daemon-edge-4). Two checks run at once - the 6-hourly
+    // checker thread and a dashboard `mode=update_check` on an HTTP
+    // worker - and a channel can hand them different genuinely-signed
+    // manifests (a stale CDN edge minutes after a release). With a bare
+    // store, both read the floor 10, one stored 12 and the other then
+    // stored 11: the floor went DOWN, and a later replay of 11 read as
+    // Hold. Here the advance only lands if the floor is still the value
+    // it was decided against; otherwise the decision is taken again
+    // against the floor the other check left, which may now refuse.
+    let step = loop {
+        let step = serial_ratchet(seen, m);
+        let SerialStep::Advance(serial) = step else {
+            break step;
+        };
+        #[cfg(test)]
+        {
+            let f = RATCHET_GAP.with(|g| g.borrow_mut().take());
+            if let Some(f) = f {
+                f(d);
+            }
+        }
+        match d.update_serial_seen.compare_exchange(
+            seen,
+            serial,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break step,
+            Err(now) => seen = now,
+        }
+    };
+    match step {
+        SerialStep::Advance(_) => {
+            // Persisted under one lock, and what is written is the floor
+            // AS IT STANDS when the lock is held rather than this check's
+            // own serial: two advances that land 11 then 12 in memory can
+            // reach the file in the other order, and the restart would
+            // then load the lower one. Whoever writes last writes the
+            // highest value either has seen.
+            let _g = RATCHET_SAVE.lock_ok();
+            let floor = d.update_serial_seen.load(Ordering::Acquire);
+            save_setting(&d.settings_path, "update_serial_seen", json!(floor));
             Ok(())
         }
         SerialStep::Hold => Ok(()),
@@ -233,6 +272,19 @@ pub(super) fn check_manifest_serial(d: &Arc<Daemon>, m: &Value) -> Result<(), St
             hatch()
         )),
     }
+}
+
+/// Serialises the persisting half of an advance; see
+/// [`check_manifest_serial`].
+static RATCHET_SAVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: run once, on this thread, after an advance has been
+    /// DECIDED and before it is stored - the window another concurrent
+    /// check lands in.
+    static RATCHET_GAP: std::cell::RefCell<Option<Box<dyn FnOnce(&Arc<Daemon>)>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// What a manifest's serial should do to the stored ratchet value, and
@@ -588,6 +640,43 @@ mod tests {
             check_manifest_serial(d, &serde_json::json!({"serial": 500})).expect("steady state");
             check_manifest_serial(d, &serde_json::json!({"serial": 501})).expect("newer");
             assert_eq!(d.update_serial_seen.load(Ordering::Relaxed), 501);
+        });
+    }
+
+    /// Bug sweep 20 Nov 2026, daemon-edge-4: a concurrent check that
+    /// advanced the floor PAST this one's serial, between this one's
+    /// decision and its store, must not be undone. The other check (12)
+    /// is run from the seam, inside the window, while this one (11) has
+    /// already decided to advance from 10.
+    #[test]
+    fn a_concurrent_higher_advance_is_never_lowered_by_a_stale_one() {
+        with_daemon("serial-race", |d| {
+            check_manifest_serial(d, &serde_json::json!({"serial": 10})).expect("floor");
+            RATCHET_GAP.with(|g| {
+                *g.borrow_mut() = Some(Box::new(|d: &Arc<Daemon>| {
+                    check_manifest_serial(d, &serde_json::json!({"serial": 12}))
+                        .expect("the fresher manifest advances");
+                }));
+            });
+            let r = check_manifest_serial(d, &serde_json::json!({"serial": 11}));
+            RATCHET_GAP.with(|g| *g.borrow_mut() = None);
+            assert_eq!(
+                d.update_serial_seen.load(Ordering::Relaxed),
+                12,
+                "the ratchet went DOWN: a replay of 11 would now be accepted"
+            );
+            assert!(
+                r.is_err(),
+                "11 is older than the 12 already seen by the time it would land, \
+                 so it is a regression: {r:?}"
+            );
+            let saved: Value =
+                serde_json::from_str(&std::fs::read_to_string(&d.settings_path).expect("settings"))
+                    .expect("settings json");
+            assert_eq!(
+                saved["update_serial_seen"], 12,
+                "disk must agree with memory"
+            );
         });
     }
 

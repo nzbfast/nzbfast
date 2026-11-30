@@ -865,6 +865,25 @@ public sealed partial class MainWindow : Window, IShellHost, IUiDispatcher
         Task? shown = null;
         try
         {
+            // A sheet closed a moment ago may still hold WinUI's one-dialog slot
+            // until its hide completes, and ShowAsync over it throws. Wait for it,
+            // then make sure this sheet is still wanted (N-APP-13).
+            if (_sheetShown is { } prior)
+            {
+                try
+                {
+                    await prior;
+                }
+                catch (Exception e) when (Pickers.IsDialogFailure(e))
+                {
+                }
+
+                if (!ReferenceEquals(_sheet, sheet) || !_shell.Progress.IsOpen)
+                {
+                    return;
+                }
+            }
+
             shown = sheet.ShowAsync().AsTask();
             _sheetShown = shown;
             await shown;
@@ -887,8 +906,14 @@ public sealed partial class MainWindow : Window, IShellHost, IUiDispatcher
                 _sheetShown = null;
             }
 
-            _sheet = null;
-            _shell.Progress.Close();
+            // Only if this is STILL the sheet: one closed and replaced while its
+            // ShowAsync unwound would otherwise null the new sheet and close the
+            // view model, which hides the new sheet the moment it opened (N-APP-13).
+            if (ReferenceEquals(_sheet, sheet))
+            {
+                _sheet = null;
+                _shell.Progress.Close();
+            }
         }
     }
 
@@ -1071,24 +1096,10 @@ public sealed partial class MainWindow : Window, IShellHost, IUiDispatcher
             ? (0L, new DateTimeOffset(2026, 9, 11, 14, 22, 0, TimeSpan.Zero), true)
             : (700L * 1024 * 1024, new DateTimeOffset(2026, 9, 11, 14, 22, 0, TimeSpan.Zero), false);
 
-    /// <summary>The real filesystem, which the shell takes as a parameter so the tests need none.</summary>
-    private static (long Size, DateTimeOffset Modified, bool IsFolder)? Stat(string path)
-    {
-        try
-        {
-            if (Directory.Exists(path))
-            {
-                var dir = new DirectoryInfo(path);
-                return (dir.EnumerateFiles("*", SearchOption.AllDirectories).Sum(f => f.Length),
-                    dir.LastWriteTimeUtc, true);
-            }
-
-            var file = new FileInfo(path);
-            return file.Exists ? (file.Length, file.LastWriteTimeUtc, false) : null;
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            return null;
-        }
-    }
+    /// <summary>
+    /// The real filesystem, which the shell takes as a parameter so the tests need
+    /// none. <see cref="SourceStat"/> is the one copy of the rule (M15).
+    /// </summary>
+    private static (long Size, DateTimeOffset Modified, bool IsFolder)? Stat(string path) =>
+        SourceStat.Stat(path);
 }

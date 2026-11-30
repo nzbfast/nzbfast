@@ -247,6 +247,10 @@ fn m_server_save(
             body.get("server").unwrap_or(&Value::Null),
         ) {
             Ok(merged) => {
+                // Q5 (30 Nov 2026): what a blank box did NOT carry over
+                // because the destination moved, so the page can ask
+                // for it rather than leave a server that fails sign-in.
+                let not_kept = secrets_not_kept(existing.as_ref(), &merged);
                 match usize::try_from(idx).ok().filter(|i| *i < servers.len()) {
                     Some(i) => servers[i] = merged,
                     None => servers.push(merged),
@@ -284,7 +288,8 @@ fn m_server_save(
                             ctx.cfg_path,
                             d.connections.load(Ordering::Relaxed),
                         );
-                        json!({"status": true, "count": servers.len()})
+                        json!({"status": true, "count": servers.len(),
+                               "secrets_not_kept": not_kept})
                     }
                     Err(e) => json!({"status": false, "error": e.to_string()}),
                 }
@@ -645,6 +650,63 @@ fn m_server_backbone(
     })
 }
 
+/// The server a Test or carry dial connects to: the form merged over the
+/// saved row by `normalized_server`, refused when that merge would carry
+/// the stored password to a different destination.
+///
+/// 30 Nov 2026 sweep 54: a blank password box kept the stored secret
+/// whatever the form now pointed at, so editing the host and pressing
+/// Test sent the old provider's password, in AUTHINFO, to whatever the
+/// host box named. (SAVE used to keep it across a host edit too; the
+/// owner's Q5 ruling the same day made `normalized_server` store none
+/// over a moved host or port - N-API-03 in assets.rs has the record.
+/// This function still refuses rather than dialling keyless, and still
+/// counts TLS, which the Save rule does not.) The
+/// rule is `feed_body_url`'s and `notify_test`'s: a stored secret is
+/// borrowed only for an unchanged destination, here host, port and TLS -
+/// TLS because turning it off sends the same password in cleartext,
+/// which is the scheme half of the precedent's URL. Host compares
+/// trimmed and case-blind, since DNS does.
+///
+/// A password the caller TYPED is never refused: it is theirs to send.
+fn server_for_a_test_dial(
+    existing: Option<&Value>,
+    incoming: &Value,
+) -> std::result::Result<nzbkit::config::ServerConfig, String> {
+    let merged = normalized_server(existing, incoming)?;
+    let typed = incoming
+        .get("password")
+        .and_then(Value::as_str)
+        .is_some_and(|p| !p.is_empty());
+    let stored = existing
+        .and_then(|e| e.get("password"))
+        .and_then(Value::as_str)
+        .is_some_and(|p| !p.is_empty());
+    if stored && !typed {
+        let dest = |v: &Value| {
+            (
+                v.get("host")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase(),
+                // The serde defaults `ServerConfig` applies, so a saved
+                // row that leaves either out is read as what it dials.
+                v.get("port").and_then(Value::as_u64).unwrap_or(563),
+                v.get("tls").and_then(Value::as_bool).unwrap_or(true),
+            )
+        };
+        if existing.map(dest) != Some(dest(&merged)) {
+            return Err(
+                "the server address has changed since it was saved, so its saved password \
+                 was not sent to the new address. Type the password again to test it."
+                    .into(),
+            );
+        }
+    }
+    serde_json::from_value(merged).map_err(|e| e.to_string())
+}
+
 fn m_server_test(
     _d: &Arc<Daemon>,
     _req: &mut tiny_http::Request,
@@ -655,7 +717,8 @@ fn m_server_test(
     Some({
         // Connect + TLS + AUTHINFO against the (merged) server
         // without saving it - a blank password borrows the
-        // stored one, so "Test" works on saved servers too.
+        // stored one, so "Test" works on saved servers too, while
+        // the address is the saved one (`server_for_a_test_dial`).
         let raw = api_body.take().unwrap_or_default();
         let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
         let idx = body.get("index").and_then(Value::as_i64).unwrap_or(-1);
@@ -664,13 +727,10 @@ fn m_server_test(
             .ok()
             .and_then(|i| servers.get(i))
             .cloned();
-        let sc = normalized_server(
+        let sc = server_for_a_test_dial(
             existing.as_ref(),
             body.get("server").unwrap_or(&Value::Null),
-        )
-        .and_then(|m| {
-            serde_json::from_value::<nzbkit::config::ServerConfig>(m).map_err(|e| e.to_string())
-        });
+        );
         match sc {
             Ok(sc) => {
                 // Same block_on + hard-timeout pattern as
@@ -894,6 +954,51 @@ fn m_feed_preview(
     })
 }
 
+/// Fill a blank-key Test draft with the saved entry's key - only when the
+/// draft still points at the endpoint that key was saved for.
+///
+/// 30 Nov 2026 sweep 54: the saved entry was matched by NAME alone and
+/// the DRAFT's url was then called, so editing an indexer's URL and
+/// pressing Test sent the old provider's apikey to whatever host the box
+/// now named. The rule is `feed_body_url`'s and `notify_test`'s: a stored
+/// secret is borrowed only for an unchanged destination. Compared as
+/// [`IndexerConfig::endpoint`](crate::newznab::IndexerConfig::endpoint),
+/// which is the URL the key is actually appended to, so a trailing slash
+/// or an `/api` the user added or dropped is not a change.
+///
+/// A moved entry is REFUSED rather than tested keyless: a keyless caps
+/// call fails at most indexers with an error that reads like a bad key,
+/// which would send the user hunting for the wrong problem. The SAVE path
+/// (`set_indexers`) follows the owner's Q5 ruling (30 Nov 2026) instead:
+/// a blank key is kept only while the URL's ORIGIN (scheme, host, port)
+/// is unchanged and is otherwise stored as none, which the dashboard
+/// then asks the user to type again. The two compare different things
+/// on purpose - a Test refuses on any endpoint change, a Save keeps the
+/// key across a path edit on the same site.
+fn borrow_indexer_key(
+    saved: &[crate::newznab::IndexerConfig],
+    draft: &mut crate::newznab::IndexerConfig,
+) -> Result<(), String> {
+    if !draft.apikey.is_empty() {
+        return Ok(());
+    }
+    let Some(prev) = saved.iter().find(|i| i.name == draft.name) else {
+        return Ok(());
+    };
+    if prev.apikey.is_empty() {
+        return Ok(());
+    }
+    if prev.endpoint() != draft.endpoint() {
+        return Err(
+            "the URL has changed since this indexer was saved, so its saved API key was \
+             not sent to the new address. Type the API key again to test it."
+                .into(),
+        );
+    }
+    draft.apikey = prev.apikey.clone();
+    Ok(())
+}
+
 fn m_indexer_test(
     d: &Arc<Daemon>,
     _req: &mut tiny_http::Request,
@@ -905,7 +1010,9 @@ fn m_indexer_test(
         // M35: t=caps against one indexer entry without
         // saving it. A blank apikey borrows the stored key
         // of the same-named saved entry, so "Test" works on
-        // saved rows the UI round-trips with blank keys.
+        // saved rows the UI round-trips with blank keys - but
+        // only while the entry still points where it did (see
+        // `borrow_indexer_key`).
         let raw = api_body.take().unwrap_or_default();
         let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
         let cfg = serde_json::from_value::<crate::newznab::IndexerConfig>(
@@ -913,10 +1020,8 @@ fn m_indexer_test(
         );
         match cfg {
             Ok(mut cfg) if !cfg.url.trim().is_empty() => {
-                if cfg.apikey.is_empty()
-                    && let Some(saved) = d.indexers.lock_ok().iter().find(|i| i.name == cfg.name)
-                {
-                    cfg.apikey = saved.apikey.clone();
+                if let Err(e) = borrow_indexer_key(&d.indexers.lock_ok(), &mut cfg) {
+                    return Some(json!({"status": false, "error": e}));
                 }
                 // Network on the API thread is acceptable
                 // here (user-clicked; the shared agent
@@ -985,6 +1090,22 @@ fn m_pooltest(
                 if c.servers.is_empty() {
                     json!({"status": false, "error": "all servers disabled"})
                 } else {
+                    // AIU-07: the same two gates the carry probe and the
+                    // ladder hold. This opens a full pool on EVERY enabled
+                    // account at once, so mid-download it takes capacity
+                    // from the job (and can make its reconnects fail), and
+                    // beside a ladder it makes both readings wrong. The
+                    // download refusal comes first, so a refused caller
+                    // holds no permit.
+                    if let Some(no) = downloading_refusal(downloading_now(d)) {
+                        return Some(no);
+                    }
+                    let Some(_permit) = crate::daemon::LadderPermit::try_take(d) else {
+                        // KEYED for i18n: the same `err.` sentence the
+                        // ladder and the carry probe answer with.
+                        return Some(json!({"status": false,
+                            "error": "a connection test is already running - wait for it to finish, then try again"}));
+                    };
                     let grp = PROBE_GROUP;
                     let conns = d.connections.load(Ordering::Relaxed).max(1);
                     let pool: Vec<(nzbkit::config::ServerConfig, nzbkit::pool::PoolConfig)> = c
@@ -1500,7 +1621,8 @@ fn m_server_carry(
     Some({
         // The editor's current values merged over the saved row, the
         // same way `server_test` does it - so a blank password borrows
-        // the stored one and the probe can be run before a save.
+        // the stored one (for an unchanged address only) and the probe
+        // can be run before a save.
         let raw = api_body.take().unwrap_or_default();
         let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
         let idx = body.get("index").and_then(Value::as_i64).unwrap_or(-1);
@@ -1527,13 +1649,10 @@ fn m_server_carry(
             .ok()
             .and_then(|i| servers.get(i))
             .cloned();
-        let sc = normalized_server(
+        let sc = server_for_a_test_dial(
             existing.as_ref(),
             body.get("server").unwrap_or(&Value::Null),
-        )
-        .and_then(|m| {
-            serde_json::from_value::<nzbkit::config::ServerConfig>(m).map_err(|e| e.to_string())
-        });
+        );
         let srv = match sc {
             Err(e) => return Some(json!({"status": false, "error": e})),
             Ok(sc) => sc,

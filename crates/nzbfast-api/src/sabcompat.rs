@@ -218,7 +218,7 @@ pub(super) fn esc_xml(s: &str) -> String {
 }
 
 /// Is `c` representable in an XML 1.0 document at all? See [`esc_xml`].
-#[cfg(feature = "indexer")]
+/// Not `indexer`-gated: the SABnzbd `output=xml` writer uses it too.
 pub(super) fn xml_char_ok(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\r') || (c >= ' ' && c != '\u{FFFE}' && c != '\u{FFFF}')
 }
@@ -2327,7 +2327,21 @@ fn jr_append(d: &Arc<Daemon>, params: &[Value], ua_hdr: &str) -> Value {
         // instead of `category`.
         let trimmed = content.trim();
         if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-            let cat = params.get(2).and_then(Value::as_str).unwrap_or("");
+            // v13+ puts Category at [2]; the LEGACY order
+            // [NZBFilename, Category, Priority, AddToTop, Content] puts
+            // it at [1] and an integer Priority at [2], so reading [2]
+            // alone dropped every legacy URL add's category (AIU-06).
+            // [1] is the Content in the v13+ order, hence the filter.
+            let cat = params
+                .get(2)
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    params
+                        .get(1)
+                        .and_then(Value::as_str)
+                        .filter(|s| *s != content)
+                })
+                .unwrap_or("");
             return match fetch_url(trimmed) {
                 Ok(f) => {
                     // An explicit NZBFilename wins; otherwise name from
@@ -2813,7 +2827,12 @@ fn jr_editqueue(d: &Arc<Daemon>, params: &[Value], rpc_error: &mut Option<String
                     }
                 }
             }
-            "HistoryRedownload" | "HistoryReturn" | "HistoryRetry" => {
+            cmd @ ("HistoryRedownload" | "HistoryReturn" | "HistoryRetry") => {
+                // NZBGet's HistoryRedownload downloads a record again,
+                // a completed one included; Retry and Return re-run a
+                // failed one, and `retry` refuses a completed record
+                // (20 Nov 2026 sweep, daemon-state-2).
+                let redownload = cmd == "HistoryRedownload";
                 let jobs: Vec<String> = d
                     .history
                     .lock_ok()
@@ -2822,7 +2841,11 @@ fn jr_editqueue(d: &Arc<Daemon>, params: &[Value], rpc_error: &mut Option<String
                     .map(|j| j.lock_ok().nzo_id.clone())
                     .collect();
                 for nzo in jobs {
-                    ok |= d.retry(&nzo);
+                    ok |= if redownload {
+                        d.redownload(&nzo)
+                    } else {
+                        d.retry(&nzo)
+                    };
                 }
             }
             other => {
@@ -2872,7 +2895,15 @@ fn jr_config(d: &Arc<Daemon>, _rpc_error: &mut Option<String>) -> Value {
             json!({"Name": "AppVersion", "Value": "21.0"}),
             json!({"Name": "KeepHistory", "Value": "7"}),
         ];
-        for (i, c) in d.cats.lock_ok().iter().filter(|c| *c != "*").enumerate() {
+        // `client_cats`, not `d.cats` (AIU-06): the custom categories are
+        // categories a client may pick, and `d.cats` learns one only once
+        // a job has run under it, so an *arr's Test() against a freshly
+        // made custom category failed its category check.
+        for (i, c) in crate::api::config::client_cats(d)
+            .iter()
+            .filter(|c| *c != "*")
+            .enumerate()
+        {
             let n = i + 1;
             cfg.push(json!({"Name": format!("Category{n}.Name"), "Value": c}));
             cfg.push(json!({
@@ -2899,8 +2930,9 @@ pub fn handle_jsonrpc(
     // configured key - the old code only checked `apikey`, so an install
     // with only the add-only nzbkey set (apikey None) skipped auth entirely
     // and ran full-control editqueue/append unauthenticated. Accept either
-    // key here (like /stream); the surface is only fully open when NEITHER
-    // is set.
+    // key here (the nzbkey is then held to the add-only tier below - this
+    // is NOT /stream's rule, which takes the full key only); the surface
+    // is only fully open when NEITHER is set.
     let keys: Vec<&str> = [apikey, nzbkey].into_iter().flatten().collect();
     // Which remote-control app is talking to us, for an appended job's
     // origin. Read before the body is, since that consumes the reader.
@@ -2919,7 +2951,11 @@ pub fn handle_jsonrpc(
     // this pre-body pass exists to reject an unauthenticated caller
     // before we read a 256 MiB body for them.
     let full_auth;
-    if !keys.is_empty() {
+    // AIU-01: a keyless install is open only while no dashboard login is
+    // configured. With one, the empty key list matches nothing below, so
+    // the caller gets the ordinary 401 - NZBGet's Basic auth has no
+    // session to present, and "no key" must not read as "no lock".
+    if !keys.is_empty() || nzbfast_daemon::websession::login_on(d) {
         // auth_credentials, not strip_prefix("Basic "): the scheme token
         // is case-insensitive per RFC 7235 (review sweep 12 Aug F18).
         let cred_pw = auth_credentials(&req, "basic")
@@ -2958,7 +2994,9 @@ pub fn handle_jsonrpc(
     // so this one needs a big-file cap, not a JSON-sized one.
     // The hold keeps the budget reservation alive through the parse and
     // dispatch below, not just the read - see [`BodyHold`].
-    let (raw, _body_hold) = read_body_capped_hold(req.as_reader(), 256 << 20);
+    // Credentialed: an unauthenticated caller was refused above, before
+    // any of its body was read.
+    let (raw, _body_hold) = read_body_capped_hold(req.as_reader(), 256 << 20, true);
     // Re-decide against the key as of NOW, not as of the request line.
     // That body is client-paced: a caller authenticated with key A can
     // stream whitespace, wait out a rotation to key B, and only then
@@ -2989,8 +3027,9 @@ pub fn handle_jsonrpc(
             .and_then(|cred| cred.split_once(':').map(|(_, p)| p.to_string()))
             .or_else(|| path_pw.map(str::to_string));
         // Still open right now: no key exists, so the surface stays
-        // open exactly as it was at the request line.
-        if now_keys.is_empty() {
+        // open exactly as it was at the request line - unless a login
+        // is configured (AIU-01), when the empty list below refuses.
+        if now_keys.is_empty() && !nzbfast_daemon::websession::login_on(d) {
             full_auth = true;
         } else {
             let still_ok = cred_pw

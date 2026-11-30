@@ -2075,6 +2075,9 @@ pub(super) fn holed_deferred_volumes(
     sets: &[Arc<nzbkit::par2::Par2Set>],
     holed: &[(usize, PathBuf)],
     all_good: bool,
+    // B086: the sanitized, lowercased names (posted and on-disk) of the
+    // payload slots that LOST articles this run. See door 4.
+    short_names: &std::collections::HashSet<String>,
 ) -> Vec<usize> {
     // Door 1, and it is FIRST because it is the only one that costs
     // nothing to ask: a complete download never reads a byte off disk
@@ -2114,11 +2117,20 @@ pub(super) fn holed_deferred_volumes(
             continue;
         }
         // Door 4, failing open on an unparseable definition.
+        //
+        // B086 (18 Nov 2026 sweep): "whole" is a LENGTH test, and a slot
+        // short a MIDDLE article is written at its full declared size
+        // with a zero hole - so the one member that needed blocks
+        // answered whole and the holed volume was never bought back, and
+        // the pass repaired off zeros and answered Unrepairable. A member
+        // the download itself knows is short has work whatever its
+        // length. The length-only test still stands for a member that
+        // lost nothing (the W4-01B wrong-bytes shape buys nothing).
         let has_work = match nzbkit::live::pick_sets(&[bytes.as_slice()]) {
-            Ok(parsed) => parsed
-                .iter()
-                .flat_map(|s| s.files.iter())
-                .any(|f| !member_is_whole(out_dir, &f.name, f.length)),
+            Ok(parsed) => parsed.iter().flat_map(|s| s.files.iter()).any(|f| {
+                short_names.contains(&nzbkit::disk::sanitize_out_name(&f.name).to_lowercase())
+                    || !member_is_whole(out_dir, &f.name, f.length)
+            }),
             Err(_) => true,
         };
         if has_work && !want.contains(fi) {

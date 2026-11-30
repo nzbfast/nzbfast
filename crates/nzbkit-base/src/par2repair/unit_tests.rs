@@ -178,12 +178,33 @@ mod nameless_set;
 /// `padded_windows` above.
 mod scan_report;
 
+/// The name policy per door (M01, M06, 18 Nov 2026): literal declared
+/// names and the UniFileN spelling on the CLI's doors, the sanitized
+/// rule on the daemon's - a child module for the same two reasons as
+/// `padded_windows` above.
+mod declared_names;
+
 /// Donor PARITY - a donor directory's own recovery volumes harvested
 /// as slices for this set (claim `donor-parity-catalog-harvest`) - a
 /// child module for the same two reasons as `padded_windows` above.
 /// Distinct subject from `donor_dir` beside it: that one is TODO 293,
 /// which adopts a donor's PAYLOAD and excludes its par2.
 mod donor_parity;
+
+/// M04 (18 Nov 2026 Mythos sweep): a block the member ends inside of its
+/// declared extent is absent on every verifier and on both repair tiers
+/// - a child module for the same two reasons as `padded_windows` above.
+mod partial_block;
+/// The 18 Nov 2026 Mythos sweep's engine-repair robustness findings
+/// (M05, M13, M20-M23, M36) - a child module for the same two reasons
+/// as `padded_windows` above.
+mod robustness_18nov;
+/// The 19 Nov 2026 read-only sweeps' shared-engine findings (N-PAR-*,
+/// F*) - a child module for the same two reasons as `padded_windows`.
+mod sweep_19nov;
+/// `SetOutcome::names` names only what the repair verified (18 Nov 2026
+/// Mythos sweep B029) - a child module for the fixture helpers.
+mod verified_names;
 
 /// Review sweep 10 Aug M4: the packet-file ceiling is a bound on how much
 /// attacker-chosen input one directory entry becomes in memory, and every
@@ -503,7 +524,10 @@ fn fast_pass1_declines_without_duplicate_retention() {
         assert!(out.clean && out.intact);
         let (batches, held) = corpus.take();
         let count: usize = batches.iter().map(|b| b.slices.len()).sum();
-        assert_eq!(count, 4, "no duplicate slices after all && !head_ok decline");
+        assert_eq!(
+            count, 4,
+            "no duplicate slices after all && !head_ok decline"
+        );
         assert_eq!(&held[..4], &[true, true, true, true]);
     }
 
@@ -625,7 +649,10 @@ fn fast_retain_e2e_child() {
     let dir = stage("repair-fast-retain-unknown");
     let status = repair_dir(&dir).expect("unlabelled repair succeeds");
     let (retained, consumed) = check(&dir, status);
-    assert_eq!(retained, 0, "no known damage: the fast tier retains nothing");
+    assert_eq!(
+        retained, 0,
+        "no known damage: the fast tier retains nothing"
+    );
     assert_eq!(consumed, 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1235,15 +1262,20 @@ fn serial_pass_keeps_unproven_crc_cells_false_without_losing_later_blocks() {
         crc32: matching_crc,
     };
     let path = dir.join("u.bin");
-    std::fs::write(&path, &data).unwrap();
+    // Block 3 really damaged: since F51 an unprovable cell no longer
+    // stops the MD5 on its own (an intact member would prove clean and
+    // report no bitmap), so a later DENIED block is what stops it here.
+    let mut on_disk = data.clone();
+    on_disk[3 * bs + 9] ^= 0xff;
+    std::fs::write(&path, &on_disk).unwrap();
 
     let out = verify_pass1(&path, &meta, bs, 1).unwrap();
     assert_eq!(
         out.present,
-        Some(vec![true, false, true, true, true]),
+        Some(vec![true, false, true, false, true]),
         "the placeholder stays false and the next proved block starts fresh"
     );
-    assert!(out.md5_unfinished, "the unprovable cell stops the live MD5");
+    assert!(out.md5_unfinished, "the denied block stops the live MD5");
     assert_eq!(
         out.resume
             .as_ref()
@@ -4345,6 +4377,9 @@ fn spill_flush_wanted_rule() {
 #[test]
 #[ignore = "performance benchmark; run explicitly with --release -- --ignored --nocapture"]
 fn bench_fast_pass1_retain_repair() {
+    let _serial = crate::par2::FAST_CHECK_TEST_SERIAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     use std::io::{Seek, SeekFrom, Write};
     use std::time::Instant;
 
@@ -4416,7 +4451,10 @@ fn bench_fast_pass1_retain_repair() {
     let corrupt_buf = vec![0xA5u8; BLOCK_SIZE];
     let damage_all = || {
         for m in &members {
-            let mut f = std::fs::OpenOptions::new().write(true).open(&m.path).unwrap();
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&m.path)
+                .unwrap();
             for &slot in &DAMAGED_SLOTS {
                 f.seek(SeekFrom::Start((slot * BLOCK_SIZE) as u64)).unwrap();
                 f.write_all(&corrupt_buf).unwrap();
@@ -4477,7 +4515,8 @@ fn bench_fast_pass1_retain_repair() {
         let (w_min, w_med, w_max) = stats(wall_ms);
         let (u_min, u_med, u_max) = stats(user_ms);
         let (s_min, s_med, s_max) = stats(sys_ms);
-        let present_blocks = (N_FILES * (FILE_BYTES / BLOCK_SIZE)) - (N_FILES * DAMAGED_SLOTS.len());
+        let present_blocks =
+            (N_FILES * (FILE_BYTES / BLOCK_SIZE)) - (N_FILES * DAMAGED_SLOTS.len());
         println!(
             "bench_fast_pass1_retain_repair [{label}] (128 MiB, 8x16 MiB, 256 KiB bs, 24/512 damaged, fast_check=ON, reps={REPS}):\n\
              \tretained_blocks : {last_retained_blocks} / {present_blocks} present\n\

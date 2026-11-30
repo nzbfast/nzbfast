@@ -741,13 +741,15 @@ se verifica en segundo plano y la descarga real empieza cuando lo abres por prim
 </ul>
 <div class="note"><b>Nota sobre reproductores</b>VLC, IINA, mpv e Infuse abren todos las URLs
 <code>/stream</code>. Para comprobar desde otra máquina usa la dirección LAN de tu máquina en
-lugar de <code>localhost</code>.</div>
+lugar de <code>localhost</code>.
+Con un inicio de sesión del panel definido, una dirección sin más escrita a mano no se abre: dale al reproductor la lista de reproducción o el archivo puntero que entrega la app, que lleva el token del trabajo.</div>
 <div class="note"><b>Nota sobre autenticación</b>Con una clave API definida, abrir una entrada de
 biblioteca aparcada por <code>/stream/&lt;id&gt;</code> requiere un token por trabajo
 (<code>?t=…</code>) - los reproductores no pueden enviar claves API, así que la entrega <code>/m3u</code>
 y el puntero <code>.strm</code> lo incrustan por ti; emitirlo (<code>/m3u</code>)
 requiere la clave. El servido simple de bytes de una descarga ya activa sigue abierto, y
-las instalaciones sin clave se comportan como siempre.</div>
+las instalaciones sin clave se comportan como siempre.
+Con un inicio de sesión del panel definido no queda abierto: cada petición a <code>/stream</code> necesita la clave, el token del trabajo o un navegador con sesión iniciada. Las entregas de arriba ya llevan el token, incluida la lista de reproducción de lo que se está descargando ahora, así que los reproductores siguen funcionando.</div>
 
 <p><b>Comprobar una carpeta mucho después de terminarla.</b> Cada descarga
 demuestra una suma de comprobación para cada archivo que trae, y los archivos
@@ -779,7 +781,7 @@ del pool cualquier servidor. Cada servidor tiene:</p>
 <div class="tblwrap"><table>
 <tr><th>Campo</th><th>Notas</th></tr>
 <tr><td>Host / puerto</td><td>Usa el puerto SSL <b>563</b>. TLS no cuesta nada medible - nzbfast siempre cifra.</td></tr>
-<tr><td>Usuario / contraseña</td><td>Se guardan localmente en <code>config.local.json</code>, nunca se devuelven al navegador. Dejar la contraseña en blanco al editar conserva la guardada. Las contraseñas están <a href="#passwords">ofuscadas en disco, no cifradas</a>.</td></tr>
+<tr><td>Usuario / contraseña</td><td>Se guardan localmente en <code>config.local.json</code>, nunca se devuelven al navegador. Dejar la contraseña en blanco al editar conserva la guardada, salvo que cambies el host o el puerto: entonces no se conserva y la escribes de nuevo. Las contraseñas están <a href="#passwords">ofuscadas en disco, no cifradas</a>.</td></tr>
 <tr><td>Conexiones</td><td>Conexiones simultáneas por servidor. Usa el <b>Ajuste de conexiones</b> (<a href="#performance">§14</a>) para hallar el punto óptimo de cada proveedor en lugar de apostar alto.</td></tr>
 <tr><td>Nivel (tier)</td><td>0 = primario; los niveles superiores son servidores de relleno, a los que solo se piden los artículos que todos los niveles inferiores no tenían. Pon las cuentas ilimitadas en 0 y las de bloque en 1+.</td></tr>
 <tr><td>Tamaño del bloque (GB)</td><td>Para cuentas de bloque (pago por GB): nzbfast registra el uso acumulado contra este valor y deja de usar el servidor cuando se agota (aviso al 85%).</td></tr>
@@ -1032,7 +1034,7 @@ el <a href="#pullsearch">§5</a>.</p>
 <tr><th>Campo</th><th>Qué hace</th></tr>
 <tr><td>Nombre</td><td>Una etiqueta a tu elección, y la identidad bajo la que se llevan los contadores y los límites del día. Renombrar una fila empieza una entrada nueva, así que vuelve a poner la clave.</td></tr>
 <tr><td>Dirección de API</td><td>La dirección de API del sitio. Su dirección web normal basta; una entrada de Prowlarr o NZBHydra2 se parece a <code>http://host:9696/1/api</code>.</td></tr>
-<tr><td>Clave API</td><td>De tu página de cuenta en ese sitio. Se queda en esta máquina, se envía solo al sitio al que pertenece, no se vuelve a mostrar y nunca se escribe en el registro. En blanco conserva la guardada.</td></tr>
+<tr><td>Clave API</td><td>De tu página de cuenta en ese sitio. Se queda en esta máquina, se envía solo al sitio al que pertenece, no se vuelve a mostrar y nunca se escribe en el registro. En blanco conserva la guardada mientras la dirección siga en el mismo sitio; llévala a otro sitio y escribe la clave de nuevo.</td></tr>
 <tr><td>Búsquedas al día</td><td>Cuántas búsquedas puede gastar esta cuenta al día. 0 = ilimitado, y es el valor por omisión.</td></tr>
 <tr><td>Descargas al día</td><td>Cuántas recogidas puede gastar al día. 0 = ilimitado. Ambos contadores empiezan de nuevo a medianoche UTC.</td></tr>
 <tr><td>activo, Probar</td><td><b>activo</b> es lo que hace que una fila se consulte; quita la marca para conservar una cuenta sin usarla. <b>Probar</b> le pregunta al sitio qué admite y muestra la respuesta, o el error, ahí mismo.</td></tr>

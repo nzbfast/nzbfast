@@ -190,6 +190,11 @@ pub struct QueueSnapshot {
 /// The [`Persisted::version`] this build writes, and the newest it reads.
 const PERSISTED_VERSION: u32 = 1;
 
+/// The job ids a restored queue may keep: positive, and far enough below
+/// `i64::MAX` that `+ 1` never overflows (and inside the 2^53 a JSON double
+/// holds exactly). Any other id is re-issued on load (PF-20).
+const RESTORED_ID_RANGE: std::ops::RangeInclusive<i64> = 1..=(1 << 53);
+
 /// What the persisted file holds. A version field so a later shape can
 /// be read or discarded on purpose rather than by a parse error.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -197,12 +202,24 @@ struct Persisted {
     version: u32,
     settings: Settings,
     jobs: Vec<PersistedJob>,
+    /// The QUEUE's pause (`Session::set_queue_paused`). Here and not in
+    /// `Settings`, so a `set_settings` cannot clobber it. It was not
+    /// stored at all: a user who paused the queue to hold a batch (a
+    /// repair with purge, a posting set with overwrite) and quit found
+    /// the whole batch running at the next launch (18 Nov 2026 Mythos
+    /// sweep B196). Defaulted, so a store older than the field reads as
+    /// it always did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    queue_paused: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedJob {
     spec: JobSpec,
     snapshot: JobSnapshot,
+    /// Paused while queued (`Session::set_job_paused`): restored HELD.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    held: bool,
 }
 
 /// The session a host holds one of.
@@ -241,6 +258,21 @@ struct Inner {
     /// pass, which is otherwise at most 100 ms wide and not raceable.
     #[cfg(test)]
     post_action_held: AtomicBool,
+    /// Test-only: park `start_due` between its first reads (the pause and
+    /// the settings) and its look at the table, the window `open_store`
+    /// raced (F04). `start_due_parked` says a pass is standing in it.
+    #[cfg(test)]
+    start_due_held: AtomicBool,
+    #[cfg(test)]
+    start_due_parked: AtomicBool,
+    /// Test-only: park `submit` after it has read the host's wake for
+    /// the new job and before the job is in the table, the window a
+    /// `set_wake` on another thread lost the new job through (30 Nov
+    /// 2026 sweep, item 64). `submit_parked` says a submit is in it.
+    #[cfg(test)]
+    submit_held: AtomicBool,
+    #[cfg(test)]
+    submit_parked: AtomicBool,
 }
 
 impl Session {
@@ -272,6 +304,14 @@ impl Session {
             stopping: AtomicBool::new(false),
             #[cfg(test)]
             post_action_held: AtomicBool::new(false),
+            #[cfg(test)]
+            start_due_held: AtomicBool::new(false),
+            #[cfg(test)]
+            start_due_parked: AtomicBool::new(false),
+            #[cfg(test)]
+            submit_held: AtomicBool::new(false),
+            #[cfg(test)]
+            submit_parked: AtomicBool::new(false),
         });
         let scheduler = Arc::clone(&inner);
         // ONE scheduler thread, which starts workers. It is the only
@@ -287,9 +327,23 @@ impl Session {
     /// Install the host's wake. It carries no data, may be called from
     /// ANY thread, and fires whenever a snapshot would differ from the
     /// last one handed out.
+    ///
+    /// THE TABLE LOCK IS TAKEN FIRST AND HELD ACROSS THE WHOLE INSTALL,
+    /// and [`Session::submit`] reads the wake for a new job under that
+    /// same lock. With the wake written before the table was locked, and
+    /// `submit` reading it before it locked the table to insert, a submit
+    /// on another thread could read the OLD wake, this call could then
+    /// write the new one and walk a table the job was not in yet, and the
+    /// job went in carrying the old wake - so a host that installed its
+    /// wake while a job was being queued was never woken for that job
+    /// (30 Nov 2026 sweep, item 64). Holding the table across the write
+    /// also orders two racing `set_wake` calls: whichever writes last is
+    /// the wake every publisher ends up with. Lock order is table, then
+    /// wake, which is `open_store`'s order too. Nothing is rung here, so
+    /// no host code runs under the lock.
     pub fn set_wake(&self, f: Option<Arc<dyn Fn() + Send + Sync>>) {
-        *self.inner.wake.lock().unwrap_or_else(|p| p.into_inner()) = f.clone();
         let jobs = self.inner.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        *self.inner.wake.lock().unwrap_or_else(|p| p.into_inner()) = f.clone();
         for e in jobs.values() {
             e.publisher.set_wake(wake_box(f.clone()));
         }
@@ -310,6 +364,10 @@ impl Session {
         let mut snap = JobSnapshot::queued(id, spec.kind(), now_rfc3339(), low);
         snap.title = spec.subject();
         let publisher = Publisher::new(snap);
+        // The wake is read UNDER the table lock, so a `set_wake` racing
+        // this submit either lands before the read or walks a table that
+        // already holds the job - see [`Session::set_wake`].
+        let mut jobs = self.inner.jobs.lock().unwrap_or_else(|p| p.into_inner());
         publisher.set_wake(wake_box(
             self.inner
                 .wake
@@ -317,7 +375,11 @@ impl Session {
                 .unwrap_or_else(|p| p.into_inner())
                 .clone(),
         ));
-        let mut jobs = self.inner.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        #[cfg(test)]
+        while self.inner.submit_held.load(Ordering::SeqCst) {
+            self.inner.submit_parked.store(true, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         jobs.insert(
             id,
             Entry {
@@ -426,14 +488,26 @@ impl Session {
             return false;
         }
         e.control.set_paused(paused);
+        // A job with no worker is HELD: it shows `paused` and `pick` skips
+        // it until it is resumed back to `queued`. It used to stay `queued`
+        // and be started anyway, parking in a slot (Mythos sweep 18 Nov
+        // 2026, G-F9). Written through, and restored HELD (`PersistedJob::
+        // held`), so a relaunch neither runs it nor calls it finished.
+        let idle = !e.running;
         e.publisher.update_quiet(|s| {
-            if paused && s.state == JobState::Running {
-                s.state = JobState::Paused;
-            } else if !paused && s.state == JobState::Paused {
-                s.state = JobState::Running;
-            }
+            s.state = match (s.state, paused) {
+                (JobState::Running, true) => JobState::Paused,
+                (JobState::Queued, true) if idle => JobState::Paused,
+                (JobState::Paused, false) if idle => JobState::Queued,
+                (JobState::Paused, false) => JobState::Running,
+                (other, _) => other,
+            };
         });
         drop(jobs);
+        if idle {
+            self.inner.persist();
+        }
+        self.inner.kick();
         self.inner.ring();
         true
     }
@@ -493,6 +567,9 @@ impl Session {
 
     pub fn set_queue_paused(&self, paused: bool) {
         self.inner.paused.store(paused, Ordering::SeqCst);
+        // Written through, as `set_concurrency` is, so a relaunch keeps
+        // the queue held (`Persisted::queue_paused`, B196).
+        self.inner.persist();
         self.inner.kick();
         self.inner.ring();
     }
@@ -623,6 +700,26 @@ impl Session {
             Err(e) => return self.set_aside(path, &e.to_string()),
         };
         *self.inner.store.lock().unwrap_or_else(|p| p.into_inner()) = Some(path.to_path_buf());
+        // THE SETTINGS AND THE PAUSE FIRST, before one restored job is in
+        // the table. They were restored after it, so a scheduler pass in
+        // between - the scheduler starts with the session and ticks every
+        // 100 ms, and a host opens its store a window or two later - found
+        // a held job, an unpaused queue and the default settings, and
+        // started it (19 Nov 2026 sweep F04). `start_due` reads both again
+        // under the table lock, so a pass that read them before this sees
+        // either no restored job or these values.
+        *self
+            .inner
+            .settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = loaded.settings;
+        // A STORED PAUSE HOLDS, so not one restored job starts on the way
+        // in (B196). Only ever towards paused: a host that paused the queue
+        // before opening its store keeps it paused whatever the store says,
+        // and resuming is the human's call.
+        if loaded.queue_paused {
+            self.inner.paused.store(true, Ordering::SeqCst);
+        }
         let mut jobs = self.inner.jobs.lock().unwrap_or_else(|p| p.into_inner());
         let wake = self
             .inner
@@ -632,15 +729,29 @@ impl Session {
             .clone();
         // Past every restored id FIRST, so an id taken for a collision
         // below cannot land on a restored job further down the file.
-        let restored_max = loaded.jobs.iter().map(|j| j.snapshot.id).max().unwrap_or(0);
+        //
+        // Only ids in [`RESTORED_ID_RANGE`] count: the file is wire data,
+        // and an id at `i64::MAX` made `max + 1` overflow (a panic in debug,
+        // a wrap to `i64::MIN` in release and every later id colliding).
+        // An id outside the range is re-issued below, as a collision is
+        // (Gemini 4 sweep PF-20).
+        let restored_max = loaded
+            .jobs
+            .iter()
+            .map(|j| j.snapshot.id)
+            .filter(|id| RESTORED_ID_RANGE.contains(id))
+            .max()
+            .unwrap_or(0);
         self.inner
             .next_id
             .fetch_max(restored_max + 1, Ordering::SeqCst);
         let mut max = 0i64;
         for pj in loaded.jobs {
             let mut snap = pj.snapshot;
-            // The process that was running this is gone.
-            if matches!(snap.state, JobState::Running | JobState::Paused) {
+            // The process that was running this is gone; a job HELD while
+            // queued never had one, and comes back held and resumable.
+            let held = pj.held && snap.state == JobState::Paused;
+            if !held && matches!(snap.state, JobState::Running | JobState::Paused) {
                 snap.state = JobState::Interrupted;
                 snap.phase_text = "Interrupted".to_string();
             }
@@ -648,17 +759,19 @@ impl Session {
             // has none, and the spec is what the name is OF.
             snap.title = pj.spec.subject();
             // An id this session already handed out (see the doc above).
-            if jobs.contains_key(&snap.id) {
+            if jobs.contains_key(&snap.id) || !RESTORED_ID_RANGE.contains(&snap.id) {
                 snap.id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
             }
             max = max.max(snap.id);
             let publisher = Publisher::new(snap.clone());
             publisher.set_wake(wake_box(wake.clone()));
+            let control = Control::new();
+            control.set_paused(held);
             jobs.insert(
                 snap.id,
                 Entry {
                     spec: pj.spec,
-                    control: Control::new(),
+                    control,
                     publisher,
                     running: false,
                     pair: None,
@@ -688,12 +801,9 @@ impl Session {
             self.inner.post_action_fired.store(true, Ordering::SeqCst);
         }
         drop(jobs);
-        self.inner.next_id.fetch_max(max + 1, Ordering::SeqCst);
-        *self
-            .inner
-            .settings
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = loaded.settings;
+        self.inner
+            .next_id
+            .fetch_max(max.saturating_add(1), Ordering::SeqCst);
         self.inner.kick();
         Ok(n)
     }
@@ -853,12 +963,26 @@ impl Inner {
         let jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
         let out = Persisted {
             version: PERSISTED_VERSION,
+            queue_paused: self.paused.load(Ordering::SeqCst),
             settings,
             jobs: jobs
                 .values()
                 .map(|e| PersistedJob {
                     spec: e.spec.clone(),
-                    snapshot: e.publisher.get(),
+                    // A job the scheduler has STARTED is stored running
+                    // even in the instant before its worker publishes
+                    // that: what the store must say is "a process owned
+                    // this", so a kill or a quit from here on restores it
+                    // `interrupted` and nobody re-runs it unasked (18 Nov
+                    // 2026 Mythos sweep B189; `start_due` persists there).
+                    snapshot: {
+                        let mut snap = e.publisher.get();
+                        if e.running && snap.state == JobState::Queued {
+                            snap.state = JobState::Running;
+                        }
+                        snap
+                    },
+                    held: !e.running && e.control.is_paused(),
                 })
                 .collect(),
         };
@@ -1004,25 +1128,66 @@ fn start_due(inner: &Arc<Inner>) -> bool {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clone();
+    #[cfg(test)]
+    while inner.start_due_held.load(Ordering::SeqCst) {
+        inner.start_due_parked.store(true, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     let limit = settings.concurrency.max(1) as usize;
-    // The pick's pairing shape reads the filesystem (its one source's
-    // length), and a stat on a network volume can take seconds - which,
-    // under the table lock, is seconds of a host's polls hanging. So it is
-    // read with NO lock held, between two looks at the table, and the
-    // second look starts over if the pick moved in between.
-    let candidate = {
+    // The pick's pairing shape WALKS the create's whole source list (a
+    // full `planner::expand_sources`, then `planner::preview`, which walks
+    // again - not "one stat"), and on a network volume that can take
+    // seconds, which under the table lock is seconds of a host's polls
+    // hanging. So it is read with NO lock held, between two looks at the
+    // table, and the second look starts over if the pick moved in between.
+    //
+    // And only when it can change the answer. With every slot taken and
+    // nothing running that a create could pair beside, the answer is "not
+    // yet" whatever the shape is, and this loop comes round every 100 ms:
+    // a create over a 200,000-file folder queued behind a running job was
+    // walked ten times a second for that job's whole run, on the disk the
+    // running job was reading (Mythos sweep 18 Nov 2026, G-F7).
+    let (candidate, full) = {
         let jobs = inner.jobs.lock().unwrap_or_else(|p| p.into_inner());
         let Some(id) = pick(&jobs) else {
             return false;
         };
+        let live = jobs.values().filter(|e| e.running);
+        let full = live.clone().count() >= limit;
+        if full && live.clone().all(|e| e.pair.is_none()) {
+            return false;
+        }
         let spec = &jobs.get(&id).expect("the id just picked").spec;
-        (settings.performance.pair_large_creates && spec.kind() == JobKind::Create)
-            .then(|| (id, spec.clone()))
+        let pairable = settings.performance.pair_large_creates && spec.kind() == JobKind::Create;
+        (pairable.then(|| (id, spec.clone())), full)
     };
+    // Full, a create can start only by PAIRING, and only a single-file
+    // create pairs, so one that cannot be is not walked (`could_pair`).
     let shape = candidate
         .as_ref()
+        .filter(|(_, spec)| !full || pairing::could_pair(spec))
         .and_then(|(_, spec)| pairing::shape_of(spec, &settings));
-    let mut jobs = inner.jobs.lock().unwrap_or_else(|p| p.into_inner());
+    // The pause and the settings AGAIN, now under the table lock, taken in
+    // the settings-then-table order `Inner::write_settings` uses: both were
+    // read before the table, and `open_store` restores a held queue's
+    // pause and its settings and then fills the table, so a pass that
+    // straddled it would start a restored held job under the defaults
+    // (F04). Changed settings send the pass round again, as a moved pick
+    // does.
+    let (mut jobs, now) = {
+        let held = inner.settings.lock().unwrap_or_else(|p| p.into_inner());
+        let jobs = inner.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        (jobs, held.clone())
+    };
+    if inner.paused.load(Ordering::SeqCst) || inner.stopping.load(Ordering::SeqCst) {
+        return false;
+    }
+    // `==` first; the Debug spelling as well so a NaN in a float field
+    // (nothing refuses one from a Rust caller) cannot read as a change on
+    // every pass and spin this loop.
+    if now != settings && format!("{now:?}") != format!("{settings:?}") {
+        return true;
+    }
     let Some(id) = pick(&jobs) else {
         return false;
     };
@@ -1117,6 +1282,17 @@ fn start_due(inner: &Arc<Inner>) -> bool {
         shared: entry.pair.is_some(),
     };
     drop(jobs);
+    // WRITTEN THROUGH AT THE START, so the store says this job is running
+    // for as long as it is. Nothing else persisted it until the worker
+    // FINISHED: the store kept the `queued` the submit wrote, and a quit
+    // (the mac host has no terminate hook), a crash, a kill or a power
+    // cut mid-job restored it QUEUED and the scheduler re-ran it at the
+    // next launch with nobody asking - where a job that took the process
+    // down with it would take every later launch down too. Stored running,
+    // `open_store` restores it `interrupted`, which leaves re-running it
+    // to the human (18 Nov 2026 Mythos sweep B189). With the table lock
+    // gone, for the reason `persist` takes its own.
+    inner.persist();
     // The pairing note and the Running transition, rung now the table is
     // free: the two `update_quiet` calls above are silent by
     // construction, and the worker's first publish is a tick away.
@@ -1137,7 +1313,7 @@ fn start_due(inner: &Arc<Inner>) -> bool {
             {
                 job.publisher.update(|s| {
                     s.state = JobState::Failed;
-                    s.eta_ms = None;
+                    (s.eta_ms, s.rate_bytes_per_s) = (None, None);
                     s.phase_text = "Failed".to_string();
                     s.error = Some(crate::job::JobError::new(
                         "internal",
@@ -1476,35 +1652,6 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// The table survives a restart, and a job that was RUNNING comes
-    /// back interrupted rather than pretending to still be running.
-    #[test]
-    fn the_queue_persists_and_a_running_job_comes_back_interrupted() {
-        let d = tmp("qstore");
-        let store = d.join("queue.json");
-        {
-            let s = Session::new(None);
-            s.open_store(&store).expect("open store");
-            s.set_queue_paused(true);
-            s.submit(checksum_job(&d, 1));
-            // Force the shape a crash leaves: a snapshot that says
-            // running, with no process behind it.
-            let j = s.snapshot().jobs[0].clone();
-            assert_eq!(j.state, JobState::Queued);
-        }
-        // Rewrite the stored state to `running`, which is what a kill
-        // -9 mid-job leaves behind.
-        let text = std::fs::read_to_string(&store).expect("stored");
-        std::fs::write(&store, text.replace("\"queued\"", "\"running\"")).expect("rewrite");
-
-        let s = Session::new(None);
-        s.set_queue_paused(true);
-        let n = s.open_store(&store).expect("reopen");
-        assert_eq!(n, 1);
-        assert_eq!(s.snapshot().jobs[0].state, JobState::Interrupted);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1851,14 +1998,18 @@ mod tests {
     }
 
     /// The LINE must read back as the name too, not just the name
-    /// through the resolver: the reader trims each line, so a trailing
-    /// space (any format) or a leading one (SFV, where the name leads)
-    /// was written and then verified as Missing by the same process
-    /// (Gemini sweep M1). Refused up front, and nothing is written.
+    /// through the resolver: the reader trims an SFV line, so a trailing
+    /// or a leading space there was written and then verified as Missing
+    /// by the same process (Gemini sweep M1). Refused up front, and
+    /// nothing is written. Until 18 Nov 2026 the trailing case was a
+    /// SHA-256 one, because every line was trimmed; a digest-first record
+    /// now keeps its name byte for byte, which `checksum`'s
+    /// `a_shasum_manifest_over_awkward_names_checks_clean` pins, so the
+    /// arm that still refuses it is the SFV one.
     #[test]
     fn a_checksum_create_refuses_a_name_its_own_line_cannot_carry() {
         for (tag, name, format, ext) in [
-            ("trail", "trailing.bin ", ChecksumFormat::Sha256, "sha256"),
+            ("trail-sfv", "trailing.bin ", ChecksumFormat::Sfv, "sfv"),
             ("lead-sfv", " leading.bin", ChecksumFormat::Sfv, "sfv"),
         ] {
             let d = tmp(&format!("cksum-line-{tag}"));
@@ -1892,6 +2043,34 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&d);
         }
+        // The digest-first half of the same name: written, and verified
+        // clean by the same process.
+        let d = tmp("cksum-line-trail-sha256");
+        std::fs::write(d.join("trailing.bin "), vec![5u8; 256]).expect("fixture");
+        let out = d.join("sums.sha256");
+        let s = Session::new(None);
+        let id = s.submit(JobSpec::ChecksumCreate {
+            checksum_create: ChecksumCreateSpec {
+                sources: vec![Source {
+                    path: d.join("trailing.bin "),
+                    recursive: false,
+                }],
+                format: ChecksumFormat::Sha256,
+                output: out.clone(),
+                relative: true,
+            },
+        });
+        let q = until(&s, "the checksum create", |q| {
+            q.jobs.iter().any(|j| j.id == id && j.state.finished())
+        });
+        let job = q.jobs.iter().find(|j| j.id == id).expect("the job");
+        assert_eq!(job.state, JobState::Done, "sha256 trailing: {job:?}");
+        let text = std::fs::read_to_string(&out).expect("manifest");
+        let parsed = crate::checksum::parse(&text, None).expect("parses");
+        let rows = crate::checksum::check(&parsed, &d).expect("check");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, crate::checksum::RowStatus::Ok, "{rows:?}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A checksum create hashes what it was POINTED AT.
@@ -2331,8 +2510,9 @@ mod tests {
     /// nothing about the order they ran in.
     ///
     /// The trick is to make the scheduler's PICK observable instead of
-    /// its outcome. Every job is paused individually before the queue
-    /// is let go, so the one job the scheduler takes parks at the first
+    /// its outcome. Every job is parked AS IT STARTS (`park_at_start`;
+    /// pausing a queued job holds it out of the pick since G-F9), so the
+    /// one job the scheduler takes parks at the first
     /// gate in `runner::run` and reports `paused` while every job it
     /// did NOT take stays `queued` indefinitely. Exactly one job can
     /// therefore leave `queued`, and which one it is IS the pick.
@@ -2348,9 +2528,7 @@ mod tests {
                 s.submit(checksum_job(&sub, 2))
             })
             .collect();
-        for &id in &ids {
-            assert!(s.set_job_paused(id, true), "job {id} pauses");
-        }
+        let park = mythos_18nov::park_at_start(&d);
         let last = *ids.last().expect("four jobs");
         assert!(
             s.run_next(last),
@@ -2376,6 +2554,7 @@ mod tests {
 
         // And the mark is CONSUMED: let everything go and the rest run
         // in their own submission order behind it.
+        drop(park);
         for &id in &ids {
             s.set_job_paused(id, false);
         }
@@ -3047,7 +3226,7 @@ mod tests {
     /// start it at once.
     ///
     /// Deterministic the way `run_next_is_the_job_the_scheduler_picks` is:
-    /// the first create is paused before the queue is let go, so it is
+    /// the first create is parked as it starts (`park_at_start`), so it is
     /// RUNNING (a worker holds it, parked at its first gate) and has
     /// published no paced fold width - a refusal by name, whatever this
     /// machine's cores - for as long as the test looks. The control arm
@@ -3070,8 +3249,7 @@ mod tests {
             s.set_queue_paused(true);
             let first = s.submit(one_file_create(&d, "a"));
             let second = s.submit(one_file_create(&d, "b"));
-            assert!(s.set_job_paused(first, true));
-            assert!(s.set_job_paused(second, true));
+            let park = mythos_18nov::park_at_start(&d);
             s.set_queue_paused(false);
             until(&s, "the first create to start", |q| {
                 q.jobs[0].state == JobState::Paused
@@ -3092,6 +3270,7 @@ mod tests {
                     q.jobs[1].state == JobState::Paused
                 });
             }
+            drop(park);
             assert!(s.set_job_paused(first, false));
             assert!(s.set_job_paused(second, false));
             let q = until(&s, "both creates to finish", |q| {
@@ -3216,101 +3395,6 @@ mod tests {
         assert_eq!(civil_from_days(11_016), (2000, 2, 29));
     }
 
-    /// A3: a store that cannot be read is never written over - the
-    /// path used to be armed before the parse, so the next submit renamed
-    /// a fresh table over it - and it does not stop persistence for good
-    /// either: a zero-length or torn file is kept aside, byte for byte,
-    /// and the queue is saved afresh at the real path.
-    #[test]
-    fn a_torn_store_is_kept_aside_and_the_queue_is_saved_afresh() {
-        for torn in ["{ not json", ""] {
-            let d = tmp("qbad-armed");
-            let store = d.join("queue.json");
-            std::fs::write(&store, torn).expect("write");
-            let s = Session::new(None);
-            s.set_queue_paused(true);
-            assert!(s.open_store(&store).is_err());
-            s.submit(checksum_job(&d, 1));
-            let kept = set_aside_files(&d);
-            assert_eq!(kept.len(), 1, "{torn:?}: {kept:?}");
-            assert_eq!(
-                std::fs::read_to_string(d.join(&kept[0])).expect("kept"),
-                torn,
-                "the unreadable file was not kept as it was"
-            );
-            let saved: Persisted =
-                serde_json::from_str(&std::fs::read_to_string(&store).expect("saved afresh"))
-                    .expect("a whole table");
-            assert_eq!(saved.jobs.len(), 1, "{torn:?}");
-            let _ = std::fs::remove_dir_all(&d);
-        }
-    }
-
-    /// A3's second shape: a queue written by a NEWER build is refused by
-    /// its version even when this build could parse it, and left alone.
-    #[test]
-    fn a_store_from_a_newer_build_is_refused_by_its_version() {
-        let d = tmp("qnewer");
-        let store = d.join("queue.json");
-        let newer = format!(
-            r#"{{"version":{},"settings":{{}},"jobs":[]}}"#,
-            PERSISTED_VERSION + 1
-        );
-        std::fs::write(&store, &newer).expect("write");
-        let s = Session::new(None);
-        s.set_queue_paused(true);
-        let e = s.open_store(&store).expect_err("a newer format is refused");
-        assert!(e.contains("newer"), "{e}");
-        s.submit(checksum_job(&d, 1));
-        assert_eq!(std::fs::read_to_string(&store).expect("there"), newer);
-        assert!(set_aside_files(&d).is_empty(), "a newer store was moved");
-        // ...and a newer store THIS build cannot even parse is still known
-        // to be newer by its version alone.
-        let newer_shape = format!(
-            r#"{{"version":{},"jobs":"a shape from the future"}}"#,
-            PERSISTED_VERSION + 1
-        );
-        std::fs::write(&store, &newer_shape).expect("write");
-        let s = Session::new(None);
-        s.set_queue_paused(true);
-        assert!(s.open_store(&store).expect_err("refused").contains("newer"));
-        s.submit(checksum_job(&d, 1));
-        assert_eq!(std::fs::read_to_string(&store).expect("there"), newer_shape);
-        assert!(set_aside_files(&d).is_empty());
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// A store opened AFTER a submit keeps the live job: a restored id
-    /// that collides takes a fresh one, and the counter never rewinds.
-    #[test]
-    fn opening_a_store_after_a_submit_keeps_the_live_job() {
-        let d = tmp("qrewind");
-        let store = d.join("queue.json");
-        {
-            let s = Session::new(None);
-            s.set_queue_paused(true);
-            s.open_store(&store).expect("open");
-            s.submit(checksum_job(&d, 1));
-            s.submit(checksum_job(&d, 1));
-        }
-        let s = Session::new(None);
-        s.set_queue_paused(true);
-        let live = s.submit(checksum_job(&d, 2));
-        assert_eq!(s.open_store(&store).expect("reopen"), 3);
-        let snap = s.snapshot();
-        let mut ids: Vec<i64> = snap.jobs.iter().map(|j| j.id).collect();
-        ids.sort();
-        ids.dedup();
-        assert_eq!(ids.len(), 3, "an id was reused: {:?}", snap.jobs);
-        assert!(s.job(live).is_some(), "the live job was replaced");
-        let next = s.submit(checksum_job(&d, 1));
-        assert!(
-            ids.iter().all(|&i| next > i),
-            "the counter rewound: {next} vs {ids:?}"
-        );
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
     /// A10: Cancel on a FINISHED job is refused, and the job keeps its
     /// state and its result.
     #[test]
@@ -3422,9 +3506,9 @@ mod tests {
             s.set_queue_paused(true);
             s.open_store(&store).expect("open");
             let id = s.submit(checksum_job(&d, 1));
-            // Paused before it starts, so the worker parks at its first
-            // gate and STAYS running until the session ends.
-            assert!(s.set_job_paused(id, true));
+            // Parked as it starts, so the worker sits at its first gate
+            // and STAYS running until the session ends.
+            let _park = mythos_18nov::park_at_start(&d);
             s.set_queue_paused(false);
             until(&s, "the job to park", |q| {
                 q.jobs[0].state == JobState::Paused
@@ -3520,6 +3604,21 @@ mod tests {
         assert_eq!(r.repaired_files, 1, "{r:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    /// A set under a folder named with `?` or `*` (B190).
+    #[cfg(not(windows))]
+    mod literal_paths;
+    /// The Mythos 18 Nov 2026 sweep's queue regressions.
+    mod mythos_18nov;
+    /// The 18 Nov 2026 Mythos WHOLE-TREE sweep's queue regressions (B189,
+    /// B196), which is a different sweep from the one above.
+    mod relaunch;
+    /// The 18 Nov 2026 sweep's cancel, purge and written-file tests.
+    mod sweep_18nov;
+    /// The 19 Nov 2026 sweep's verify-verdict tests (F29, F30).
+    mod verdict_19nov;
+    /// The 30 Nov 2026 sweep's `set_wake` against `submit` race (item 64).
+    mod wake_30nov;
 
     /// The other half of that rule: a repair that did NOT complete still
     /// reports a late Cancel, so the change above is not "ignore every

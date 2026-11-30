@@ -66,6 +66,25 @@ fn a_three_part_split_joins_and_hashes_correctly() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// EE-18: a dangling symlink at the base name is an occupied name. The
+/// collector used `exists()`, which follows the link and answers false,
+/// while the publish treats the name as taken - so the join landed under
+/// another name, the rescue looked for it under the base, and the parts
+/// were deleted regardless. The set must be refused and every part kept.
+#[cfg(unix)]
+#[test]
+fn a_dangling_symlink_at_the_base_refuses_the_set() {
+    let dir = split_dir("dangling-base");
+    let total = payload(300_000);
+    let parts = write_parts(&dir, "Movie.mkv", &total, 120_000);
+    std::os::unix::fs::symlink(dir.join("missing"), dir.join("Movie.mkv")).unwrap();
+    assert!(collect_split_sets(&dir).unwrap().is_empty());
+    for p in &parts {
+        assert!(p.exists(), "{} kept", p.display());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The whole reason the detector is conservative: a hole in the run must
 /// refuse the SET, not publish a silently truncated file. Every part stays
 /// on disk for the retry (or the hand-join) that can still save it.
@@ -520,6 +539,48 @@ fn a_split_zip_container_still_routes_to_the_zip_arm() {
     }
 }
 
+/// Sweep 18 Nov 2026 B112: the zip twin of the 7z rescue exclusions. A
+/// bare-numeric split zip (`blob.001`, `blob.002`) is read IN PLACE by
+/// the zip arm, but a failing sibling (a corrupt `subs.7z`) brought the
+/// level to step 8, which joined the spent set, deleted its parts and
+/// unpacked the payload a second time. The parts stay and the payload is
+/// delivered once; the level still fails on the sibling.
+#[test]
+fn a_bare_numeric_split_zip_is_never_rejoined_by_the_rescue() {
+    use nzbkit::zip::fixtures::{Spec, zip_of};
+    let inner = payload(80_000);
+    let dir = split_dir("b112-zip");
+    let bytes = zip_of(&[Spec::stored("inner.bin", &inner)]);
+    let parts = write_two_parts(&dir, "blob", &bytes);
+    let originals: Vec<Vec<u8>> = parts.iter().map(|p| std::fs::read(p).unwrap()).collect();
+    let mut junk = b"7z\xbc\xaf\x27\x1c".to_vec();
+    junk.extend(std::iter::repeat_n(0x33u8, 512));
+    std::fs::write(dir.join("subs.7z"), junk).unwrap();
+
+    assert_eq!(
+        extract_one_level(&dir, None, 0).unwrap(),
+        Some(NestOutcome::Failed),
+        "the corrupt sibling still fails the level"
+    );
+    assert_eq!(std::fs::read(dir.join("inner.bin")).unwrap(), inner);
+    let names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.contains("nested-") || n.contains("extracted-")),
+        "the payload is delivered once: {names:?}"
+    );
+    assert!(!dir.join("blob").exists(), "never joined: {names:?}");
+    for (p, want) in parts.iter().zip(&originals) {
+        assert_eq!(&std::fs::read(p).unwrap(), want, "{} kept", p.display());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// TODO 212, the ladder-level half. A header-encrypted `.7z.NNN` set the
 /// 7z arm cannot open (wrong password) must NOT then be rejoined by step
 /// 7's container rescue: the arm already read the parts as one byte-space
@@ -691,6 +752,43 @@ fn a_split_container_rescue_does_not_absolve_an_unrelated_broken_archive() {
         dir.join("broken.7z").exists(),
         "a failed archive is never removed"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// EE-13: the rescue replaced the RAR arms' verdict for EVERY RAR set in
+/// the directory, so a broken `main.part01.rar` beside a cleanly joined
+/// `subs.rar.001` split was forgiven and the level read `Produced`. The
+/// broken set keeps its failure, on both doors: the ladder's step 8 and
+/// the get tail's `rescue_split_after_failed_unpack`.
+#[test]
+fn a_split_rescue_does_not_absolve_a_broken_rar_set_beside_it() {
+    use nzbkit::rar::fixtures;
+    let total = payload(240_000);
+    let archive = fixtures::rar5_volume(&[("subs.mkv", total.len() as u64, &total, false, false)]);
+    let broken = |dir: &std::path::Path| {
+        let mut b = b"Rar!\x1a\x07\x01\x00".to_vec();
+        b.extend(payload(4_000));
+        std::fs::write(dir.join("main.part01.rar"), &b).unwrap();
+    };
+
+    let dir = split_dir("rar-split-plus-broken-rar");
+    write_parts(&dir, "subs.rar", &archive, archive.len().div_ceil(3));
+    broken(&dir);
+    assert_eq!(
+        extract_one_level(&dir, None, 0).unwrap(),
+        Some(NestOutcome::Failed),
+        "the broken main set was laundered by the split rescue"
+    );
+    assert!(dir.join("main.part01.rar").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let dir = split_dir("rar-split-plus-broken-rar-tail");
+    let parts = write_parts(&dir, "subs.rar", &archive, archive.len().div_ceil(3));
+    broken(&dir);
+    assert!(!rescue_split_after_failed_unpack(&dir, None));
+    for p in &parts {
+        assert!(p.exists(), "{} kept for the failed job", p.display());
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

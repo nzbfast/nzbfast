@@ -856,6 +856,28 @@ fn conflicting_content_lengths_do_not_become_a_second_request() {
     );
 }
 
+/// The CL.CL check must hold a REPEAT to the same 1*DIGIT grammar as the
+/// first header. `usize::from_str` accepts a leading '+', so a duplicate
+/// `Content-Length: +44` used to compare equal to `44` and be served, where a
+/// strict front end reads it as invalid - the same disagreement about where
+/// the body ends that the first-header check refuses.
+#[test]
+fn a_repeated_content_length_with_a_plus_sign_is_refused() {
+    let (addr, _server) = serve();
+    let smuggled = "GET /api?mode=shutdown HTTP/1.1\r\nHost: x\r\n\r\n";
+    let wire = format!(
+        "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: {n}\r\nContent-Length: +{n}\r\n\r\n{}",
+        smuggled,
+        n = smuggled.len(),
+    );
+    let reply = send_raw_tolerant(&addr, wire.as_bytes());
+    assert!(
+        reply.starts_with("HTTP/1.1 400"),
+        "a '+' on a repeated Content-Length must be refused, got: {:?}",
+        reply
+    );
+}
+
 /// ...and the deliberate limit of that check. Repeats that AGREE are framed
 /// identically by every recipient and the RFC allows collapsing them, so
 /// they stay served. Refusing these would be over-tightening.
@@ -869,4 +891,358 @@ fn identical_repeated_content_lengths_are_still_served() {
         "identical repeats must still be served: {:?}",
         reply
     );
+}
+
+/// Four connections that each send `head` and then nothing at all, holding the
+/// socket open, against four workers that answer without reading; then an
+/// ordinary client, which must be answered promptly at the SHIPPED defaults.
+fn assert_silent_bodies_do_not_hold_the_workers(head: &'static str, what: &str) {
+    let (addr, _server) = serve_with(ServerLimits::default(), 4, |rq| {
+        let _ = rq.respond(Response::from_string("ok").with_status_code(404));
+    });
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        let mut sock = TcpStream::connect(&addr).unwrap();
+        sock.write_all(head.as_bytes()).unwrap();
+        sock.flush().unwrap();
+        held.push(sock);
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let (reply, elapsed) = timed_request(&addr, "/dashboard", Duration::from_secs(40));
+    let reply = reply.unwrap_or_else(|| panic!("the dashboard was never answered ({})", what));
+    assert!(reply.starts_with("HTTP/1.1 404"), "got ({what}): {:?}", reply);
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "the dashboard waited {:?} behind four silent bodies ({what})",
+        elapsed
+    );
+    drop(held);
+}
+
+/// Patch 15. The drain's 2 s bound was checked only BETWEEN reads, and a read
+/// blocks for the socket's 30 s timeout - so a body declared above the 1 KiB
+/// pre-read and never sent held each worker for ~30 s, four of them the whole
+/// pool. The read is now clamped to what is left of the bound.
+#[test]
+fn a_silent_body_is_given_up_on_at_the_drain_bound() {
+    assert_silent_bodies_do_not_hold_the_workers(
+        "POST /zzz HTTP/1.1\r\nHost: x\r\nContent-Length: 2048\r\n\r\n",
+        "silent body",
+    );
+}
+
+/// Patch 15. A client that asked `Expect: 100-continue` and was answered
+/// without a `100` is holding its body, so draining it waits on nothing; the
+/// connection is closed instead.
+#[test]
+fn an_unanswered_expect_continue_is_not_drained() {
+    assert_silent_bodies_do_not_hold_the_workers(
+        "POST /zzz HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 2048\r\n\r\n",
+        "expect-continue",
+    );
+}
+
+/// Patch 15, the other half: a body above the pre-read that DOES arrive is
+/// drained and the connection is reused - the clamp must put the socket's
+/// normal timeout back, or the next request's header phase would run on it.
+#[test]
+fn a_drained_large_body_leaves_the_connection_usable() {
+    let (addr, _server) = serve_with(ServerLimits::default(), 1, |rq| {
+        let _ = rq.respond(Response::from_string("ok").with_status_code(404));
+    });
+    let mut sock = TcpStream::connect(&addr).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut wire = b"POST /zzz HTTP/1.1\r\nHost: x\r\nContent-Length: 3000\r\n\r\n".to_vec();
+    wire.extend(std::iter::repeat_n(b'x', 3000));
+    sock.write_all(&wire).unwrap();
+    sock.flush().unwrap();
+    let mut buf = [0u8; 256];
+    let n = sock.read(&mut buf).unwrap();
+    assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 404"));
+    // Idle longer than the 2 s drain bound before the next request: a
+    // timeout left clamped would close the connection here.
+    std::thread::sleep(Duration::from_millis(2500));
+    sock.write_all(b"GET /after HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    sock.flush().unwrap();
+    let mut got = Vec::new();
+    let _ = sock.read_to_end(&mut got);
+    let got = String::from_utf8_lossy(&got).to_string();
+    assert!(got.starts_with("HTTP/1.1 404"), "not reusable: {:?}", got);
+}
+
+/// `n` bytes of `x`, then an error of `kind` - a live file revoked under a
+/// response, in the daemon's own words (`ConnectionAborted`).
+struct FailsAfter(usize, std::io::ErrorKind);
+impl Read for FailsAfter {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.0 == 0 {
+            return Err(std::io::Error::new(self.1, "revoked"));
+        }
+        let n = self.0.min(buf.len());
+        for b in &mut buf[..n] {
+            *b = b'x';
+        }
+        self.0 -= n;
+        Ok(n)
+    }
+}
+
+/// Patch 18. A response whose body READER fails with `ConnectionAborted`
+/// part-way through its Content-Length was taken for the client leaving, and
+/// the connection was kept alive with the rest of the body owed - so the next
+/// request's response would be read as the missing body bytes. It must close.
+#[test]
+fn a_body_cut_short_by_the_server_closes_the_connection() {
+    let (addr, _server) = serve_with(ServerLimits::default(), 1, |rq| {
+        if rq.url() == "/cut" {
+            let r = Response::new(
+                tiny_http::StatusCode(200),
+                vec![],
+                FailsAfter(5, std::io::ErrorKind::ConnectionAborted),
+                Some(100),
+                None,
+            );
+            let _ = rq.respond(r);
+        } else {
+            let _ = rq.respond(Response::from_string("second"));
+        }
+    });
+    let reply = send_raw_tolerant(
+        &addr,
+        b"GET /cut HTTP/1.1\r\nHost: x\r\n\r\nGET /next HTTP/1.1\r\nHost: x\r\n\r\n",
+    );
+    assert!(reply.starts_with("HTTP/1.1 200"), "{:?}", reply);
+    assert!(
+        !reply.contains("second"),
+        "the connection was reused after a short body: {:?}",
+        reply
+    );
+}
+
+/// Patch 17. An HTTP/1.0 response of unknown length is close-delimited, so the
+/// connection ends with the body even when the client asked to keep it alive.
+#[test]
+fn an_http10_body_of_unknown_length_ends_the_connection() {
+    let (addr, _server) = serve_with(ServerLimits::default(), 1, |rq| {
+        let r = Response::new(
+            tiny_http::StatusCode(200),
+            vec![],
+            std::io::Cursor::new(b"hello".to_vec()),
+            None,
+            None,
+        );
+        let _ = rq.respond(r);
+    });
+    let reply = send_raw(
+        &addr,
+        b"GET / HTTP/1.0\r\nHost: x\r\nConnection: keep-alive\r\n\r\n",
+    );
+    assert!(reply.starts_with("HTTP/1.0 200"), "{:?}", reply);
+    assert!(!reply.contains("Content-Length"), "{:?}", reply);
+    assert!(reply.ends_with("hello"), "{:?}", reply);
+}
+
+/// Patch 19. A bare LF inside the header block is not a line end here, so it
+/// was kept INSIDE a header value - where a front end that splits on bare LF
+/// sees a second header. Refused now: nothing is served.
+#[test]
+fn a_bare_lf_in_a_header_is_refused() {
+    let (addr, _server) = serve();
+    let reply = send_raw_tolerant(
+        &addr,
+        b"GET /a HTTP/1.1\r\nHost: x\r\nX: a\nTransfer-Encoding: chunked\r\n\r\n",
+    );
+    assert!(!reply.contains("200"), "served a bare-LF header: {:?}", reply);
+}
+
+/// Patch 19. A request line with a fourth token is refused.
+#[test]
+fn a_request_line_with_extra_tokens_is_refused() {
+    let (addr, _server) = serve();
+    let reply = send_raw_tolerant(&addr, b"GET /a HTTP/1.1 junk\r\nHost: x\r\n\r\n");
+    assert!(!reply.contains(" 200 "), "{:?}", reply);
+}
+
+/// Patch 19. Two Transfer-Encoding headers are refused rather than read as
+/// the first.
+#[test]
+fn two_transfer_encoding_headers_are_refused() {
+    let (addr, _server) = serve();
+    let reply = send_raw_tolerant(
+        &addr,
+        b"POST /a HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n\r\n0\r\n\r\n",
+    );
+    assert!(reply.starts_with("HTTP/1.1 400"), "{:?}", reply);
+}
+
+/// Patch 19. A `Connection: close` in a SECOND Connection header still closes.
+#[test]
+fn a_close_in_any_connection_header_closes() {
+    let (addr, _server) = serve();
+    let reply = send_raw(
+        &addr,
+        b"GET /a HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\nConnection: close\r\n\r\n",
+    );
+    assert!(reply.starts_with("HTTP/1.1 200"), "{:?}", reply);
+}
+
+/// Patch 19. A POST carrying `Connection: Upgrade` (curl --http2 on plain
+/// HTTP) with a Content-Length gets exactly its body, not the whole socket -
+/// which upstream handed it, so the handler read until the 30 s timeout.
+#[test]
+fn an_upgrade_request_with_a_body_is_framed_by_its_length() {
+    let (addr, _server) = serve_with(ServerLimits::default(), 1, |mut rq| {
+        let mut body = String::new();
+        let _ = rq.as_reader().read_to_string(&mut body);
+        let _ = rq.respond(Response::from_string(format!("got:{}", body)));
+    });
+    let mut body = "x".repeat(2000);
+    body.push('!');
+    let wire = format!(
+        "POST /a HTTP/1.1\r\nHost: x\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let at = Instant::now();
+    let mut sock = TcpStream::connect(&addr).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    sock.write_all(wire.as_bytes()).unwrap();
+    let mut buf = vec![0u8; 8192];
+    let mut got = Vec::new();
+    while !String::from_utf8_lossy(&got).contains('!') {
+        match sock.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+    }
+    let got = String::from_utf8_lossy(&got).to_string();
+    assert!(got.contains("got:x") && got.contains('!'), "{:?}", got);
+    assert!(at.elapsed() < Duration::from_secs(10), "took {:?}", at.elapsed());
+}
+
+/// nzbfast patch 21: `body_is_buffered` says true exactly for the shapes
+/// whose body is already in memory when the handler gets the request - the
+/// daemon's sign-in reads such a body without taking a pre-credential worker
+/// slot, so a false "true" here would hand a slow client a worker.
+#[test]
+fn body_is_buffered_names_exactly_the_pre_read_shapes() {
+    let (addr, _server) = serve_with(ServerLimits::default(), 1, |rq| {
+        let v = if rq.body_is_buffered() { "buffered" } else { "streamed" };
+        let _ = rq.respond(Response::from_string(v));
+    });
+    let ask = |wire: &[u8]| send_raw_tolerant(&addr, wire);
+    let small = ask(b"POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 5\r\n\r\nhello");
+    assert!(small.ends_with("buffered"), "{small}");
+    let none = ask(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    assert!(none.ends_with("buffered"), "{none}");
+    let mut big = b"POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 2000\r\n\r\n".to_vec();
+    big.extend(std::iter::repeat_n(b'a', 2000));
+    let big = ask(&big);
+    assert!(big.ends_with("streamed"), "{big}");
+    let cont = ask(b"POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\nhello");
+    assert!(cont.ends_with("streamed"), "{cont}");
+    let chunked = ask(b"POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+    assert!(chunked.ends_with("streamed"), "{chunked}");
+}
+
+/// Patch 23. The connection thread used to keep the original notify sender
+/// for its whole life, so a request dropped WITHOUT signalling - which is what
+/// a panic inside `respond` does once the writer has been taken - left it in
+/// `recv` forever, holding a slot under the connection ceiling. Fill the
+/// ceiling with such connections and an ordinary client must still be served.
+#[test]
+fn a_panic_inside_respond_does_not_leak_its_connection_slot() {
+    struct PanicsOnRead;
+    impl Read for PanicsOnRead {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            panic!("a body reader panicked mid-response");
+        }
+    }
+    // The floor is MIN_THREADS (4), so this is the smallest testable ceiling.
+    let limits = ServerLimits {
+        max_connections: 4,
+        header_deadline: Duration::from_secs(30),
+        ..ServerLimits::default()
+    };
+    let (addr, _server) = serve_with(limits, 4, |rq| {
+        if rq.url().starts_with("/boom") {
+            // Caught so the test's worker survives; tiny_http's own state is
+            // what is under test, and it saw the panic unwind through respond.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _ = rq.respond(Response::new(
+                    tiny_http::StatusCode(200),
+                    vec![],
+                    PanicsOnRead,
+                    None,
+                    None,
+                ));
+            }));
+        } else {
+            let _ = rq.respond(Response::from_string("ok"));
+        }
+    });
+
+    // As many panicking connections as the ceiling allows, each closed by the
+    // client afterwards. Fixed, each parser thread sees Err and exits.
+    for _ in 0..4 {
+        let _ = timed_request(&addr, "/boom", Duration::from_secs(2));
+    }
+
+    let mut served = None;
+    for _ in 0..60 {
+        if let (Some(reply), _) = timed_request(&addr, "/after", Duration::from_secs(2)) {
+            served = Some(reply);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let served = served.expect("the panicked connections never gave their slots back");
+    assert!(served.starts_with("HTTP/1.1 200"), "got: {:?}", served);
+}
+
+/// Patch 24. `chunked_transfer` buffered a chunk-size line without limit, and
+/// every body cap above it counts DECODED bytes, so an endless `0000...` size
+/// line grew a `Vec` for as long as the body's time ceiling allowed. Send far
+/// more than the 4 KiB cap of size line, then go quiet with the socket open:
+/// the handler's read must fail on the CAP (not on a timeout later), and the
+/// connection must be answered and closed rather than reused.
+#[test]
+fn an_endless_chunk_size_line_is_refused_at_the_cap() {
+    let seen: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let (addr, _server) = {
+        let seen = seen.clone();
+        serve_with(tight_limits(), 1, move |mut rq| {
+            let mut body = Vec::new();
+            let got = rq.as_reader().read_to_end(&mut body);
+            *seen.lock().unwrap() = Some(match got {
+                Ok(n) => format!("ok {n}"),
+                Err(e) => e.to_string(),
+            });
+            let _ = rq.respond(Response::from_string("refused").with_status_code(400));
+        })
+    };
+
+    let mut sock = TcpStream::connect(&addr).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    sock.write_all(
+        b"POST /login HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n",
+    )
+    .unwrap();
+    // 64 KiB of size line, sixteen times the cap, and no CR: it never ends.
+    let _ = sock.write_all(&vec![b'0'; 64 * 1024]);
+    let _ = sock.flush();
+
+    // EOF, not the 10 s read timeout: the server closed this connection.
+    let mut got = Vec::new();
+    let closed = sock.read_to_end(&mut got);
+    let reply = String::from_utf8_lossy(&got).to_string();
+    let seen = seen.lock().unwrap().clone();
+    assert!(
+        seen.as_deref().is_some_and(|e| e.contains("chunk-size line too long")),
+        "the body read did not stop on the size-line cap: {:?}",
+        seen
+    );
+    assert!(reply.starts_with("HTTP/1.1 400"), "got: {:?}", reply);
+    assert!(closed.is_ok(), "the connection was left open: {:?}", closed);
 }

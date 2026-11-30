@@ -54,6 +54,11 @@ public static class MockPlanner
             return PlanPreview.Empty;
         }
 
+        if (Refusal(spec, sources) is { } refused)
+        {
+            return PlanPreview.Empty with { Refused = refused };
+        }
+
         var totalBytes = sources.Sum(s => s.Size);
         var warnings = new List<string>();
 
@@ -75,7 +80,9 @@ public static class MockPlanner
         var paddingPct = slicedBytes == 0 ? 0 : (double)padding / slicedBytes * 100.0;
         var efficiency = slicedBytes == 0 ? 0 : (double)totalBytes / slicedBytes * 100.0;
 
-        var recoveryBlocks = ResolveRecoveryBlocks(spec.Recovery, blockCountInt, blockSize);
+        var largestMember = sources.Max(x => x.Size);
+        var settled = ResolveRecovery(spec, blockCountInt, blockSize, largestMember, warnings);
+        var recoveryBlocks = settled.Blocks;
         var recoveryPercent = blockCountInt == 0 ? 0 : (double)recoveryBlocks / blockCountInt * 100.0;
 
         // `-r` is an INTEGER percent in the reference's dialect, so a fractional ask
@@ -120,22 +127,24 @@ public static class MockPlanner
         } };
 
         var stem = StemOf(spec.Output);
-        var layout = VolumeLayout(spec.Volumes, recoveryBlocks, blockSize, sources, warnings);
-
-        // THE COUNT THE LINE SPELLS IS THE ONE THAT WAS ASKED FOR, and the layout is that
-        // capped by the slice count - a set of four slices asked for seven volumes writes
-        // four and still pastes `-n7`, because `recovery_file_count` does the capping at
-        // the other end. Spelling the capped number instead would be a line that builds
-        // the same set by a different route, which is a preview describing itself rather
-        // than the create.
-        var askedVolumes = spec.Volumes.Scheme == VolumeScheme.Uniform
-            ? UniformVolumeCount(spec.Volumes, recoveryBlocks, blockSize)
-            : layout.Count;
+        var layout = VolumeLayout(settled.Volumes, recoveryBlocks, blockSize, sources, warnings);
 
         // The widths are the WHOLE SET's, so the names need the finished layout -
         // which is why this is a function over the list and not over one volume,
         // exactly as `parfast::create::final_volume_names` is.
-        var names = VolumeNames(stem, layout, spec.FirstRecoveryBlock, recoveryBlocks, spec.StdNaming);
+        // Under `-l` with whole-size volumes the first field is as wide as the LAST
+        // volume's first exponent, not one past the set (`par2gen::layout_names`, M40).
+        var widthSpan = recoveryBlocks;
+        if (settled.Volumes is { Scheme: VolumeScheme.Pow2Limit, Limit: string limitName } && limitName == "largest_source")
+        {
+            var per = LimitPer(sources, blockSize);
+            if (recoveryBlocks / per >= 2)
+            {
+                widthSpan = recoveryBlocks - per;
+            }
+        }
+
+        var names = VolumeNames(stem, layout, spec.FirstRecoveryBlock, widthSpan, spec.StdNaming);
         for (var i = 0; i < layout.Count; i++)
         {
             var blocks = layout[i];
@@ -185,7 +194,7 @@ public static class MockPlanner
             SourceBytes = totalBytes,
             SourceFiles = sources.Count,
             Files = files,
-            Command = CommandLine(spec, sources, blockSize, recoveryBlocks, askedVolumes),
+            Command = CommandLine(spec, sources, blockSize, recoveryBlocks, settled),
             Warnings = warnings,
         };
     }
@@ -210,9 +219,12 @@ public static class MockPlanner
     /// to it.
     /// </para>
     /// <para>
-    /// A count below the FILE COUNT is unreachable at any block size. The search
-    /// returns the largest size it tried and warns, rather than looping or
-    /// pretending: the honest screen says the number cannot be had and why.
+    /// A count below the FILE COUNT is unreachable at any block size, and since the
+    /// 18 Nov 2026 Mythos sweep the engine REFUSES it (<c>block_count_below_files</c>,
+    /// see <see cref="Refusal"/>), so <see cref="Plan"/> never gets here with one. Called
+    /// directly, the search still returns the largest size it tried and warns. The
+    /// DEFAULT count, 2000, is not searched at all: it is a goal
+    /// (<c>parfast::create::default_block_size</c>).
     /// </para>
     /// </remarks>
     public static long ResolveBlockSize(
@@ -229,7 +241,17 @@ public static class MockPlanner
             return LegalBlockSize(sources, rounded, warnings);
         }
 
-        var wanted = Math.Max(1, block.Count ?? 2000);
+        // THE DEFAULT COUNT IS A GOAL AND NOT A SEARCH (`parfast::create::default_block_size`):
+        // the payload over 2000, rounded up to a multiple of 4, then the slice ceiling. The
+        // engine planner sends no `-b` for a count of exactly 2000 since the 18 Nov 2026
+        // Mythos sweep, so the create sizes it this way; only an explicit `-b` searches.
+        if (block.Count is null or DefaultBlockCount)
+        {
+            var goal = Math.Max(BlockSizeMultiple, RoundUpTo(CeilDiv(totalBytes, DefaultBlockCount), BlockSizeMultiple));
+            return LegalBlockSize(sources, goal, warnings);
+        }
+
+        var wanted = Math.Max(1, block.Count.Value);
         if (sources.Count == 0)
         {
             return Math.Max(BlockSizeMultiple, RoundUpTo(totalBytes / wanted, BlockSizeMultiple));
@@ -343,9 +365,11 @@ public static class MockPlanner
     /// Each arm was wrong here in a different way until 12 September 2026, and each
     /// is measured off <c>parfast::create::recovery_blocks</c>:
     /// <list type="bullet">
-    /// <item>a SIZE is <c>bytes.div_ceil(block)</c>, a ceiling. This floor-divided,
-    /// so 100 MiB + 1 byte at a 1 MiB block asked for 100 slices where the engine
-    /// allocates 101 - a target the set does not actually reach.</item>
+    /// <item>a SIZE is priced by the reference's accounting, which charges each
+    /// recovery file its repeated critical packets: see <see cref="TargetBytesBlocks"/>.
+    /// It was a floor, then (12 September 2026) a ceiling, <c>bytes.div_ceil(block)</c>;
+    /// both were wrong, and the 18 Nov 2026 Mythos sweep moved the engine and then
+    /// this to the reference's rule.</item>
     /// <item>a PERCENTAGE is round-to-nearest with a FLOOR OF ONE BLOCK, measured
     /// against par2cmdline-turbo. This had the rounding and not the floor, so
     /// <c>-r1</c> over 32 blocks drew a set with NO recovery at all where the engine
@@ -358,7 +382,9 @@ public static class MockPlanner
     /// <c>-r</c> is an integer percent in the reference's dialect; that rounding lives
     /// in <see cref="Plan"/>, where there is a warning list to say so in.
     /// </remarks>
-    public static int ResolveRecoveryBlocks(RecoverySpec recovery, int blockCount, long blockSize)
+    public static int ResolveRecoveryBlocks(
+        RecoverySpec recovery, int blockCount, long blockSize,
+        int? recoveryFiles = null, long? limitLargest = null)
     {
         if (recovery.Count is { } count)
         {
@@ -367,12 +393,235 @@ public static class MockPlanner
 
         if (recovery.Size is { } bytes)
         {
-            return blockSize <= 0 ? 0 : (int)Math.Max(0, CeilDiv(bytes, blockSize));
+            // A ZERO-BYTE target is no recovery, `-c0` (the engine's planner, 18 Nov 2026):
+            // priced by the reference's accounting it would buy ONE block.
+            return bytes <= 0 ? 0 : TargetBytesBlocks(bytes, blockCount, blockSize, recoveryFiles, limitLargest);
         }
 
         var pct = recovery.Percent ?? DefaultRedundancyPct;
         return PercentBlocks(blockCount, (int)Math.Max(0, Math.Round(pct, MidpointRounding.AwayFromZero)));
     }
+
+    /// <summary>
+    /// A byte target's recovery block count, by the reference's accounting
+    /// (<c>parfast::create::target_bytes_blocks</c>).
+    /// </summary>
+    /// <remarks>
+    /// IT WAS <c>CeilDiv(bytes, blockSize)</c> here until the 18 Nov 2026 Mythos sweep,
+    /// which the engine had stopped being: par2cmdline charges every recovery FILE the
+    /// critical packets it repeats, 21 bytes a source block, and every recovery block
+    /// its 70-byte packet past the block itself, and rounds DOWN. So 100 MiB + 1 byte
+    /// over a 1,000-block set at a 1 MiB block buys 99 blocks, not 101 (the engine was
+    /// checked against par2cmdline 1.3.0: 100 MiB at -s1048576 -rm10 is 9 blocks in 4
+    /// files both ways). The file count follows the block count, so the blocks are
+    /// first estimated at 15 files, the files that estimate would split into are
+    /// counted, and the target is priced again over that count. An overhead larger
+    /// than the target answers ONE block, as the reference does.
+    /// </remarks>
+    public static int TargetBytesBlocks(
+        long target, int sourceBlocks, long blockSize, int? recoveryFiles, long? limitLargest)
+    {
+        if (blockSize <= 0)
+        {
+            return 0;
+        }
+
+        var perFile = (long)sourceBlocks * 21;
+        var packet = blockSize + 70;
+        long Fit(long files)
+        {
+            var overhead = files * perFile;
+            return overhead > target ? 1 : (target - overhead) / packet;
+        }
+
+        var files = recoveryFiles is { } n ? n : ReferenceFileCount(Fit(15), blockSize, limitLargest);
+        return (int)Math.Min(int.MaxValue, Fit(files));
+    }
+
+    /// <summary>
+    /// The reference's recovery-file count for a block count, as its byte-target pricing
+    /// uses it (<c>parfast::create::reference_file_count</c>): the bit length of the
+    /// count, or, under <c>-l</c>, whole files of the largest member's block count with
+    /// the remainder split exponentially.
+    /// </summary>
+    public static long ReferenceFileCount(long blocks, long blockSize, long? limitLargest)
+    {
+        static long BitLength(long n) => n <= 0 ? 0 : 64 - System.Numerics.BitOperations.LeadingZeroCount((ulong)n);
+        if (blocks <= 0)
+        {
+            return 0;
+        }
+
+        if (limitLargest is { } largest && blockSize > 0)
+        {
+            var per = Math.Max(1, CeilDiv(largest, blockSize));
+            var whole = Math.Max(0, (blocks / per) - 1);
+            return whole + BitLength(blocks - (whole * per));
+        }
+
+        return BitLength(blocks);
+    }
+
+    /// <summary>
+    /// What the recovery comes to once the volume scheme has had its say, and the
+    /// <c>-n</c> the create is handed for it.
+    /// </summary>
+    /// <param name="Blocks">The recovery block count the create writes.</param>
+    /// <param name="Files">The <c>-n</c> on the line, or null for none.</param>
+    /// <param name="BareUniform">True when the line carries <c>-u</c> alone.</param>
+    /// <param name="Volumes">The scheme the layout follows.</param>
+    public readonly record struct SettledRecovery(int Blocks, int? Files, bool BareUniform, VolumeSpec Volumes);
+
+    /// <summary>
+    /// The planner's whole recovery resolution, in its order
+    /// (<c>planner::options_for</c> into <c>apply_scheme</c> and
+    /// <c>settle_target_files</c>, then <c>preview</c>'s final pricing).
+    /// </summary>
+    /// <remarks>
+    /// The scheme is resolved against a FIRST pricing that knows neither the volume
+    /// count nor <c>-l</c>, exactly as the engine does: <c>-n1</c> for scheme None
+    /// unless that comes to nothing, a uniform count clamped to the CLI's 31 and then
+    /// to the recovery block count (the create refuses more files than blocks). A byte
+    /// target then LOWERS a uniform count until it buys at least that many blocks,
+    /// because each file repeats the critical packets out of the same size, and drops
+    /// <c>-n</c> altogether when even one file buys none. Only then is the recovery
+    /// priced for real, with the settled <c>-n</c> and the <c>-l</c> largest member.
+    /// </remarks>
+    public static SettledRecovery ResolveRecovery(
+        CreateSpec spec, int blockCount, long blockSize, long largestMember, List<string>? warnings)
+    {
+        var volumes = spec.Volumes;
+        var first = ResolveRecoveryBlocks(spec.Recovery, blockCount, blockSize);
+        int? files = null;
+        var bareUniform = false;
+        switch (volumes.Scheme)
+        {
+            case VolumeScheme.None when first > 0:
+                files = 1;
+                break;
+            case VolumeScheme.Uniform:
+            {
+                var perBlock = blockSize + SlicePacketOverhead;
+                long n = volumes.Files is { } f ? f
+                    : volumes.BlocksPerFile is { } b ? CeilDiv(first, Math.Max(1, b))
+                    : volumes.FileSize is { } bytes ? CeilDiv(first, Math.Max(1, bytes / Math.Max(1, perBlock)))
+                    : 0;
+                if (n <= 0 || first == 0)
+                {
+                    bareUniform = true;
+                    break;
+                }
+
+                n = Math.Clamp(n, 1, MaxRecoveryFiles);
+                if (n > first)
+                {
+                    warnings?.Add($"{n:N0} recovery files were asked for and the set has {first:N0} "
+                                  + $"recovery block(s), so it gets {first:N0} file(s) of one block each.");
+                    n = first;
+                }
+
+                files = (int)n;
+                break;
+            }
+        }
+
+        var limit = volumes.Scheme == VolumeScheme.Pow2Limit && volumes.Limit is string named
+                                                              && named == "largest_source"
+            ? largestMember
+            : (long?)null;
+
+        if (spec.Recovery.Count is null && spec.Recovery.Size is > 0 && files is { } asked)
+        {
+            var n = asked;
+            while (n > 1 && n > ResolveRecoveryBlocks(spec.Recovery, blockCount, blockSize, n, limit))
+            {
+                n--;
+            }
+
+            var buys = ResolveRecoveryBlocks(spec.Recovery, blockCount, blockSize, n, limit);
+            if (buys == 0)
+            {
+                files = null;
+            }
+            else
+            {
+                if (n != asked)
+                {
+                    warnings?.Add($"{asked:N0} recovery files were asked for, and each one repeats the set's "
+                                  + "critical packets out of the recovery size, which leaves room for fewer "
+                                  + $"blocks than files; {n:N0} file(s) holding {buys:N0} recovery block(s) is "
+                                  + "the most that size carries.");
+                }
+
+                files = n;
+            }
+        }
+
+        var blocks = ResolveRecoveryBlocks(spec.Recovery, blockCount, blockSize, files, limit);
+        var layout = volumes.Scheme switch
+        {
+            VolumeScheme.Uniform when files is { } k => VolumeSpec.UniformFiles(k),
+            VolumeScheme.Uniform when !bareUniform => VolumeSpec.Pow2(),
+            _ => volumes,
+        };
+        return new SettledRecovery(blocks, files, bareUniform, layout);
+    }
+
+    /// <summary>
+    /// The two block settings the engine's planner REFUSES rather than draws, because
+    /// the create would refuse them (<c>planner::options_for</c>): a block size that is
+    /// not a positive multiple of 4, and an explicit block count below the number of
+    /// non-empty members. The default count, 2000, is a goal and never a <c>-b</c>, so
+    /// it is not refused however many files there are. Null when the plan stands.
+    /// </summary>
+    public static JobError? Refusal(CreateSpec spec, IReadOnlyList<PlannedSource> sources)
+    {
+        if (spec.Block.Size is { } size && (size <= 0 || size % BlockSizeMultiple != 0))
+        {
+            return new JobError
+            {
+                Code = "bad_block_size",
+                Message = $"a block size of {size} bytes cannot be used: PAR2 needs a block size "
+                          + "that is a positive multiple of 4",
+            };
+        }
+
+        var members = sources.Count(x => x.Size > 0);
+        if (spec.Block.Size is null && spec.Block.Count is { } count && count != DefaultBlockCount
+            && count < members)
+        {
+            return new JobError
+            {
+                Code = "block_count_below_files",
+                Message = $"a block count of {count} is fewer than the {members} files in the set, and "
+                          + "every file needs at least one block, so the create would refuse it: ask "
+                          + $"for at least {members} blocks, or use the default",
+            };
+        }
+
+        // ANYTHING ELSE THE CLI'S PARSER REFUSES on the line is `bad_plan` in its words,
+        // since the engine's planner runs that parser over the line (18 Nov 2026). The one
+        // this pane can reach is `-f` past 32768.
+        if (spec.FirstRecoveryBlock > MaxFirstRecoveryBlock)
+        {
+            return new JobError
+            {
+                Code = "bad_plan",
+                Message = $"Invalid first block option: -f{spec.FirstRecoveryBlock}",
+            };
+        }
+
+        return null;
+    }
+
+    /// <summary>The CLI parser's ceiling for <c>-f</c> (<c>cli::MAX_SWITCH_COUNT</c>).</summary>
+    public const int MaxFirstRecoveryBlock = 32768;
+
+    /// <summary>
+    /// The reference's default block count (<c>parfast::help::DEFAULT_BLOCK_COUNT</c>). The
+    /// engine treats a count of exactly this as "the default" and leaves it off the line.
+    /// </summary>
+    public const int DefaultBlockCount = 2000;
 
     /// <summary>
     /// The reference's percentage rule: round to nearest, halves up, and never fewer
@@ -422,6 +671,9 @@ public static class MockPlanner
             case VolumeScheme.Uniform:
                 return EvenSplit(recoveryBlocks, UniformVolumeCount(volumes, recoveryBlocks, blockSize));
 
+            case VolumeScheme.Pow2Limit when volumes.Limit is string named && named == "largest_source":
+                return LimitedLayout(recoveryBlocks, LimitPer(sources, blockSize));
+
             case VolumeScheme.Pow2:
             case VolumeScheme.Pow2Limit:
             {
@@ -443,6 +695,48 @@ public static class MockPlanner
 
                 break;
             }
+        }
+
+        return layout;
+    }
+
+    /// <summary>
+    /// The <c>-l</c> ceiling: the largest member's block count ROUNDED UP
+    /// (<c>parfast::create::volume_ceiling</c>, the reference's
+    /// <c>(largestfilesize + blocksize-1) / blocksize</c>).
+    /// </summary>
+    public static int LimitPer(IReadOnlyList<PlannedSource> sources, long blockSize) =>
+        sources.Count == 0 || blockSize <= 0
+            ? 1
+            : (int)Math.Clamp(CeilDiv(sources.Max(x => x.Size), blockSize), 1, int.MaxValue);
+
+    /// <summary>
+    /// par2cmdline's <c>-l</c> layout (<c>par2gen::VolumePlan::Limited</c>): with
+    /// <c>whole = n / per - 1</c> (none when <c>n &lt; 2 * per</c>), <c>whole</c> volumes of
+    /// exactly <c>per</c> slices at the TOP and the rest split exponentially below them.
+    /// </summary>
+    /// <remarks>
+    /// It was the exponential split CAPPED at a FLOORED per-volume count here, which is
+    /// what the engine did too until the 18 Nov 2026 Mythos sweep (M40) measured the
+    /// reference: 100 slices under a 20.5-block largest member are
+    /// <c>1 2 4 8 16 6 21 21 21</c>, not <c>1 2 4 8 16 20 20 20 9</c>.
+    /// </remarks>
+    public static List<int> LimitedLayout(int recoveryBlocks, int per)
+    {
+        per = Math.Max(1, per);
+        var whole = Math.Max(0, (recoveryBlocks / per) - 1);
+        var extra = recoveryBlocks - (whole * per);
+        var layout = new List<int>();
+        for (var (first, want) = (0, 1); first < extra; want = want > int.MaxValue / 2 ? int.MaxValue : want * 2)
+        {
+            var count = Math.Min(want, extra - first);
+            layout.Add(count);
+            first += count;
+        }
+
+        for (var i = 0; i < whole; i++)
+        {
+            layout.Add(per);
         }
 
         return layout;
@@ -652,7 +946,7 @@ public static class MockPlanner
     /// </remarks>
     public static string CommandLine(
         CreateSpec spec, IReadOnlyList<PlannedSource> sources, long blockSize,
-        int recoveryBlocks, int volumeCount)
+        int recoveryBlocks, SettledRecovery settled)
     {
         var sb = new StringBuilder("parfast c");
 
@@ -666,8 +960,11 @@ public static class MockPlanner
             // it resolved to a 32,768 byte block.
             sb.Append(" -s").Append(askedSize.ToString(CultureInfo.InvariantCulture));
         }
-        else if (spec.Block.Count is { } count)
+        else if (spec.Block.Count is { } count && count != DefaultBlockCount)
         {
+            // The DEFAULT count is not a `-b`: the engine leaves 2000 off the line, as
+            // par2cmdline's own default is, so a create over more than 2,000 files is a
+            // plan and not a refusal (Mythos sweep 18 Nov 2026).
             sb.Append(" -b").Append(count.ToString(CultureInfo.InvariantCulture));
         }
 
@@ -675,9 +972,21 @@ public static class MockPlanner
         {
             sb.Append(" -c").Append(rc.ToString(CultureInfo.InvariantCulture));
         }
-        else if (spec.Recovery.Percent is { } pct)
+        // NO RECOVERY IS `-c0`, never `-r0` or `-rk0`: the create refuses those with no
+        // `-c` ("Redundancy and Redundancysize not set.", exit 3, as par2cmdline) since the
+        // 18 Nov 2026 Mythos sweep's M41, and the engine's planner spells an index-only
+        // set `-c0`. A percentage that ROUNDS to zero is the same ask.
+        else if (spec.Recovery.Percent is { } pct && Math.Round(pct, MidpointRounding.AwayFromZero) <= 0)
         {
-            sb.Append(" -r").Append(Trim(Math.Round(pct, MidpointRounding.AwayFromZero)));
+            sb.Append(" -c0");
+        }
+        else if (spec.Recovery.Percent is { } pct2)
+        {
+            sb.Append(" -r").Append(Trim(Math.Round(pct2, MidpointRounding.AwayFromZero)));
+        }
+        else if (spec.Recovery.Size is <= 0)
+        {
+            sb.Append(" -c0");
         }
         else if (spec.Recovery.Size is { } bytes)
         {
@@ -690,15 +999,15 @@ public static class MockPlanner
                 : " -r" + scaled);
         }
 
+        // `-n` is the SETTLED count, as the engine spells `o.recovery_files`: scheme None's
+        // `-n1` (absent when there is no recovery), a uniform count clamped to the blocks
+        // and, under a byte target, lowered to what the size buys.
         switch (spec.Volumes.Scheme)
         {
-            case VolumeScheme.None:
-                sb.Append(" -n1");
+            case VolumeScheme.None or VolumeScheme.Uniform when settled.Files is { } n:
+                sb.Append(" -n").Append(n.ToString(CultureInfo.InvariantCulture));
                 break;
-            case VolumeScheme.Uniform when volumeCount > 0 && NamesAUniformCount(spec.Volumes):
-                sb.Append(" -n").Append(volumeCount.ToString(CultureInfo.InvariantCulture));
-                break;
-            case VolumeScheme.Uniform:
+            case VolumeScheme.Uniform when settled.BareUniform:
                 sb.Append(" -u");
                 break;
             case VolumeScheme.Pow2Limit:
@@ -747,12 +1056,14 @@ public static class MockPlanner
             sb.Append(" -B").Append(Quote(spec.BasePath));
         }
 
-        if (spec.Perf?.Threads is { } threads)
+        // A 0 knob is UNSET, as the engine reads it: `-t0` / `-m0` are refused by the
+        // create's parser since the 18 Nov 2026 Mythos sweep's M41.
+        if (spec.Perf?.Threads is { } threads and > 0)
         {
             sb.Append(" -t").Append(threads.ToString(CultureInfo.InvariantCulture));
         }
 
-        if (spec.Perf?.MemoryMb is { } mb)
+        if (spec.Perf?.MemoryMb is { } mb and > 0)
         {
             sb.Append(" -m").Append(mb.ToString(CultureInfo.InvariantCulture));
         }
@@ -815,7 +1126,7 @@ public static class MockPlanner
             }
         }
 
-        if (options.Threads is { } threads)
+        if (options.Threads is { } threads and > 0)
         {
             sb.Append(" -t").Append(threads.ToString(CultureInfo.InvariantCulture));
         }

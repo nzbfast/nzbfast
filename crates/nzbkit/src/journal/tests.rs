@@ -1021,12 +1021,22 @@ fn placement_roundtrip_restore_and_copyback() {
     );
 
     // The copied bytes really moved: vol.part1.rar[5000..15000] ==
-    // inner.bin[10000..20000], and the file spans the recorded size.
+    // inner.bin[10000..20000]. The file ENDS at what was restored and is
+    // not grown to the recorded size (B068, 18 Nov 2026 sweep): that size
+    // is the poster's for a writerless slot, and the full-length file was
+    // never read by anything - its only effect was to inflate the `cur`
+    // that `seed_slot`'s capped preallocation reserves from. The recorded
+    // size rides the seed instead, which is where `seed_slot` takes the
+    // writer's logical size from.
     let vol = std::fs::read(dir.join("vol.part1.rar")).unwrap();
-    assert_eq!(vol.len(), 25_000);
+    assert_eq!(vol.len(), 15_000);
     assert_eq!(&vol[5_000..15_000], &inner[10_000..20_000]);
 
     let seed = restored.seeds.iter().find(|s| s.slot == 0).unwrap();
+    assert_eq!(
+        seed.size, 25_000,
+        "the recorded size is carried, not written"
+    );
     assert_eq!(seed.name, "vol.part1.rar");
     assert_eq!(seed.spans, vec![(5_000, 10_000)]);
     // Identity slot seeds too (its spans are trusted in place).
@@ -1651,7 +1661,186 @@ fn malformed_and_torn_lines_are_ignored() {
     let (_j, resume) = Journal::open(&dir, nzb).unwrap();
     assert!(resume.completed.contains("<good@x>"));
     assert!(resume.slots.is_empty());
-    // The torn bare line parses as a (harmless, never-matching) id.
-    assert!(resume.completed.contains("<torn@"));
+    // The torn bare tail is NOT parsed at all (B069, 18 Nov 2026
+    // sweep). It used to come back as a harmless never-matching id, but
+    // the same rule let a torn `S`/`V`/`M` come back as a VALID record
+    // naming the wrong file - see `a_torn_final_record_is_never_parsed`.
+    assert!(!resume.completed.contains("<torn@"));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// One writerless slot whose volume bytes live in `inner.bin`, journaled
+/// with a poster-declared volume size of `declared`. Shared by the B068
+/// and B072 tests below.
+fn b068_journal(dir: &Path, declared: u64) -> (Vec<u8>, ResumeState) {
+    let inner: Vec<u8> = (0..20_000u32).map(|i| (i % 241) as u8).collect();
+    std::fs::write(dir.join("inner.bin"), &inner).unwrap();
+    let nzb = b"<nzb>b068</nzb>";
+    let (j, _) = Journal::open(dir, nzb).unwrap();
+    let f = [frag("inner.bin", 0, 0, 10_000)];
+    j.record_placed(
+        0,
+        "<v@x>",
+        None,
+        "vol.rar",
+        declared,
+        &f,
+        frags_crc(dir, &f),
+    );
+    drop(j);
+    let (_j, resume) = Journal::open(dir, nzb).unwrap();
+    (inner, resume)
+}
+
+/// B068 (18 Nov 2026 sweep): the materialising restore never grows a
+/// volume to its DECLARED size - for a writerless slot that is the
+/// poster's yEnc `size=`, uncapped here, and the inflated length then
+/// made `seed_slot`'s capped preallocation reserve all of it. The volume
+/// ends at what was restored, and the restored bytes are intact (the
+/// positive control: a refuse-everything fix fails this).
+#[test]
+fn a_materialised_volume_is_never_grown_to_its_declared_size() {
+    let dir = qdir("b068");
+    let (inner, resume) = b068_journal(&dir, 8 << 40); // 8 TiB declared
+    let restored = restore_for(&dir, &resume, None, true);
+    assert!(restored.ids.contains("<v@x>"), "the article is admitted");
+    let vol = dir.join("vol.rar");
+    assert_eq!(
+        std::fs::metadata(&vol).unwrap().len(),
+        10_000,
+        "the volume ends at the restored extent, not the poster's 8 TiB"
+    );
+    assert_eq!(std::fs::read(&vol).unwrap(), inner[..10_000]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// B072 (18 Nov 2026 sweep): the restore opens its copy destination
+/// through the no-follow leaf door. A symlink planted at the volume's
+/// name between two attempts had its OUTSIDE target resized and written
+/// with posted bytes before any crc check (the X5-06 shape). Now the
+/// link is refused, the outside inode is untouched, and the article
+/// refetches. The test above is the no-link control.
+#[cfg(unix)]
+#[test]
+fn a_symlink_planted_at_a_volume_name_is_not_written_through() {
+    let dir = qdir("b072");
+    let outside = qdir("b072-outside");
+    let sentinel = outside.join("sentinel");
+    std::fs::write(&sentinel, b"SENTINEL").unwrap();
+    let (_, resume) = b068_journal(&dir, 1 << 20);
+    std::os::unix::fs::symlink(&sentinel, dir.join("vol.rar")).unwrap();
+    let restored = restore_for(&dir, &resume, None, true);
+    assert_eq!(
+        std::fs::read(&sentinel).unwrap(),
+        b"SENTINEL",
+        "written through the link"
+    );
+    assert!(
+        !restored.ids.contains("<v@x>"),
+        "a refused destination refetches"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+/// B069 (18 Nov 2026 sweep): an unterminated final line is a torn
+/// append, never a record. `S 3 10 movie.mk` torn from `movie.mkv` is a
+/// VALID line, and last-S-wins made it the slot's destination, so the
+/// job completed into `movie.mk` beside a holed `movie.mkv`. Pinned on
+/// two opens (the second reads what the first's top-up left), with the
+/// control that a TERMINATED later S still wins.
+#[test]
+fn a_torn_final_record_is_never_parsed() {
+    for terminated in [false, true] {
+        let dir = qdir(if terminated { "b069t" } else { "b069" });
+        std::fs::write(dir.join("movie.mkv"), vec![3u8; 10]).unwrap();
+        let nzb = b"<nzb>b069</nzb>";
+        let (j, _) = Journal::open(&dir, nzb).unwrap();
+        let f = [frag("movie.mkv", 0, 0, 10)];
+        j.record_placed(
+            3,
+            "<m@x>",
+            Some(("movie.mkv".into(), 10)),
+            "x",
+            10,
+            &f,
+            frags_crc(&dir, &f),
+        );
+        drop(j);
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(dir.join(".nzbfast.journal"))
+                .unwrap();
+            f.write_all(if terminated {
+                b"S 3 10 movie.mk\n"
+            } else {
+                b"S 3 10 movie.mk"
+            })
+            .unwrap();
+        }
+        let want = if terminated { "movie.mk" } else { "movie.mkv" };
+        for open in 1..=2 {
+            let (_j, resume) = Journal::open(&dir, nzb).unwrap();
+            assert_eq!(
+                resume.slots[&3].name, want,
+                "terminated={terminated} open {open}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// B070 (18 Nov 2026 sweep): a batch that fails mid-write can leave a
+/// prefix ending mid-line, and the next successful append used to start
+/// straight after it - `S 7 4096 sevH 0a1b2c3d <b@x>` parsed as slot 7's
+/// destination. Now the next write is sealed off from the fragment, and
+/// the `F` table is restated: the lost batch carried the only `F` line
+/// for `c.bin`, and the next record names `c.bin` again.
+#[test]
+fn a_torn_batch_is_sealed_off_from_the_next_append() {
+    let dir = qdir("b070");
+    std::fs::write(dir.join("a.bin"), vec![7u8; 4096]).unwrap();
+    std::fs::write(dir.join("c.bin"), vec![9u8; 4096]).unwrap();
+    let nzb = b"<nzb>b070</nzb>";
+    let leaf = dir.join(".nzbfast.journal");
+    let (j, _) = Journal::open(&dir, nzb).unwrap();
+    let rec = |slot: usize, id: &str, name: &str, f: &[Frag]| {
+        j.record_placed(slot, id, None, name, 4096, f, frags_crc(&dir, f));
+        j.state.lock_ok().flush();
+    };
+    // Batch 1 lands: slot 8 and `F 0 a.bin`.
+    rec(8, "<x@x>", "eight.bin", &[frag("a.bin", 0, 0, 100)]);
+    // Batch 2 fails - slot 7's first S, and `F 1 c.bin` - after a
+    // PREFIX of it reached the disk, ending mid-name.
+    let good = {
+        let mut st = j.state.lock_ok();
+        std::mem::replace(&mut st.file, std::fs::File::open(&leaf).unwrap())
+    };
+    rec(7, "<a@x>", "seven.bin", &[frag("c.bin", 0, 0, 100)]);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&leaf)
+        .unwrap()
+        .write_all(b"S 7 4096 sev")
+        .unwrap();
+    j.state.lock_ok().file = good;
+    // Batch 3 lands: slot 8 again, naming c.bin.
+    rec(8, "<b@x>", "eight.bin", &[frag("c.bin", 100, 100, 100)]);
+    drop(j);
+    let (_j, resume) = Journal::open(&dir, nzb).unwrap();
+    let names: Vec<&str> = resume.slots.values().map(|r| r.name.as_str()).collect();
+    assert!(
+        names
+            .iter()
+            .all(|n| !n.starts_with("sev") || *n == "seven.bin"),
+        "a later record was glued onto the torn fragment: {names:?}"
+    );
+    let b = resume.slots[&8]
+        .articles
+        .iter()
+        .find(|a| a.id == "<b@x>")
+        .expect("the record after the tear resolves - its F line was restated");
+    assert_eq!(b.frags[0].file, "c.bin");
+    let _ = std::fs::remove_dir_all(&dir);
 }

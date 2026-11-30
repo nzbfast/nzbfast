@@ -69,7 +69,11 @@
 ///
 /// `format_chars_match_the_unicode_category` pins the whole table
 /// against the characters this repo cares about, in both directions.
-fn is_format_char(c: char) -> bool {
+///
+/// `pub(super)` for `disk/membername.rs`, whose DECLARED policy refuses
+/// a literal name on this same table (less the two joiners it names), so
+/// the two cannot disagree about which characters lie.
+pub(super) fn is_format_char(c: char) -> bool {
     matches!(c,
         '\u{00ad}'                     // SOFT HYPHEN
         | '\u{0600}'..='\u{0605}'      // ARABIC NUMBER SIGN .. NUMBER MARK ABOVE
@@ -222,12 +226,26 @@ pub fn sanitize_filename_for(name: &str, windows: bool) -> String {
     } else {
         trimmed.to_string()
     };
-    // Reserved DOS device names match case-insensitively on the stem before
-    // the first dot (CON, con.txt, and "CON " all open the console device).
-    // Normalise for the match: uppercase, map the Unicode superscript digits
-    // Windows folds to 1/2/3 (COM\u{B9} opens COM1), and drop a trailing '$'
-    // (CLOCK$/CONIN$/CONOUT$ handles).
-    let raw_stem = trimmed.split('.').next().unwrap_or(&trimmed).trim();
+    if is_reserved_device_name(&trimmed) {
+        format!("_{trimmed}")
+    } else {
+        trimmed
+    }
+}
+
+/// Does `name` open a reserved DOS device on Windows?
+///
+/// Reserved DOS device names match case-insensitively on the stem before
+/// the first dot (CON, con.txt, and "CON " all open the console device).
+/// Normalise for the match: uppercase, map the Unicode superscript digits
+/// Windows folds to 1/2/3 (COM\u{B9} opens COM1), and drop a trailing '$'
+/// (CLOCK$/CONIN$/CONOUT$ handles).
+///
+/// Lifted out of [`sanitize_filename_for`] unchanged so the DECLARED name
+/// policy (`disk/membername.rs`) asks the same question on Windows rather
+/// than spelling a second copy of the list.
+pub(super) fn is_reserved_device_name(name: &str) -> bool {
+    let raw_stem = name.split('.').next().unwrap_or(name).trim();
     let stem: String = raw_stem
         .trim_end_matches('$')
         .chars()
@@ -238,18 +256,13 @@ pub fn sanitize_filename_for(name: &str, windows: bool) -> String {
             c => c.to_ascii_uppercase(),
         })
         .collect();
-    let reserved = matches!(
+    matches!(
         stem.as_str(),
         "CON" | "PRN" | "AUX" | "NUL" | "CLOCK" | "CONIN" | "CONOUT"
     ) || ((stem.starts_with("COM") || stem.starts_with("LPT"))
         && stem.len() == 4
         && stem.as_bytes()[3].is_ascii_digit()
-        && stem.as_bytes()[3] != b'0');
-    if reserved {
-        format!("_{trimmed}")
-    } else {
-        trimmed
-    }
+        && stem.as_bytes()[3] != b'0')
 }
 
 /// The file extension, immune to the trailing dot or space Windows

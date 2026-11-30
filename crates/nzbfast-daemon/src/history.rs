@@ -133,24 +133,18 @@ pub fn history_change_cat(d: &Daemon, id: &str, cat: &str) -> Value {
     let source_missing = !filed && !out_dir.is_dir();
     let moved = if !filed && !source_missing {
         let base = if state == JobState::Completed {
-            let cat_root = d
-                .move_completed_cats
-                .read_ok()
-                .iter()
-                .find(|(c, _)| *c == cat)
-                .map(|(_, p)| p.clone());
-            match (cat_root, d.move_completed.read_ok().clone()) {
-                // The override IS that category's root - no repeated component.
-                (Some(root), _) => root,
-                (None, Some(root)) if !cat.is_empty() => root.join(cat),
-                (None, Some(root)) => root,
-                // `cat_dir`, the folder a fresh add of this category is
-                // placed under and `finalize_names` files into, so a
-                // category whose `cat_meta.dir` renames its subfolder is
-                // honoured here too. It answers the download root for
-                // the empty category. Gemini 14 Oct 2026 sweep, H3.
-                (None, None) => d.cat_dir(cat),
-            }
+            // The mover's own mapping of the category's folder, so a
+            // recategorize lands where `relocate_completed` would have
+            // put a job of this category: the per-category override
+            // first, then the global destination, and a `cat_meta.dir`
+            // rename carried into either - which the hand-built ladder
+            // that stood here (`root.join(cat)`) dropped, filing the job
+            // somewhere the mover never would (Gemini 4 sweep 10 Nov
+            // 2026, DT-07). With no destination configured it is
+            // `cat_dir`, the folder a fresh add of this category is
+            // placed under (Gemini 14 Oct 2026 sweep, H3).
+            let cat_dir = d.cat_dir(cat);
+            d.move_dest_for(&cat_dir, cat).unwrap_or(cat_dir)
         } else if let Some(root) = d.write_through_root(cat) {
             // TODO 317: a job that has NOT completed is recategorized
             // by moving it now, so the category it moves INTO decides
@@ -309,6 +303,20 @@ pub fn history_change_cat(d: &Daemon, id: &str, cat: &str) -> Value {
             // and owes nothing either way.
             if g.state != JobState::Completed {
                 g.write_through = d.write_through_root(cat).is_some();
+            } else if split_error.is_none() {
+                // ...and a Completed job moved whole to its category's
+                // destination has arrived: whatever completion move it
+                // still owed (waiting in a lane, or failed and armed to
+                // try again) is settled by this one. Left set, the row
+                // kept reading "Moving" and a redrive later moved it a
+                // second time (Gemini 4 sweep 10 Nov 2026, DT-07).
+                g.move_pending = false;
+                g.move_failed.clear();
+                g.move_attempts = 0;
+                if g.auto_retry_why.as_deref() == Some("move") {
+                    g.auto_retry_at = None;
+                    g.auto_retry_why = None;
+                }
             }
         }
         // UX §18: a recategorize that stopped part way leaves the

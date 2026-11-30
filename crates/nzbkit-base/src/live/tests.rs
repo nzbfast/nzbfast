@@ -677,6 +677,31 @@ fn a_corrupted_article_is_caught_under_composition() {
     assert_eq!(r.bad_blocks, vec![1], "{r:?}");
 }
 
+/// B021 (18 Nov 2026 sweep): verified-CRC reuse is skipped once an
+/// article covers more than `CRC_REUSE_MAX_BLOCKS` blocks, because its
+/// lookups are quadratic in blocks-per-article and that ratio is wire
+/// data (a 4-byte slice size is accepted). Verdicts are unchanged either
+/// way; only the reuse is withheld. Control: the same file in small
+/// articles still reuses.
+#[test]
+fn crc_reuse_stands_down_on_an_article_spanning_many_blocks() {
+    let data = data_of(64 * 1024, 54);
+    // 64-byte blocks, 8 KiB articles: 128 blocks an article.
+    let (plain, crc, g) = twin_feed(&data, 64, 8 * 1024, |n| (0..n).collect());
+    assert!(plain.all_ok() && crc.all_ok(), "{plain:?} {crc:?}");
+    assert_eq!(
+        g.spared_bytes, 0,
+        "reuse must stand down past the block bound"
+    );
+    // Control: 1 KiB articles are 16 blocks each, and reuse still pays.
+    let (plain, crc, g) = twin_feed(&data, 64, 1024, |n| (0..n).collect());
+    assert!(plain.all_ok() && crc.all_ok());
+    assert!(
+        g.spared_bytes > 0,
+        "the bound must not switch reuse off everywhere"
+    );
+}
+
 /// The measurement gate (`NZBFAST_NO_CRC_REUSE`, [`LiveVerifier::set_crc_reuse`])
 /// must change the COST and nothing else: with reuse off nothing is
 /// spared, every needed piece is hashed from the bytes, and the verdicts
@@ -1235,6 +1260,63 @@ fn a_shared_members_damage_is_charged_to_both_sets() {
     );
     // A slot with nothing wrong owes the sibling nothing.
     assert!(v.slot_twin_damage(0, &[]).is_empty());
+}
+
+/// B017 (18 Nov 2026 sweep): the twin restatement is counted, never
+/// materialised. A twin set at slice size 4 against an owner at 256 MiB
+/// put 67 million entries in a HashSet PER BAD BLOCK, so a ~300-byte
+/// extra .par2 turned ordinary damage into an OOM at settle. The count
+/// is exact: shared twin blocks once, adjacent intervals merged, disjoint
+/// ones summed, and the file's end clamps the last block.
+#[test]
+fn twin_damage_is_counted_by_interval_not_by_block() {
+    // Owner 1028 against twin 1024: owner blocks 0 and 1 both touch twin
+    // block 1 (bytes 1024..1028 and 1028..2056), so {0,1} is twin 0..=2.
+    assert_eq!(twin_blocks_touched(&[0, 1], 1028, 1024, 1 << 20), 3);
+    assert_eq!(
+        twin_blocks_touched(&[1, 0, 1], 1028, 1024, 1 << 20),
+        3,
+        "repeats and order"
+    );
+    // Disjoint: owner blocks 0 and 10 at 1024/1024 are two twin blocks.
+    assert_eq!(twin_blocks_touched(&[0, 10], 1024, 1024, 1 << 20), 2);
+    // Adjacent intervals merge without double counting their seam.
+    assert_eq!(twin_blocks_touched(&[0, 1, 2], 1024, 1024, 1 << 20), 3);
+    // The file's end clamps; a block wholly past it touches nothing.
+    assert_eq!(twin_blocks_touched(&[0], 1024, 4, 10), 3);
+    assert_eq!(twin_blocks_touched(&[5], 1024, 4, 10), 0);
+    // The hostile ratio: 1,000 bad blocks of 256 MiB against slice size
+    // 4 is 67 billion twin blocks. Counted, in no time and no memory.
+    let obs = 256u64 << 20;
+    let bad: Vec<usize> = (0..1_000).collect();
+    let t = std::time::Instant::now();
+    assert_eq!(
+        twin_blocks_touched(&bad, obs, 4, obs * 1_000),
+        1_000 * obs / 4
+    );
+    assert!(t.elapsed() < std::time::Duration::from_secs(1));
+    // And through the verifier: the same file at 1028 and at 4 bytes.
+    let data = data_of(8192, 53);
+    let v = LiveVerifier::new(1);
+    let alpha = par2_meta([1u8; 16], 1028, &[("shared.bin", &data)], true);
+    let bravo = par2_meta([2u8; 16], 4, &[("shared.bin", &data)], true);
+    v.activate(&[alpha.as_slice(), bravo.as_slice()])
+        .expect("two sets parse");
+    v.on_data(0, "jibberish123", 8192, 0, &data);
+    let owner = v.slot_set(0).expect("an owning set");
+    let (obs, tbs) = if owner == 0 {
+        (1028u64, 4u64)
+    } else {
+        (4, 1028)
+    };
+    let all: Vec<usize> = (0..8192u64.div_ceil(obs) as usize).collect();
+    let twins = v.slot_twin_damage(0, &all);
+    assert_eq!(twins.len(), 1);
+    assert_eq!(
+        twins[0].1 as u64,
+        8192u64.div_ceil(tbs),
+        "every twin block, exactly"
+    );
 }
 
 /// The control for the test above: two sets over DIFFERENT files share

@@ -18,6 +18,15 @@ fn label_cache() -> &'static std::sync::Mutex<HashMap<String, String>> {
     CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
+/// Is `s` an IMDb title id (`tt` and ASCII digits, nothing else)? P345
+/// is free text on a public wiki, and its value goes into an OMDb URL and
+/// onto a card as a join key, so anything else is not an id at all.
+/// Gemini4 AIU-20.
+pub(super) fn is_tconst(s: &str) -> bool {
+    s.strip_prefix("tt")
+        .is_some_and(|d| (1..=12).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Pure candidate-picking over wbsearchentities + wbgetentities claims:
 /// take the first candidate holding an IMDb id (P345) whose publication
 /// year (P577) matches ±1 when we know the year (tested).
@@ -44,6 +53,7 @@ pub(super) fn pick_wikidata_imdb(
             .as_array()
             .and_then(|a| a.first())
             .and_then(|c| c["mainsnak"]["datavalue"]["value"].as_str())
+            .filter(|t| is_tconst(t))
         else {
             continue;
         };
@@ -254,7 +264,10 @@ pub fn parse_wikidata_film(ent: &serde_json::Value, labels: &HashMap<String, Str
         // IS the poster.
         poster_url: String::new(),
         backdrop_url: String::new(),
-        imdb: claim_strs(ent, "P345").first().cloned().unwrap_or_default(),
+        imdb: claim_strs(ent, "P345")
+            .into_iter()
+            .find(|t| is_tconst(t))
+            .unwrap_or_default(),
         // Billing order IS modelled after all - as the P1545 qualifier on
         // each cast claim, which `parse_wikidata_credits` reads. The
         // credit line is rendered from that order rather than from the
@@ -657,7 +670,11 @@ fn person_facts(qids: &[String]) -> HashMap<String, PersonFacts> {
          }}"
     );
     // The query service is a third Wikimedia service with its own
-    // bucket, and every other network call in this file is paced.
+    // bucket, and every other network call in this file is paced - and
+    // cooled off after a 429/503, same as theirs (Gemini4 AIU-17).
+    if cooling_off(Provider::WikidataSparql) {
+        return out;
+    }
     ratelimit::acquire(Provider::WikidataSparql);
     let Ok(body) = crate::netfetch::call_body(
         crate::netfetch::shared_enrich_agent()
@@ -670,7 +687,8 @@ fn person_facts(qids: &[String]) -> HashMap<String, PersonFacts> {
             .config()
             .timeout_global(Some(std::time::Duration::from_secs(30)))
             .build(),
-    ) else {
+    )
+    .map_err(|e| note_sparql_refusal(&e)) else {
         // Not marked unreachable: the title's own metadata is complete
         // without this, and the next enrichment of any film this person
         // appears in fills the blanks (`person_upsert` only ever writes

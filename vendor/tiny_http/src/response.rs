@@ -1,6 +1,5 @@
 use crate::common::{HTTPVersion, Header, StatusCode};
 use httpdate::HttpDate;
-use std::cmp::Ordering;
 use std::sync::mpsc::Receiver;
 
 use std::io::Result as IoResult;
@@ -67,6 +66,29 @@ impl FromStr for TransferEncoding {
         } else {
             Err(())
         }
+    }
+}
+
+/// nzbfast patch 18: a writer that swallows everything once `dead` is set, so
+/// a chunked encoder dropped after a failed body cannot seal it.
+struct Poisonable<'a, W: Write> {
+    inner: &'a mut W,
+    dead: &'a std::cell::Cell<bool>,
+}
+
+impl<W: Write> Write for Poisonable<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
+        if self.dead.get() {
+            return Ok(buf.len());
+        }
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> IoResult<()> {
+        if self.dead.get() {
+            return Ok(());
+        }
+        self.inner.flush()
     }
 }
 
@@ -144,7 +166,14 @@ fn choose_transfer_encoding(
             let mut parse = util::parse_header_value(value.as_str()); // TODO: remove conversion
 
             // sorting elements by most priority
-            parse.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
+            //
+            // nzbfast patch 23 (see VENDORING.md): `total_cmp`, not
+            // `partial_cmp(..).unwrap_or(Equal)`. A NaN weight compared Equal
+            // to everything, which is not a total order, and `sort_by` may
+            // panic on one - inside `respond`, on a worker, from any
+            // unauthenticated request's `TE` header. The parser now refuses
+            // NaN too; this keeps the sort total whatever it is handed.
+            parse.sort_by(|a, b| b.1.total_cmp(&a.1));
 
             // trying to parse each requested encoding
             for value in parse.iter() {
@@ -153,8 +182,15 @@ fn choose_transfer_encoding(
                     continue;
                 }
 
-                if let Ok(te) = TransferEncoding::from_str(value.0) {
-                    return Some(te);
+                // nzbfast patch 17 (see VENDORING.md): `identity` is NOT
+                // honoured from the client. In HTTP/1.1 `TE` lists codings the
+                // client accepts IN ADDITION to chunked, so it is never a reason
+                // to give chunked up - and choosing identity for a body of
+                // unknown length made `raw_print` buffer the whole of it in
+                // memory first, which a `TE: identity` header could ask for on
+                // a live remux or a multi-GiB stream.
+                if let Ok(TransferEncoding::Chunked) = TransferEncoding::from_str(value.0) {
+                    return Some(TransferEncoding::Chunked);
                 }
             }
 
@@ -374,20 +410,15 @@ where
             transfer_encoding = None;
         }
 
-        // if the transfer encoding is identity, the content length must be known ; therefore if
-        // we don't know it, we buffer the entire response first here
-        // while this is an expensive operation, it is only ever needed for clients using HTTP 1.0
-        let (mut reader, data_length): (Box<dyn Read>, _) =
-            match (self.data_length, transfer_encoding) {
-                (Some(l), _) => (Box::new(self.reader), Some(l)),
-                (None, Some(TransferEncoding::Identity)) => {
-                    let mut buf = Vec::new();
-                    self.reader.read_to_end(&mut buf)?;
-                    let l = buf.len();
-                    (Box::new(Cursor::new(buf)), Some(l))
-                }
-                _ => (Box::new(self.reader), None),
-            };
+        // nzbfast patch 17 (see VENDORING.md): upstream BUFFERED a body of
+        // unknown length in memory here, to learn a Content-Length for an
+        // identity response - the whole body, even on HEAD, for any HTTP/1.0
+        // client. That is unbounded: a live remux, or a >= 4 GiB `/stream`
+        // whose length a 32-bit `usize` cannot carry. Identity with no length
+        // is now delimited by closing the connection instead (RFC 9112 6.3,
+        // item 8), which `Request::respond` arranges; it only arises for
+        // HTTP/1.0 and for the bodiless 1xx/204 statuses.
+        let (mut reader, data_length): (Box<dyn Read>, _) = (Box::new(self.reader), self.data_length);
 
         // checking whether to ignore the body of the response
         let do_not_send_body = do_not_send_body
@@ -404,16 +435,16 @@ where
                 .push(Header::from_bytes(&b"Transfer-Encoding"[..], &b"chunked"[..]).unwrap()),
 
             Some(TransferEncoding::Identity) => {
-                assert!(data_length.is_some());
-                let data_length = data_length.unwrap();
-
-                self.headers.push(
-                    Header::from_bytes(
-                        &b"Content-Length"[..],
-                        format!("{}", data_length).as_bytes(),
+                // patch 17: no length means close-delimited, which is no header.
+                if let Some(data_length) = data_length {
+                    self.headers.push(
+                        Header::from_bytes(
+                            &b"Content-Length"[..],
+                            format!("{}", data_length).as_bytes(),
+                        )
+                        .unwrap(),
                     )
-                    .unwrap(),
-                )
+                }
             }
 
             _ => (),
@@ -433,18 +464,48 @@ where
                 Some(TransferEncoding::Chunked) => {
                     use chunked_transfer::Encoder;
 
-                    let mut writer = Encoder::new(writer);
-                    io::copy(&mut reader, &mut writer)?;
-                }
-
-                Some(TransferEncoding::Identity) => {
-                    assert!(data_length.is_some());
-                    let data_length = data_length.unwrap();
-
-                    if data_length >= 1 {
-                        io::copy(&mut reader, &mut writer)?;
+                    // nzbfast patch 18 (see VENDORING.md): the encoder writes
+                    // the terminating `0\r\n\r\n` from its `Drop`, so a body
+                    // whose READER failed part-way (a live file revoked for
+                    // repair) used to be sealed as complete, and the client took
+                    // a truncated file for the whole one. On an error the
+                    // encoder's remaining output is discarded, so the response
+                    // stays visibly unterminated and the connection is closed.
+                    let dead = std::cell::Cell::new(false);
+                    let mut enc = Encoder::new(Poisonable {
+                        inner: &mut writer,
+                        dead: &dead,
+                    });
+                    if let Err(e) = io::copy(&mut reader, &mut enc) {
+                        dead.set(true);
+                        drop(enc);
+                        return Err(e);
                     }
                 }
+
+                Some(TransferEncoding::Identity) => match data_length {
+                    // nzbfast patch 18: exactly the declared length. A
+                    // reader that runs long would put bytes on the wire past
+                    // the Content-Length, which the client reads as the next
+                    // response; one that runs short leaves the client waiting
+                    // on bytes that never come. The short case is an error, so
+                    // `Request::respond` closes the connection.
+                    Some(data_length) if data_length >= 1 => {
+                        let want = data_length as u64;
+                        let sent = io::copy(&mut reader.by_ref().take(want), &mut writer)?;
+                        if sent != want {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "response body ended before its Content-Length",
+                            ));
+                        }
+                    }
+                    Some(_) => {}
+                    // patch 17: close-delimited.
+                    None => {
+                        io::copy(&mut reader, &mut writer)?;
+                    }
+                },
 
                 _ => (),
             }
@@ -491,7 +552,12 @@ impl Response<File> {
     /// The `Content-Type` will **not** be automatically detected,
     ///  you must set it yourself.
     pub fn from_file(file: File) -> Response<File> {
-        let file_size = file.metadata().ok().map(|v| v.len() as usize);
+        // nzbfast patch 18: a length a 32-bit `usize` cannot hold is unknown,
+        // not truncated - `as usize` declared 4 GiB less than was sent.
+        let file_size = file
+            .metadata()
+            .ok()
+            .and_then(|v| <usize as std::convert::TryFrom<u64>>::try_from(v.len()).ok());
 
         Response::new(
             StatusCode(200),
@@ -570,5 +636,171 @@ impl Clone for Response<io::Empty> {
             data_length: self.data_length,
             chunked_threshold: self.chunked_threshold,
         }
+    }
+}
+
+#[cfg(test)]
+mod nzbfast_tests {
+    //! nzbfast patches 17, 18 and 23 (see VENDORING.md).
+    use super::*;
+
+    /// Patch 23: a `TE` header carrying NaN weights among many elements
+    /// neither panics the sort in `choose_transfer_encoding` nor changes the
+    /// answer - the in-range `chunked` is still honoured over a small body
+    /// that would otherwise go out with a Content-Length.
+    #[test]
+    fn nan_weights_in_a_long_te_header_do_not_panic_the_sort() {
+        let mut elems = Vec::new();
+        for i in 0..40 {
+            let q = match i % 5 {
+                0 => "NaN".to_string(),
+                1 => format!("0.{}", (i * 7) % 10),
+                2 => "nan".to_string(),
+                3 => format!("0.{:03}", (i * 37) % 1000),
+                _ => "1".to_string(),
+            };
+            elems.push(format!("x-coding-{i};q={q}"));
+        }
+        elems.insert(17, "chunked;q=0.5".to_string());
+        let header = elems.join(", ");
+        let (res, out) = print(
+            Response::from_string("abc"),
+            (1, 1),
+            &[te(&header)],
+            false,
+        );
+        assert!(res.is_ok());
+        assert!(out.contains("Transfer-Encoding: chunked"), "{:?}", out);
+    }
+
+    /// A reader that must never be read.
+    struct Untouchable;
+    impl Read for Untouchable {
+        fn read(&mut self, _: &mut [u8]) -> IoResult<usize> {
+            panic!("the body was read");
+        }
+    }
+
+    /// `n` bytes, then the error `kind`.
+    struct FailsAfter(usize, io::ErrorKind);
+    impl Read for FailsAfter {
+        fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
+            if self.0 == 0 {
+                return Err(io::Error::new(self.1, "revoked"));
+            }
+            let n = self.0.min(buf.len());
+            buf[..n].fill(b'x');
+            self.0 -= n;
+            Ok(n)
+        }
+    }
+
+    fn te(v: &str) -> Header {
+        Header::from_str(&format!("TE: {v}")).unwrap()
+    }
+
+    fn print<R: Read>(
+        r: Response<R>,
+        version: (u8, u8),
+        req: &[Header],
+        head: bool,
+    ) -> (IoResult<()>, String) {
+        let mut out = Vec::new();
+        let res = r.raw_print(&mut out, HTTPVersion::from(version), req, head, None);
+        (res, String::from_utf8_lossy(&out).to_string())
+    }
+
+    /// Patch 17: an HTTP/1.0 body of unknown length is sent as it is read,
+    /// with no Content-Length (close-delimited) - not buffered whole first -
+    /// and a HEAD never reads it at all.
+    #[test]
+    fn an_http10_body_of_unknown_length_is_not_buffered() {
+        let (res, out) = print(
+            Response::new(StatusCode(200), vec![], FailsAfter(5, io::ErrorKind::Other), None, None),
+            (1, 0),
+            &[],
+            false,
+        );
+        // The reader fails after 5 bytes; upstream's read_to_end failed
+        // BEFORE the headers went out. Sent as it is read, the 5 bytes are
+        // on the wire ahead of the error.
+        assert!(res.is_err());
+        assert!(out.ends_with("xxxxx"), "{:?}", out);
+        assert!(!out.contains("Content-Length"), "{:?}", out);
+
+        let (res, out) = print(
+            Response::new(StatusCode(200), vec![], Untouchable, None, None),
+            (1, 0),
+            &[],
+            true,
+        );
+        assert!(res.is_ok());
+        assert!(!out.contains("Content-Length"), "{:?}", out);
+    }
+
+    /// Patch 17: `TE: identity` does not turn a body of unknown length into
+    /// an identity response (which upstream buffered whole to measure).
+    #[test]
+    fn te_identity_does_not_give_up_chunked() {
+        let (res, out) = print(
+            Response::new(StatusCode(200), vec![], Cursor::new(b"abc".to_vec()), None, None),
+            (1, 1),
+            &[te("identity")],
+            false,
+        );
+        assert!(res.is_ok());
+        assert!(out.contains("Transfer-Encoding: chunked"), "{:?}", out);
+    }
+
+    /// Patch 18: an identity body is exactly its Content-Length. Short is an
+    /// error; long is cut at the declared end.
+    #[test]
+    fn an_identity_body_is_exactly_its_content_length() {
+        let (res, _) = print(
+            Response::new(StatusCode(200), vec![], Cursor::new(b"abc".to_vec()), Some(10), None),
+            (1, 1),
+            &[],
+            false,
+        );
+        assert_eq!(res.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+
+        let (res, out) = print(
+            Response::new(StatusCode(200), vec![], Cursor::new(b"abcdef".to_vec()), Some(3), None),
+            (1, 1),
+            &[],
+            false,
+        );
+        assert!(res.is_ok());
+        assert!(out.ends_with("\r\n\r\nabc"), "{:?}", out);
+    }
+
+    /// Patch 18: a chunked body whose reader fails part-way is NOT sealed
+    /// with the terminating chunk, so the client cannot take it as complete.
+    #[test]
+    fn a_failed_chunked_body_is_left_unterminated() {
+        let (res, out) = print(
+            Response::new(
+                StatusCode(200),
+                vec![],
+                FailsAfter(5, io::ErrorKind::ConnectionAborted),
+                None,
+                None,
+            ),
+            (1, 1),
+            &[],
+            false,
+        );
+        assert!(res.is_err());
+        assert!(!out.ends_with("0\r\n\r\n"), "sealed a failed body: {:?}", out);
+
+        // ...while a body that ends normally still is.
+        let (res, out) = print(
+            Response::new(StatusCode(200), vec![], Cursor::new(b"abc".to_vec()), None, None),
+            (1, 1),
+            &[],
+            false,
+        );
+        assert!(res.is_ok());
+        assert!(out.ends_with("0\r\n\r\n"), "{:?}", out);
     }
 }

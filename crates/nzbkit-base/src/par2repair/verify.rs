@@ -311,10 +311,13 @@ pub struct Pass1Out {
     /// Where the post-repair self-prove may pick the whole-file MD5
     /// back up (TODO 133.1 cost work) - see [`Md5Resume`].
     pub resume: Option<Md5Resume>,
-    /// The whole-file MD5 stopped at the first failed block, so `clean`
-    /// is false on IFSC evidence alone and the digest was never
-    /// finished - see [`verify_pass1`]. Always false when `resume` is
-    /// None.
+    /// The whole-file MD5 stopped at the first block the IFSC denied, so
+    /// `clean` is false on IFSC evidence alone and the digest was never
+    /// finished - see [`verify_pass1`]. On the chain pass it is raised
+    /// only with a `resume` snapshot; the fast tier ([`verify_pass1_tiered`])
+    /// computes no whole-file digest at all and raises it with `resume`
+    /// None on any damaged member of exactly its declared length
+    /// (N-PAR-03 / F12), so a reader may not assume a snapshot.
     ///
     /// This is the flag that makes the two above a tri-state, and a
     /// caller that reads them without it reads an IFSC verdict as a
@@ -482,8 +485,14 @@ pub fn verify_pass1(
 /// whole-file MD5 chain, which is one serial thread and the entire wall
 /// of a single large member (8.86 GB: 11.4 s against 0.45 s, research/
 /// PARFAST-SINGLE-FILE-MD5-HEADROOM-2026-09-13.md addendum 2). Presence
-/// for a damaged member is the same per-block answer either way. What the
-/// tier gives up is the one spec-legal set where the two claims disagree
+/// for a damaged member follows one partial-block rule on both tiers: a
+/// block the file ends inside of its declared extent is absent, however
+/// its bytes would pad. Until 18 Nov 2026 that sentence said "the same
+/// per-block answer either way" and was false for exactly that block -
+/// the fast tier zero-padded it and credited it, the chain pass did not,
+/// and the repair's `read_exact_at` readers then failed the credited block
+/// with exit 5 (M04; `crate::par2`'s `declared_block_len` carries the rule
+/// and the par2cmdline measurement). What the tier gives up is the one spec-legal set where the two claims disagree
 /// (H7: a FileDesc from file A beside an IFSC from file B, same name,
 /// length and head - `the_fast_tier_diverges_only_on_h7` pins it), and
 /// that is why it was first shipped opt-in. It is no longer: both
@@ -668,7 +677,18 @@ fn fast_pass1(
         clean,
         present: if clean { None } else { Some(blocks) },
         resume: None,
-        md5_unfinished: false,
+        // This tier never computes the whole-file MD5, so a damaged
+        // verdict on a member of exactly its declared length is an IFSC
+        // verdict only - the tri-state the chain pass reports when its
+        // digest stops early. Reported as finished, the M4-69 shortfall
+        // arbitration in `repair_dir_set_inner`, which gates on this
+        // flag, never ran on the DEFAULT tier, and a byte-exact member
+        // whose IFSC lies about a block failed as Unrepairable
+        // (N-PAR-03 / F12, 19 Nov 2026 sweeps,
+        // `the_fast_tier_leaves_a_byte_exact_ifsc_denial_unproven`).
+        // No `resume` to go with it: arbitration finishes with a full
+        // `md5_matches`, and the self-prove rereads in full anyway.
+        md5_unfinished: !clean && disk_len == file.length,
     }))
 }
 
@@ -694,7 +714,18 @@ pub fn blocks_match_fast(path: &Path, file: &Par2File, bs: usize) -> Result<bool
     let blocks = crate::par2::verify_blocks_path_or_streaming(
         path, &mut f, file, bs as u64, disk_len, threads,
     )?;
-    Ok(!blocks.is_empty() && blocks.iter().all(|&b| b))
+    if !blocks.is_empty() && blocks.iter().all(|&b| b) {
+        return Ok(true);
+    }
+    // A block that disagrees is settled by the whole-file MD5 too, for
+    // the reason the head is: the FileDesc digest is the stronger proof
+    // and covers every byte, and the IFSC can be the wrong half of the
+    // set (M25's `E-N1`: an index carrying a forged IFSC beside honest
+    // parity - the repair rebuilt the disputed block to the bytes it
+    // already had and then failed its own self-prove, exit 5, while `v`
+    // had said "Repair is possible"). On a write that really is wrong
+    // this costs one more read and still answers no.
+    md5_matches(path, file)
 }
 
 /// [`verify_pass1`] that also hands every block it proves to `sink`
@@ -964,8 +995,20 @@ pub(super) fn verify_pass1_retaining(
                     }
                     if !matched && snap.is_none() {
                         snap = pending.take();
-                        // Only with a snapshot in hand: the self-prove
-                        // must be able to resume from it.
+                    }
+                    // Only a block the IFSC DENIED stops the digest, and
+                    // only with a snapshot in hand (the self-prove must
+                    // be able to resume from it). A cell the IFSC cannot
+                    // speak to - the UNPROVEN marker, or past the end of
+                    // a short IFSC - says nothing about the bytes, and
+                    // the whole-file MD5 is then the only proof the
+                    // member has: stopping there called an intact member
+                    // damaged (F51, 19 Nov 2026 parfast sweep,
+                    // `an_unproven_ifsc_cell_does_not_stop_the_whole_file_md5`).
+                    // The snapshot is still the FIRST unmatched block's
+                    // start, which resumes correctly from anywhere at or
+                    // before the first denial.
+                    if !matched && crc_proven && !md5_stopped {
                         md5_stopped = snap.is_some();
                     }
                     bfill = 0;

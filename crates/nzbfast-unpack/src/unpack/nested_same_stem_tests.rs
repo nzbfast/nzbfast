@@ -169,3 +169,250 @@ fn a_magic_only_set_marks_only_its_own_directory() {
     assert!(!guard.is_rebuilt_member(&top));
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+/// Bug sweep 18 Nov 2026 F10: a numeric volume (`release.002`) rebuilt
+/// beside its numeric set is the outer set's. `release_stem` keeps the
+/// bare `.00N` tail, so keyed by it every numeric volume was a set of its
+/// own and the rebuilt one read as a new archive. The controls: an
+/// independent numeric set beside it, and the same numeric name one
+/// directory down, are both still new archives.
+#[test]
+fn a_rebuilt_numeric_volume_beside_its_set_is_not_descended_into() {
+    let d = tmpdir("guard-numeric");
+    rar_head(&d.join("release.001"));
+    rar_head(&d.join("release.003"));
+    let before = snapshot_recursive(&d).unwrap();
+    let guard = OuterSetGuard::new(&before);
+
+    let rebuilt = d.join("release.002");
+    rar_head(&rebuilt);
+    assert!(guard.is_rebuilt_named(&rebuilt));
+    assert!(guard.is_rebuilt_member(&rebuilt));
+
+    let independent = d.join("other.001");
+    rar_head(&independent);
+    assert!(!guard.is_rebuilt_member(&independent));
+
+    let nested = d.join("sub").join("release.002");
+    rar_head(&nested);
+    assert!(!guard.is_rebuilt_member(&nested));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+const REV_FIXTURES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../vendor/rars/tests/fixtures/rar15_40/rar300"
+);
+const REV_PAYLOAD_SHA256: &str = "2836756926a3e372a031a5c60519503c72e897d959074f7a3b62f9ce1a1e9e3c";
+
+/// The vendored RAR 3.x set with its data volumes named `<base>.001` ...
+/// `.004`, `skip` (1-based) left out, the two `.rev` files beside it.
+fn numeric_rev_set(d: &std::path::Path, base: &str, skip: &[usize]) {
+    for n in 1..=4 {
+        if skip.contains(&n) {
+            continue;
+        }
+        let src = std::path::Path::new(REV_FIXTURES).join(format!("rev_newstyle.part{n}.rar"));
+        std::fs::copy(src, d.join(format!("{base}.{n:03}"))).unwrap();
+    }
+    for n in 1..=2 {
+        let name = format!("rev_newstyle.part{n}.rev");
+        std::fs::copy(
+            std::path::Path::new(REV_FIXTURES).join(&name),
+            d.join(&name),
+        )
+        .unwrap();
+    }
+}
+
+fn payload_sha256(d: &std::path::Path) -> Option<String> {
+    use sha2::Digest;
+    let got = find_file(d, "payload.bin")?;
+    Some(
+        sha2::Sha256::digest(std::fs::read(got).unwrap())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
+}
+
+/// F09 + F10 end to end, through the whole nested pass: the numeric set
+/// that lost its middle volume is rebuilt from its `.rev` files, delivers
+/// the payload byte-exact, and the level reports `Produced` - the rebuilt
+/// `.002` is not then unpacked a second time as a nested archive of its
+/// own (which failed a level that had already delivered).
+#[test]
+fn a_numeric_rev_set_missing_its_middle_volume_unpacks_and_reports_produced() {
+    let d = tmpdir("numeric-rev");
+    numeric_rev_set(&d, "rev_newstyle", &[2]);
+    assert_eq!(extract_nested(&d, None, 0).unwrap(), NestOutcome::Produced);
+    assert_eq!(payload_sha256(&d).as_deref(), Some(REV_PAYLOAD_SHA256));
+    std::fs::remove_dir_all(&d).unwrap();
+
+    // Negative control: two data volumes and one `.rev` gone is past what
+    // the remaining row can rebuild - Failed, and no payload.
+    let d = tmpdir("numeric-rev-irreparable");
+    numeric_rev_set(&d, "rev_newstyle", &[2, 3]);
+    std::fs::remove_file(d.join("rev_newstyle.part1.rev")).unwrap();
+    assert_eq!(extract_nested(&d, None, 0).unwrap(), NestOutcome::Failed);
+    assert_eq!(payload_sha256(&d), None);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// The same set under its conventional `.partN.rar` names.
+fn named_rev_set(d: &std::path::Path, skip: &[usize]) {
+    for n in 1..=4 {
+        if skip.contains(&n) {
+            continue;
+        }
+        let name = format!("rev_newstyle.part{n}.rar");
+        std::fs::copy(
+            std::path::Path::new(REV_FIXTURES).join(&name),
+            d.join(&name),
+        )
+        .unwrap();
+    }
+    for n in 1..=2 {
+        let name = format!("rev_newstyle.part{n}.rev");
+        std::fs::copy(
+            std::path::Path::new(REV_FIXTURES).join(&name),
+            d.join(&name),
+        )
+        .unwrap();
+    }
+}
+
+/// A separate, healthy single-volume RAR holding only `sample.nfo`.
+fn companion(d: &std::path::Path) {
+    let rar = stored_archive(&[Member::bare(b"sample.nfo", b"sidecar\n")]);
+    std::fs::write(d.join("companion.rar"), rar).unwrap();
+}
+
+/// Every file in the tree whose name ends `sample.nfo`, so a second copy
+/// published under a disambiguated name is counted too.
+fn sample_copies(d: &std::path::Path) -> usize {
+    fn walk(d: &std::path::Path, n: &mut usize) {
+        for e in std::fs::read_dir(d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, n);
+            } else if p.to_string_lossy().ends_with("sample.nfo") {
+                *n += 1;
+            }
+        }
+    }
+    let mut n = 0;
+    walk(d, &mut n);
+    n
+}
+
+/// Bug sweep 18 Nov 2026 F08: an unrelated healthy RAR beside a main set
+/// that lost a volume. The ladder answers `Ok` once the companion
+/// unpacks, and the first rung used to return on it - Failed on the
+/// leftover, but before the `.rev` reconstruction ever ran - so the NFO
+/// was delivered and the repairable payload was not. Both must be
+/// delivered now, the companion exactly once, under both namings.
+#[test]
+fn a_healthy_companion_rar_does_not_stop_the_main_set_s_rev_recovery() {
+    for numeric in [false, true] {
+        let d = tmpdir(if numeric { "f08-numeric" } else { "f08-named" });
+        if numeric {
+            numeric_rev_set(&d, "rev_newstyle", &[2]);
+        } else {
+            named_rev_set(&d, &[2]);
+        }
+        companion(&d);
+        assert_eq!(
+            extract_nested(&d, None, 0).unwrap(),
+            NestOutcome::Produced,
+            "numeric={numeric}"
+        );
+        assert_eq!(
+            payload_sha256(&d).as_deref(),
+            Some(REV_PAYLOAD_SHA256),
+            "numeric={numeric}"
+        );
+        assert_eq!(sample_copies(&d), 1, "numeric={numeric}: the NFO once");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}
+
+/// F08's negative control: the same companion beside a main set that is
+/// past repair. The level fails, the NFO is still delivered, and there is
+/// no payload.
+#[test]
+fn a_healthy_companion_rar_beside_an_irreparable_main_set_still_fails() {
+    for numeric in [false, true] {
+        let d = tmpdir(if numeric {
+            "f08-irr-numeric"
+        } else {
+            "f08-irr-named"
+        });
+        if numeric {
+            numeric_rev_set(&d, "rev_newstyle", &[2, 3]);
+        } else {
+            named_rev_set(&d, &[2, 3]);
+        }
+        std::fs::remove_file(d.join("rev_newstyle.part1.rev")).unwrap();
+        companion(&d);
+        assert_eq!(
+            extract_nested(&d, None, 0).unwrap(),
+            NestOutcome::Failed,
+            "numeric={numeric}"
+        );
+        assert_eq!(payload_sha256(&d), None, "numeric={numeric}");
+        assert_eq!(sample_copies(&d), 1, "numeric={numeric}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}
+
+/// Bug sweep 18 Nov 2026 B111: the recovery-record half of F08. A
+/// healthy companion beside a main set with a few damaged bytes and a
+/// recovery record, no `.rev` and no PAR2. The first rung returned
+/// `Failed` once the companion unpacked, so the third rung's
+/// self-repair never ran, while the SAME set alone extracted: the
+/// verdict depended on an unrelated neighbour. Both are delivered now,
+/// the companion exactly once.
+#[test]
+fn a_healthy_companion_rar_does_not_stop_the_main_set_s_rr_repair() {
+    let data: Vec<u8> = (0..100_000u32)
+        .flat_map(|i| i.wrapping_mul(2654435761).to_le_bytes())
+        .collect();
+    let write_main = |d: &std::path::Path| -> Vec<PathBuf> {
+        let vols = crate::rarfixtures::compressed_volume_set_with_recovery(
+            &[Member::unix(b"inner/data.bin", &data)],
+            64 * 1024,
+            Some(20),
+        );
+        assert!(vols.len() >= 4, "a multivolume set, got {}", vols.len());
+        let mut paths = Vec::new();
+        for (i, bytes) in vols.iter().enumerate() {
+            let p = d.join(format!("main.part{:02}.rar", i + 1));
+            std::fs::write(&p, bytes).unwrap();
+            paths.push(p);
+        }
+        // 1% of one volume, inside its 20% record.
+        let mut bytes = std::fs::read(&paths[1]).unwrap();
+        let start = bytes.len() / 3;
+        let end = start + (bytes.len() / 100).max(16);
+        for b in &mut bytes[start..end] {
+            *b ^= 0x5a;
+        }
+        std::fs::write(&paths[1], &bytes).unwrap();
+        paths
+    };
+    // Control: alone, the damaged set repairs and extracts.
+    let d = tmpdir("b111-alone");
+    write_main(&d);
+    assert_eq!(extract_nested(&d, None, 0).unwrap(), NestOutcome::Produced);
+    assert_eq!(std::fs::read(d.join("inner/data.bin")).unwrap(), data);
+    std::fs::remove_dir_all(&d).unwrap();
+    // The defect: a companion beside it must not change that verdict.
+    let d = tmpdir("b111-companion");
+    write_main(&d);
+    companion(&d);
+    assert_eq!(extract_nested(&d, None, 0).unwrap(), NestOutcome::Produced);
+    assert_eq!(std::fs::read(d.join("inner/data.bin")).unwrap(), data);
+    assert_eq!(sample_copies(&d), 1, "the NFO once");
+    std::fs::remove_dir_all(&d).unwrap();
+}

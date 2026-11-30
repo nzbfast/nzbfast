@@ -202,25 +202,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    /// Closing the window ends the app only when that stops no work. With a job
+    /// running or paused the app stays in the Dock and the job runs on, as a
+    /// Mac app does; Quit is then the question below.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        MainActor.assumeIsolated { !(AppDelegate.shared?.quitNeedsConfirmation ?? false) }
+    }
+
+    /// Asks before a quit that would stop a running or paused job, as the
+    /// Windows app asks before a close (its MainWindow.ConfirmClose, sweep
+    /// 2026-11-09 A42), in the same words.
+    ///
+    /// It returned true from the hook above and had nothing here, so closing
+    /// the window or Cmd-Q under a repair or a create ended the process
+    /// unasked and the job came back Interrupted, to start over (18 Nov 2026
+    /// Mythos sweep, M57). ONLY a yes quits.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        MainActor.assumeIsolated {
+            guard AppDelegate.shared?.quitNeedsConfirmation == true else { return .terminateNow }
+            let alert = NSAlert()
+            alert.messageText = S.progressCancelConfirm
+            alert.informativeText = S.progressCancelConfirmBody
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: S.progressCancelConfirmKeep)
+            alert.addButton(withTitle: S.progressCancelConfirmStop)
+            return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
+        }
+    }
+
+    /// AppKit sends `NSServices` requests to `NSApp.servicesProvider` and to
+    /// nothing else - not to the delegate - and nothing set it, so both Finder
+    /// Quick Actions in Info.plist were dropped unanswered (19 Nov 2026 sweep,
+    /// N-APP-17).
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.servicesProvider = self
+    }
 
     /// The two `NSServices` entries in Info.plist call these. Their selectors
-    /// are named in the plist and must stay in step with these signatures.
-    @objc func verifyWithParfast(_ pboard: NSPasteboard, userData: String,
-                                 error: AutoreleasingUnsafeMutablePointer<NSString>) {
-        route(pboard)
-    }
-
-    @objc func createWithParfast(_ pboard: NSPasteboard, userData: String,
-                                 error: AutoreleasingUnsafeMutablePointer<NSString>) {
-        route(pboard)
-    }
-
-    private func route(_ pboard: NSPasteboard) {
-        let urls = pboard.readObjects(forClasses: [NSURL.self]) as? [URL] ?? []
+    /// (`verifyWithParfast:userData:error:`, `createWithParfast:userData:error:`)
+    /// are named in the plist's `NSMessage` and must stay in step with these
+    /// signatures. Both optionals are Apple's documented Swift shape: the
+    /// plist sets no `NSUserData`, so AppKit passes nil, and the error
+    /// pointer's pointee is nil on entry.
+    @objc func verifyWithParfast(_ pboard: NSPasteboard, userData: String?,
+                                 error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        let paths = Self.filePaths(on: pboard)
         Task { @MainActor in
-            AppDelegate.shared?.open(paths: urls.filter(\.isFileURL).map(\.path))
+            AppDelegate.shared?.open(paths: paths)
             NSApp.activate(ignoringOtherApps: true)
         }
+    }
+
+    /// "Create PAR2" means Create whatever was picked. It went through
+    /// `open(paths:)`, which sends a `.par2` or a checksum file to Verify or
+    /// Checksums instead (N-APP-17), as the Windows app's create verb does not.
+    @objc func createWithParfast(_ pboard: NSPasteboard, userData: String?,
+                                 error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        let paths = Self.filePaths(on: pboard)
+        Task { @MainActor in
+            AppDelegate.shared?.openForCreate(paths: paths)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
+    /// Read NOW, on the selector's own turn: AppKit invalidates a service's
+    /// pasteboard once the selector returns, so this must not move into the
+    /// Task that does the routing.
+    static func filePaths(on pboard: NSPasteboard) -> [String] {
+        let urls = pboard.readObjects(forClasses: [NSURL.self]) as? [URL] ?? []
+        return urls.filter(\.isFileURL).map(\.path)
     }
 }

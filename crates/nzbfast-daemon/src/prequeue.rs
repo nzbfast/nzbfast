@@ -275,6 +275,68 @@ impl Daemon {
 mod tests {
     use super::*;
 
+    /// B094 (18 Nov 2026 sweep): a NUL in an add's name or category made
+    /// the hook's spawn fail, and the hook fails OPEN - a reject policy
+    /// accepted the add. The control characters are stripped at the add,
+    /// so the hook runs and its reject stands.
+    #[cfg(unix)]
+    #[test]
+    fn a_nul_in_the_name_cannot_slip_an_add_past_a_rejecting_hook() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("nzbfast-prequeue-nul-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = crate::testutil::test_daemon(&dir);
+        let hook = dir.join("reject.sh");
+        std::fs::write(&hook, "#!/bin/sh\nprintf '0\\n'\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        *d.pre_queue_script.lock_ok() = Some(hook);
+        for (seg, name, cat) in [
+            ("nul-name", "Anything\u{0}", ""),
+            ("nul-cat", "Other", "tv\u{0}"),
+        ] {
+            let nzb = crate::testutil::one_file_nzb(seg);
+            let e = d
+                .enqueue(nzb.as_bytes(), name, cat, 0, None, None, "api", false)
+                .expect("a rejected add is still an accepted add");
+            assert!(
+                !d.queue
+                    .lock_ok()
+                    .iter()
+                    .any(|j| j.lock_ok().nzo_id == e.nzo_id),
+                "{name:?}/{cat:?}: the hook failed to run and the add was queued"
+            );
+            let h = d.history.lock_ok();
+            let j = h
+                .iter()
+                .find(|j| j.lock_ok().nzo_id == e.nzo_id)
+                .expect("filed to history")
+                .lock_ok();
+            assert_eq!(j.fail_message, "rejected by the pre-queue script");
+            assert!(!j.name.contains('\0') && !j.category.contains('\0'));
+        }
+        // And a hook's own rename gets the same strip: the name it gives
+        // reaches every post-processing script as argv.
+        let rename = dir.join("rename.sh");
+        std::fs::write(&rename, "#!/bin/sh\nprintf '1\\nNew\\000Name\\n'\n").unwrap();
+        std::fs::set_permissions(&rename, std::fs::Permissions::from_mode(0o755)).unwrap();
+        *d.pre_queue_script.lock_ok() = Some(rename);
+        let nzb = crate::testutil::one_file_nzb("nul-rename");
+        let e = d
+            .enqueue(nzb.as_bytes(), "Plain", "", 0, None, None, "api", false)
+            .expect("accepted");
+        let q = d.queue.lock_ok();
+        let j = q
+            .iter()
+            .find(|j| j.lock_ok().nzo_id == e.nzo_id)
+            .expect("the hook accepted it")
+            .lock_ok();
+        assert_eq!(j.name, "NewName", "the hook's rename kept its NUL");
+        drop(j);
+        drop(q);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_verdict_contract_parses() {
         // Full seven lines.

@@ -9,14 +9,14 @@
 use super::linalg::{ArenaPool, fold_batches, invert_vandermonde};
 use super::*;
 
-/// The one place the repair's dimension is spelled as a refusal, so the
-/// two callers cannot drift in wording or in which side of the boundary
-/// they admit. [`Reconstructor::new_with_path`] is the backstop every
-/// route funnels through; `repair_dir_set_inner` calls it EARLIER, once
-/// its missing set is final, because the backstop sits behind
-/// `load_selected_recovery`, which pins one `block_size` buffer per
-/// missing block - `m x block_size` bytes read and held only to be
-/// dropped when the backstop refuses.
+/// The one place the repair's dimension is spelled as a refusal.
+/// [`Reconstructor::new_with_path`] is the backstop every route funnels
+/// through, and since 9 Sep 2026 it is the ONLY caller: this comment
+/// said `repair_dir_set_inner` also called it earlier, once its missing
+/// set was final, and that call went when a window over budget stopped
+/// being a verdict (the slab plan, [`plan_slabs`]). The early memory
+/// question the drivers DO ask now is the dense arm's, at
+/// [`check_dense_slab_fits`] (M36, 18 Nov 2026).
 ///
 /// THE DIMENSION CAP IS PER-ARM, because the two solves have different
 /// costs and only one of them is what [`MAX_REPAIR_DIM`] was sized
@@ -148,6 +148,7 @@ pub(super) fn check_repair_dim_within(
             block_size,
             needed_mb: need / (1 << 20),
             budget_mb: budget / (1 << 20),
+            set_by: solve_budget_set_by(),
         });
     }
     Ok(())
@@ -214,12 +215,21 @@ impl SlabPlan {
 /// matrix is NOT divided by slabbing (it depends on `m` alone) so it is
 /// charged once, off the top, before the width is chosen.
 ///
-/// This function does not fail. It cannot usefully: at the narrowest
-/// legal width - one `u16` word, 2 bytes - the window is `4 * m`, which
-/// is 128 KB at the PAR2 ceiling of 32,768 inputs and fits any budget a
-/// process can be given. A caller that wants to know whether a repair
-/// will be SLOW asks how many slabs came back, and that is a fact to
-/// report, not a door to close.
+/// This function does not fail, and for the Forney arm it cannot
+/// usefully: at the narrowest legal width - one `u16` word, 2 bytes -
+/// the window is `4 * m`, which is 128 KB at the PAR2 ceiling of 32,768
+/// inputs and fits any budget a process can be given. A caller that
+/// wants to know whether a repair will be SLOW asks how many slabs came
+/// back, and that is a fact to report, not a door to close.
+///
+/// THE DENSE ARM IS THE EXCEPTION, which this paragraph used to omit
+/// (M36, 18 Nov 2026): its `fixed` matrix term is not a window, and when
+/// it alone is over the budget there is no width left to choose. The
+/// plan then comes back at the narrowest width anyway, and the solve is
+/// refused for memory - by [`check_dense_slab_fits`] in the drivers,
+/// before the slab loop, and by [`check_repair_dim_dense`] per sweep
+/// behind it. Measured by the sweep: 8,300 missing 4-byte blocks with
+/// unstructured exponents need 263 MiB of matrix, refused under `-m256`.
 ///
 /// **The Forney stripe's arenas are NOT reserved here, on purpose.** A
 /// slabbed window fills the budget by construction, so the solve's stripe
@@ -382,7 +392,11 @@ pub(crate) struct SolvePlan {
 ///
 /// Tier 3 is what makes the whole thing unconditional: it needs only
 /// `4 * m` bytes of window at the narrowest slab, so there is no set
-/// this can fail to plan, and a repair is never refused for memory.
+/// this can fail to plan, and a repair is never refused for its WINDOW.
+/// It can still be refused for the dense arm's `m x m` matrix, which is
+/// not a window and which no tier shrinks - see [`plan_slabs_with`] and
+/// [`check_dense_slab_fits`]. This line used to say "never refused for
+/// memory", which an unstructured selection disproves (M36).
 pub(crate) fn plan_solve(m: usize, block_size: usize, budget: u64, structured: bool) -> SolvePlan {
     let whole = plan_slabs(m, block_size, budget, structured);
     if whole.slabs == 1 {
@@ -531,8 +545,12 @@ pub(crate) fn selection_structured(n_inputs: usize, missing: &[usize], exps: &[u
     progressions_enabled() && progression_parameters(&ks, exps).is_some()
 }
 
+/// Checked, not `w[0] + 1`: the exponents reach this from the public
+/// `Reconstructor::new*` unreduced, and `u32::MAX` overflowed - a panic
+/// in debug, and in release `[u32::MAX, 0]` wrapped to "consecutive"
+/// (F52, 19 Nov 2026 parfast sweep).
 fn exponents_consecutive(exps: &[u32]) -> bool {
-    !exps.is_empty() && exps.windows(2).all(|w| w[1] == w[0] + 1)
+    !exps.is_empty() && exps.windows(2).all(|w| w[0].checked_add(1) == Some(w[1]))
 }
 
 /// `NZBFAST_RS_PROGRESSIONS=0` turns the progression relabel off.
@@ -1016,9 +1034,95 @@ pub(super) fn check_repair_dim_dense_within(
             block_size,
             needed_mb: need / (1 << 20),
             budget_mb: budget / (1 << 20),
+            set_by: solve_budget_set_by(),
         });
     }
     Ok(())
+}
+
+/// The one memory refusal a slab cannot cure, asked by the DRIVERS once
+/// the selection is known, at the set's real block size (M36, 18 Nov
+/// 2026).
+///
+/// A selection on the DENSE arm - an unstructured one, or a structured
+/// one below the Forney gate - pays a `~4*m^2` matrix that depends on `m`
+/// alone, so [`plan_slabs_with`] takes it off the budget before choosing
+/// a width - and when the matrix by itself leaves no room for even a
+/// one-word slab, the plan comes back at that narrowest width and the
+/// sweep is refused ([`check_repair_dim_dense`] for an unstructured set,
+/// the [`check_repair_dim`] backstop for a structured one). That refusal
+/// was right and its numbers were not: it priced the SWEEP, so a user
+/// whose set has 4-byte blocks read "8300 missing blocks at 2 B each".
+/// Asking here, before the slab loop, reports the set's own block size,
+/// and the figure is the least the solve could need at any slab width,
+/// which is the honest one for a refusal no slab can lift. For an
+/// unstructured set the unattended ceiling is asked first, in the order
+/// [`check_repair_dim_dense`] asks it, so an unattended caller still
+/// reads that policy's own words.
+///
+/// A set this admits is one every sweep's own check admits too: the plan
+/// is the widest width that fits beside the matrix, and this is the same
+/// bound at the narrowest. The Forney arm never pays the matrix and is
+/// never refused here.
+pub(crate) fn check_dense_slab_fits(
+    m: usize,
+    block_size: usize,
+    structured: bool,
+    control: &control::RepairControl,
+) -> Result<(), RepairError> {
+    if m == 0 || (structured && super::forney::backsub_gate(m)) {
+        return Ok(());
+    }
+    if !structured {
+        unattended_refusal_for(m, super::linalg::unattended_unstructured_ceiling(), control)?;
+    }
+    match check_repair_dim_dense_within(m, 2, solve_window_budget() as u64) {
+        Err(RepairError::SolveBudget {
+            m,
+            needed_mb,
+            budget_mb,
+            set_by,
+            ..
+        }) => Err(RepairError::SolveBudget {
+            m,
+            block_size,
+            needed_mb,
+            budget_mb,
+            set_by,
+        }),
+        other => other,
+    }
+}
+
+/// Who set [`solve_window_budget`]'s figure, in the words
+/// [`RepairError::SolveBudget`]'s message puts after "budget" (M36). The
+/// same three-way order `solve_window_budget` resolves in: the variable
+/// when it parsed, then a limit a PERSON set - `parfast -m` /
+/// `--mem-limit`, or the daemon's `mem_limit` setting, which reach this
+/// engine as one published figure and cannot be told apart here - and
+/// otherwise the host default.
+pub(super) fn solve_budget_set_by() -> &'static str {
+    #[cfg(test)]
+    if FORCED_SOLVE_BUDGET.with(|f| f.get()).is_some() {
+        return "forced by a test";
+    }
+    let env = std::env::var("NZBFAST_REPAIR_SOLVE_BUDGET").ok();
+    solve_budget_set_by_from(
+        env.as_deref().and_then(parse_budget_bytes).is_some(),
+        crate::mem::published_user_limit().is_some(),
+    )
+}
+
+/// [`solve_budget_set_by`] as a pure function of its two process reads,
+/// so a test can pin each wording without moving a process global.
+pub(super) fn solve_budget_set_by_from(env_override: bool, person_limit: bool) -> &'static str {
+    if env_override {
+        "set by NZBFAST_REPAIR_SOLVE_BUDGET"
+    } else if person_limit {
+        "set by the memory limit (-m / --mem-limit, or the mem_limit setting)"
+    } else {
+        "this machine allows by default (-m / --mem-limit, or the mem_limit setting, raises it)"
+    }
 }
 
 /// What the back-substitution's peak window may occupy: the same
@@ -1685,6 +1789,10 @@ impl Reconstructor {
         // because nothing else can: the feed that hands it these
         // batches is not the work (see `new_controlled`).
         let worker_control = control.reporting_only(control::RepairPhase::Fold);
+        // Raised only by `Drop` on an abandoned construction (F13): the
+        // worker stops at the next batch boundary and the drop joins it.
+        let abort = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_abort = abort.clone();
         let worker = std::thread::spawn(move || {
             let exponents = worker_exponents;
             let pool = worker_pool;
@@ -1701,7 +1809,20 @@ impl Reconstructor {
             let mut bytes = 0usize;
             loop {
                 let t_w = std::time::Instant::now();
-                let Ok(first) = rx.recv() else { break };
+                // Waits in short slices so an abandoned construction's
+                // abort is seen even while no batch arrives - a Feeder
+                // the caller still holds keeps the channel open (F13).
+                let first = loop {
+                    if worker_abort.load(std::sync::atomic::Ordering::Acquire) {
+                        break None;
+                    }
+                    match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                        Ok(b) => break Some(b),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break None,
+                    }
+                };
+                let Some(first) = first else { break };
                 waited += t_w.elapsed();
                 if worker_control.cancelled() {
                     // DRAIN, never break: a feeder blocked on the full
@@ -1720,50 +1841,48 @@ impl Reconstructor {
                     // `ntt_syndromes`, so a set of many small files - all
                     // tails - costs up to a second copy of the corpus
                     // that the fed bytes alone never show.
-                    let pad = first
-                        .slices
-                        .iter()
-                        .filter(|&&(_, _, len)| len != 0 && len != block_size)
-                        .count()
-                        * block_size;
-                    retained_bytes += first.arena.len() + pad;
+                    let charge = ntt_batch_charge(&first, block_size);
+                    let mut window = NttWindow {
+                        block_size,
+                        stripe_cap: ntt_stripe_cap,
+                        exponents: &exponents,
+                        syndromes: &mut syndromes,
+                        control: &worker_control,
+                        windows: &mut ntt_windows,
+                        used: &mut ntt_window_used,
+                        present: &mut ntt_window_present,
+                        #[cfg(test)]
+                        budget,
+                    };
+                    // BUDGET FULL: the window held so far is transformed
+                    // NOW and released, and retention starts over. The
+                    // transform is linear in its inputs, so windows XOR
+                    // into the same syndrome rows exactly as one
+                    // transform over the whole corpus would - which is
+                    // what admits a set larger than the budget (a 23 GB
+                    // member) to the NTT at all; until 2 Sep 2026 an
+                    // overflow folded what it held and streamed the rest
+                    // on the fold. A window the plan cannot build
+                    // (duplicate feeds, out-of-range logs) folds instead,
+                    // per window.
+                    //
+                    // ASKED BEFORE THE PUSH since the 18 Nov 2026 Mythos
+                    // sweep (M13). It used to push and THEN compare, so a
+                    // window closed one whole batch past the budget - and
+                    // a batch of 16-byte tails at a 1 MiB block size
+                    // charges a mebibyte per tail, which measured 4.25 GB
+                    // of RSS under `-m1024`. Now a window holds at most
+                    // the budget, and a batch that is over it on its own
+                    // (at most `max_batch` plus one block, which is what
+                    // the feeder's own pad charge bounds it to) is
+                    // transformed alone the moment it arrives.
+                    if !retained.is_empty() && retained_bytes + charge > budget {
+                        window.close(&mut retained, &mut retained_bytes);
+                    }
+                    retained_bytes += charge;
                     retained.push(first);
                     if retained_bytes > budget {
-                        // Budget full: this window of the corpus is
-                        // transformed NOW and released, and retention
-                        // starts over. The transform is linear in its
-                        // inputs, so windows XOR into the same syndrome
-                        // rows exactly as one transform over the whole
-                        // corpus would - which is what admits a set
-                        // larger than the budget (a 23 GB member) to the
-                        // NTT at all; until 2 Sep 2026 an overflow folded
-                        // what it held and streamed the rest on the fold.
-                        // A window the plan cannot build (duplicate feeds,
-                        // out-of-range logs) folds instead, per window.
-                        let t_w = std::time::Instant::now();
-                        let (used, n) = ntt_syndromes_into(
-                            block_size,
-                            ntt_stripe_cap,
-                            &exponents,
-                            &mut syndromes,
-                            &retained,
-                            NttFault::None,
-                            &worker_control,
-                        );
-                        ntt_window_present += n;
-                        if std::env::var_os("NZBFAST_REPAIR_TIMING").is_some() {
-                            info!(
-                                target: "repair-timing",
-                                "ntt window ({retained_bytes} bytes, {} slices, {}): {:.2?}",
-                                retained.iter().map(|b| b.slices.len()).sum::<usize>(),
-                                if used { "transformed" } else { "folded" },
-                                t_w.elapsed()
-                            );
-                        }
-                        ntt_windows += 1;
-                        ntt_window_used |= used;
-                        retained.clear();
-                        retained_bytes = 0;
+                        window.close(&mut retained, &mut retained_bytes);
                     }
                     continue;
                 }
@@ -1835,6 +1954,13 @@ impl Reconstructor {
                 ntt_window_present,
             )
         });
+        // Under NTT retention no batch may be bigger than the window
+        // budget: a window closes at the budget, but a single batch over
+        // it is transformed alone, so an 8 MiB feed batch against a
+        // 3.6 MiB budget was a window more than twice the budget (F54, 19
+        // Nov 2026 parfast sweep). `feeder` clamps its handles to this.
+        let batch_capacity =
+            ntt_budget.map_or(feed.batch_bytes, |b| feed.batch_bytes.min(b.max(1)));
         Ok(Reconstructor {
             control: control.clone(),
             block_size,
@@ -1844,14 +1970,16 @@ impl Reconstructor {
             solve,
             tx: Some(tx),
             worker: Some(worker),
-            batch: pool.take(feed.batch_bytes),
-            batch_capacity: feed.batch_bytes,
+            batch: pool.take(batch_capacity),
+            batch_capacity,
+            batch_padded: 0,
             feed,
             pool,
             backsub_arm: label,
             ntt_selected: ntt_budget.is_some(),
             ntt_stripe_cap,
             syn_charge,
+            abort,
             ntt_fault: match path {
                 SyndromePath::NttForceCorrupt(_) => NttFault::Corrupt,
                 SyndromePath::NttForcePanic(_) => NttFault::Panic,
@@ -1890,12 +2018,31 @@ impl Reconstructor {
             "fed a slice declared missing"
         );
         debug_assert!(data.len() <= self.block_size);
-        if self.batch.arena.len() + data.len() > self.batch_capacity {
+        // The feeder's M13 charge rule, on this construction's own batch:
+        // under NTT retention a SHORT slice costs the worker a whole
+        // padded block, so it counts as one toward `batch_capacity` and
+        // no batch of tails can be one oversized window on its own (the
+        // 18 Nov 2026 Mythos sweep's residual). See `impl Feeder` below.
+        let pad = self.short_pad(data.len());
+        if self.batch.arena.len() + self.batch_padded + data.len() + pad > self.batch_capacity {
             self.flush();
         }
         self.batch.push(self.base_logs[input_index], data);
-        if self.batch.arena.len() >= self.batch_capacity {
+        self.batch_padded += pad;
+        if self.batch.arena.len() + self.batch_padded >= self.batch_capacity {
             self.flush();
+        }
+    }
+
+    /// What a slice of `len` bytes adds to a batch's NTT charge beyond its
+    /// own bytes: a whole block when it is short and the worker retains
+    /// for the transform, else nothing. One rule for this construction's
+    /// own batch and for [`Self::send_batch`]'s split.
+    fn short_pad(&self, len: usize) -> usize {
+        if self.ntt_selected && len != 0 && len < self.block_size {
+            self.block_size
+        } else {
+            0
         }
     }
 
@@ -1905,6 +2052,7 @@ impl Reconstructor {
         if self.batch.slices.is_empty() {
             return;
         }
+        self.batch_padded = 0;
         let batch = std::mem::replace(&mut self.batch, self.pool.take(self.batch_capacity));
         // The worker outlives every sender; send can't fail.
         let _ = self
@@ -1924,13 +2072,27 @@ impl Reconstructor {
     /// single-feeder design used. Drop every Feeder (they flush on drop)
     /// BEFORE calling [`Self::finish`], or finish blocks on the channel.
     pub fn feeder(&self, max_batch: usize) -> Feeder {
-        let max_batch = max_batch.max(1 << 20);
+        // The 1 MiB floor keeps fold batches worth a row sweep; under NTT
+        // retention the construction's capacity, which is clamped to the
+        // window budget, caps it back (F54).
+        let max_batch = if self.ntt_selected {
+            max_batch.max(1 << 20).min(self.batch_capacity)
+        } else {
+            max_batch.max(1 << 20)
+        };
         Feeder {
             tx: self.tx.as_ref().expect("finish() not yet called").clone(),
             base_logs: self.base_logs.clone(),
             batch: self.pool.take(max_batch),
             pool: self.pool.clone(),
             max_batch,
+            // M13: see the `impl Feeder` above `ntt_syndromes_into`.
+            pad_block: if self.ntt_selected {
+                self.block_size
+            } else {
+                0
+            },
+            padded: 0,
         }
     }
 
@@ -1944,15 +2106,42 @@ impl Reconstructor {
     /// blocks, `retain::RetainedCorpus`) to the fold worker as it is:
     /// its slices carry their base logs already. Blocks like a feeder's
     /// flush when the channel is full.
+    ///
+    /// SPLIT FIRST when it would be an oversized NTT batch (M13 residual,
+    /// 18 Nov 2026). A retained batch is sized by the verify sink in ARENA
+    /// bytes (`retain::RetainSink`, 16 MiB), which is right for the fold
+    /// and wrong for the transform: a sink full of file tails at a large
+    /// block size holds thousands of them, each of which the worker
+    /// charges - and `ntt_syndromes_into` allocates - a whole padded
+    /// block, so one such batch alone was a window far past the budget.
+    /// Under NTT retention a batch whose charge ([`ntt_batch_charge`])
+    /// exceeds `batch_capacity` is re-packed into batches that do not, by
+    /// the same rule [`Self::feed`] applies, at the cost of one copy of
+    /// its (small, tail-heavy) arena. The fold path, and every batch that
+    /// fits, are sent exactly as they always were.
     pub(super) fn send_batch(&self, batch: FeedBatch) {
         if batch.slices.is_empty() {
             return;
         }
-        let _ = self
-            .tx
-            .as_ref()
-            .expect("finish() not yet called")
-            .send(batch);
+        let tx = self.tx.as_ref().expect("finish() not yet called");
+        if !self.ntt_selected || ntt_batch_charge(&batch, self.block_size) <= self.batch_capacity {
+            let _ = tx.send(batch);
+            return;
+        }
+        let mut part = FeedBatch::with_capacity(0);
+        let mut charge = 0usize;
+        for &(k, off, len) in &batch.slices {
+            let cost = len + self.short_pad(len);
+            if charge + cost > self.batch_capacity && !part.slices.is_empty() {
+                let _ = tx.send(std::mem::replace(&mut part, FeedBatch::with_capacity(0)));
+                charge = 0;
+            }
+            part.push(k, &batch.arena[off..off + len]);
+            charge += cost;
+        }
+        if !part.slices.is_empty() {
+            let _ = tx.send(part);
+        }
     }
 
     /// Solve: returns the reconstructed slices (full `block_size` bytes
@@ -2199,6 +2388,117 @@ impl Reconstructor {
             self.ntt_fault,
             &self.control.reporting_only(control::RepairPhase::Fold),
         )
+    }
+}
+
+/// What one fed batch costs the NTT retention budget: its arena, plus a
+/// whole zero-padded block for every SHORT slice in it, which is what
+/// [`ntt_syndromes_into`] reserves and fills for each one.
+fn ntt_batch_charge(batch: &FeedBatch, block_size: usize) -> usize {
+    let short = batch
+        .slices
+        .iter()
+        .filter(|&&(_, _, len)| len != 0 && len != block_size)
+        .count();
+    batch.arena.len() + short * block_size
+}
+
+/// The fold worker's handle on everything closing one retention window
+/// touches, so the two places a window closes (before a batch that
+/// would overflow it, and after one that overflows alone - M13) are one
+/// body.
+struct NttWindow<'a> {
+    block_size: usize,
+    stripe_cap: usize,
+    exponents: &'a [u32],
+    syndromes: &'a mut [Vec<u16>],
+    control: &'a control::RepairControl,
+    windows: &'a mut usize,
+    used: &'a mut bool,
+    present: &'a mut usize,
+    /// The window's budget, for the test-only charge record.
+    #[cfg(test)]
+    budget: usize,
+}
+
+impl NttWindow<'_> {
+    /// Transform what `retained` holds into the syndrome rows, release
+    /// it, and start the next window.
+    fn close(&mut self, retained: &mut Vec<FeedBatch>, retained_bytes: &mut usize) {
+        #[cfg(test)]
+        NTT_WINDOW_CHARGES
+            .lock_ok()
+            .push((self.budget, *retained_bytes));
+        let t_w = std::time::Instant::now();
+        let (used, n) = ntt_syndromes_into(
+            self.block_size,
+            self.stripe_cap,
+            self.exponents,
+            self.syndromes,
+            retained,
+            NttFault::None,
+            self.control,
+        );
+        *self.present += n;
+        if std::env::var_os("NZBFAST_REPAIR_TIMING").is_some() {
+            info!(
+                target: "repair-timing",
+                "ntt window ({retained_bytes} bytes, {} slices, {}): {:.2?}",
+                retained.iter().map(|b| b.slices.len()).sum::<usize>(),
+                if used { "transformed" } else { "folded" },
+                t_w.elapsed()
+            );
+        }
+        *self.windows += 1;
+        *self.used |= used;
+        retained.clear();
+        *retained_bytes = 0;
+    }
+}
+
+/// TEST ONLY: every retention window a fold worker closed mid-feed, as
+/// `(budget, charged bytes)`. Keyed by budget because `cargo test` runs a
+/// whole crate in one process and the workers are threads of their own:
+/// a test picks a budget no other test uses and reads only its own rows.
+#[cfg(test)]
+pub(super) static NTT_WINDOW_CHARGES: std::sync::Mutex<Vec<(usize, usize)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The feeder's half of the M13 bound, in the same file as the worker's
+/// half so the two charges cannot drift: a [`Feeder`] whose worker
+/// retains for the NTT charges every SHORT slice a whole block toward
+/// `max_batch`, exactly as [`ntt_batch_charge`] will, and flushes BEFORE
+/// a slice that would carry the batch past it. It used to flush on arena
+/// bytes alone, so nothing bounded how many tails one batch held: 6,000
+/// files of 16 bytes at 1 MiB blocks is 96 KB of arena and 6 GB of pad.
+/// With the charge counted, a batch is at most `max_batch`, or one slice
+/// when a single slice is wider than that.
+impl Feeder {
+    fn pad_of(&self, len: usize) -> usize {
+        if len != 0 && len < self.pad_block {
+            self.pad_block
+        } else {
+            0
+        }
+    }
+
+    /// Flush first if a slice of `len` bytes would carry this batch's
+    /// charge past `max_batch`; returns that slice's pad for
+    /// [`Self::sealed`].
+    pub(super) fn make_room(&mut self, len: usize) -> usize {
+        let pad = self.pad_of(len);
+        if self.batch.arena.len() + self.padded + len + pad > self.max_batch {
+            self.flush();
+        }
+        pad
+    }
+
+    /// The slice [`Self::make_room`] priced has landed in the batch.
+    pub(super) fn sealed(&mut self, pad: usize) {
+        self.padded += pad;
+        if self.batch.arena.len() + self.padded >= self.max_batch {
+            self.flush();
+        }
     }
 }
 
@@ -2539,6 +2839,74 @@ mod cancel_tests {
         vec![batch]
     }
 
+    /// F13. A construction dropped unfinished stops its syndrome worker
+    /// and waits for it: no `Fold` progress reaches the host after the
+    /// drop returns. The sink parks the worker inside its first report
+    /// until released, so the drop is guaranteed to land while work is
+    /// still queued; without the `Drop`, the drop returned at once and
+    /// the released worker went on folding (and reporting) the queue.
+    #[test]
+    fn a_dropped_construction_joins_its_worker() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Parking {
+            calls: AtomicUsize,
+            entered: Mutex<Option<mpsc::Sender<()>>>,
+            release: Mutex<Option<mpsc::Receiver<()>>>,
+        }
+        impl control::ProgressSink for Parking {
+            fn progress(&self, phase: control::RepairPhase, done: u64, _: u64) {
+                if phase != control::RepairPhase::Fold || done == 0 {
+                    return;
+                }
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(tx) = self.entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                    if let Some(rx) = self.release.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(10));
+                    }
+                }
+            }
+        }
+        let (n, bs, m) = (64usize, 4096usize, 8usize);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let sink = Arc::new(Parking {
+            calls: AtomicUsize::new(0),
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(Some(release_rx)),
+        });
+        let control = control::RepairControl::new(Some(sink.clone()), None);
+        // The phase counts bytes folded: four batches of `n` blocks.
+        control.begin(control::RepairPhase::Fold, (4 * n * bs) as u64);
+        let missing: Vec<usize> = (0..m).collect();
+        let recovery: Vec<(u32, Vec<u8>)> = (0..m as u32).map(|e| (e, vec![0u8; bs])).collect();
+        let rec =
+            Reconstructor::new_controlled(bs, n, &missing, &recovery, SyndromePath::Fold, &control)
+                .unwrap();
+        for _ in 0..4 {
+            for b in corpus(n, bs) {
+                rec.send_batch(b);
+            }
+        }
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the worker reported its first fold step");
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let _ = release_tx.send(());
+        });
+        drop(rec);
+        let at_drop = sink.calls.load(Ordering::SeqCst);
+        releaser.join().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            sink.calls.load(Ordering::SeqCst),
+            at_drop,
+            "the worker reported after the construction was dropped"
+        );
+    }
+
     /// A raised cancel stops BOTH syndrome passes before they touch a
     /// row (15 Sep 2026).
     ///
@@ -2655,6 +3023,16 @@ mod cancel_tests {
 #[cfg(test)]
 mod progression_tests {
     use super::*;
+
+    /// F52: `u32::MAX` followed by 0 is not consecutive, and asking does
+    /// not overflow (a panic in debug, a wrap to "consecutive" in release).
+    #[test]
+    fn consecutive_exponents_do_not_wrap() {
+        assert!(!exponents_consecutive(&[u32::MAX, 0]));
+        assert!(exponents_consecutive(&[u32::MAX - 1, u32::MAX]));
+        assert!(exponents_consecutive(&[4, 5, 6]));
+        assert!(!exponents_consecutive(&[]));
+    }
     #[test]
     fn progression_inverse_matches_general_inverse() {
         for n in [2usize, 5, 17, 64] {

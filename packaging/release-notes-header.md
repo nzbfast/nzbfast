@@ -2,20 +2,20 @@
 
 | Your system | Download this |
 | --- | --- |
-| macOS (Apple silicon or Intel) | `nzbfast-@VERSION@-macos.dmg` |
-| Windows, almost everyone | `nzbfast-@VERSION@-windows-x64-setup.exe` (installer) |
-| Windows, portable / no install | `nzbfast-@VERSION@-windows-x64.zip` |
-| Windows on ARM (Snapdragon X), **beta - still in testing** | `nzbfast-@VERSION@-windows-arm64-beta-setup.exe`, or the `-beta.zip` |
-| Linux x86-64 | `nzbfast-@VERSION@-linux-x64.tar.gz` |
-| Linux ARM64 (Raspberry Pi, ARM NAS) | `nzbfast-@VERSION@-linux-arm64.tar.gz` |
-| Debian, Ubuntu, Fedora and friends, **beta - still in testing** | `nzbfast_@VERSION@-0beta1_amd64.deb` or `_arm64.deb`; `nzbfast-@VERSION@-0.beta1.x86_64.rpm` or `.aarch64.rpm` |
-| Linux 32-bit ARM (Pi 2/3/Zero 2 W on 32-bit Raspberry Pi OS) - **beta** | `nzbfast-@VERSION@-linux-armv7-beta.tar.gz` |
-| Synology | `nzbfast-@VERSION@-noarch.spk`, or the Docker image |
+| macOS (Apple silicon or Intel) | [`nzbfast-@VERSION@-macos.dmg`](https://github.com/nzbfast/nzbfast/releases/download/v@VERSION@/nzbfast-@VERSION@-macos.dmg) |
+| Windows, almost everyone | [`nzbfast-@VERSION@-windows-x64-setup.exe`](https://github.com/nzbfast/nzbfast/releases/download/v@VERSION@/nzbfast-@VERSION@-windows-x64-setup.exe) (installer) |
+| Windows, portable / no install | [`nzbfast-@VERSION@-windows-x64.zip`](https://github.com/nzbfast/nzbfast/releases/download/v@VERSION@/nzbfast-@VERSION@-windows-x64.zip) |
+| Windows on ARM (Snapdragon X), **beta - still in testing** | [`nzbfast-@VERSION@-windows-arm64-beta-setup.exe`](https://github.com/nzbfast/nzbfast/releases/download/v@VERSION@/nzbfast-@VERSION@-windows-arm64-beta-setup.exe), or the [`-beta.zip`](https://github.com/nzbfast/nzbfast/releases/download/v@VERSION@/nzbfast-@VERSION@-windows-arm64-beta.zip) |
+| Linux x86-64 | [`nzbfast-@VERSION@-linux-x64.tar.gz`](https://github.com/nzbfast/nzbfast/releases/download/v@VERSION@/nzbfast-@VERSION@-linux-x64.tar.gz) |
+| Linux ARM64 (Raspberry Pi, ARM NAS) | [`nzbfast-@VERSION@-linux-arm64.tar.gz`](https://github.com/nzbfast/nzbfast/releases/download/v@VERSION@/nzbfast-@VERSION@-linux-arm64.tar.gz) |
+| Debian, Ubuntu, Fedora and friends, **beta - still in testing** | [`nzbfast_@VERSION@-0beta1_amd64.deb`](https://github.com/nzbfast/nzbfast/releases/download/v@VERSION@/nzbfast_@VERSION@-0beta1_amd64.deb) or [`_arm64.deb`](https://github.com/nzbfast/nzbfast/releases/download/v@VERSION@/nzbfast_@VERSION@-0beta1_arm64.deb); [`nzbfast-@VERSION@-0.beta1.x86_64.rpm`](https://github.com/nzbfast/nzbfast/releases/download/v@VERSION@/nzbfast-@VERSION@-0.beta1.x86_64.rpm) or [`.aarch64.rpm`](https://github.com/nzbfast/nzbfast/releases/download/v@VERSION@/nzbfast-@VERSION@-0.beta1.aarch64.rpm) |
+| Linux 32-bit ARM (Pi 2/3/Zero 2 W on 32-bit Raspberry Pi OS) - **beta** | [`nzbfast-@VERSION@-linux-armv7-beta.tar.gz`](https://github.com/nzbfast/nzbfast/releases/download/v@VERSION@/nzbfast-@VERSION@-linux-armv7-beta.tar.gz) |
+| Synology | [`nzbfast-@VERSION@-noarch.spk`](https://github.com/nzbfast/nzbfast/releases/download/v@VERSION@/nzbfast-@VERSION@-noarch.spk), or the Docker image |
 | Unraid | **Community Applications**: search `nzbfast` in the Apps tab and click Install |
-| QNAP, **beta - still in testing** | `nzbfast-@VERSION@-qnap-beta.qpkg`, or the Docker image |
+| QNAP, **beta - still in testing** | [`nzbfast-@VERSION@-qnap-beta.qpkg`](https://github.com/nzbfast/nzbfast/releases/download/v@VERSION@/nzbfast-@VERSION@-qnap-beta.qpkg), or the Docker image |
 | TrueNAS SCALE | the Docker image, or the Linux `tar.gz` for your CPU |
-| FreeBSD (x86-64), **beta - still in testing** | `nzbfast-@VERSION@-freebsd-x64-beta.tar.gz` |
-| Android (phone or tablet, ARM64), **beta - still in testing** | `nzbfast-@VERSION@-android-arm64.apk` |
+| FreeBSD (x86-64), **beta - still in testing** | [`nzbfast-@VERSION@-freebsd-x64-beta.tar.gz`](https://github.com/nzbfast/nzbfast/releases/download/v@VERSION@/nzbfast-@VERSION@-freebsd-x64-beta.tar.gz) |
+| Android (phone or tablet, ARM64), **beta - still in testing** | [`nzbfast-@VERSION@-android-arm64.apk`](https://github.com/nzbfast/nzbfast/releases/download/v@VERSION@/nzbfast-@VERSION@-android-arm64.apk) |
 | Docker | `docker pull nzbfast/nzbfast:@VERSION@`, or [`docker-compose.yml`](https://github.com/nzbfast/nzbfast/blob/main/docker-compose.yml) from the repo (`docker compose up -d`) |
 
 On Unraid there is nothing on this page to download. The Community Applications template fills in port 6789, the three paths and the Unraid user IDs, so there is nothing to write by hand.

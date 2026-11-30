@@ -260,6 +260,7 @@ fn the_one_pass_set_describes_the_archive_a_two_pass_run_writes() {
             .members,
             password: None,
             source_bytes: 0,
+            created: Default::default(),
         },
         "forced".into(),
     );
@@ -272,6 +273,48 @@ fn the_one_pass_set_describes_the_archive_a_two_pass_run_writes() {
         one_rar == two_rar,
         "the two routes wrote different archives"
     );
+}
+
+/// Gemini 4 sweep PF-17: a scheme sized from a LENGTH (`Uniform` by file
+/// size) lays the one-pass set out from the archive's real length, not
+/// from the bound it was sized for before the archive existed, so both
+/// routes write the same PAR2 file names.
+#[test]
+fn a_length_sized_scheme_lays_out_the_same_volumes_on_both_routes() {
+    let f = fixture();
+    let mut spec = spec_for(&f, RarOptions::default());
+    spec.par2.volumes = Some(crate::job::VolumeSpec::Uniform {
+        files: None,
+        blocks_per_file: None,
+        file_size: Some(16 << 10),
+    });
+    let one = run_spec(&spec);
+    assert_eq!(posting(&one).route, ONE_PASS);
+    let mut two_spec = spec.clone();
+    two_spec.output_dir = f.dir.path().join("two");
+    std::fs::create_dir_all(&two_spec.output_dir).unwrap();
+    let job = job_for(&two_spec);
+    let two = two_pass(
+        &Ctx {
+            job: &job,
+            spec: &two_spec,
+            members: &planner::expand_sources(
+                &two_spec.sources,
+                PathMode::Basename,
+                None,
+                planner::SourceRules::Par2,
+            )
+            .unwrap()
+            .members,
+            password: None,
+            source_bytes: 0,
+            created: Default::default(),
+        },
+        "forced".into(),
+    );
+    let names =
+        |o: &Outcome| -> Vec<String> { posting(o).par2.iter().map(|w| w.name.clone()).collect() };
+    assert_eq!(names(&one), names(&two));
 }
 
 /// A volume set: two passes, final names with the width the count
@@ -864,4 +907,528 @@ fn a_dot_set_name_is_refused_before_anything_is_written() {
     assert_eq!(o.state, JobState::Failed);
     assert_eq!(o.error.as_ref().unwrap().code, "bad_spec", "{:?}", o.error);
     assert!(names_in(&f.out()).is_empty());
+}
+
+/// Gemini 4 sweep PF-13: a set that arrives under the job's name AFTER
+/// `clear_or_refuse` (a sibling queue job, or anything racing the source
+/// pre-read) fails this job's `create_new` with `exists`, and the failure
+/// cleanup used to unlink every file under the name - the newcomer's
+/// whole set. Only what this job created may go.
+#[test]
+fn a_set_that_arrives_mid_job_is_not_deleted_by_the_failure() {
+    let f = fixture();
+    let spec = spec_for(&f, RarOptions::default());
+    let job = Arc::new(job_for(&spec));
+    // Parked in the source pre-read, past the overwrite check.
+    job.control.set_paused(true);
+    let worker = Arc::clone(&job);
+    let worker_spec = spec.clone();
+    let t = std::thread::spawn(move || run(&worker, &worker_spec, Instant::now()));
+    std::thread::sleep(std::time::Duration::from_millis(1_000));
+    let theirs = ["Some.Post.par2", "Some.Post.rar", "Some.Post.vol00+01.par2"];
+    for n in theirs {
+        std::fs::write(f.out().join(n), b"another job's file").unwrap();
+    }
+    job.control.set_paused(false);
+    let o = t.join().unwrap();
+    assert_eq!(o.state, JobState::Failed);
+    let err = o.error.as_ref().unwrap();
+    assert_eq!(err.code, "exists", "{err:?}");
+    // The race path, not the up-front refusal (which never cleans up).
+    assert!(
+        err.message.contains("could not be created"),
+        "the job did not reach its own create: {err:?}"
+    );
+    assert_eq!(names_in(&f.out()), theirs.map(String::from).to_vec());
+}
+
+/// Every file under `dir`, by name, with its bytes.
+fn snapshot_of(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    names_in(dir)
+        .into_iter()
+        .map(|n| {
+            let b = std::fs::read(dir.join(&n)).unwrap();
+            (n, b)
+        })
+        .collect()
+}
+
+/// Bug sweep 18 Nov 2026 F03: a recovery count past the engine's ceiling
+/// (`par2gen::check_recovery_count`, 32,768) was only refused by the PAR2
+/// half, AFTER `clear_or_refuse` had removed the old set under
+/// `overwrite`. It is refused before anything is touched now, with
+/// overwrite on and off, and the old set survives byte for byte.
+#[test]
+fn an_impossible_recovery_count_is_refused_before_the_old_set_is_cleared() {
+    let f = fixture();
+    let mut spec = spec_for(&f, RarOptions::default());
+    spec.par2.recovery = Some(RecoverySpec::Count { count: 2 });
+    posting(&run_spec(&spec));
+    let before = snapshot_of(&f.out());
+    assert!(
+        before.len() >= 3,
+        "a RAR, a PAR2 index and volumes: {before:?}"
+    );
+    let over = nzbkit::par2gen::MAX_INPUT_SLICES as u64 + 1;
+    for overwrite in [true, false] {
+        spec.overwrite = overwrite;
+        spec.par2.recovery = Some(RecoverySpec::Count { count: over });
+        let o = run_spec(&spec);
+        assert_eq!(o.state, JobState::Failed, "overwrite {overwrite}");
+        assert_eq!(snapshot_of(&f.out()), before, "overwrite {overwrite}");
+        assert_eq!(
+            o.error.as_ref().unwrap().code,
+            "bad_spec",
+            "overwrite {overwrite}: {:?}",
+            o.error
+        );
+    }
+    // A first recovery block that runs the exponents past 65535 is the
+    // other count-only refusal, and is refused just as early.
+    spec.overwrite = true;
+    spec.par2.recovery = Some(RecoverySpec::Count { count: 2 });
+    spec.par2.first_recovery_block = 65535;
+    let o = run_spec(&spec);
+    assert_eq!(o.error.as_ref().unwrap().code, "bad_spec", "{:?}", o.error);
+    assert_eq!(snapshot_of(&f.out()), before);
+}
+
+/// The control: the ceiling itself is a count the check lets through
+/// (the create may still refuse it for its own reasons, such as a set
+/// with fewer source blocks, but not as `bad_spec` before the clear).
+#[test]
+fn the_recovery_ceiling_itself_passes_the_early_check() {
+    let f = fixture();
+    let mut spec = spec_for(&f, RarOptions::default());
+    let job = job_for(&spec);
+    for count in [0, 1, nzbkit::par2gen::MAX_INPUT_SLICES as u64] {
+        spec.par2.recovery = Some(RecoverySpec::Count { count });
+        assert!(check_recovery(&job, &spec).is_ok(), "{count}");
+    }
+    spec.par2.recovery = Some(RecoverySpec::Count {
+        count: nzbkit::par2gen::MAX_INPUT_SLICES as u64 + 1,
+    });
+    assert!(check_recovery(&job, &spec).is_err());
+    // A percentage resolves against the finished archive, so it is left
+    // to the PAR2 half.
+    spec.par2.recovery = Some(RecoverySpec::Percent { percent: 1000.0 });
+    assert!(check_recovery(&job, &spec).is_ok());
+    // The Settings default is checked when the spec names no recovery.
+    spec.par2.recovery = None;
+    let mut job = job_for(&spec);
+    job.settings.create.recovery_allocation = crate::settings::RecoveryAllocation::Count;
+    job.settings.create.recovery_count = nzbkit::par2gen::MAX_INPUT_SLICES as u64 + 1;
+    assert!(check_recovery(&job, &spec).is_err());
+}
+
+/// Mythos sweep 18 Nov 2026, G-F4: the settings' `block_allocation: size`
+/// beside the DEFAULT `block_size: 0` means no size was chosen, so the
+/// posting set's PAR2 half derives one. It used to be spelt `-s0`, which
+/// the two-pass route's re-parse refuses after the archive is written.
+/// Control: a chosen size is still the size.
+#[test]
+fn a_posting_set_with_no_block_size_chosen_derives_one() {
+    let f = fixture();
+    let mut spec = spec_for(&f, RarOptions::default());
+    spec.par2.block = None;
+    for (size, want) in [
+        (0u64, None),
+        (8192, Some(crate::job::BlockSpec::Size { size: 8192 })),
+    ] {
+        let mut job = job_for(&spec);
+        job.settings.create.block_allocation = crate::settings::BlockAllocation::Size;
+        job.settings.create.block_size = size;
+        let members = planner::expand_sources(
+            &spec.sources,
+            PathMode::Basename,
+            None,
+            planner::SourceRules::Par2,
+        )
+        .unwrap()
+        .members;
+        let ctx = Ctx {
+            job: &job,
+            spec: &spec,
+            members: &members,
+            password: None,
+            source_bytes: 0,
+            created: Default::default(),
+        };
+        let par = par2_spec(&ctx, Vec::new());
+        assert_eq!(par.block, want, "settings block_size {size}");
+    }
+}
+
+/// Second wave of the Mythos sweep, after the CLI's M41 refusals: a
+/// posting set asking for NO PAR2 recovery (0%, or a 0-byte target) has an
+/// index-only PAR2 half on BOTH routes. The two-pass route re-parses the
+/// planner's argv, where a `-r0` / `-rk0` is refused at exit 3 after the
+/// archive is written; the one-pass route reads the same `Options`. The
+/// index must verify the archive whole.
+#[test]
+fn a_posting_set_with_no_recovery_writes_an_index_only_par2_half() {
+    for recovery in [
+        RecoverySpec::Percent { percent: 0.0 },
+        RecoverySpec::Size { size: 0 },
+    ] {
+        for forced_two in [false, true] {
+            let f = fixture();
+            let mut spec = spec_for(&f, RarOptions::default());
+            spec.par2.recovery = Some(recovery);
+            let out = if forced_two {
+                let job = job_for(&spec);
+                let members = planner::expand_sources(
+                    &spec.sources,
+                    PathMode::Basename,
+                    None,
+                    planner::SourceRules::Par2,
+                )
+                .unwrap()
+                .members;
+                two_pass(
+                    &Ctx {
+                        job: &job,
+                        spec: &spec,
+                        members: &members,
+                        password: None,
+                        source_bytes: 0,
+                        created: Default::default(),
+                    },
+                    "forced".into(),
+                )
+            } else {
+                run_spec(&spec)
+            };
+            let what = format!("{recovery:?} two-pass {forced_two}");
+            let p = posting(&out);
+            let names: Vec<&str> = p.par2.iter().map(|w| w.name.as_str()).collect();
+            assert_eq!(names, ["Some.Post.par2"], "{what}");
+            let verify = Job {
+                spec: JobSpec::Verify {
+                    verify: serde_json::from_value(serde_json::json!({
+                        "par2": f.out().join("Some.Post.par2"),
+                    }))
+                    .unwrap(),
+                },
+                ..job_for(&spec)
+            };
+            crate::runner::run(&verify);
+            let snap = verify.publisher.get();
+            assert_eq!(snap.state, JobState::Done, "{what}: {:?}", snap.error);
+            assert_eq!(
+                snap.result.as_ref().and_then(|r| r.exit_code),
+                Some(0),
+                "{what}"
+            );
+        }
+    }
+}
+
+/// M11 (decision D4) for a posting set's ARCHIVE CONTENTS, the same rule
+/// as a PAR2 create: a dot-file the walk of a chosen folder finds is left
+/// out of the RAR and the result says so with a count; a dot-file the user
+/// NAMED goes into the RAR. The walked one used to vanish with nothing
+/// said, and a named one went the same way.
+#[test]
+fn a_posting_set_leaves_out_a_walked_dot_file_loudly_and_takes_a_named_one() {
+    let f = fixture();
+    std::fs::write(f.src().join(".walked.nfo"), b"walked\n").unwrap();
+    std::fs::write(f.src().join(".named.nfo"), b"named\n").unwrap();
+    let mut spec = spec_for(&f, RarOptions::default());
+    spec.sources.push(Source {
+        path: f.src().join(".named.nfo"),
+        recursive: false,
+    });
+    let o = run_spec(&spec);
+    let p = posting(&o).clone();
+    assert_eq!(p.source_files, 4, "three walked files and the named one");
+    let warnings = &o.result.as_ref().unwrap().warnings;
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.starts_with("1 hidden item(s)") && w.contains(".walked.nfo")),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings.iter().all(|w| !w.contains(".named.nfo")),
+        "the named file is not reported as left out: {warnings:?}"
+    );
+    let vols: Vec<Arc<dyn rarkit::RangeSource>> = p
+        .rar
+        .iter()
+        .map(|w| {
+            Arc::new(std::fs::read(f.out().join(&w.name)).unwrap()) as Arc<dyn rarkit::RangeSource>
+        })
+        .collect();
+    let mut sink = Collect::default();
+    rarkit::extract(vols, &rarkit::ReadOptions::default(), &mut sink, &mut ()).unwrap();
+    let mut names: Vec<&str> = sink.got.iter().map(|(n, _, _)| n.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, [".named.nfo", "film.mkv", "info.nfo", "sample.mkv"]);
+}
+
+/// G-F12: a posting-set name the PAR2 half could never find again (a bidi
+/// override here; the CLI's read-back test decides) is refused before
+/// anything is written. Control: an ordinary name is accepted.
+#[test]
+fn a_posting_set_name_the_par2_half_cannot_find_is_refused() {
+    let f = fixture();
+    let mut spec = spec_for(&f, RarOptions::default());
+    spec.name = "Some\u{202e}Post".to_string();
+    let e = check_spec(&spec).expect_err("refused");
+    let why = e
+        .error
+        .as_ref()
+        .map(|e| e.message.clone())
+        .unwrap_or_default();
+    assert!(why.contains("cannot be a set name"), "{why}");
+    spec.name = "Some.Post".to_string();
+    assert!(check_spec(&spec).is_ok());
+}
+
+/// Review item 1 for posting: a PAR2 switch the CLI's parser refuses (an
+/// `-f` past 32768 here) is refused BEFORE the archive is written. The
+/// one-pass route never re-parsed its argv, and the two-pass route parsed
+/// it only after the RAR was on disk, then deleted it. Control: an `-f`
+/// in range is a posting set.
+#[test]
+fn a_posting_set_with_a_first_block_the_parser_refuses_writes_nothing() {
+    let f = fixture();
+    let mut spec = spec_for(&f, RarOptions::default());
+    spec.par2.first_recovery_block = 40_000;
+    let o = run_spec(&spec);
+    assert_eq!(o.state, JobState::Failed, "{:?}", o.error);
+    let why = o
+        .error
+        .as_ref()
+        .map(|e| e.message.clone())
+        .unwrap_or_default();
+    assert!(why.contains("Invalid first block option"), "{why}");
+    assert!(names_in(&f.out()).is_empty(), "{:?}", names_in(&f.out()));
+    spec.par2.first_recovery_block = 100;
+    posting(&run_spec(&spec));
+}
+
+/// Review item 5 (M12 for posting): a block COUNT below the number of RAR
+/// volumes is raised to it on the two-pass route, with a note, rather than
+/// refused after the archive is on disk (and then deleted).
+#[test]
+fn a_block_count_below_the_volume_count_is_raised_not_refused() {
+    let f = fixture();
+    let mut spec = spec_for(
+        &f,
+        RarOptions {
+            volumes: RarVolumes::Count { count: 4 },
+            ..Default::default()
+        },
+    );
+    spec.par2.block = Some(crate::job::BlockSpec::Count { count: 2 });
+    let o = run_spec(&spec);
+    let p = posting(&o).clone();
+    assert_eq!(p.route, TWO_PASS);
+    let warnings = &o.result.as_ref().unwrap().warnings;
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.starts_with("a block count of 2 is fewer than the")),
+        "{warnings:?}"
+    );
+    assert_archive_holds(&f, &p.rar, None);
+}
+
+/// The previous run's set, seeded in `out/` with sentinel bytes, for the
+/// two B191 tests below.
+fn seed_old_set(f: &Fixture) -> Vec<(String, Vec<u8>)> {
+    let old = vec![
+        (
+            "Some.Post.rar".to_string(),
+            b"the previous archive".to_vec(),
+        ),
+        ("Some.Post.par2".to_string(), b"the previous index".to_vec()),
+    ];
+    for (n, b) in &old {
+        std::fs::write(f.out().join(n), b).unwrap();
+    }
+    let mut old = old;
+    old.sort();
+    old
+}
+
+fn out_contents(f: &Fixture) -> Vec<(String, Vec<u8>)> {
+    names_in(&f.out())
+        .into_iter()
+        .map(|n| {
+            let b = std::fs::read(f.out().join(&n)).unwrap();
+            (n, b)
+        })
+        .collect()
+}
+
+/// 18 Nov 2026 Mythos sweep B191: with Overwrite on, a member the archive
+/// cannot NAME is refused BEFORE the old set is removed. A Relative member
+/// outside its base folder is named by its absolute path, which RAR
+/// refuses at `Writer::add` - after the clear, until this, so the old set
+/// was gone and every retry failed the same way.
+///
+/// The control is the same spec with the member inside the base: it
+/// replaces the old set, so the refusal is about the name and nothing
+/// else.
+#[test]
+fn an_unstorable_member_name_is_refused_before_the_old_set_is_removed() {
+    let f = fixture();
+    let elsewhere = f.dir.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("extra.bin"), noise(5_000, 9)).unwrap();
+    let old = seed_old_set(&f);
+    let mut spec = spec_for(&f, RarOptions::default());
+    spec.path_mode = PathMode::Relative;
+    spec.base_path = Some(f.src());
+    spec.overwrite = true;
+    spec.sources.push(Source {
+        path: elsewhere.join("extra.bin"),
+        recursive: false,
+    });
+    let o = run_spec(&spec);
+    assert_eq!(o.state, JobState::Failed);
+    assert_eq!(o.error.as_ref().unwrap().code, "bad_spec", "{:?}", o.error);
+    assert_eq!(
+        out_contents(&f),
+        old,
+        "the old set must survive the refusal"
+    );
+
+    spec.sources.pop();
+    let o = run_spec(&spec);
+    posting(&o);
+    assert_ne!(out_contents(&f), old, "the control replaces the old set");
+}
+
+/// B191's second trigger: a source that lists but cannot be OPENED.
+/// Unix only (the mode-000 shape) and skipped as root, which ignores it.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_member_is_refused_before_the_old_set_is_removed() {
+    use std::os::unix::fs::PermissionsExt;
+    // SAFETY: `geteuid` takes nothing and only reads this process's id.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let f = fixture();
+    let old = seed_old_set(&f);
+    let mut spec = spec_for(&f, RarOptions::default());
+    spec.overwrite = true;
+    let locked = f.src().join("sample.mkv");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let o = run_spec(&spec);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(o.state, JobState::Failed);
+    assert_eq!(o.error.as_ref().unwrap().code, "io", "{:?}", o.error);
+    assert_eq!(
+        out_contents(&f),
+        old,
+        "the old set must survive the refusal"
+    );
+}
+
+/// 19 Nov 2026 sweeps N-APP-01 / F03: with Overwrite on, a spec the
+/// writers refuse for a reason knowable before anything is written - a
+/// RAR recovery percentage rarkit rejects, a PAR2 comment the engine
+/// will not write, a block size past the engine's ceiling - removed the
+/// old set and only then failed. Each is refused before the clear now,
+/// and the old set survives byte for byte. The block size is tried both
+/// from the spec and inherited from the Settings pane, the second being
+/// the trap a check over the raw `spec.par2.block` alone would miss.
+#[test]
+fn a_spec_the_writers_refuse_is_refused_before_the_old_set_is_removed() {
+    let too_big = nzbkit::par2gen::MAX_CREATE_BLOCK_SIZE + 4;
+    type Edit = fn(&mut PostingSetSpec, &mut Job, u64);
+    let cases: [(&str, Edit); 5] = [
+        ("rar recovery percent", |s, _, _| {
+            s.rar.recovery_percent = 1001
+        }),
+        ("control character in the comment", |s, _, _| {
+            s.par2.comment = "bad\u{7}comment".to_string()
+        }),
+        ("comment past the text packet limit", |s, _, _| {
+            s.par2.comment = "x".repeat(64 << 10)
+        }),
+        ("block size in the spec", |s, _, big| {
+            s.par2.block = Some(crate::job::BlockSpec::Size { size: big })
+        }),
+        ("block size from Settings", |s, j, big| {
+            s.par2.block = None;
+            j.settings.create.block_allocation = crate::settings::BlockAllocation::Size;
+            j.settings.create.block_size = big;
+        }),
+    ];
+    for (what, edit) in cases {
+        let f = fixture();
+        let old = seed_old_set(&f);
+        let mut spec = spec_for(&f, RarOptions::default());
+        spec.overwrite = true;
+        let mut job = job_for(&spec);
+        edit(&mut spec, &mut job, too_big);
+        let o = run(&job, &spec, Instant::now());
+        assert_eq!(o.state, JobState::Failed, "{what}");
+        assert_eq!(
+            o.error.as_ref().unwrap().code,
+            "bad_spec",
+            "{what}: {:?}",
+            o.error
+        );
+        assert_eq!(out_contents(&f), old, "{what}: the old set must survive");
+    }
+}
+
+/// 19 Nov 2026 F58: the one-pass route re-planned the PAR2 options from
+/// the archive's real length WITHOUT the stream's block size, so a block
+/// size the spec left to be derived was derived again, smaller, and a
+/// size-based scheme laid the recovery out against the wrong block - two
+/// volumes where the two-pass route, and the stream's own block, give
+/// ten. Pinned to the stream's block now, the one-pass set has the volume
+/// count a pinned block size gives.
+#[test]
+fn the_one_pass_replan_keeps_the_streams_block_size() {
+    let f = fixture();
+    // One 100 KiB member, the sweep's reproduction.
+    for (n, _) in &f.files {
+        std::fs::remove_file(f.src().join(n)).unwrap();
+    }
+    std::fs::write(f.src().join("one.bin"), noise(100 << 10, 7)).unwrap();
+    let mut spec = spec_for(&f, RarOptions::default());
+    spec.par2.block = None;
+    spec.par2.recovery = Some(RecoverySpec::Count { count: 20 });
+    spec.par2.volumes = Some(VolumeSpec::Uniform {
+        files: None,
+        blocks_per_file: None,
+        file_size: Some(2_000),
+    });
+    let derived = run_spec(&spec);
+    let p = posting(&derived);
+    assert_eq!(p.route, ONE_PASS);
+    let vols = |p: &PostingResult| p.par2.iter().filter(|w| w.name.contains(".vol")).count();
+    let n = vols(p);
+    // Every volume of a 2,000-byte target holds at most a few blocks, so
+    // twenty recovery blocks are several volumes, never two.
+    assert!(n > 2, "20 recovery blocks laid out as {n} volumes");
+}
+
+/// The other half of F58: a recovery SIZE resolves to fewer blocks at
+/// the stream's block than at a re-derived smaller one, so the re-plan
+/// read more recovery blocks than the stream held rows for and threw the
+/// streamed pass away as "the archive outgrew its estimate".
+#[test]
+fn a_recovery_size_does_not_fall_back_to_two_passes() {
+    let f = fixture();
+    let mut spec = spec_for(&f, RarOptions::default());
+    spec.par2.block = None;
+    spec.par2.recovery = Some(RecoverySpec::Size { size: 100_000 });
+    spec.par2.volumes = Some(VolumeSpec::Uniform {
+        files: Some(20),
+        blocks_per_file: None,
+        file_size: None,
+    });
+    let o = run_spec(&spec);
+    let p = posting(&o);
+    assert_eq!(p.route, ONE_PASS, "{:?}", p);
 }

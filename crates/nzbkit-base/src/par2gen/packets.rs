@@ -53,7 +53,12 @@ pub(super) fn recovery_digest(set_id: &[u8; 16], exponent: u32, slice: &[u8]) ->
     md5.finalize().into()
 }
 
-// Research-only: balance packet seals independently of unequal output volumes.
+/// Every recovery packet's MD5 for one batch, computed up front across
+/// threads and balanced independently of how unequal the output volumes
+/// are, so a volume writer only streams. The DEFAULT seal path since 5 Sep
+/// 2026 (`super::recovery_seals`, `NZBFAST_PAR2GEN_SEAL` unset or `lanes`);
+/// `off` keeps each writer sealing its own packets. Until 18 Nov 2026 this
+/// was labelled "research-only", which it has not been since it shipped.
 pub(super) fn prepare_recovery_seals(
     set_id: &[u8; 16],
     first: usize,
@@ -115,6 +120,41 @@ pub(super) fn prepare_recovery_seals(
         }
     });
     out
+}
+
+/// Make a critical block a PLACEHOLDER no reader can take for a set: the
+/// MD5 field of every Main, FileDesc and IFSC packet is inverted, so it is
+/// guaranteed not to match and every PAR2 reader drops the packet as
+/// damaged. Lengths, set ids, types and bodies are untouched, so the block
+/// keeps exactly the shape the real one is backfilled over
+/// (`super::volwrite::backfill_critical`), and the finished set's bytes do
+/// not change at all.
+///
+/// The CREATOR packet is left sealed, and must be: it names no member and
+/// is the same in the placeholder and the real block, and an interleaved
+/// volume writes it once at its end and the backfill never patches it
+/// (`CriticalIndex::creator` is not in the cycle the offsets record), so an
+/// unsealed Creator would reach the finished set.
+///
+/// Why (finding M18 of the 18 Nov 2026 Mythos sweep): the placeholder used
+/// to be sealed like a real block - the real set id, valid packet MD5s, an
+/// all-zero whole-file hash and block hashes - so a create KILLED after its
+/// first volume left files every reader parsed as the set, calling every
+/// intact member damaged, and beside an intact set of the same id stopping
+/// that set verifying. Nothing removes a killed run's files; this makes the
+/// placeholder ones inert instead.
+pub(super) fn unseal_placeholder(critical: &mut [u8]) {
+    let mut off = 0usize;
+    while off + 64 <= critical.len() {
+        let len = u64::from_le_bytes(critical[off + 8..off + 16].try_into().expect("8 bytes"));
+        if critical[off + 48..off + 64] != *TYPE_CREATOR {
+            for b in &mut critical[off + 16..off + 32] {
+                *b = !*b;
+            }
+        }
+        // `.max(64)`: termination insurance only, as in `critical_index`.
+        off = off.saturating_add((len as usize).max(64));
+    }
 }
 
 pub(super) fn write_recovery_packet(

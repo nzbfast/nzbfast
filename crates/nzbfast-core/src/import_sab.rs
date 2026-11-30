@@ -284,9 +284,9 @@ fn edit_settings(
     let settings = out_path.with_file_name("settings.json");
     if crate::persist::json_store_unreadable(&settings) {
         println!(
-            "  (not recording {what}: {} exists but won't parse - \
+            "  (not recording {what}: the settings store won't parse ({}) - \
              fix or remove it first)",
-            settings.display()
+            crate::persist::unreadable_store_files(&settings)
         );
         return false;
     }
@@ -437,11 +437,26 @@ pub fn import(ini_path: &Path, out_path: &Path, force: bool, arr: bool) -> Resul
     // Unparseable JSON is left to the wholesale write - there is nothing in
     // it we could preserve, and refusing would strand the user on a file they
     // asked us to overwrite.
-    let mut doc = std::fs::read_to_string(out_path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .filter(|v| v.is_object())
-        .unwrap_or_else(|| json!({}));
+    //
+    // Through the backup-aware load, not a bare read (NP-22): an
+    // unparseable primary is moved to `.corrupt` (so "overwrite" keeps the
+    // bytes) and the last good `.bak` supplies the sibling keys, which the
+    // bare read threw away. And a file that EXISTS but cannot be READ (a
+    // permission flip, an I/O error) is not "nothing to preserve" - that
+    // read failing used to fall through to a document holding nothing but
+    // servers, written over the user's whole config. Refuse instead.
+    let mut doc = match crate::persist::load_json_with_backup(out_path) {
+        Some(v) if v.is_object() => v,
+        None if std::fs::read(out_path)
+            .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) =>
+        {
+            anyhow::bail!(
+                "{} exists but could not be read - not writing over it",
+                out_path.display()
+            );
+        }
+        _ => json!({}),
+    };
     doc["servers"] = json!(json_servers);
     let cfg = serde_json::to_string_pretty(&doc)?;
     // 0600 via write_atomic, not fs::write's 0644: `cfg` holds every imported
@@ -719,6 +734,39 @@ enable = 1
             std::fs::read_to_string(&sab).unwrap(),
             INI,
             "the SABnzbd ini must be byte-for-byte untouched"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// NP-22: a torn primary with a good `.bak` beside it is the shape a
+    /// crash leaves, and `--force` must take the sibling keys from the
+    /// backup rather than write a document of servers alone - while the
+    /// torn bytes are kept at `.corrupt`, never simply overwritten.
+    #[test]
+    fn a_forced_import_over_a_torn_config_keeps_the_backups_keys() {
+        let dir = std::env::temp_dir().join(format!("nzbfast-impsab-torn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ini = dir.join("sabnzbd.ini");
+        std::fs::write(&ini, INI).unwrap();
+        let out = dir.join("config.json");
+        std::fs::write(&out, b"{\"servers\": [tor").unwrap();
+        std::fs::write(
+            dir.join("config.json.bak"),
+            r#"{"servers":[],"tmdb_key":"keepme"}"#,
+        )
+        .unwrap();
+        import(&ini, &out, true, false).unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+        assert_eq!(
+            raw["tmdb_key"], "keepme",
+            "the backup's sibling key survives"
+        );
+        assert_eq!(raw["servers"].as_array().map(Vec::len), Some(2));
+        assert_eq!(
+            std::fs::read(dir.join("config.json.corrupt")).unwrap(),
+            b"{\"servers\": [tor",
+            "the torn bytes are quarantined, not lost"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

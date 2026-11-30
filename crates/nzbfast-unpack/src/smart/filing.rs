@@ -24,7 +24,7 @@ use tracing::{info, warn};
 use super::episode::legacy_tv_path;
 use super::sample::is_sample_named;
 use super::videoext::video_ext;
-use super::{EpisodeTitles, SUBTITLE_EXTS, VIDEO_EXTS, ext_of, nzbname, tv_path};
+use super::{EpisodeTitles, SUBTITLE_EXTS, VIDEO_EXTS, ext_of, nzbname, strip_ext, tv_path};
 
 /// File a completed TV job: move everything in `out_dir` into
 /// `dest_parent/[Show]/Season NN/`, renaming video files to
@@ -66,13 +66,36 @@ pub fn tv_organize(
     if dest == out_dir {
         return None;
     }
+    // The `Show` and `Season NN` folders are subdirectories of the
+    // library, and the mover refuses a link standing at one of those
+    // (`movetree::bind_dst_dir`, decided 31 Aug 2026): following it is
+    // a containment escape. This door reached the same place by its own
+    // `create_dir_all`, which follows a link silently, so the season was
+    // filed wherever the link pointed (EE-20). `dest_parent` itself is
+    // the user's resolved root and may be a link, as at the mover.
+    let mut walked = dest_parent.to_path_buf();
+    for part in subdir.split('/').filter(|p| !p.is_empty()) {
+        walked.push(part);
+        if std::fs::symlink_metadata(&walked).is_ok_and(|m| m.file_type().is_symlink()) {
+            warn!(
+                target: "smart",
+                "refusing to file {stem:?} through the symlink at {} -                  left in its private folder",
+                walked.display()
+            );
+            return None;
+        }
+    }
     if let Err(e) = std::fs::create_dir_all(&dest) {
         warn!(target: "smart", "create {}: {e}", dest.display());
         return None;
     }
+    // A link in the job's own folder is left where it is rather than
+    // moved into the library, where it would be the planted half of the
+    // escape the walk above refuses (EE-20).
     let entries: Vec<PathBuf> = std::fs::read_dir(out_dir)
         .ok()?
         .flatten()
+        .filter(|e| !e.file_type().is_ok_and(|t| t.is_symlink()))
         .map(|e| e.path())
         .collect();
     // Plan the whole filing before moving anything. A canonical target
@@ -683,10 +706,7 @@ pub fn nameless_video(dir: &Path) -> Option<PathBuf> {
         return None;
     };
     let name = video.file_name()?.to_string_lossy().into_owned();
-    let stem = name
-        .strip_suffix(&format!(".{}", ext_of(video)))
-        .unwrap_or(&name)
-        .to_string();
+    let stem = strip_ext(&name, &ext_of(video)).to_string();
     // The poster named it something: that name stands, whatever a
     // catalogue might have offered.
     (nzbkit::release::looks_obfuscated(&stem) || is_generic_stem(&stem)).then(|| video.clone())
@@ -731,10 +751,7 @@ pub fn rename_nameless_video(out_dir: &Path, base: &str) -> bool {
     let old_stem = if on_disk.is_empty() {
         old_name.clone()
     } else {
-        old_name
-            .strip_suffix(&format!(".{on_disk}"))
-            .unwrap_or(&old_name)
-            .to_string()
+        strip_ext(&old_name, &on_disk).to_string()
     };
     let clean = nzbkit::release::sanitize_name(base);
     if clean.is_empty() {
@@ -867,10 +884,7 @@ pub fn rename_movie(parent: &Path, out_dir: &Path, base: &str) -> Option<PathBuf
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())?;
             // Strip the trailing ".ext" to get the stem prefix subtitles share.
-            let old_stem = old_name
-                .strip_suffix(&format!(".{ext}"))
-                .unwrap_or(&old_name)
-                .to_string();
+            let old_stem = strip_ext(&old_name, &ext).to_string();
             let sidecars = sidecars_of(&files, &old_stem);
             Some((video, ext, sidecars))
         }

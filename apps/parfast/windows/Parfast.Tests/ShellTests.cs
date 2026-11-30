@@ -16,7 +16,7 @@ public class ShellTests
     /// </summary>
     private static (ShellViewModel Shell, MockCore Core, NullShellHost Host) New()
     {
-        var core = new MockCore();
+        var core = new MockCore(clock: false);
         var host = new NullShellHost();
         var shell = new ShellViewModel(core, new ImmediateDispatcher(), host, null, FakeStat);
         return (shell, core, host);

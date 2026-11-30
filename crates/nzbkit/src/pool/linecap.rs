@@ -468,10 +468,12 @@ pub fn fleet_for_line(line_bps: u64) -> usize {
     if line_bps == 0 {
         return LINE_CAP_DEFAULT_FLEET;
     }
-    let needed = line_bps.div_ceil(LINE_CAP_SOCKET_BPS) as usize;
+    // try_from, not `as` (NP-19): a 32-bit `usize` truncated a huge typed
+    // line into a SMALL fleet, which the clamp then could not see.
+    let needed = usize::try_from(line_bps.div_ceil(LINE_CAP_SOCKET_BPS)).unwrap_or(usize::MAX);
     // Up to the rung, never down to it: a line that needs 26 sockets is
     // a line 25 does not carry.
-    let rung = needed.div_ceil(LINE_CAP_RUNG) * LINE_CAP_RUNG;
+    let rung = needed.div_ceil(LINE_CAP_RUNG).saturating_mul(LINE_CAP_RUNG);
     rung.clamp(LINE_CAP_DEFAULT_FLEET, LINE_CAP_MAX_FLEET)
 }
 
@@ -623,8 +625,10 @@ pub fn sockets_for_carry(line_bps: u64, per_socket_bps: u64) -> usize {
     if line_bps == 0 || per_socket_bps == 0 {
         return 0;
     }
-    let needed = line_bps.div_ceil(per_socket_bps) as usize;
-    needed.div_ceil(LINE_CAP_RUNG) * LINE_CAP_RUNG
+    // Saturating (NP-19): a typed line of u64::MAX over a 1 B/s socket
+    // overflowed the rung multiply, and `as usize` truncated on 32-bit.
+    let needed = usize::try_from(line_bps.div_ceil(per_socket_bps)).unwrap_or(usize::MAX);
+    needed.div_ceil(LINE_CAP_RUNG).saturating_mul(LINE_CAP_RUNG)
 }
 
 /// TODO 275 item 1 part 2: the SEED half of [`fleet_for_supply`] - the
@@ -897,6 +901,26 @@ pub struct Probe {
 /// `research/LINECAP-PROBE-DOUBLING-2026-11-08.md`.
 fn probe_next(fleet: usize) -> usize {
     (fleet * 2).div_ceil(LINE_CAP_RUNG) * LINE_CAP_RUNG
+}
+
+/// The probe on a tick the held-span ledger gates (B012, 18 Nov 2026
+/// sweep): judge NOTHING and restart the dwell, keeping the baseline, so
+/// the rung is judged afresh on a clean window once the ledger drains.
+///
+/// The holds gate lowers `ceiling` and `proven` for the ticks the ledger
+/// is full and is documented as UNLATCHED - it comes back when the ledger
+/// drains. A rung judged on such a tick latched `done` for the run
+/// instead: `next <= fleet` read the lowered bound as "the ceiling was
+/// reached", and a rate read while the consumer head-of-line blocks read
+/// as a rung that did not pay. Both latches are the same mistake: a
+/// reading taken under the gate is not supply evidence (the reason
+/// `regret_step`'s `evidence` excludes it). A capacity refusal keeps
+/// latching, since that one is durable.
+pub fn probe_hold(p: Probe, fleet: usize, now: u64) -> (usize, Probe) {
+    if p.done {
+        return (fleet, p);
+    }
+    (fleet, Probe { since: now, ..p })
 }
 
 /// One tick of the cold-start probe ([`Probe`]): returns the fleet to
@@ -1223,12 +1247,24 @@ pub fn regret_step(
 ///
 /// `since` is when the recalled fleet began its dwell, ms on the pool
 /// clock. `now_bps == 0` is no evidence, as for every arm.
+///
+/// `up_before` is `connected` as the PREVIOUS tick read it (0 on the
+/// first): the sockets that were up across the whole window the gauge
+/// averages. The early "line is slow" exit divides by it, not by
+/// `connected` (B015, 18 Nov 2026 sweep): `connected` includes sessions
+/// that authenticated milliseconds ago and carry nothing yet, so on a
+/// cold ramp a line that earns the fleet projected under the gate at the
+/// first judgement, and the fall-back then banked the seed over the
+/// remembered fleet. Dividing by the sockets that were up for the whole
+/// window can only over-read the projection, so the exit now fires only
+/// when even those could not reach the gate.
 pub fn recall_check(
     since: u64,
     now: u64,
     now_bps: u64,
     dialling: usize,
     connected: usize,
+    up_before: usize,
 ) -> Option<bool> {
     let waited = now.saturating_sub(since);
     if now_bps == 0 || dialling == 0 || waited < LINE_CAP_PROBE_FIRST_SETTLE_MS {
@@ -1240,8 +1276,9 @@ pub fn recall_check(
     // admitted socket up, more sockets cannot be what the line is short
     // of. Waiting cost the first job on a changed line its whole queue
     // (200 sockets took every article by 2.9 s, judged at ~6 s).
-    let projected = (now_bps as u128) * (dialling as u128) / (connected.max(1) as u128);
-    if connected > 0 && projected < LINE_CAP_PROBE_COLD_MIN_BPS as u128 {
+    let up_before = up_before.min(connected);
+    let projected = (now_bps as u128) * (dialling as u128) / (up_before.max(1) as u128);
+    if up_before > 0 && projected < LINE_CAP_PROBE_COLD_MIN_BPS as u128 {
         return Some(false);
     }
     let settled = connected >= dialling || waited >= LINE_CAP_PROBE_MAX_DWELL_MS;
@@ -1509,6 +1546,11 @@ pub fn fleet_implied_by_carry(line_bps: u64, carry_bps: u64) -> usize {
 pub(super) struct LineCap {
     cap: usize,
     auto: bool,
+    /// The user's speed limiter, when the run has one (the daemon always
+    /// passes the hub's, set or not). Read for [`Self`]'s B011 gate in
+    /// `line_cap_tick`: a rate the limiter is holding down is not supply
+    /// evidence.
+    rate: Option<Arc<crate::pool::ratelimit::RateLimit>>,
     pub(super) anchor_bps: u64,
     pub(super) anchor_measured: bool,
     /// What this fleet would dial with the cap taking nothing out
@@ -1552,6 +1594,9 @@ pub(super) struct LineCap {
     /// When the recalled fleet's dwell began (u64::MAX = no tick yet),
     /// and whether [`recall_check`] has answered. Latched once answered.
     recall_since: AtomicU64,
+    /// `connected` as the previous recall tick read it - `recall_check`'s
+    /// `up_before` (B015).
+    recall_up: AtomicUsize,
     recall_done: AtomicBool,
 }
 
@@ -1649,6 +1694,7 @@ impl LineCap {
         LineCap {
             cap,
             auto: seed_auto(servers),
+            rate: servers.iter().find_map(|(_, c)| c.rate.clone()),
             anchor_bps: servers
                 .iter()
                 .map(|(_, c)| c.line_anchor_bps)
@@ -1691,6 +1737,7 @@ impl LineCap {
             }),
             recall_from: seed_recall_from(servers),
             recall_since: AtomicU64::new(u64::MAX),
+            recall_up: AtomicUsize::new(0),
             recall_done: AtomicBool::new(false),
         }
     }
@@ -1880,6 +1927,58 @@ pub(super) fn seed_knee(servers: &[(ServerConfig, PoolConfig)]) -> Option<FleetK
 }
 
 impl Shared {
+    /// The recalled-seed check's tick, out of [`Self::line_cap_tick`]
+    /// (size gate, when B010/B011/B015 grew that function past 500 lines):
+    /// on a run that started at a RECALLED fleet, judge once whether the
+    /// line still earns it. `Some(seed)` = fall back to the curve's seed,
+    /// which this has already logged, reset the probe for and banked.
+    fn recall_tick(
+        &self,
+        now: u64,
+        cap: usize,
+        want: usize,
+        socket_capable: usize,
+        connected: usize,
+    ) -> Option<usize> {
+        let lc = &self.line_cap;
+        if lc.recall_from == 0 || lc.recall_done.load(Ordering::Relaxed) {
+            return None;
+        }
+        let since = match lc.recall_since.load(Ordering::Relaxed) {
+            u64::MAX => {
+                lc.recall_since.store(now, Ordering::Relaxed);
+                now
+            }
+            t => t,
+        };
+        // The RAW rate, tail or not: a small job on a recalled fleet
+        // can run dry within its first seconds, and a check that
+        // waited for a non-tail reading would never answer while the
+        // stale fleet stayed banked (measured: queue dry at 2.9 s of
+        // a 31 s job on 200 sockets of a 100 Mbit line). The tail
+        // only ever reads LOW, so the worst it can do is fall back
+        // to the seed the curve would have started at anyway.
+        let raw_bps = self.sat.now_rate(now).unwrap_or(0.0).max(0.0) as u64;
+        let up_before = lc.recall_up.swap(connected, Ordering::Relaxed);
+        let keep = recall_check(since, now, raw_bps, socket_capable, connected, up_before)?;
+        lc.recall_done.store(true, Ordering::Relaxed);
+        if keep || lc.recall_from >= want {
+            return None;
+        }
+        info!(
+            "line cap: fleet {cap} -> {} (started at the fleet the last job \
+             settled at, but the line is moving {:.0} Mbit; back to the seed)",
+            lc.recall_from,
+            raw_bps as f64 * 8.0 / 1e6,
+        );
+        // The probe times the seed afresh, as on any run.
+        *lc.probe.lock_ok() = Probe::default();
+        if let Some(l) = &self.live {
+            l.line_cap_settled.store(lc.recall_from, Ordering::Relaxed);
+        }
+        Some(lc.recall_from)
+    }
+
     /// The in-run half of the cap: walk every server's live target to
     /// its share of the fleet cap. Called from the delivered-bytes
     /// fold, so it costs one atomic load per article and does real work
@@ -1984,6 +2083,24 @@ impl Shared {
             // bounds on the line, so the better evidence is whichever
             // is larger.
             let line = lc.anchor_bps.max(self.sat.peak_bps());
+            // B011 (18 Nov 2026 sweep): the user's speed limiter caps
+            // what the gauge can read, so under a limit below the line a
+            // throttled run read as "line under-used", grew the fleet to
+            // the ceiling (a raise the byte rate could never close), and
+            // fed the carry bank, the step-back strikes and the recall
+            // verdict a number the limiter chose. Same 1.05 margin the
+            // link-peak trainer uses for the same question. With no line
+            // yet, any limit counts: nothing says the line is faster.
+            // And only while the limiter is BINDING - the fleet moving
+            // within 10% of the limit (review of the first B011 fix): a
+            // limit below the line but far above what this fleet moves
+            // says nothing about supply, and gating on it froze a slow
+            // provider's seed fleet for the whole run.
+            let throttled = lc.rate.as_ref().is_some_and(|r| {
+                let t = r.get();
+                let moving = self.sat.now_rate(now).unwrap_or(0.0).max(0.0);
+                t > 0 && (line == 0 || (t as f64) < line as f64 * 1.05) && moving >= t as f64 * 0.9
+            });
             // TODO 275 item 1: what the fleet is moving RIGHT NOW,
             // divided by the sockets actually dialling for it. The
             // parked surplus is excluded on purpose (`workers_dialling`
@@ -1999,12 +2116,18 @@ impl Shared {
             // endgame duplicate racing. No reading taken in the tail
             // is supply evidence; `now_bps == 0` is `fleet_for_supply`'s
             // own "no opinion", so the curve arm is untouched.
-            let now_bps = if tail {
+            let now_bps = if tail || throttled {
                 0
             } else {
                 self.sat.now_rate(now).unwrap_or(0.0).max(0.0) as u64
             };
             let dialling = self.workers_dialling();
+            // The workers that CAN hold a socket: the divisor the three
+            // "is the rung up yet" readers below judge against (B010, see
+            // `lease_parked_total`). `dialling` itself is left as it is
+            // for the supply arm and the carry bank, whose measured
+            // numbers (TODO 277) are a separate judgement.
+            let socket_capable = dialling.saturating_sub(self.lease_parked_total());
             // Sessions actually established across the fleet, which the
             // cold-start probe waits on before judging a rung (`dialling`
             // counts admitted workers, including ones still connecting).
@@ -2177,17 +2300,21 @@ impl Shared {
             let (want, probe_stopped) = {
                 let mut probe = lc.probe.lock_ok();
                 let was_done = probe.done;
-                let (want, next) = probe_step(
-                    *probe,
-                    curve,
-                    now,
-                    now_bps,
-                    dialling,
-                    connected,
-                    ceiling,
-                    proven,
-                    lc.anchor_bps > 0,
-                );
+                let (want, next) = if !holds_ok {
+                    probe_hold(*probe, curve, now)
+                } else {
+                    probe_step(
+                        *probe,
+                        curve,
+                        now,
+                        now_bps,
+                        socket_capable,
+                        connected,
+                        ceiling,
+                        proven,
+                        lc.anchor_bps > 0,
+                    )
+                };
                 *probe = next;
                 (want, next.done && !was_done)
             };
@@ -2205,9 +2332,9 @@ impl Shared {
                     want,
                     now,
                     now_bps,
-                    dialling,
+                    socket_capable,
                     connected,
-                    holds_ok && !refused,
+                    holds_ok && !refused && !throttled,
                 );
                 *regret = next;
                 (w, (next.hold != before.hold).then_some(before.before))
@@ -2217,42 +2344,15 @@ impl Shared {
             // once, that the line still earns it, and falls back to the
             // curve's seed when it does not (`recall_check`). Rides the
             // step-back's shed licence: like that undo, it rests on this
-            // run's own reading and not on a line estimate.
+            // run's own reading and not on a line estimate. Not under a
+            // limit (B011): a throttled reading would fail the recall and
+            // bank the SEED over the remembered fleet.
             let mut want = want;
-            if lc.recall_from > 0 && !lc.recall_done.load(Ordering::Relaxed) {
-                let since = match lc.recall_since.load(Ordering::Relaxed) {
-                    u64::MAX => {
-                        lc.recall_since.store(now, Ordering::Relaxed);
-                        now
-                    }
-                    t => t,
-                };
-                // The RAW rate, tail or not: a small job on a recalled fleet
-                // can run dry within its first seconds, and a check that
-                // waited for a non-tail reading would never answer while the
-                // stale fleet stayed banked (measured: queue dry at 2.9 s of
-                // a 31 s job on 200 sockets of a 100 Mbit line). The tail
-                // only ever reads LOW, so the worst it can do is fall back
-                // to the seed the curve would have started at anyway.
-                let raw_bps = self.sat.now_rate(now).unwrap_or(0.0).max(0.0) as u64;
-                if let Some(keep) = recall_check(since, now, raw_bps, dialling, connected) {
-                    lc.recall_done.store(true, Ordering::Relaxed);
-                    if !keep && lc.recall_from < want {
-                        info!(
-                            "line cap: fleet {cap} -> {} (started at the fleet the last job \
-                             settled at, but the line is moving {:.0} Mbit; back to the seed)",
-                            lc.recall_from,
-                            raw_bps as f64 * 8.0 / 1e6,
-                        );
-                        want = lc.recall_from;
-                        stepped_back = true;
-                        // The probe times the seed afresh, as on any run.
-                        *lc.probe.lock_ok() = Probe::default();
-                        if let Some(l) = &self.live {
-                            l.line_cap_settled.store(want, Ordering::Relaxed);
-                        }
-                    }
-                }
+            if !throttled
+                && let Some(seed) = self.recall_tick(now, cap, want, socket_capable, connected)
+            {
+                want = seed;
+                stepped_back = true;
             }
             // The verdicts the daemon banks for the next job on this line
             // (`LiveStats::line_cap_settled`): the fleet a stopped probe

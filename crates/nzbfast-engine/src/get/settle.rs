@@ -1455,6 +1455,47 @@ fn plan_damaged_sets(
     (plans, already, sniffed_vols)
 }
 
+/// The payload slots that lost articles, by posted AND on-disk name
+/// (lowercased), for `latesets::holed_deferred_volumes`' door 4 (B086,
+/// 18 Nov 2026 sweep): a member short a middle article sits at its full
+/// length on disk, and only the download knows it is holed. Empty when
+/// `idle` - the selector cannot fire (every set verified, or nothing
+/// deferred is holed) - so nothing is built for nothing.
+fn short_payload_names(
+    slots: &[Arc<FileSlot>],
+    extractor: &nzbkit::extract::Extractor,
+    out_dir: &Path,
+    idle: bool,
+) -> std::collections::HashSet<String> {
+    if idle {
+        return Default::default();
+    }
+    slots
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            !s.is_par2()
+                && s.missing
+                    .load(Ordering::Relaxed)
+                    .saturating_add(s.abandoned.load(Ordering::Relaxed))
+                    .saturating_add(s.errors.load(Ordering::Relaxed))
+                    > 0
+        })
+        .flat_map(|(i, s)| {
+            let posted = nzbkit::disk::sanitize_out_name(&s.hint).to_lowercase();
+            let on_disk = extractor
+                .slot_path(i)
+                .map(|p| nzbkit::disk::out_name_of(out_dir, &p).to_lowercase());
+            // A writerless (mapped, chased) slot has no path but does
+            // have the name it was latched under (N-ENG-02 sibling).
+            let pending = extractor
+                .pending_slot_name(i)
+                .map(|n| nzbkit::disk::sanitize_out_name(&n).to_lowercase());
+            std::iter::once(posted).chain(on_disk).chain(pending)
+        })
+        .collect()
+}
+
 #[expect(clippy::too_many_arguments)]
 async fn settle_with_set(
     sets: Vec<Arc<nzbkit::par2::Par2Set>>,
@@ -1475,7 +1516,7 @@ async fn settle_with_set(
     fast_verify: bool,
     password: Option<&str>,
     mut incomplete: usize,
-    derrs: u64,
+    mut derrs: u64,
     sparse_slots: &[String],
     note_activity: &(dyn Fn(&'static str) + Sync),
     // §129: the owner's recovery-fetch cancel handle, threaded the
@@ -1525,7 +1566,7 @@ async fn settle_with_set(
     // [`fill_from_duplicates`], which carries the whole argument - this
     // function sat at 462 of the size gate's 500-line ceiling when that
     // lift landed (28 Aug 2026).
-    incomplete = fill_from_duplicates(
+    (incomplete, derrs) = fill_from_duplicates(
         &sets,
         verifier,
         extractor,
@@ -1537,6 +1578,7 @@ async fn settle_with_set(
         cancel,
         &mut reports,
         incomplete,
+        derrs,
     )
     .await;
     let live: u64 = reports.iter().map(|(_, r)| r.live_blocks).sum();
@@ -1712,7 +1754,9 @@ async fn settle_with_set(
     // Slot index carried alongside the hint: the obfuscated-alias
     // reconciliation below needs the slot's declared size, which
     // only the NZB file behind it knows.
-    let (in_set_pairs, uncovered_pairs) = partition_short_slots(slots, &sets, &reports);
+    let (in_set_pairs, uncovered_pairs) = partition_short_slots(slots, &sets, &reports, |i| {
+        crate::get::census::slot_known_name(extractor, i)
+    });
     let in_set_bad: Vec<&str> = in_set_pairs.iter().map(|(_, h)| *h).collect();
     info!(
         target: "verify",
@@ -1726,7 +1770,7 @@ async fn settle_with_set(
     // Hoisted out of the clean arm below (issue #23's spare rule): the
     // late-set pass at the foot of this function needs it on EVERY path.
     let set_names = union_set_names(&sets);
-    let spared = spared_metadata_errors(slots, &set_names);
+    let spared = spared_known_errors(slots, &set_names, |i| verifier.slot_in_set(i), extractor);
     if damage > 0 {
         let o = run_set_repair(
             &plans,
@@ -1838,7 +1882,9 @@ async fn settle_with_set(
                 .map(|p| (slot_file[s], p))
         })
         .collect();
-    let want = latesets::holed_deferred_volumes(out_dir, &sets, &holed, all_good);
+    // B086: door 4 - see `short_payload_names`.
+    let short_names = short_payload_names(slots, extractor, out_dir, all_good || holed.is_empty());
+    let want = latesets::holed_deferred_volumes(out_dir, &sets, &holed, all_good, &short_names);
     if !want.is_empty() {
         info!(
             target: "repair",
@@ -2048,15 +2094,20 @@ fn missing_file_names(
 /// Lifted out of `settle_with_set` (TODO 106) when the M4-33 spare-rule
 /// arm took that function to 502 lines against a 500 ceiling. Body
 /// verbatim; the two locals it built are now its own.
+///
+/// `written_as` is the slot's on-disk name, which the spare rule asks as
+/// well as the subject (Gemini 4 sweep EE-01): a `02.nfo` subject whose
+/// file is `bonus.mkv` is payload and must fail the job, not be spared.
 fn partition_short_slots<'a>(
     slots: &'a [Arc<FileSlot>],
     sets: &[Arc<nzbkit::par2::Par2Set>],
     reports: &[(usize, nzbkit::live::SlotReport)],
+    written_as: impl Fn(usize) -> Option<String>,
 ) -> (Vec<(usize, &'a str)>, Vec<(usize, &'a str)>) {
     let covered: std::collections::HashSet<usize> = reports.iter().map(|(s, _)| *s).collect();
     let set_names = union_set_names(sets);
     let spare_rule = crate::get::census::SpareRule::of(slots);
-    slots
+    let (in_set, uncovered): (Vec<_>, Vec<_>) = slots
         .iter()
         .enumerate()
         .filter(|(i, s)| {
@@ -2069,26 +2120,71 @@ fn partition_short_slots<'a>(
                     || s.errors.load(Ordering::Relaxed) > 0
                     || s.abandoned.load(Ordering::Relaxed) > 0)
         })
-        .map(|(i, s)| (i, s.hint.as_str()))
-        .filter(|(_, hint)| !spare_rule.spares(hint))
-        .partition(|(_, hint)| {
+        .map(|(i, s)| (i, s.hint.as_str(), written_as(i)))
+        .filter(|(_, hint, w)| !spare_rule.spares_slot(hint, w.as_deref()))
+        // In-set by the on-disk name as well as the subject, the census's
+        // own coverage test (N-ENG-02 sibling): a `02.nfo` subject
+        // written as a set member is that member, and its hole is the
+        // set's to heal rather than an uncovered failure.
+        .partition(|(_, hint, w)| {
             set_names.contains(&nzbkit::disk::sanitize_out_name(hint).to_lowercase())
-        })
+                || w.as_ref().is_some_and(|w| {
+                    set_names.contains(&nzbkit::disk::sanitize_out_name(w).to_lowercase())
+                })
+        });
+    let strip = |v: Vec<(usize, &'a str, Option<String>)>| -> Vec<(usize, &'a str)> {
+        v.into_iter().map(|(i, h, _)| (i, h)).collect()
+    };
+    (strip(in_set), strip(uncovered))
 }
 
+/// [`spared_metadata_errors`] with each slot's known name read off the
+/// extractor, the spelling both settle arms use.
+fn spared_known_errors(
+    slots: &[Arc<FileSlot>],
+    set_names: &std::collections::HashSet<String>,
+    in_set: impl Fn(usize) -> bool,
+    extractor: &nzbkit::extract::Extractor,
+) -> u64 {
+    spared_metadata_errors(slots, set_names, in_set, |i| {
+        crate::get::census::slot_known_name(extractor, i)
+    })
+}
+
+/// Decode/write errors charged to optional furniture no recovery set
+/// covers - forgiven, because nothing could heal them and the file is
+/// dropped at finish.
+///
+/// Asked exactly as the census asks its spare question (19 Nov 2026
+/// sweep N-ENG-02): coverage by the verifier's binding AND by the
+/// on-disk name, and the spare rule of the on-disk name as well as the
+/// subject. Asked of the subject alone, a CRC failure on a `02.nfo`
+/// subject whose yEnc `name=` is `bonus.rar` was forgiven, every other
+/// counter was zero, and the job completed at rc=0 with the corrupt
+/// bytes in the extracted payload.
 fn spared_metadata_errors(
     slots: &[Arc<FileSlot>],
     set_names: &std::collections::HashSet<String>,
+    in_set: impl Fn(usize) -> bool,
+    known_name: impl Fn(usize) -> Option<String>,
 ) -> u64 {
     let spare_rule = crate::get::census::SpareRule::of(slots);
     slots
         .iter()
-        .filter(|s| {
-            !s.is_par2()
-                && !set_names.contains(&nzbkit::disk::sanitize_out_name(&s.hint).to_lowercase())
-                && spare_rule.spares(&s.hint)
+        .enumerate()
+        .filter(|(i, s)| {
+            if s.is_par2() || s.errors.load(Ordering::Relaxed) == 0 {
+                return false;
+            }
+            let known = known_name(*i);
+            let covered = in_set(*i)
+                || set_names.contains(&nzbkit::disk::sanitize_out_name(&s.hint).to_lowercase())
+                || known.as_ref().is_some_and(|w| {
+                    set_names.contains(&nzbkit::disk::sanitize_out_name(w).to_lowercase())
+                });
+            !covered && spare_rule.spares_slot(&s.hint, known.as_deref())
         })
-        .map(|s| s.errors.load(Ordering::Relaxed) as u64)
+        .map(|(_, s)| s.errors.load(Ordering::Relaxed) as u64)
         .sum()
 }
 
@@ -2398,26 +2494,117 @@ mod spare_contract_tests {
 
         // The `.nfo` the set does not cover: optional, so its error may
         // not decide the job on any branch.
-        assert_eq!(spared_metadata_errors(&slots, &covers_rar), 1);
+        assert_eq!(
+            spared_metadata_errors(&slots, &covers_rar, |_| false, |_| None),
+            1
+        );
         // No set at all - everything is out-of-set, and the answer is
         // the same one.
-        assert_eq!(spared_metadata_errors(&slots, &HashSet::new()), 1);
+        assert_eq!(
+            spared_metadata_errors(&slots, &HashSet::new(), |_| false, |_| None),
+            1
+        );
         // A set that DOES name the `.nfo` covers it: repair speaks for
         // it, so it is not spared and its damage still counts.
         let covers_nfo: HashSet<String> = ["movie.nfo".to_string()].into_iter().collect();
-        assert_eq!(spared_metadata_errors(&slots, &covers_nfo), 0);
+        assert_eq!(
+            spared_metadata_errors(&slots, &covers_nfo, |_| false, |_| None),
+            0
+        );
         // Recovery slots are never furniture - they have their own
         // exclusion (`recovery_errs`) and double-counting them here
         // would spare real parity damage.
         assert_eq!(
-            spared_metadata_errors(&[slot("movie.par2", true, 3)], &HashSet::new()),
+            spared_metadata_errors(
+                &[slot("movie.par2", true, 3)],
+                &HashSet::new(),
+                |_| false,
+                |_| None
+            ),
             0
         );
         // And payload is payload: a damaged RAR outside the set fails
         // the job exactly as before.
         assert_eq!(
-            spared_metadata_errors(&[slot("extra.part02.rar", false, 2)], &HashSet::new()),
+            spared_metadata_errors(
+                &[slot("extra.part02.rar", false, 2)],
+                &HashSet::new(),
+                |_| false,
+                |_| None
+            ),
             0
+        );
+    }
+
+    /// N-ENG-02 sibling: `partition_short_slots` sorted a short slot into
+    /// the in-set half by its SUBJECT alone. A `02.nfo` subject the writer
+    /// put down as `movie.mkv`, a member the set names, is the set's to
+    /// heal - not an uncovered failure the repair cannot speak for.
+    #[test]
+    fn a_short_slot_is_in_set_by_its_on_disk_name_too() {
+        let mut short = slot("02.nfo", false, 0);
+        Arc::get_mut(&mut short).unwrap().missing = AtomicUsize::new(1);
+        let slots = vec![slot("movie.mkv", false, 0), short];
+        let sets = vec![Arc::new(nzbkit::par2::Par2Set {
+            comment: None,
+            recovery_set_id: [0u8; 16],
+            block_size: 1024,
+            files: vec![nzbkit::par2::Par2File {
+                file_id: [0u8; 16],
+                name: "movie.mkv".to_string(),
+                length: 1024,
+                md5: [0u8; 16],
+                md5_16k: [0u8; 16],
+                blocks: Vec::new(),
+            }],
+            undescribed: Vec::new(),
+            nonrecovery: Vec::new(),
+            recovery_blocks_seen: 0,
+        })];
+        let (in_set, uncovered) = partition_short_slots(&slots, &sets, &[], |i| {
+            (i == 1).then(|| "movie.mkv".to_string())
+        });
+        assert_eq!(in_set, vec![(1, "02.nfo")]);
+        assert!(uncovered.is_empty(), "{uncovered:?}");
+    }
+
+    /// 19 Nov 2026 sweep N-ENG-02: the errors are forgiven only when the
+    /// slot is furniture by the name its bytes went to disk under, not
+    /// just by its subject, and only when no set covers it by either name
+    /// or by the verifier's binding. A CRC failure on a `02.nfo` subject
+    /// whose yEnc `name=` was `bonus.rar` (a writerless, mapped slot) was
+    /// forgiven here, and the job completed with the hole in the
+    /// extracted payload.
+    #[test]
+    fn a_furniture_subject_written_as_payload_keeps_its_errors() {
+        let slots = vec![slot("movie.mkv", false, 0), slot("02.nfo", false, 1)];
+        let none = HashSet::new();
+        let named = |n: &'static str| move |i: usize| (i == 1).then(|| n.to_string());
+        assert_eq!(
+            spared_metadata_errors(&slots, &none, |_| false, named("bonus.rar")),
+            0,
+            "a payload yEnc name is never spared"
+        );
+        assert_eq!(
+            spared_metadata_errors(&slots, &none, |_| false, named("02.nfo")),
+            1,
+            "a genuine .nfo is still spared"
+        );
+        assert_eq!(
+            spared_metadata_errors(&slots, &none, |_| false, |_| None),
+            1,
+            "with no name known the subject is the only name, as before"
+        );
+        let covers_known: HashSet<String> = ["real.nfo".to_string()].into_iter().collect();
+        assert_eq!(
+            spared_metadata_errors(&slots, &covers_known, |_| false, named("real.nfo")),
+            0,
+            "a set naming the on-disk name covers it, so repair speaks for it"
+        );
+        assert_eq!(
+            spared_metadata_errors(&slots, &none, |i| i == 1, named("02.nfo")),
+            0,
+            "a slot the verifier bound to the set is covered"
         );
     }
 

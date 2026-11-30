@@ -9,7 +9,7 @@
 #![warn(missing_docs)]
 
 use super::cards::RES_RANK_SQL;
-use super::query::{fts_match, stem_fold_arm};
+use super::query::{fts_match, like_escape, stem_fold_arm};
 use super::*;
 
 /// Removes the per-request `oracle_ok` scalar function on EVERY exit
@@ -543,11 +543,11 @@ impl Index {
             // fold, so the query side has to speak it too. See
             // index/fold.rs and TODO 5 phase 2c.
             for term in fold::query(&q.q).split(' ').filter(|t| !t.is_empty()) {
-                let p = bind(&mut params, Box::new(term.to_string()));
+                let p = bind(&mut params, Box::new(like_escape(term)));
                 let stem_arm = stem_fold_arm("{}", &p);
                 wheres.push(format!(
                     "({stem_arm} \
-                     OR ({{}}pre_title <> '' AND {PS} LIKE '%' || {p} || '%'))"
+                     OR ({{}}pre_title <> '' AND {PS} LIKE '%' || {p} || '%' ESCAPE '\\'))"
                 ));
             }
         }
@@ -704,20 +704,38 @@ impl Index {
                 // a list containing one NULL is NULL for every row, the
                 // trap `wall_hidden`'s schema comment spells out.
                 "genre" => {
-                    params.push(Box::new(value));
+                    params.push(Box::new(like_escape(&value)));
                     wheres.push(format!(
                         "NOT EXISTS (SELECT 1 FROM titles tg
                           WHERE tg.key = {pfx}title_key
-                            AND tg.genres LIKE '%' || ?{n} || '%')"
+                            AND tg.genres LIKE '%' || ?{n} || '%' ESCAPE '\\')"
                     ));
                 }
                 // Exact-token stem match via the FTS index (unicode61
                 // already splits ./-/_), LIKE word-boundary fallback on
                 // non-FTS builds.
+                //
+                // The pre-feed name too (Gemini4 AIU-12): a release
+                // rescued from an obfuscated stem carries its words ONLY
+                // in `pre_title`, so a stem-only rule could never hide it.
+                //
+                // NUL stripped: FTS5 reads its query as a C string, so a
+                // NUL inside the quoted phrase cut the closing quote off
+                // and every curated query errored with an FTS syntax
+                // error. `rule_add` strips it on the way in; this covers a
+                // rule stored before it did.
                 "word" if self.fts => {
+                    let value = value.replace('\0', "");
                     params.push(Box::new(format!("\"{}\"", value.replace('"', "\"\""))));
+                    let pre = if self.pre_fts {
+                        format!(
+                            " AND {pfx}id NOT IN (SELECT rowid FROM pre_fts WHERE pre_fts MATCH ?{n})"
+                        )
+                    } else {
+                        String::new()
+                    };
                     wheres.push(format!(
-                        "{pfx}id NOT IN (SELECT rowid FROM rel_fts WHERE rel_fts MATCH ?{n})"
+                        "({pfx}id NOT IN (SELECT rowid FROM rel_fts WHERE rel_fts MATCH ?{n}){pre})"
                     ));
                 }
                 // Both arms, negated: a row is kept only if NEITHER
@@ -727,11 +745,17 @@ impl Index {
                 // spelled in Cyrillic could not hide an uppercase stem
                 // it plainly named - `LOWER()` left the stem shouting.
                 "word" => {
-                    params.push(Box::new(format!("% {} %", fold::query(&value))));
+                    params.push(Box::new(format!(
+                        "% {} %",
+                        like_escape(&fold::query(&value))
+                    )));
                     wheres.push(format!(
                         "(' '||REPLACE(REPLACE(REPLACE(LOWER({pfx}stem),'.',' '),'_',' '),'-',' ')||' ' \
-                            NOT LIKE ?{n} \
-                          AND ({pfx}stem_fold = '' OR ' '||{pfx}stem_fold||' ' NOT LIKE ?{n}))"
+                            NOT LIKE ?{n} ESCAPE '\\' \
+                          AND ({pfx}stem_fold = '' OR ' '||{pfx}stem_fold||' ' NOT LIKE ?{n} ESCAPE '\\') \
+                          AND ({pfx}pre_title = '' OR \
+                               ' '||REPLACE(REPLACE(REPLACE(LOWER({pfx}pre_title),'.',' '),'_',' '),'-',' ')||' ' \
+                               NOT LIKE ?{n} ESCAPE '\\'))"
                     ));
                 }
                 _ => {}
@@ -820,7 +844,9 @@ impl Index {
                 "unknown rule field '{field}'"
             )));
         }
-        let value = value.trim().to_lowercase();
+        // NUL out: a rule value becomes an FTS5 phrase, which SQLite
+        // reads as a C string (Gemini4 AIU-12).
+        let value = value.replace('\0', "").trim().to_lowercase();
         if value.is_empty() {
             return Err(rusqlite::Error::InvalidParameterName(
                 "empty rule value".into(),

@@ -646,6 +646,25 @@ impl CryptoState {
         Ok(())
     }
 
+    /// The end of cipher span `[at, at + len)`, refusing a span the
+    /// planner's arithmetic cannot carry (EE-06). `at` is header
+    /// arithmetic and the cipher length the poster's declaration, so a
+    /// crafted continuation volume can put a span within a chunk of
+    /// `u64::MAX`, where `plan_advance`'s `next_multiple_of(CRYPTO_CHUNK)`
+    /// panicked in debug and in release wrapped to 0 and walked 2^44
+    /// checkpoints into memory. Keeping the end a full chunk plus the
+    /// two blocks `plan_fresh` steps past below the top makes every add
+    /// after this one fit. No real file is within a MiB of 16 EiB.
+    fn span_end(at: u64, len: usize) -> io::Result<u64> {
+        at.checked_add(len as u64)
+            .filter(|&e| e <= u64::MAX - CRYPTO_CHUNK - 32)
+            .ok_or_else(|| {
+                io::Error::other(format!(
+                    "encrypted span at {at} (+{len}) lies past any file this can hold"
+                ))
+            })
+    }
+
     /// Ingest posted cipher for `[at, at+data.len())` - the in-stream
     /// write path. Duplicate/overlapping re-feeds clip to novel
     /// sub-ranges (posted bytes for a range never change outside repair,
@@ -653,6 +672,7 @@ impl CryptoState {
     /// per-thread scratch and handed to [`Self::ingest_in_place`]; a
     /// caller that owns its buffer should call that directly.
     pub(super) fn ingest(&self, w: &FileWriter, at: u64, data: &[u8]) -> io::Result<()> {
+        Self::span_end(at, data.len())?;
         let mut buf = INGEST_SCRATCH.take();
         buf.clear();
         buf.extend_from_slice(data);
@@ -690,7 +710,22 @@ impl CryptoState {
         at: u64,
         data: &mut [u8],
     ) -> io::Result<()> {
-        let end = at + data.len() as u64;
+        let end = Self::span_end(at, data.len())?;
+        // Nothing past the stream's end is ever needed: the final pad
+        // block ends exactly at `cipher_len`, `read_posted` serves nothing
+        // beyond it, and `complete` only asks about `[0, cipher_len)`. A
+        // crafted header whose pieces' data runs past align16(unpacked)
+        // used to keep every such byte as an UNDECRYPTABLE run (fewer
+        // than 16 decryptable bytes in range), which `merge_at` then
+        // concatenated with its neighbour on every article - all of it
+        // RAM no budget charged, re-copied twice per arrival under this
+        // lock behind any hole (18 Nov 2026 sweep B049). Clipped here,
+        // so `ingest` and `patch`'s hole ingest both inherit it.
+        if at >= self.cipher_len {
+            return Ok(());
+        }
+        let end = end.min(self.cipher_len);
+        let data = &mut data[..(end - at) as usize];
         let plans: Vec<FreshPlan> = {
             let mut st = self.st.lock_ok();
             let st = &mut *st;
@@ -900,7 +935,7 @@ impl CryptoState {
     /// the CRC runs (the stale-CRC-across-repair problem CrcRuns solves
     /// for the outer volumes).
     pub(super) fn patch(&self, w: &FileWriter, at: u64, data: &[u8]) -> io::Result<()> {
-        let end = at + data.len() as u64;
+        let end = Self::span_end(at, data.len())?;
         let holes = {
             let mut st = self.st.lock_ok();
             // A body still decrypting off the lock owns its range until
@@ -938,6 +973,33 @@ impl CryptoState {
         data: &[u8],
     ) -> io::Result<Vec<(u64, u64)>> {
         let end = at + data.len() as u64;
+        // 0. Read the PRE-patch posted bytes of every region the rewrite
+        // in step 2 will touch, BEFORE step 1 splices the repair into
+        // the stashes. A region starting at a run's `p_lo` is
+        // re-encrypted from the run's retained head block, and the
+        // plaintext on disk was decrypted against the head as it WAS:
+        // reading after the splice re-encrypts that plaintext with the
+        // repaired block, which leaves a pure-head repair undone and
+        // turns a straddling one into CBC garbage (N-UNP-05, 19 Nov
+        // 2026 Neon sweep). The CHAIN into each region is read after
+        // the splice instead - it must be the repaired cipher.
+        let regions: Vec<(u64, u64)> = st
+            .runs
+            .values()
+            .filter(|r| r.p_hi > r.p_lo)
+            .map(|r| (r.p_lo, r.p_hi))
+            .collect();
+        let mut planned: Vec<(u64, Vec<u8>)> = Vec::with_capacity(regions.len());
+        for (p_lo, p_hi) in regions {
+            let lo = p_lo.max((at & !15).saturating_sub(16));
+            let hi = p_hi.min(end.next_multiple_of(16) + 16).min(self.cipher_len);
+            if lo >= hi {
+                continue;
+            }
+            let mut fresh = vec![0u8; (hi - lo) as usize];
+            self.read_posted_locked(st, w, lo, &mut fresh)?;
+            planned.push((lo, fresh));
+        }
         // 1. Splice patch bytes into any stash slivers they overlap -
         // stashes ARE posted bytes and repair redefines posted truth.
         // This runs before the region rewrite so that rewrite's chain
@@ -969,24 +1031,12 @@ impl CryptoState {
         // chain into the next decrypted block - one extra block of
         // margin on each side is a superset of every affected block, and
         // rewriting an UNaffected block is a byte-identical no-op.
-        let regions: Vec<(u64, u64)> = st
-            .runs
-            .values()
-            .filter(|r| r.p_hi > r.p_lo)
-            .map(|r| (r.p_lo, r.p_hi))
-            .collect();
-        for (p_lo, p_hi) in regions {
-            let lo = p_lo.max((at & !15).saturating_sub(16));
-            let hi = p_hi.min(end.next_multiple_of(16) + 16).min(self.cipher_len);
-            if lo >= hi {
-                continue;
-            }
+        for (lo, mut fresh) in planned {
+            let hi = lo + fresh.len() as u64;
             let mut chain = self.iv;
             if lo > 0 {
                 self.read_posted_locked(st, w, lo - 16, &mut chain)?;
             }
-            let mut fresh = vec![0u8; (hi - lo) as usize];
-            self.read_posted_locked(st, w, lo, &mut fresh)?;
             let dlo = at.max(lo);
             let dhi = end.min(hi);
             if dlo < dhi {

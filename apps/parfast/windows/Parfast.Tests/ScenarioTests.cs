@@ -25,9 +25,8 @@ public class ScenarioTests
     /// </summary>
     private static (ShellViewModel Shell, MockCore Core) Run(MockSet set, bool repair = false, bool autoRepair = false)
     {
-        var core = new MockCore();
+        var core = new MockCore(clock: false);
         var shell = new ShellViewModel(core, new ImmediateDispatcher());
-        shell.Verify.AutoRepairWhenRepairable = autoRepair;
         shell.SetMapWidth(1200);
         shell.Verify.Open(PathUtil.Combine(set.Folder, set.Key + ".par2"), autoRepair);
 
@@ -241,7 +240,7 @@ public class ScenarioTests
     [Fact]
     public void MidVerifyTheMapFillsLeftToRightWithOneHashingBlock()
     {
-        var core = new MockCore();
+        var core = new MockCore(clock: false);
         var shell = new ShellViewModel(core, new ImmediateDispatcher());
         shell.SetMapWidth(2000);
         shell.Verify.Open(@"D:\sets\damaged.par2", autoRepair: false);
@@ -261,7 +260,7 @@ public class ScenarioTests
     [Fact]
     public void CancellingAVerifyLeavesItCancelledAndNotFailed()
     {
-        var core = new MockCore();
+        var core = new MockCore(clock: false);
         var shell = new ShellViewModel(core, new ImmediateDispatcher());
         shell.Verify.Open(@"D:\sets\10k.par2", autoRepair: false);
         core.Advance(TimeSpan.FromSeconds(2));
@@ -280,7 +279,7 @@ public class ScenarioTests
         // && b) || c`, so the rename-only arm bypassed the busy check entirely and
         // Repair was live DURING a verify. Submitting a repair over a running
         // verify of the same set is the worst button in the app to get wrong.
-        var core = new MockCore();
+        var core = new MockCore(clock: false);
         var shell = new ShellViewModel(core, new ImmediateDispatcher());
         shell.SetMapWidth(1200);
         shell.Verify.Options.RenameOnly = true;
@@ -314,7 +313,7 @@ public class ScenarioTests
         Assert.False(shell.Verify.CanRepair);
 
         // And on a set that does have misnamed members, with a short parity.
-        var core = new MockCore();
+        var core = new MockCore(clock: false);
         var misnamed = new ShellViewModel(core, new ImmediateDispatcher());
         misnamed.SetMapWidth(1200);
         misnamed.Verify.Open(@"D:\Usenet\complete\misnamed.par2", autoRepair: false);

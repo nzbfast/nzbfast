@@ -488,6 +488,15 @@ fn the_parallel_scan_is_byte_identical_run_to_run() {
     }
 }
 
+/// A candidate that IS one of the set's targets and cannot be read fails
+/// the scan: the error is about the member being repaired.
+///
+/// This test used to put the vanished file at an UNRELATED name
+/// (`not-there`) and pin that as fatal too, which was the M20 defect of
+/// the 18 Nov 2026 Mythos sweep held in place: an unreadable log file in
+/// the job folder aborted a repair that needed nothing from it, where
+/// the reference skips it. The target half of the rule is kept here; the
+/// unrelated half is the test below it.
 #[test]
 fn a_missing_candidate_still_fails_the_scan() {
     let dir = tmpdir("gone");
@@ -495,14 +504,65 @@ fn a_missing_candidate_still_fails_the_scan() {
     let mut rng = Rng(0x1234_5678_9ABC_DEF1);
     let (targets, contents) = make_targets(&mut rng, &dir, bs, 2);
     let mut cands = make_candidates(&mut rng, &dir, bs, &targets, &contents, 2);
-    cands.insert(0, (dir.join("not-there"), 4096));
+    // `make_targets` writes no target file, so this path is a target's
+    // own spelling with nothing behind it.
+    cands.insert(0, (targets[0].path.clone(), 4096));
     let total: usize = targets.iter().map(|t| t.n_slices).sum();
     let missing_set: HashSet<usize> = (0..total).collect();
     let indices: Vec<usize> = (0..cands.len()).collect();
     let mut got: HashMap<usize, AdoptSrc> = HashMap::new();
     let err = sliding_scan(&cands, &indices, 0..0, &targets, &missing_set, bs, &mut got)
-        .expect_err("an unreadable candidate is an error, not a silent skip");
+        .expect_err("an unreadable TARGET candidate is an error, not a silent skip");
     assert!(matches!(err, RepairError::Io(_)), "{err:?}");
+}
+
+/// M20: the same vanished file at a name that is NOT one of the set's
+/// targets is dropped, in the repair's own directory as in a donor's,
+/// and the surviving candidates still adopt what they hold.
+#[test]
+fn a_missing_unrelated_candidate_is_dropped_not_fatal() {
+    let dir = tmpdir("gone-unrelated");
+    let bs = 64;
+    let mut rng = Rng(0x1234_5678_9ABC_DEF1);
+    let (targets, contents) = make_targets(&mut rng, &dir, bs, 2);
+    let cands = make_candidates(&mut rng, &dir, bs, &targets, &contents, 2);
+    let total: usize = targets.iter().map(|t| t.n_slices).sum();
+    let missing_set: HashSet<usize> = (0..total).collect();
+    let mut want: HashMap<usize, AdoptSrc> = HashMap::new();
+    let indices: Vec<usize> = (0..cands.len()).collect();
+    sliding_scan(
+        &cands,
+        &indices,
+        0..0,
+        &targets,
+        &missing_set,
+        bs,
+        &mut want,
+    )
+    .unwrap();
+    let mut with_gone = cands.clone();
+    with_gone.insert(0, (dir.join("not-there"), 4096));
+    let indices: Vec<usize> = (0..with_gone.len()).collect();
+    let mut got: HashMap<usize, AdoptSrc> = HashMap::new();
+    sliding_scan(
+        &with_gone,
+        &indices,
+        0..0,
+        &targets,
+        &missing_set,
+        bs,
+        &mut got,
+    )
+    .expect("an unrelated vanished file is dropped, not fatal");
+    assert_eq!(
+        got.keys().collect::<HashSet<_>>(),
+        want.keys().collect::<HashSet<_>>(),
+        "the survivors adopt exactly what they adopted without it"
+    );
+    assert!(
+        got.values().all(|s| s.cand != 0),
+        "nothing came from the vanished file"
+    );
 }
 
 /// The same vanished file, this time inside the donor range: the slot

@@ -163,6 +163,61 @@ fn bomb_declaring_containers_fail_the_key_check_at_the_gate() {
     }
 }
 
+/// VC-10, the passwords.rs half: an EMPTY entry the writer still gave a
+/// stream (and its own AES block) decodes through the library's empty
+/// reader, so no byte passes the coder and no checksum is compared. As
+/// the first encrypted entry it made the key check say `Opens` for any
+/// value, the first wrong candidate won and the real password was never
+/// tried.
+#[test]
+fn an_empty_encrypted_7z_entry_does_not_judge_a_key() {
+    use sevenz_rust2::{ArchiveEntry, ArchiveWriter, Password, encoder_options::AesEncoderOptions};
+    let dir = std::env::temp_dir().join(format!("nzbfast-7zempty-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let payload: Vec<u8> = (0..40_000u32).map(|i| (i * 17 + 3) as u8).collect();
+    // One SOLID AES block whose first sub-stream is empty: the entry
+    // keeps `has_stream` and the block's AES coder, with zero bytes.
+    let build = |with_payload: bool| {
+        let mut w = ArchiveWriter::new(std::io::Cursor::new(Vec::new())).unwrap();
+        w.set_encrypt_header(false);
+        w.set_content_methods(vec![AesEncoderOptions::new(Password::from("right")).into()]);
+        let mut entries = vec![ArchiveEntry::new_file("aaa-empty.txt")];
+        let mut readers: Vec<sevenz_rust2::SourceReader<&[u8]>> = vec![(&b""[..]).into()];
+        if with_payload {
+            entries.push(ArchiveEntry::new_file("payload.bin"));
+            readers.push((&payload[..]).into());
+        }
+        w.push_archive_entries(entries, readers).unwrap();
+        w.finish().unwrap().into_inner()
+    };
+    let z = dir.join("locked.7z");
+    std::fs::write(&z, build(true)).unwrap();
+    {
+        let reader =
+            sevenz_rust2::ArchiveReader::open(&z, sevenz_rust2::Password::empty()).unwrap();
+        let first = &reader.archive().files[0];
+        assert!(first.has_stream && first.size == 0, "the shape under test");
+    }
+    assert_eq!(
+        sevenz_password_check_capped(std::slice::from_ref(&z), Some("wrong"), 1 << 20),
+        SevenzKey::Fails,
+        "an empty entry must not settle a wrong key"
+    );
+    assert_eq!(
+        sevenz_password_check_capped(std::slice::from_ref(&z), Some("right"), 1 << 20),
+        SevenzKey::Opens
+    );
+    // Only the empty entry: nothing can judge a key, and nothing is lost
+    // by any value, so it must not refuse every candidate either.
+    std::fs::write(&z, build(false)).unwrap();
+    assert_ne!(
+        sevenz_password_check_capped(std::slice::from_ref(&z), Some("right"), 1 << 20),
+        SevenzKey::Fails
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Review sweep M, 13 Aug 2026: what rejects a wrong key on a
 /// data-encrypted 7z entry is the entry's CHECKSUM, at its END. The key
 /// check reads at most 64 MB, so a first member bigger than that never
@@ -535,4 +590,54 @@ fn a_mixed_7z_settles_its_password_on_the_encrypted_block() {
 
     crate::pwfile::set_operator_password_file(None);
     let _ = std::fs::remove_dir_all(&probe_dir);
+}
+
+/// N-UNP-30 (19 Nov 2026 sweep): the encrypted-entry set was keyed by
+/// NAME, so a mixed container whose plaintext block 0 and AES block 1
+/// both hold `x.txt` let the probe judge the key on block 0's plaintext
+/// copy, which decodes to its checksum under any value: a wrong password
+/// came back `Opens`. Keyed by entry identity now - and NOT by counting
+/// closure calls, which `for_each_entries` does not make in file order
+/// (a directory, being streamless, is yielded after every block), so the
+/// second half pins a directory ahead of the encrypted entry.
+#[test]
+fn a_mixed_7z_with_one_name_in_both_blocks_still_judges_the_key() {
+    use sevenz_rust2::{ArchiveEntry, ArchiveWriter, Password, encoder_options::AesEncoderOptions};
+    let plain: Vec<u8> = (0..9_000u32).map(|i| (i * 7 + 1) as u8).collect();
+    let secret: Vec<u8> = (0..11_000u32).map(|i| (i * 11 + 5) as u8).collect();
+    let build = |dir_first: bool| {
+        let mut w = ArchiveWriter::new(std::io::Cursor::new(Vec::new())).unwrap();
+        w.set_encrypt_header(false);
+        if dir_first {
+            w.push_archive_entry::<&[u8]>(ArchiveEntry::new_directory("d"), None)
+                .unwrap();
+        }
+        w.push_archive_entry(ArchiveEntry::new_file("x.txt"), Some(&plain[..]))
+            .unwrap();
+        w.set_content_methods(vec![
+            AesEncoderOptions::new(Password::from("SECRET")).into(),
+        ]);
+        w.push_archive_entry(ArchiveEntry::new_file("x.txt"), Some(&secret[..]))
+            .unwrap();
+        w.finish().unwrap().into_inner()
+    };
+    let dir = std::env::temp_dir().join(format!("nzbfast-7zdupname-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for dir_first in [false, true] {
+        let z = dir.join(format!("dup{dir_first}.7z"));
+        std::fs::write(&z, build(dir_first)).unwrap();
+        let parts = std::slice::from_ref(&z);
+        assert_eq!(
+            sevenz_password_check(parts, Some("wrong")),
+            SevenzKey::Fails,
+            "dir_first={dir_first}: a wrong key judged on the plaintext twin"
+        );
+        assert_eq!(
+            sevenz_password_check(parts, Some("SECRET")),
+            SevenzKey::Opens,
+            "dir_first={dir_first}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

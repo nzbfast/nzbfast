@@ -74,10 +74,6 @@ mod parse_age_tests {
     }
 }
 
-/// First article number whose Date ≥ cutoff, found by bisecting the
-/// group's number range with small OVER probes (~20 round-trips) instead
-/// of fetching years of headers only to discard them. Expired holes and
-/// dateless articles read as "old side", which errs toward scanning more.
 /// The Date of the first article at or after `n` on this connection, 0
 /// when the window is empty or the server refuses it. One OVER of up to
 /// 1,000 lines; shared by the age bisection and the history-cursor
@@ -89,8 +85,86 @@ pub(crate) async fn date_at(conn: &mut Connection, n: u64, hi: u64) -> i64 {
     }
 }
 
-pub(crate) async fn bisect_cutoff(
-    conn: &mut Connection,
+/// Where [`bisect_cutoff`] reads a date from: a live connection in the
+/// daemon, a table in its tests (the mock serves one fixed Date for
+/// every row, so it cannot model an age gradient).
+pub(crate) trait DateProbe {
+    async fn date_at(&mut self, n: u64, hi: u64) -> i64;
+}
+
+impl DateProbe for Connection {
+    async fn date_at(&mut self, n: u64, hi: u64) -> i64 {
+        date_at(self, n, hi).await
+    }
+}
+
+/// First article number whose Date >= cutoff, found by bisecting the
+/// group's number range with small OVER probes (~20 round-trips) instead
+/// of fetching years of headers only to discard them.
+///
+/// A probe window with no dated article in it - an expired or taken-down
+/// block, or an OVER the server refused, which [`date_at`] reads the same
+/// way - decides NOTHING by itself. It used to read as the old side,
+/// which moved the START up to the hole and skipped everything between
+/// the true cutoff and it (bug sweep 20 Nov 2026, indexer-5; the doc
+/// here said that "errs toward scanning more", which was backwards). So
+/// the bisection looks for the nearest dated article on each side of the
+/// hole ([`nearest_dated`]) and decides on those:
+///
+/// - the one above is old: the cutoff is above it, and the bisection
+///   carries on from there (a dead prefix above the server's claimed
+///   `low` reads as old, as it always did, and lands at the edge of
+///   retention);
+/// - the one below is new: the cutoff is below it, and the bisection
+///   carries on below;
+/// - otherwise the hole is BRACKETED - old (or `lo`) below it, new (or
+///   `hi`) above it - and the answer is the hole's upper edge, returned
+///   at once. A first version looped back into the same hole here and
+///   re-galloped it on every iteration, which a reviewer measured at
+///   thousands to tens of thousands of OVERs for one wide hole across
+///   the cutoff;
+/// - nothing dated on either side (every OVER refused): `lo`, the
+///   direction that scans more.
+///
+/// The gallop probes a logarithmic sample, so a small dated island
+/// inside a hole can still be leapt over - the same grain every
+/// bisection here already has.
+///
+/// Probe bound: a hole costs at most two gallops (each about 2 log2 of
+/// the hole's width over 1,000 OVERs), and only an arm that moves `lo`
+/// or `hi` past the hole loops again, so a hole-free bisection is ~23
+/// probes and a typical hole adds a few dozen. On top of that every call
+/// stops at [`BISECT_PROBE_BUDGET`] probes and returns the current `lo`,
+/// the conservative side, so no layout of holes can turn one call into
+/// minutes of OVER round trips on the scan path.
+pub(crate) async fn bisect_cutoff(conn: &mut impl DateProbe, lo: u64, hi: u64, cutoff: i64) -> u64 {
+    let mut conn = Counted {
+        inner: conn,
+        probes: 0,
+    };
+    bisect_counted(&mut conn, lo, hi, cutoff).await
+}
+
+/// The most OVER probes one [`bisect_cutoff`] call may send. About four
+/// times a hole-free bisection of a 4-billion-article group plus two
+/// full gallops; past it the call answers its current `lo`.
+const BISECT_PROBE_BUDGET: u32 = 160;
+
+/// A [`DateProbe`] that counts what it sends, for the budget.
+struct Counted<'a, P> {
+    inner: &'a mut P,
+    probes: u32,
+}
+
+impl<P: DateProbe> DateProbe for Counted<'_, P> {
+    async fn date_at(&mut self, n: u64, hi: u64) -> i64 {
+        self.probes += 1;
+        self.inner.date_at(n, hi).await
+    }
+}
+
+async fn bisect_counted<P: DateProbe>(
+    conn: &mut Counted<'_, P>,
     mut lo: u64,
     mut hi: u64,
     cutoff: i64,
@@ -103,19 +177,106 @@ pub(crate) async fn bisect_cutoff(
     if hi <= lo {
         return lo;
     }
-    if date_at(conn, lo, hi).await >= cutoff {
+    // Every probe window is capped at the GROUP's high, not the moving
+    // `hi`: a hole's upper edge is a window start, and the dated article
+    // it found can sit up to 999 past it.
+    let top = hi;
+    if conn.date_at(lo, top).await >= cutoff {
         return lo; // whole retention is newer than the cutoff
     }
     while hi - lo > 1000 {
+        if conn.probes >= BISECT_PROBE_BUDGET {
+            return lo;
+        }
         let mid = lo + (hi - lo) / 2;
-        let d = date_at(conn, mid, hi).await;
-        if d == 0 || d < cutoff {
-            lo = mid;
-        } else {
-            hi = mid;
+        let d = conn.date_at(mid, top).await;
+        if d > 0 {
+            if d < cutoff {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+            continue;
+        }
+        let up = nearest_dated(conn, mid, hi, top).await;
+        if let Some((at, d)) = up.found
+            && d < cutoff
+        {
+            lo = at;
+            continue;
+        }
+        let down = nearest_dated(conn, mid, lo, top).await;
+        match down.found {
+            Some((at, d)) if d >= cutoff => hi = at,
+            // Bracketed: old (or `lo`) below the hole, new (or `hi`)
+            // above it. Nothing in the hole is dated, so the first
+            // article at or past the cutoff is just above its upper
+            // edge.
+            Some(_) => return up.edge,
+            None if up.found.is_some() => return up.edge,
+            // Nothing dated anywhere between `lo` and `hi`: scan more.
+            None => return lo,
         }
     }
     lo
+}
+
+/// What [`nearest_dated`] found: the dated window nearest the hole, if
+/// any, and the farthest position it knows to be empty (the hole's edge
+/// on that side, to the gallop's grain; `from` itself when the first
+/// probe answered).
+struct Nearest {
+    found: Option<(u64, i64)>,
+    edge: u64,
+}
+
+/// The nearest probe window to the empty one at `from` that carries a
+/// date, searching toward `bound` (exclusive; above or below `from`).
+/// `found` is `None` when nothing strictly between them answers. Gallops
+/// 1,000, 2,000, 4,000... articles out so a hole of any size costs a
+/// logarithmic number of probes, then bisects back between the last
+/// empty window and the first dated one so the answer sits at the hole's
+/// edge rather than up to a gallop's stride past it. `hi` caps each
+/// probe window, as for [`date_at`].
+async fn nearest_dated(conn: &mut impl DateProbe, from: u64, bound: u64, hi: u64) -> Nearest {
+    let up = bound > from;
+    let gap = if up { bound - from } else { from - bound };
+    let at = |off: u64| if up { from + off } else { from - off };
+    // Galloping out: `empty` is the farthest offset known empty, `found`
+    // the first offset that answered.
+    let mut empty = 0u64;
+    let mut step = 1000u64;
+    let (mut found, mut date) = loop {
+        // Never past the bound: the last probe sits just inside it, so a
+        // dated stretch beyond the stride is not leapt over.
+        let off = step.min(gap.saturating_sub(1));
+        if off <= empty {
+            return Nearest {
+                found: None,
+                edge: at(empty),
+            };
+        }
+        let d = conn.date_at(at(off), hi).await;
+        if d > 0 {
+            break (off, d);
+        }
+        empty = off;
+        step = step.saturating_mul(2);
+    };
+    // Back toward `from`: the dated window nearest the hole.
+    while found - empty > 1000 {
+        let off = empty + (found - empty) / 2;
+        let d = conn.date_at(at(off), hi).await;
+        if d > 0 {
+            (found, date) = (off, d);
+        } else {
+            empty = off;
+        }
+    }
+    Nearest {
+        found: Some((at(found), date)),
+        edge: at(empty),
+    }
 }
 
 /// How stale the index totals on a scan progress or per-group summary
@@ -541,6 +702,69 @@ async fn elect_scan_primary(
     Ok((chosen, probes, now))
 }
 
+/// How far a stored high-water mark may sit ABOVE the server's own high
+/// before it is read as a renumbered spool rather than a lagging
+/// frontend. Load-balanced frontends behind one hostname can disagree by
+/// minutes of a busy group's traffic, which in a big binaries group is
+/// hundreds of thousands of articles; a reseller migration or a
+/// recreated group is billions off. The cost of a false positive is the
+/// whole mark pair, so this errs wide.
+const STALE_MARK_SLACK: u64 = 5_000_000;
+
+/// [`STALE_MARK_SLACK`] for a Spotnet group's `spots:<group>` marks. A
+/// spot group is tiny beside a binaries group - free.pt carries about
+/// 4.4M articles in all, at roughly 190 spots a day - so the binaries
+/// slack would leave nearly every realistic spot-spool renumbering (an
+/// old mark of 4.4M against a new numbering anywhere up to 4.4M lower)
+/// read as a lagging frontend, and the spot scan stalled for good
+/// (review of bug sweep 20 Nov 2026, indexer-2). A false positive here
+/// is cheap: the forward leg re-seeds from the backfill floor and
+/// `insert_spot` ignores a spot it already holds, so the cost is OVER
+/// traffic, not data. 10,000 is weeks of spot traffic, far past any
+/// frontend lag.
+const SPOT_STALE_MARK_SLACK: u64 = 10_000;
+
+/// The (group, server) mark to resume from, reset to "never scanned"
+/// when it sits more than `slack` above the server's current high, which
+/// is further than any lagging frontend explains ([`STALE_MARK_SLACK`]
+/// for the release index, [`SPOT_STALE_MARK_SLACK`] for spot groups).
+///
+/// RFC 3977 says article numbers never decrease, and a provider that
+/// repoints a hostname at another spool, or recreates a group, breaks
+/// that under an unchanged key. The forward leg then started past the
+/// server's high every pass and printed "up to date" forever, the tip
+/// watcher (`high <= mark`) skipped every tick, and nothing said why
+/// (bug sweep 18 Nov 2026, B135). Both marks go: the low-water one sits
+/// in the old numbering too, and the deepen leg would walk empty numbers
+/// down from it. The pass then seeds the way a first scan does.
+fn reset_stale_mark(
+    ix: &nzbkit::index::Index,
+    group: &str,
+    key: &str,
+    host: &str,
+    high: u64,
+    slack: u64,
+) -> u64 {
+    let mark = ix.high_water(group, key);
+    // `high == 0` is an empty group (`211 0 0 0`) or a reply whose fields
+    // did not parse, never evidence of a renumbering: one such answer
+    // must not wipe a group's whole history of marks.
+    if high == 0 || mark <= high.saturating_add(slack) {
+        return mark;
+    }
+    warn!(
+        target: "index",
+        "{group} on {host}: the stored mark {mark} is above the server's newest article \
+         {high} - the group was renumbered or the host now serves another spool; \
+         re-seeding it as a first scan"
+    );
+    if ix.set_high_water(group, key, 0).is_err() || ix.set_low_water(group, key, 0).is_err() {
+        // Could not reset: resume as before rather than pretend.
+        return mark;
+    }
+    0
+}
+
 /// Scan into an already-open Index - the daemon shares ONE connection
 /// between the scan loop and every query handler, so committed rows are
 /// visible immediately (two connections in one process don't reliably
@@ -625,7 +849,7 @@ pub async fn index_scan_into(
     let mut conn = chosen.conn;
     let g = chosen.info;
 
-    let mark = ix.high_water(group, &skey);
+    let mark = reset_stale_mark(ix, group, &skey, &server.host, g.high, STALE_MARK_SLACK);
     // Resume from the mark; first scan starts at the age cutoff when
     // one is set (Date bisection), else backfill-count from the newest.
     // A deep override starts n articles back regardless of the mark.
@@ -828,7 +1052,7 @@ pub async fn index_scan_into(
                 conn: mut sconn,
                 info,
             } = p;
-            let smark = ix.high_water(group, &key);
+            let smark = reset_stale_mark(ix, group, &key, &s.host, info.high, STALE_MARK_SLACK);
             let lo = if smark > 0 {
                 smark.saturating_add(1)
             } else if max_age_secs > 0 {
@@ -967,8 +1191,9 @@ pub async fn index_scan_into(
 /// backbones - idempotent ingest merges whatever headers the release's
 /// scanning server never received, and `complete` flips the moment the
 /// last part lands. Marks are untouched (out-of-band coverage, exactly
-/// like the one-off deep rescan); every pick is stamped afterwards so
-/// the rotation moves on whatever the outcome.
+/// like the one-off deep rescan); every pick is stamped the moment it
+/// is picked, so the rotation moves on whatever the outcome - a pass
+/// whose future is dropped mid-OVER included.
 ///
 /// The oracle ledger RANKS the candidate backbones (best measured
 /// carrier of the release's family and age first) but never skips one:
@@ -1012,6 +1237,18 @@ pub async fn index_gapfill_pass(
     let picks = ix.gapfill_pick(count, now)?;
     if picks.is_empty() {
         return Ok((0, 0));
+    }
+    // Stamp every pick NOW, before the first network await - including
+    // ones a stop() or a dropped future will cut short. Rotating an
+    // untried pick is the lesser evil against a pause storm pinning the
+    // same picks forever. It used to happen at the END of the pass, and
+    // the caller races this future against a 100 ms pause poll and DROPS
+    // it mid-OVER when a job arrives, so the stamp never ran and the
+    // next lap picked the same releases again (bug sweep 18 Nov 2026,
+    // B138). The picks are already chosen, so this does not change which
+    // releases this pass works on.
+    for (id, _, _) in &picks {
+        let _ = ix.gapfill_mark(*id, now);
     }
     let snap = ix.oracle_snapshot().unwrap_or_default();
     let mut by_grp: std::collections::BTreeMap<String, Vec<(i64, i64)>> = Default::default();
@@ -1136,12 +1373,6 @@ pub async fn index_gapfill_pass(
                 completed += 1;
             }
         }
-    }
-    // Stamp every pick - including ones a stop() cut short. Rotating an
-    // untried pick is the lesser evil against a pause storm pinning the
-    // same picks forever.
-    for (id, _, _) in &picks {
-        let _ = ix.gapfill_mark(*id, now);
     }
     Ok((picks.len() as u32, completed))
 }
@@ -1615,6 +1846,7 @@ pub async fn spots_scan(config: &Path, group: &str, backfill: u64, db: &Path) ->
     let (mut conn, _) = Connection::connect(&server).await?;
     let t0 = Instant::now();
     let _ = ix.adopt_legacy_marks(&server.host);
+    reset_stale_spot_mark(&mut conn, &mut ix, group, &server.host).await?;
     let sum =
         nzbkit::spot::scan_spots(&mut conn, &mut ix, group, &server.host, backfill, 0).await?;
     conn.quit().await;
@@ -1669,9 +1901,45 @@ pub async fn spot_scan_pass(
         .context("no enabled server to scan spots from")?;
     let (mut conn, _) = Connection::connect(&server).await?;
     let _ = ix.adopt_legacy_marks(&server.host);
-    let sum = nzbkit::spot::scan_spots(&mut conn, ix, group, &server.host, backfill, deepen).await;
+    let sum = match reset_stale_spot_mark(&mut conn, ix, group, &server.host).await {
+        Ok(()) => nzbkit::spot::scan_spots(&mut conn, ix, group, &server.host, backfill, deepen)
+            .await
+            .map_err(anyhow::Error::from),
+        Err(e) => Err(e),
+    };
     conn.quit().await;
-    Ok(sum?)
+    sum
+}
+
+/// [`reset_stale_mark`] for a Spotnet group's `spots:<group>` marks,
+/// which B135 never visited: a spot mark above the server's newest
+/// article left the spot scan's forward leg starting past `high` every
+/// pass and reading nothing, with nothing logged, and the deepen leg
+/// walking empty numbers down from the old low-water mark (bug sweep
+/// 20 Nov 2026, indexer-2). The same rule, not a second copy of it:
+/// `scan_spots` sits in nzbkit and cannot reach this crate, so both spot
+/// callers run it first. Costs one GROUP command, which `scan_spots`
+/// then repeats. The slack is the spot one, [`SPOT_STALE_MARK_SLACK`]
+/// (10,000 articles), not the release index's 5,000,000: a spot group
+/// is small enough that the wide slack missed most renumberings.
+async fn reset_stale_spot_mark(
+    conn: &mut Connection,
+    // `&mut`, not `&`: `Index` is Send but not Sync, so a shared borrow
+    // held across the GROUP await would make every caller's future !Send.
+    ix: &mut nzbkit::index::Index,
+    group: &str,
+    host: &str,
+) -> Result<()> {
+    let g = conn.group(group).await?;
+    reset_stale_mark(
+        ix,
+        &format!("spots:{group}"),
+        host,
+        host,
+        g.high,
+        SPOT_STALE_MARK_SLACK,
+    );
+    Ok(())
 }
 
 /// Spot resolution - the fetch budget, the miss report and `spot_search`.
@@ -1855,7 +2123,7 @@ pub async fn make_release_nzb(
             "  <file poster=\"{}\" date=\"0\" subject=\"{}\">\n    <groups><group>{}</group></groups>\n    <segments>\n",
             xml_escape(&poster),
             xml_escape(&format!("\"{fname}\" yEnc (1/{total})")),
-            group,
+            xml_escape(group),
         ));
         for (num, (msgid, bytes)) in parts {
             xml.push_str(&format!(
@@ -1949,7 +2217,7 @@ pub async fn make_test_nzb(
             "  <file poster=\"{}\" date=\"0\" subject=\"{}\">\n    <groups><group>{}</group></groups>\n    <segments>\n",
             xml_escape(poster),
             xml_escape(&format!("{base} (1/{total})")),
-            group,
+            xml_escape(group),
         ));
         for (num, (msgid, bytes)) in parts {
             xml.push_str(&format!(
@@ -2426,6 +2694,144 @@ mod scan_pass_tests {
         teardown(dir, ix);
     }
 
+    /// The gap-fill pass's caller DROPS its future mid-await when a job
+    /// arrives (a `select!` against a 100 ms pause poll), so a stamp
+    /// taken at the end of the pass never ran and the next lap picked the
+    /// same releases forever. The picks are stamped when picked now (bug
+    /// sweep 18 Nov 2026, B138): two backbones that accept a connection
+    /// and never say a word stand in for the OVER the pass is parked in.
+    #[tokio::test]
+    async fn a_gapfill_pass_dropped_mid_await_has_already_rotated_its_picks() {
+        let (dir, mut ix) = tmp_index("gapstamp");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        // Three incomplete releases (part 1 of 2 each), old enough to pick.
+        for i in 0..3 {
+            let e = nzbkit::nntp::OverEntry {
+                number: 0,
+                subject: format!("\"Gap.Fill.Show.S01E0{i}.1080p.WEB.x264-GRP.mkv\" yEnc (1/2)"),
+                from: "p@x".into(),
+                message_id: format!("<gapfill{i}@x>"),
+                bytes: 2_000_000_000,
+                date: now - 7200,
+            };
+            ix.ingest("alt.test", &[e], now - 7200).unwrap();
+        }
+        let first: Vec<i64> = ix
+            .gapfill_pick(2, now)
+            .unwrap()
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        assert_eq!(first.len(), 2, "the fixture must be in the gap-fill band");
+        let mut servers = Vec::new();
+        let mut held = Vec::new();
+        // Distinct `group`s: two loopback servers are otherwise one
+        // backbone to `scan_servers`, and one backbone has no "other"
+        // provider to ask, so the pass would return before picking.
+        for b in 0..2 {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = l.local_addr().unwrap().port();
+            held.push(tokio::spawn(async move {
+                let mut socks = Vec::new();
+                while let Ok((sock, _)) = l.accept().await {
+                    socks.push(sock); // accept, then say nothing, forever
+                }
+            }));
+            servers.push(serde_json::json!({
+                "host": "127.0.0.1",
+                "port": port,
+                "group": format!("backbone-{b}"),
+            }));
+        }
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, serde_json::json!({ "servers": servers }).to_string()).unwrap();
+        let pass = index_gapfill_pass(&cfg, &mut ix, 2, || false);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), pass)
+                .await
+                .is_err(),
+            "the fixture must park the pass in a network await"
+        );
+        let next = ix.gapfill_pick(1, now).unwrap();
+        assert!(
+            next.len() == 1 && !first.contains(&next[0].0),
+            "a dropped pass left its picks at the head of the rotation: {first:?} then {next:?}"
+        );
+        for h in held {
+            h.abort();
+        }
+        teardown(dir, ix);
+    }
+
+    /// A mark above the server's newest article is a renumbered spool,
+    /// not an up-to-date group: the pass re-seeds and indexes the new
+    /// numbering (B135, bug sweep 18 Nov 2026). Controls: a mark inside
+    /// the range resumes after itself, and one at the top is up to date.
+    #[tokio::test]
+    async fn a_mark_above_the_servers_high_is_reseeded_not_up_to_date() {
+        use nzbkit::mock::{Chaos, MockServer, OverRow};
+        let overview: Vec<OverRow> = (100..=199u64)
+            .map(|n| OverRow {
+                number: n,
+                subject: format!("\"Renumbered.Post.{n}.mkv\" yEnc (1/1)"),
+                from: "p@x".into(),
+                message_id: format!("<renum{n}@x>"),
+                bytes: 1_000,
+            })
+            .collect();
+        let srv = MockServer::start_full(
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+            overview,
+            Chaos::default(),
+        )
+        .await;
+        let sc = srv.server_config();
+        for (tag, before, after) in [
+            ("stale", 50_000_000u64, 199u64),
+            ("inside", 150, 199),
+            ("top", 199, 199),
+        ] {
+            let (dir, mut ix) = tmp_index(&format!("stalemark-{tag}"));
+            let cfg = dir.join("config.json");
+            std::fs::write(
+                &cfg,
+                serde_json::json!({ "servers": [sc.clone()] }).to_string(),
+            )
+            .unwrap();
+            ix.set_high_water("alt.test", &sc.host, before).unwrap();
+            index_scan_into(
+                &cfg,
+                "alt.test",
+                1_000,
+                0,
+                None,
+                Vec::new(),
+                &mut ix,
+                None,
+                0,
+                None,
+                1,
+                false,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(ix.high_water("alt.test", &sc.host), after, "{tag}");
+            let n: i64 = ix.stats().unwrap().0 as i64;
+            match tag {
+                "stale" => assert_eq!(n, 100, "the new numbering was indexed"),
+                "inside" => assert_eq!(n, 49, "resumed after the mark"),
+                _ => assert_eq!(n, 0, "up to date reads nothing"),
+            }
+            teardown(dir, ix);
+        }
+    }
+
     /// A HOLE in the middle must not let the mark jump the gap, abandoned
     /// or not: the prefix stops at the hole and the pass is incomplete.
     #[tokio::test]
@@ -2475,6 +2881,10 @@ mod scan_pass_tests {
 #[cfg(test)]
 #[path = "scan_spot_tests.rs"]
 mod scan_spot_tests;
+
+#[cfg(test)]
+#[path = "scan_bisect_tests.rs"]
+mod scan_bisect_tests;
 
 #[cfg(test)]
 mod primary_election_tests {

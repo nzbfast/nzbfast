@@ -34,7 +34,7 @@ impl BcjFilter {
 
                 let b2 = buf[i + 2] as u32;
                 let b3 = buf[i + 3] as u32;
-                let pc = (self.pos + i) as i32;
+                let pc = self.pos.wrapping_add(i) as i32;
 
                 if self.is_encoder {
                     // Encoder: Decode address bits from the instruction format.
@@ -83,7 +83,7 @@ impl BcjFilter {
                     if self.is_encoder {
                         let addr =
                             ((inst_full & 0xFFFFF000) as i32).wrapping_add((inst2 as i32) >> 20);
-                        let addr = addr.wrapping_add((self.pos + i) as i32);
+                        let addr = addr.wrapping_add(self.pos.wrapping_add(i) as i32);
 
                         // Construct the first 32 bits.
                         inst_full = 0x17 | (2 << 7) | (inst2 << 12);
@@ -145,7 +145,7 @@ impl BcjFilter {
                         let addr =
                             i32::from_be_bytes([buf[i + 4], buf[i + 5], buf[i + 6], buf[i + 7]]);
 
-                        let addr = addr.wrapping_sub((self.pos + i) as i32);
+                        let addr = addr.wrapping_sub(self.pos.wrapping_add(i) as i32);
 
                         let inst2_rs1 = inst_full >> 27;
                         let inst2 = (inst_full >> 12) | ((addr as u32) << 20);

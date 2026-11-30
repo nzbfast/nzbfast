@@ -249,7 +249,10 @@ impl Daemon {
     /// #38 rule `save_queue` has held since issue #38: serializing under
     /// the queue lock held it across every job lock and JSON build, and
     /// every API request queues behind it.
-    pub(crate) fn queue_rows(&self) -> Vec<Row> {
+    ///
+    /// Returns the rows and how many CARRIED rows (see below) trail the
+    /// live ones, so the publish can leave them out of its reorder test.
+    pub(crate) fn queue_rows(&self) -> (Vec<Row>, usize) {
         // `hist_owed` is taken BEFORE the queue snapshot and held until
         // the carried set is decided, so membership and carry are read
         // as ONE state: a record moving between the lists has its carry
@@ -262,8 +265,14 @@ impl Daemon {
         let snapshot: Vec<Arc<Mutex<Job>>> = self.queue.lock_ok().iter().cloned().collect();
         // ...plus the terminal records the history store has refused,
         // which this store carries until history takes them (see
-        // `Daemon::hist_owed`). AFTER the live rows, so the order an
-        // append implies still matches. An entry stops being carried
+        // `Daemon::hist_owed`). AFTER the live rows, and in nzo_id order
+        // so two publishes of the same debt agree. Where a carried row
+        // sits says nothing to the replay - a terminal row is routed into
+        // history wherever it is - so `queue_publish_locked` leaves the
+        // carried tail out of its reorder test (30 Nov 2026 sweep: a park
+        // that left a carried row anywhere but last read as a reorder,
+        // and every publish took the rewrite, which the directory fault
+        // the carry exists for refuses too). An entry stops being carried
         // when the record is back in the live queue (a retry, whose row
         // must not be overridden by a stale terminal line) or has left
         // history (a delete - carrying it on would resurrect it at the
@@ -282,7 +291,9 @@ impl Daemon {
                     && (o.in_transit || hist.iter().any(|h| Arc::ptr_eq(h, &o.job)))
             });
             drop(hist);
-            let carried = owed_guard.values().map(|o| o.job.clone()).collect();
+            let mut keyed: Vec<(&String, &crate::histstore::Owed)> = owed_guard.iter().collect();
+            keyed.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            let carried = keyed.into_iter().map(|(_, o)| o.job.clone()).collect();
             drop(owed_guard);
             carried
         };
@@ -297,13 +308,14 @@ impl Daemon {
             let g = j.lock_ok();
             rows.push((g.nzo_id.clone(), job_json(&g).to_string()));
         }
-        rows
+        (rows, owed.len())
     }
 
     /// Publish `rows` as the whole live queue, with
-    /// [`Daemon::hold_queue_writes`] ALREADY held. Returns whether the
-    /// queue on disk now says what memory says.
-    pub(crate) fn queue_publish_locked(&self, rows: &[Row]) -> bool {
+    /// [`Daemon::hold_queue_writes`] ALREADY held. The last `carried` of
+    /// them are `hist_owed` rows, as [`Daemon::queue_rows`] returns them.
+    /// Returns whether the queue on disk now says what memory says.
+    pub(crate) fn queue_publish_locked(&self, rows: &[Row], carried: usize) -> bool {
         let mut st = self.queue_pub.lock_ok();
         let next_id = self.next_id.load(Ordering::Relaxed);
         let mut batch: Vec<String> = Vec::new();
@@ -336,11 +348,13 @@ impl Daemon {
         // that survives keeps its place, everything new lands at the
         // back. Anything else - a `push_front` restore, a move-to-top -
         // cannot be said with an append and takes the rewrite.
+        // Borrowed from `rows` (through `live`) rather than from
+        // `st.order`, because it outlives this test: it is recorded as the
+        // store's order after an append.
         let implied: Vec<&str> = st
             .order
             .iter()
-            .map(String::as_str)
-            .filter(|id| live.contains(id))
+            .filter_map(|id| live.get(id.as_str()).copied())
             .chain(
                 rows.iter()
                     .map(|(id, _)| id.as_str())
@@ -348,7 +362,21 @@ impl Daemon {
             )
             .collect();
         let want: Vec<&str> = rows.iter().map(|(id, _)| id.as_str()).collect();
-        let reordered = implied != want;
+        // ...over the LIVE rows only. A carried row is terminal, and the
+        // replay routes a terminal row into history wherever it sits, so
+        // its place in the store means nothing and must not cost the
+        // append. `implied`, not `want`, is then what the store's order
+        // is after an append, and is what gets recorded below - a carried
+        // row that later comes back to the queue is placed by where it
+        // really is on disk.
+        let carried_ids: HashSet<&str> = rows[rows.len().saturating_sub(carried)..]
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect();
+        let reordered = implied
+            .iter()
+            .filter(|id| !carried_ids.contains(*id))
+            .ne(want.iter().filter(|id| !carried_ids.contains(*id)));
         // The dashboard's change handle, bumped WITH the write and
         // whatever it costs - a queue change that should survive restart
         // comes through here, so the revision sees it by construction.
@@ -372,7 +400,7 @@ impl Daemon {
             for id in &gone {
                 st.published.remove(id);
             }
-            st.order = want.iter().map(|s| (*s).to_string()).collect();
+            st.order = implied.iter().map(|s| (*s).to_string()).collect();
             st.lines += batch.len();
             st.next_id = next_id;
         };
@@ -469,8 +497,8 @@ impl Daemon {
         // paragraph of the doc comment. Read under the IO lock, which is
         // what orders it against the store that set it.
         if self.save_failed_at.load(Ordering::Relaxed) != 0 {
-            let rows = self.queue_rows();
-            return self.queue_publish_locked(&rows);
+            let (rows, carried) = self.queue_rows();
+            return self.queue_publish_locked(&rows, carried);
         }
         // The row must still be the LIVE BACK of the queue, checked under
         // the IO lock. The add publishes the job and drops `add_lock`
@@ -493,8 +521,8 @@ impl Daemon {
             .back()
             .is_some_and(|b| Arc::ptr_eq(b, job));
         if !at_back {
-            let rows = self.queue_rows();
-            return self.queue_publish_locked(&rows);
+            let (rows, carried) = self.queue_rows();
+            return self.queue_publish_locked(&rows, carried);
         }
         let (id, line) = {
             let g = job.lock_ok();
@@ -533,8 +561,8 @@ impl Daemon {
         // is what carries the compaction and the rewrite rescue, and it
         // is the same statement about disk either way.
         drop(st);
-        let rows = self.queue_rows();
-        self.queue_publish_locked(&rows)
+        let (rows, carried) = self.queue_rows();
+        self.queue_publish_locked(&rows, carried)
     }
 
     /// Append pre-serialized lines and fsync once. Best-effort like the
@@ -689,7 +717,7 @@ impl Daemon {
     /// queue half.
     pub fn queue_compact(&self) -> bool {
         let _g = Self::hold_queue_writes();
-        let rows = self.queue_rows();
+        let (rows, _carried) = self.queue_rows();
         let next_id = self.next_id.load(Ordering::Relaxed);
         let mut st = self.queue_pub.lock_ok();
         st.rewrite_fail_ms = 0;
@@ -1469,6 +1497,96 @@ mod queue_store_tests {
             "an empty store was written over a spool that had none"
         );
         assert!(d.spool.join("queue.json.corrupt").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 30 Nov 2026 sweep A1: a store that exists and will not OPEN never
+    /// falls back to the migration's `queue.json.bak`, and so the start
+    /// after the permissions are fixed replays the real store.
+    ///
+    /// Before the fix the first start recovered the migration-time
+    /// snapshot from the `.bak`, ran it, and wrote it back to
+    /// `queue.json` with a fresh mtime. The second start then found that
+    /// snapshot newer than the untouched store, read it as a rollback
+    /// session and migrated it over `queue.jsonl` - every queue change
+    /// since the migration gone for good.
+    #[cfg(unix)]
+    #[test]
+    fn an_unopenable_store_never_restores_the_migration_bak_over_itself() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp("unopenable");
+        let d = test_daemon(&dir);
+        for id in ["since-a", "since-b"] {
+            d.queue.lock_ok().push_back(row(&d, id));
+        }
+        assert!(d.save_queue());
+        // What a migrated spool carries: no queue.json (retired to
+        // .premigrate) and the migration's byte copy at queue.json.bak.
+        let bak = d.spool.join("queue.json.bak");
+        std::fs::write(
+            &bak,
+            serde_json::to_string_pretty(&json!({
+                "next_id": 5,
+                "queue": [
+                    { "nzo_id": "at-migration", "name": "Old", "nzb_path": "/tmp/m.nzb",
+                      "out_dir": "/tmp/om", "state": "Queued" },
+                ],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let snapshot = d.spool.join("queue.json");
+        assert!(!snapshot.exists());
+        // The store has not moved for a while, which is the ordinary state
+        // of a spool whose daemon could not write it.
+        let store = d.queue_store_path();
+        let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&store)
+            .unwrap()
+            .set_modified(earlier)
+            .unwrap();
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&store).is_ok() {
+            // root reads anything; the fault cannot be staged here.
+            std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+
+        // Boot 1: the store will not open. Empty, as the log says, and the
+        // spool is left exactly as it was.
+        let d1 = test_daemon(&dir);
+        d1.load_queue();
+        let boot1_empty = d1.queue.lock_ok().is_empty();
+        let boot1_wrote_snapshot = snapshot.exists();
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(d1.queue_store_unreadable.load(Ordering::Relaxed));
+        assert!(
+            boot1_empty,
+            "an unopenable store fell back to the migration-time snapshot"
+        );
+        assert!(
+            !boot1_wrote_snapshot,
+            "a queue.json was written that the next start will take for a rollback session"
+        );
+
+        // Boot 2, permissions fixed: the real store, untouched.
+        let d2 = test_daemon(&dir);
+        d2.load_queue();
+        let back: Vec<String> = d2
+            .queue
+            .lock_ok()
+            .iter()
+            .map(|j| j.lock_ok().nzo_id.clone())
+            .collect();
+        assert_eq!(
+            back,
+            ["since-a", "since-b"],
+            "the migration-time snapshot replaced the real queue"
+        );
+        assert_eq!(ids(&stored_queue(&d2)), ["since-a", "since-b"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

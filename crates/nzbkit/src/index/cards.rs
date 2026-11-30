@@ -4,7 +4,7 @@
 
 #![warn(missing_docs)]
 
-use super::query::{fts_match, stem_fold_arm};
+use super::query::{fts_match, like_escape, stem_fold_arm};
 use super::*;
 
 /// Answer to "has anything landed on the wall since I last looked?".
@@ -786,9 +786,19 @@ impl Index {
         };
         if !fts_m.is_empty() {
             let p = bind(&mut params, Box::new(fts_m));
+            // Posted stem OR pre-feed name, exactly as `browse()` asks
+            // it: a release rescued from an obfuscated stem carries its
+            // real name ONLY in `pre_title`, so without this leg the
+            // poster wall and "Group by title" could not find a card the
+            // flat Releases list finds by the same words. Gemini4 AIU-10.
+            let pre = if self.pre_fts {
+                format!(" OR {{}}id IN (SELECT rowid FROM pre_fts WHERE pre_fts MATCH {p})")
+            } else {
+                String::new()
+            };
             let leg = people_leg(&mut params);
             wheres.push(format!(
-                "({{}}id IN (SELECT rowid FROM rel_fts WHERE rel_fts MATCH {p}){leg})"
+                "({{}}id IN (SELECT rowid FROM rel_fts WHERE rel_fts MATCH {p}){pre}{leg})"
             ));
         } else if !q.q.trim().is_empty() {
             // Every term must appear in the stem - but a people match
@@ -797,10 +807,18 @@ impl Index {
             //
             // Unicode fold on both sides (index/fold.rs, TODO 5 phase
             // 2c): `stem_fold_arm`'s second half is spelled in it.
+            //
+            // Each term may also match the pre-feed name, the same arm
+            // `browse()`'s fallback carries (Gemini4 AIU-10).
+            const PS: &str =
+                "REPLACE(REPLACE(REPLACE(LOWER({}pre_title),'.',' '),'_',' '),'-',' ')";
             let mut terms: Vec<String> = Vec::new();
             for term in fold::query(&q.q).split(' ').filter(|t| !t.is_empty()) {
-                let p = bind(&mut params, Box::new(term.to_string()));
-                terms.push(stem_fold_arm("{}", &p));
+                let p = bind(&mut params, Box::new(like_escape(term)));
+                let stem_arm = stem_fold_arm("{}", &p);
+                terms.push(format!(
+                    "({stem_arm} OR ({{}}pre_title <> '' AND {PS} LIKE '%' || {p} || '%' ESCAPE '\\'))"
+                ));
             }
             if !terms.is_empty() {
                 let leg = people_leg(&mut params);
@@ -817,8 +835,8 @@ impl Index {
         // list ("Drama, Comedy"); unenriched cards drop out while a
         // chip is active (their genre is unknown).
         if let Some(g) = q.genre.as_deref().filter(|g| !g.trim().is_empty()) {
-            let p = bind(&mut params, Box::new(g.trim().to_string()));
-            title_wheres.push(format!("t.genres LIKE '%' || {p} || '%'"));
+            let p = bind(&mut params, Box::new(like_escape(g.trim())));
+            title_wheres.push(format!("t.genres LIKE '%' || {p} || '%' ESCAPE '\\'"));
         }
         // Adult titles, when the caller asked for them to be left out.
         //
@@ -2265,6 +2283,87 @@ mod tests {
         // An empty ask is an empty answer and never a query.
         assert!(ix.title_art(&[], false).unwrap().is_empty());
         assert!(ix.title_art(&[String::new()], false).unwrap().is_empty());
+        teardown(&dir, ix);
+    }
+
+    /// Gemini4 AIU-10. A release rescued from an obfuscated stem carries
+    /// its real name only in `pre_title`; `browse()` searches it there
+    /// (pre_fts, and the LIKE fallback), and the card query must too, or
+    /// the poster wall and "Group by title" find nothing the flat list
+    /// finds by the same words. Both arms: FTS, and the no-FTS fallback.
+    ///
+    /// NEGATIVE CONTROL, run: drop the `pre` leg (or the pre_title arm in
+    /// the fallback) and the matching half of this test finds no card.
+    #[test]
+    fn a_card_search_finds_a_release_by_its_pre_feed_name() {
+        let dir = std::env::temp_dir().join(format!("nzbfast-cardpre-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ix = Index::open(&dir.join("index.db")).unwrap();
+        ix.db
+            .execute(
+                "INSERT INTO releases(stem, poster, grp, total_bytes, files, complete,
+                                      first_posted, first_seen, kind, res, title_key, junk,
+                                      adult, pre_title, pre_source)
+                 VALUES('p5cbKvaDJ1Y0PW6DvKCIfztzZ', 'p@p', 'alt.test', 1, 1, 1, 100, 100,
+                        'movie', '1080p', 'm:quietlantern:2026', 0, 0,
+                        'Quiet.Lantern.2026.1080p.WEB.x264-GRP', 'predb')",
+                [],
+            )
+            .unwrap();
+        let q = BrowseQuery {
+            q: "quiet lantern".into(),
+            max_junk: None,
+            limit: 60,
+            desc: true,
+            ..Default::default()
+        };
+        for fts in [true, false] {
+            ix.fts = fts;
+            let (cards, total) = ix
+                .browse_cards(&q, CardSort::Latest, false, false, None)
+                .unwrap();
+            assert_eq!(total, 1, "fts={fts}: the rescued release was not found");
+            assert_eq!(cards[0].title_key, "m:quietlantern:2026");
+        }
+        // Gemini4 AIU-14: a `%` typed into the box is a character to
+        // find, not a wildcard over the whole index. No stem or name
+        // here holds one, so every surface answers nothing. NEGATIVE
+        // CONTROL, run: bind the raw term instead of `like_escape(term)`
+        // and each of these finds the release.
+        for fts in [true, false] {
+            ix.fts = fts;
+            let pct = BrowseQuery {
+                q: "%".into(),
+                ..q.clone()
+            };
+            let (_, total) = ix
+                .browse_cards(&pct, CardSort::Latest, false, false, None)
+                .unwrap();
+            assert_eq!(total, 0, "fts={fts}: '%' matched the cards");
+            assert_eq!(ix.browse(&pct).unwrap().1, 0, "fts={fts}: '%' in browse");
+            assert!(ix.search("%", 10).unwrap().is_empty(), "fts={fts}: search");
+        }
+        // Gemini4 AIU-12: a "word" hide rule reaches the pre-feed name
+        // too, or a rescued release is the one card no word rule can
+        // hide. Both arms again.
+        ix.rule_add("word", "lantern", false).unwrap();
+        let curated = BrowseQuery {
+            curated: true,
+            max_junk: None,
+            limit: 60,
+            desc: true,
+            ..Default::default()
+        };
+        for fts in [true, false] {
+            ix.fts = fts;
+            let (_, total) = ix
+                .browse_cards(&curated, CardSort::Latest, false, false, None)
+                .unwrap();
+            assert_eq!(total, 0, "fts={fts}: the word rule missed the pre_title");
+            let (_, flat) = ix.browse(&curated).unwrap();
+            assert_eq!(flat, 0, "fts={fts}: the flat list kept it");
+        }
         teardown(&dir, ix);
     }
 }

@@ -147,6 +147,14 @@ fn publish_hold(d: &Arc<Daemon>, kind: &str, a: f64, b: f64, fresh: bool) {
     }
 }
 
+/// A free-space probe in flight, and the folder it is measuring, so a
+/// probe parked on a hung mount is not re-awaited after the download
+/// folder moves (B137).
+pub(super) struct DiskProbe {
+    handle: tokio::task::JoinHandle<Option<u64>>,
+    dir: std::path::PathBuf,
+}
+
 /// The M14g guard ladder, run once per pass before anything is picked.
 ///
 /// `None` means the runner must not pick this pass - the hold has already
@@ -166,7 +174,7 @@ pub(super) async fn download_guards(
     lane: &PostprocLane,
     guard_reason: &mut Option<String>,
     ledger: &mut Option<QuotaLedger>,
-    disk_probe: &mut Option<tokio::task::JoinHandle<Option<u64>>>,
+    disk_probe: &mut Option<DiskProbe>,
     server_probe: &mut ServerProbe,
     quick: bool,
 ) -> Option<bool> {
@@ -209,13 +217,47 @@ pub(super) async fn download_guards(
     let min = d.min_free.load(Ordering::Relaxed);
     let mut free_now: Option<u64> = None;
     if min > 0 {
-        let mut probe = disk_probe.take().unwrap_or_else(|| {
-            let out = crate::naming::out_dir(d);
-            tokio::task::spawn_blocking(move || free_bytes(&out))
+        let out = crate::naming::out_dir(d);
+        // A probe parked on a DIFFERENT folder answers a question nobody
+        // is asking any more: the download folder was repointed while it
+        // hung. Start one on the folder in force instead (the parked
+        // thread finishes on its own whenever its mount does).
+        let parked = disk_probe.take().filter(|p| p.dir == out);
+        let mut probe = parked.unwrap_or_else(|| {
+            let dir = out.clone();
+            DiskProbe {
+                handle: tokio::task::spawn_blocking(move || free_bytes(&dir)),
+                dir: out,
+            }
         });
-        match tokio::time::timeout(std::time::Duration::from_secs(2), &mut probe).await {
-            Ok(res) => free_now = res.ok().flatten(),
-            Err(_) => *disk_probe = Some(probe),
+        let timed_out = match tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            &mut probe.handle,
+        )
+        .await
+        {
+            Ok(res) => {
+                free_now = res.ok().flatten();
+                false
+            }
+            Err(_) => {
+                *disk_probe = Some(probe);
+                true
+            }
+        };
+        // A probe STILL RUNNING is "not answered yet", and a disk hold
+        // already in force keeps its last verdict through it - the rule
+        // `ServerProbe::verdict` follows, and says it copied from here.
+        // Treating a slow statfs as "space is fine" released the hold,
+        // picked a job onto a volume last measured under the minimum, and
+        // fired disk.low again on the next answer, once per flap (bug
+        // sweep 18 Nov 2026, B137). The published hold keeps its last
+        // figures; nothing new is said. A probe that ANSWERED "unknown"
+        // (an errored mount, a missing folder) still stands the guard
+        // down, as it always has: holding on that would hold forever.
+        if timed_out && guard_reason.as_deref() == Some("disk") {
+            hold(5).await;
+            return None;
         }
     }
     if min > 0
@@ -967,6 +1009,90 @@ mod runner_block_tests;
 #[cfg(test)]
 mod guard_tests {
     use super::*;
+
+    /// A disk hold in force survives a probe that has not answered yet
+    /// (B137, bug sweep 18 Nov 2026). An ANSWERED "unknown" still stands
+    /// the guard down, as 66c6e4f6ba intended, and a probe parked on a
+    /// folder that is no longer the download folder is replaced.
+    #[tokio::test]
+    async fn a_disk_hold_survives_a_probe_that_does_not_answer() {
+        let dir = std::env::temp_dir().join(format!(
+            "nzbfast-guard-slowprobe-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.json");
+        std::fs::write(&config, r#"{"servers":[{"host":"news.example.invalid"}]}"#).unwrap();
+        let d = crate::testutil::test_daemon(&dir);
+        d.min_free.store(5_000_000_000, Ordering::Relaxed);
+        let lane = PostprocLane::new(d.clone());
+        let out = crate::naming::out_dir(&d);
+        let slow = |dir: std::path::PathBuf| DiskProbe {
+            handle: tokio::task::spawn_blocking(|| {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                Some(1)
+            }),
+            dir,
+        };
+        let unknown = |dir: std::path::PathBuf| DiskProbe {
+            handle: tokio::task::spawn_blocking(|| None),
+            dir,
+        };
+        // A probe that has not answered: the hold stands.
+        publish_hold(&d, "disk", 1.0, 5.0, false);
+        let mut reason = Some("disk".to_string());
+        let mut parked = Some(slow(out.clone()));
+        let verdict = download_guards(
+            &d,
+            &config,
+            &lane,
+            &mut reason,
+            &mut None,
+            &mut parked,
+            &mut ServerProbe::default(),
+            true,
+        )
+        .await;
+        assert_eq!(verdict, None, "the held guard was released by a slow probe");
+        assert_eq!(reason.as_deref(), Some("disk"));
+        assert!(d.queue_hold.lock_ok().is_some(), "the banner came down");
+        assert!(parked.is_some(), "the slow probe is kept, not stacked");
+        if let Some(p) = parked {
+            p.handle.abort();
+        }
+        // A minimum any real folder clears, so the replacement probe in
+        // the last case answers "enough" whatever this box has free.
+        d.min_free.store(1, Ordering::Relaxed);
+        // Controls: a probe that ANSWERED unknown stands the guard down
+        // as it always has, held or not, and so does one parked on a
+        // folder that is no longer the download folder (it is replaced
+        // by a probe of the real one, which answers).
+        for (case, probe, held) in [
+            ("unknown, held", unknown(out.clone()), true),
+            ("unknown, not held", unknown(out.clone()), false),
+            ("parked elsewhere", slow(dir.join("old-folder")), true),
+        ] {
+            let mut reason = held.then(|| "disk".to_string());
+            let verdict = download_guards(
+                &d,
+                &config,
+                &lane,
+                &mut reason,
+                &mut None,
+                &mut Some(probe),
+                &mut ServerProbe::default(),
+                true,
+            )
+            .await;
+            assert!(
+                verdict.is_some(),
+                "{case}: must not hold on an unknown answer"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Gemini 14 Oct sweep M14: a disk hold that lifts while the queue
     /// is PAUSED clears. `only_force` carried both the user's pause and

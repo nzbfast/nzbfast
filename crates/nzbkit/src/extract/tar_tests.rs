@@ -480,3 +480,123 @@ fn an_obfuscated_tar_attaches_on_its_magic() {
     assert_eq!(dir_files(&dir), vec!["a.bin".to_string()]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// N-UNP-07 (19 Nov 2026 Neon sweep), the tar twin of B047: the tar
+/// chase sizes its closed frontier from the slot's size, so a bare
+/// false-low `=ybegin size=` on the head (the random-size poster) used
+/// to attach at the lie and clip every span past it in silence - the
+/// second member came out short and a demote materialized a truncated
+/// `.tar`. The head now parks until the size is trusted, as zip's and
+/// 7z's do.
+/// NEGATIVE CONTROL, run: without `tar_awaits_size` the head attaches
+/// at 4,096 bytes and `b.bin` never lands whole.
+#[test]
+fn tar_false_low_head_claim_parks_until_the_size_is_trusted() {
+    let a = payload(180_000, 192);
+    let b = payload(60_000, 193);
+    let arch = two_file_tar(&a, &b);
+    let art = 7000usize;
+    let n_arts = arch.len().div_ceil(art);
+    for (t, order) in [(0..n_arts).collect::<Vec<_>>(), (0..n_arts).rev().collect()]
+        .iter()
+        .enumerate()
+    {
+        let dir = tmpdir(&format!("nunp07-tar-lie{t}"));
+        let ex = Arc::new(Extractor::new(&dir, 1, true));
+        ex.anchor();
+        for (k, &i) in order.iter().enumerate() {
+            let s = i * art;
+            let e = (s + art).min(arch.len());
+            // A different false claim on every article; the head's is
+            // 4,096 - a tar's worth of header, far short of the archive.
+            let lie = if i == 0 {
+                4_096
+            } else {
+                5_000 + ((i * 7_919) % 200_000) as u64
+            };
+            assert_ne!(lie, arch.len() as u64);
+            if k + 1 == n_arts {
+                ex.corroborate_size(0, arch.len() as u64).unwrap();
+            }
+            ex.write(0, "release.tar", lie, s as u64, &arch[s..e])
+                .unwrap();
+            if i == 0 {
+                let g = ex.inner.lock().unwrap();
+                assert!(
+                    !matches!(g.slots[0].mode, SlotMode::SevenZ) || k + 1 == n_arts,
+                    "order {t}: the tar chase attached on a bare claim"
+                );
+            }
+        }
+        let rep = ex.finish().unwrap();
+        assert!(rep.fallbacks.is_empty(), "order {t}: {:?}", rep.fallbacks);
+        assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), a, "order {t}");
+        assert!(
+            std::fs::read(dir.join("b.bin")).unwrap() == b,
+            "order {t}: b.bin truncated"
+        );
+        assert_eq!(
+            dir_files(&dir),
+            vec!["a.bin".to_string(), "b.bin".to_string()],
+            "order {t}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// N-UNP-09 (19 Nov 2026 Neon sweep): two ARTICLES that disagree about
+/// a range of a chased container. The bytes land in the frontier
+/// buffer, not a file, so `slot_had_rewrite` and
+/// `slot_had_conflicting_rewrite` - which settle reads to force a
+/// read-back, or to refuse a PAR2-less post that contradicts itself -
+/// found no writer to ask and answered "no"; and a disagreement ahead
+/// of the decode was overwritten in silence, the chase carrying on over
+/// bytes the verifier may have vouched from the other copy. Now the
+/// chase forfeits on the spot and the range is latched on the slot.
+/// NEGATIVE CONTROL, run: without the latch both answers are "no" and
+/// the chase one-passes over the contradiction.
+#[test]
+fn disagreeing_articles_on_a_chased_tar_forfeit_and_are_reported() {
+    let a = payload(180_000, 194);
+    let b = payload(60_000, 195);
+    let arch = two_file_tar(&a, &b);
+    let art = 7000usize;
+    let n_arts = arch.len().div_ceil(art);
+    let len = arch.len() as u64;
+    let dir = tmpdir("nunp09-tar-conflict");
+    let ex = Arc::new(Extractor::new(&dir, 1, true));
+    ex.anchor();
+    let span = |i: usize| (i * art, ((i + 1) * art).min(arch.len()));
+    for i in 0..3 {
+        let (s, e) = span(i);
+        ex.write(0, "release.tar", len, s as u64, &arch[s..e])
+            .unwrap();
+    }
+    assert!(
+        matches!(ex.inner.lock().unwrap().slots[0].mode, SlotMode::SevenZ),
+        "fixture: the tar should be chased by now"
+    );
+    // A corrupt copy of article 6 arrives well ahead of the decode
+    // (which cannot pass article 3 yet), then the genuine stream.
+    let (s6, e6) = span(6);
+    let mut bad = arch[s6..e6].to_vec();
+    bad[100] ^= 0x5A;
+    ex.write(0, "release.tar", len, s6 as u64, &bad).unwrap();
+    for i in 3..n_arts {
+        let (s, e) = span(i);
+        ex.write(0, "release.tar", len, s as u64, &arch[s..e])
+            .unwrap();
+    }
+    assert!(ex.slot_had_rewrite(0), "the read-back must be forced");
+    let hit = ex.slot_had_conflicting_rewrite(0);
+    assert!(
+        hit.is_some_and(|(off, l)| off <= s6 as u64 + 100 && s6 as u64 + 100 < off + l),
+        "the contradiction must be reported over its range: {hit:?}"
+    );
+    let rep = ex.finish().unwrap();
+    assert!(
+        !rep.fallbacks.is_empty(),
+        "a chase over contradicting articles must not one-pass"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

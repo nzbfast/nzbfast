@@ -32,9 +32,9 @@ struct BlockMapView: View {
                 Canvas { context, size in
                     draw(context: context, size: size)
                 }
-                .onAppear { mergedColumns = columns(for: geo.size.width) }
+                .onAppear { viewWidth = geo.size.width }
                 .onChange(of: geo.size.width) { _, width in
-                    mergedColumns = columns(for: width)
+                    viewWidth = width
                 }
                 .onContinuousHover { phase in
                     switch phase {
@@ -86,9 +86,13 @@ struct BlockMapView: View {
     // MARK: - Drawing
 
     private func columns(for width: CGFloat) -> Int {
-        guard !states.isEmpty else { return 0 }
+        Self.columns(blocks: states.count, width: width)
+    }
+
+    static func columns(blocks: Int, width: CGFloat) -> Int {
+        guard blocks > 0 else { return 0 }
         let byWidth = max(1, Int(width / T.sizeBlockCellMin))
-        return min(states.count, byWidth)
+        return min(blocks, byWidth)
     }
 
     private var isMerged: Bool { states.count > Int(T.sizeBlockMergeThreshold) }
@@ -312,18 +316,28 @@ struct BlockMapView: View {
         return counts
     }
 
-    /// Columns the last draw used, so the merged note can name the real
-    /// number of blocks a cell covers rather than a guess.
-    @State private var mergedColumns: Int = 0
+    /// The map's width, as the GeometryReader last reported it.
+    ///
+    /// The WIDTH is kept and the column count derived from it on every pass,
+    /// rather than the column count kept. A kept count was set on appear and
+    /// on a resize only, and a verify mounts this view while its survey is
+    /// still pending - no blocks, so zero columns - so when ten thousand
+    /// blocks arrived without a resize the count stayed zero and the note
+    /// never showed; a set switched for a bigger one kept the smaller count
+    /// (19 Nov 2026 sweep, N-APP-20).
+    @State private var viewWidth: CGFloat = 0
 
-    /// Present only once the column count is known. `mergedColumns` is a
-    /// @State that onAppear fills in, so it is zero on the first pass, and the
-    /// old arithmetic turned that zero into a per-cell figure equal to the
-    /// TOTAL block count. Absent beats wrong: the note appears on the next pass.
+    /// Present only once the width is known: zero on the very first pass,
+    /// before onAppear, and the old arithmetic turned a zero into a per-cell
+    /// figure equal to the TOTAL block count. Absent beats wrong.
     private var mergedNote: String? {
-        guard isMerged,
-              let per = BlockMapRule.blocksPerCell(blocks: states.count,
-                                                   columns: mergedColumns)
+        Self.mergedNote(blocks: states.count, width: viewWidth)
+    }
+
+    static func mergedNote(blocks: Int, width: CGFloat) -> String? {
+        guard width > 0, blocks > Int(T.sizeBlockMergeThreshold),
+              let per = BlockMapRule.blocksPerCell(blocks: blocks,
+                                                   columns: columns(blocks: blocks, width: width))
         else { return nil }
         return S.verifyMapMergedNote(per: Fmt.count(per))
     }

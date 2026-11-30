@@ -148,6 +148,8 @@ Options: (create)
   -u       : Uniform recovery file sizes (default is variable)
   -l       : Limit size of recovery files (don't use both -u and -l)
   -n<n>    : Number of recovery files (max {maxn}) (don't use both -n and -l)
+             With -n or -u, more files are written when one file's recovery
+             data would not fit in the memory limit, and a line says so
   -R       : Recurse into subdirectories
              (Be aware of wildcard shell expansion)
   --no-clobber

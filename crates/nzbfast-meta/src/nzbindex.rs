@@ -143,7 +143,9 @@ pub fn probe_url(cfg: &IndexerConfig) -> String {
     u
 }
 
-/// Append `&key=` when the entry has one.
+/// Append the `key=` query parameter when the entry has one, opening the
+/// query string with `?` when the URL has none yet ([`download_url`]
+/// does not) and joining it with `&` otherwise.
 ///
 /// Their docs say every request wants a key "to identify your
 /// application and to allow more requests per second", and the site
@@ -158,7 +160,8 @@ pub fn probe_url(cfg: &IndexerConfig) -> String {
 fn push_key(u: &mut String, cfg: &IndexerConfig) {
     let k = cfg.apikey.trim();
     if !k.is_empty() {
-        u.push_str(&format!("&key={}", urlenc(k)));
+        let sep = if u.contains('?') { '&' } else { '?' };
+        u.push_str(&format!("{sep}key={}", urlenc(k)));
     }
 }
 

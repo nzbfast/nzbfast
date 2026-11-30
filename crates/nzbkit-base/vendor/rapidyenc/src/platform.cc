@@ -21,8 +21,12 @@
 bool RapidYenc::cpu_supports_neon() {
 # if defined(AT_HWCAP)
 #  if defined(__FreeBSD__) || defined(__OpenBSD__)
-	unsigned long supported;
-	elf_aux_info(AT_HWCAP, &supported, sizeof(supported));
+	// nzbfast: zero-initialised and checked (VENDOR.txt, Gemini4 sweep
+	// VC-21) - a failed elf_aux_info left the stack garbage as the
+	// feature mask.
+	unsigned long supported = 0;
+	if(elf_aux_info(AT_HWCAP, &supported, sizeof(supported)) != 0)
+		supported = 0;
 #   ifdef __aarch64__
 	return supported & HWCAP_ASIMD;
 #   else
@@ -200,9 +204,11 @@ int RapidYenc::cpu_supports_crc_isa() {
 # endif
 bool RapidYenc::cpu_supports_rvv() {
 # if defined(AT_HWCAP)
-	unsigned long ret;
+	unsigned long ret = 0;
 #  if defined(__FreeBSD__) || defined(__OpenBSD__)
-	elf_aux_info(AT_HWCAP, &ret, sizeof(ret));
+	// nzbfast: checked, see cpu_supports_neon (VC-21).
+	if(elf_aux_info(AT_HWCAP, &ret, sizeof(ret)) != 0)
+		ret = 0;
 #  else
 	ret = getauxval(AT_HWCAP);
 #  endif

@@ -201,7 +201,36 @@ pub fn origin_hdr(req: &tiny_http::Request) -> Option<String> {
 /// browser PAGE may READ, it is not the authentication layer. Narrowing
 /// it on security grounds would reintroduce exactly the breakage the
 /// issue reports.
+///
+/// That premise holds only while a key EXISTS. On a keyless install with
+/// no dashboard login (`NZBFAST_OPEN=1`, or a legacy pre-key install)
+/// every caller is fully authorised by having sent nothing, so `*` would
+/// let any web page the owner visits READ the whole API cross-origin -
+/// `server_secret`'s provider password, `backup_export`, the queue. See
+/// [`cors_allow_for`], which withholds the wildcard in exactly that
+/// state (20 Nov 2026 sweep, api-http-2).
 pub const CORS_DEFAULT: &str = "*";
+
+/// The `cors_origin` value [`cors_headers`] should actually honour for a
+/// request, given whether the install is open to ANY caller.
+///
+/// `keyless_open` is true when neither the API key nor the NZB key is
+/// configured and no dashboard login is either - the state in which a
+/// request is authorised only because the install is keyless. There the
+/// wildcard is withheld (answered as if `cors_origin` were empty): no
+/// credential travels with the request, so `*` would turn the accepted
+/// blind-CSRF exposure of keyless mode into a cross-origin READ of
+/// everything. An explicit origin LIST is still honoured - the owner
+/// named those origins - so a browser extension on a keyless install can
+/// be let back in by listing its origin. A keyed install is answered
+/// exactly as before, whatever the request presented.
+pub fn cors_allow_for(allow: &str, keyless_open: bool) -> &str {
+    if keyless_open && allow.trim() == "*" {
+        ""
+    } else {
+        allow
+    }
+}
 
 /// The `Access-Control-*` headers the SAB-compatible API answers with.
 ///
@@ -470,14 +499,10 @@ pub fn multipart_fields(body: &[u8], boundary: &str) -> Vec<(String, String)> {
 
 /// Minimal magic-number sniff for user-supplied poster bytes (M21
 /// wall_art): JPEG / PNG / GIF / WebP. Anything else is refused before
-/// it can land in the art cache.
+/// it can land in the art cache. One copy, in nzbfast-meta, because the
+/// fetched-art path there needs the same sniff (Gemini4 AIU-16).
 #[cfg(feature = "indexer")]
-pub fn looks_image(b: &[u8]) -> bool {
-    b.starts_with(&[0xFF, 0xD8, 0xFF])
-        || b.starts_with(&[0x89, b'P', b'N', b'G'])
-        || b.starts_with(b"GIF8")
-        || (b.len() >= 12 && b.starts_with(b"RIFF") && &b[8..12] == b"WEBP")
-}
+pub use nzbfast_meta::wall::looks_image;
 
 /// Split `hay` on `needle`, calling `f` with each segment; stops early
 /// when `f` returns false.

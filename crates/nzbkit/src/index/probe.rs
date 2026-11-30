@@ -54,6 +54,22 @@ pub(crate) fn probe7z_pick_sql_unpinned() -> String {
     probe7z_pick_sql_with("")
 }
 
+/// The archive-family test both the pick and the `eligible` readout
+/// apply: the release carries a file the prober can open. ONE copy, so
+/// a widening of the family reaches the readout too - the RAR arm
+/// (2e40a67912) widened only the pick's hand-written copy, and the
+/// readout went on counting 7z alone while the lane probed a RAR band
+/// of ~19.7k rows (bug sweep 18 Nov 2026, B065).
+fn probe7z_archive_exists_sql() -> &'static str {
+    "EXISTS (SELECT 1 FROM files f
+              WHERE f.release_id=releases.id
+                AND (lower(f.filename) GLOB '*.7z'
+                  OR lower(f.filename) GLOB '*.7z.[0-9][0-9][0-9]'
+                  OR lower(f.filename) GLOB '*.7z.[0-9][0-9][0-9][0-9]'
+                  OR lower(f.filename) GLOB '*.rar'
+                  OR lower(f.filename) GLOB '*.r[0-9][0-9]'))"
+}
+
 fn probe7z_pick_sql_with(pin: &str) -> String {
     format!(
         "SELECT id, stem, total_bytes FROM releases {pin}
@@ -61,15 +77,10 @@ fn probe7z_pick_sql_with(pin: &str) -> String {
             AND probe_tries<?3
             AND probe_at<=?1
             AND enc_class<>?4
-            AND EXISTS (SELECT 1 FROM files f
-                         WHERE f.release_id=releases.id
-                           AND (lower(f.filename) GLOB '*.7z'
-                             OR lower(f.filename) GLOB '*.7z.[0-9][0-9][0-9]'
-                             OR lower(f.filename) GLOB '*.7z.[0-9][0-9][0-9][0-9]'
-                             OR lower(f.filename) GLOB '*.rar'
-                             OR lower(f.filename) GLOB '*.r[0-9][0-9]'))
+            AND {}
           ORDER BY first_posted DESC LIMIT ?2",
-        probe7z_band_sql()
+        probe7z_band_sql(),
+        probe7z_archive_exists_sql()
     )
 }
 
@@ -389,17 +400,18 @@ impl Index {
             "yesterday": read(format!("probe7z_day:{}", day - 1)),
             "total": read("probe7z_total".to_string()),
             // How much of the band is still ahead of the prober. The
-            // pick's own filters, minus the rotation gates.
+            // pick's own SQL filters, built from the same two pieces,
+            // minus the rotation gate (`probe_at`). It does not apply
+            // the pick's post-SQL `stem_is_a_name` screen, so it can
+            // read a little high on that axis.
             "eligible": self.db.query_row(
-                "SELECT COUNT(*) FROM releases
-                  WHERE junk>=70 AND pre_title='' AND files>=2
-                    AND total_bytes>=?1 AND probe_tries<?2 AND enc_class<>?3
-                    AND EXISTS (SELECT 1 FROM files f
-                                 WHERE f.release_id=releases.id
-                                   AND (lower(f.filename) GLOB '*.7z'
-                                     OR lower(f.filename) GLOB '*.7z.[0-9][0-9][0-9]'
-                                     OR lower(f.filename) GLOB '*.7z.[0-9][0-9][0-9][0-9]'))",
-                rusqlite::params![PROBE7Z_MIN_BYTES, PROBE7Z_GIVE_UP, super::ENC_CLASS],
+                &format!(
+                    "SELECT COUNT(*) FROM releases
+                      WHERE {} AND probe_tries<?1 AND enc_class<>?2 AND {}",
+                    probe7z_band_sql(),
+                    probe7z_archive_exists_sql()
+                ),
+                rusqlite::params![PROBE7Z_GIVE_UP, super::ENC_CLASS],
                 |r| r.get::<_, i64>(0),
             ).optional().ok().flatten(),
             // What the terminal classification has taken off the table
@@ -413,8 +425,20 @@ impl Index {
 /// component with a media extension stripped, refused when the result
 /// is empty or itself an obfuscated blob. Shared with the pesto rung -
 /// a PAR2 FileDesc name is an uploader string exactly like a 7z entry.
+///
+/// Also refused: anything [`super::Index::record_name_claim`] would
+/// reject (a hidden-file basename, over 255 characters, nothing left
+/// once sanitised). The pesto rung files its title in `par_hashes` at
+/// the strongest tier BEFORE the claim is argued, so a title that only
+/// the claims layer refuses was poisoning the repost table and then
+/// retiring a proven set as `junkname` (19 Nov 2026 sweep N-IDX-04;
+/// `nameprobe` strips the same things before its own callers).
 pub(super) fn probed_title(inner: &str) -> Option<String> {
-    let base = inner.trim();
+    let base = inner.trim().rsplit(['/', '\\']).next().unwrap_or("");
+    let base = base.trim();
+    if base.starts_with('.') || base.chars().count() > 255 || base.chars().any(char::is_control) {
+        return None;
+    }
     let title = match base.rsplit_once('.') {
         // At least one letter: an all-digit tail is not an extension,
         // it is the year of an extensionless "Some.Movie.2024" - the
@@ -430,7 +454,10 @@ pub(super) fn probed_title(inner: &str) -> Option<String> {
         _ => base,
     };
     let title = title.trim();
-    if title.is_empty() || crate::release::looks_obfuscated(title) {
+    if title.is_empty()
+        || crate::release::looks_obfuscated(title)
+        || crate::release::sanitize_name(title).is_empty()
+    {
         return None;
     }
     Some(title.to_string())
@@ -842,6 +869,25 @@ mod tests {
             probed_title("Show.S01E01.720p.x264-GRP").as_deref(),
             Some("Show.S01E01.720p.x264-GRP")
         );
+        // "The final path component", as promised: a PAR2 FileDesc or a
+        // 7z entry can carry a directory (N-IDX-04).
+        for inner in [
+            "Dir/Show.S01E01.720p.x264-GRP.mkv",
+            "a/b\\Show.S01E01.720p.x264-GRP.mkv",
+            " Dir/Show.S01E01.720p.x264-GRP.mkv ",
+        ] {
+            assert_eq!(
+                probed_title(inner).as_deref(),
+                Some("Show.S01E01.720p.x264-GRP"),
+                "{inner}"
+            );
+        }
+        // What the claims layer would reject anyway is refused HERE, so
+        // it never reaches `par_hashes` first: a hidden-file basename, a
+        // trailing slash, and a name with nothing left once sanitised.
+        assert_eq!(probed_title("Dir/.Show.S01E01.720p.x264-GRP.mkv"), None);
+        assert_eq!(probed_title("Show.S01E01.720p.x264-GRP/"), None);
+        assert_eq!(probed_title(&"x".repeat(300)), None);
     }
 
     /// A RAR-recovered inner name is body-derived truth and goes in
@@ -915,6 +961,37 @@ mod tests {
                 .unwrap(),
             None
         );
+        teardown(&d, ix);
+    }
+
+    /// `eligible` counts the band the pick actually walks, RAR arm
+    /// included (B065, bug sweep 18 Nov 2026).
+    #[test]
+    fn eligible_counts_the_rar_rows_the_pick_selects() {
+        let d = dir("eligible-rar");
+        let mut ix = open(&d);
+        seed_release(
+            &mut ix,
+            "Xq7Kp2Lm9Vb4",
+            &[
+                ("v.part01.rar", 400_000_000, &["e1@x"]),
+                ("v.part02.rar", 100_000_000, &["e2@x"]),
+            ],
+            500_000_000,
+            90,
+        );
+        // Out of band: too small to probe.
+        seed_release(
+            &mut ix,
+            "Yw3Rt8Nc5Hj1",
+            &[
+                ("w.part01.rar", 1_000, &["e3@x"]),
+                ("w.part02.rar", 1_000, &["e4@x"]),
+            ],
+            2_000,
+            90,
+        );
+        assert_eq!(ix.probe7z_stats(1_000)["eligible"], 1);
         teardown(&d, ix);
     }
 

@@ -22,7 +22,9 @@ public sealed partial class ChecksumsPage : UserControl
         Localise();
         shell.Checksums.PropertyChanged += (_, _) => Sync();
         shell.Checksums.Sources.CollectionChanged += (_, _) => Sync();
-        shell.Checksums.Rows.CollectionChanged += (_, _) => Sync();
+        // No Rows.CollectionChanged handler: the list binds to Rows itself, and
+        // Apply raises every property Sync reads. A handler here ran Sync once
+        // per row on every reset (N-APP-09).
         Sync();
     }
 
@@ -172,7 +174,12 @@ public sealed partial class ChecksumsPage : UserControl
     private void OnCreate(object sender, RoutedEventArgs e)
     {
         Vm.CreateCommand.Execute(null);
-        _shell!.Progress.Open(Vm.JobId);
+
+        // A refused submit answers -1, and a sheet opened on it sat blank (N-APP-24).
+        if (Vm.JobId >= 0)
+        {
+            _shell!.Progress.Open(Vm.JobId);
+        }
     }
 
     private void OnVerifyAgain(object sender, RoutedEventArgs e) => Vm.VerifyAgainCommand.Execute(null);

@@ -78,8 +78,8 @@ impl Daemon {
         // actually change it - park, delete, retry, recategorize, the
         // unlock/mover bookkeeping - so an unlimited history stops
         // costing every queue mutation an O(all-time) rewrite.
-        let rows = self.queue_rows();
-        self.queue_publish_locked(&rows)
+        let (rows, carried) = self.queue_rows();
+        self.queue_publish_locked(&rows, carried)
     }
 
     /// Coalesced [`save_queue`](Self::save_queue) for the per-completion
@@ -199,7 +199,21 @@ impl Daemon {
         // A torn/corrupt file falls back to the .bak of the last good
         // parse - never "start empty" and let the next save_queue make
         // the loss permanent.
-        let (v, mut legacy_hist) = match store_wins_on_mtime {
+        //
+        // ...EXCEPT over a store that exists and will not open, where the
+        // legacy snapshot is not read at all (30 Nov 2026 sweep A1). With
+        // `queue.json` retired to `.premigrate`, `load_json_with_backup`
+        // recovers the MIGRATION-TIME queue from `queue.json.bak` and
+        // writes it back to `queue.json` with a fresh mtime. That ran a
+        // stale queue under a log line promising an empty one, and on
+        // the next start - permissions fixed, the store untouched since -
+        // the rewritten snapshot was newer than the store, so
+        // `legacy_snapshot_outlives_store` called it a rollback session
+        // and migrated it OVER the real store, losing every queue change
+        // since the migration for good. Reading nothing here keeps the
+        // spool exactly as it was, so the next start compares the same
+        // two files it would have compared before this one.
+        let (v, mut legacy_hist) = match store_wins_on_mtime || store_unreadable {
             true => (None, Vec::new()),
             false => match crate::persist::load_json_with_backup(&path) {
                 Some(v) => {
@@ -257,7 +271,10 @@ impl Daemon {
                 self.queue_store_path().display()
             );
         }
-        let (jsonl_arr, jsonl_next_id) = if store_is_authority {
+        // An unopenable store is still the authority - nothing else is
+        // read in its place - but replaying it would only fail the same
+        // open again and log the same error twice.
+        let (jsonl_arr, jsonl_next_id) = if store_is_authority && !store_unreadable {
             self.queue_replay()
         } else {
             (Vec::new(), None)

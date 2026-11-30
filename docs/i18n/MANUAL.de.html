@@ -784,14 +784,16 @@ startet, wenn du sie zum ersten Mal öffnest.</li>
 </ul>
 <div class="note"><b>Player-Hinweis</b>VLC, IINA, mpv und Infuse öffnen alle
 <code>/stream</code>-URLs. Zum Prüfen von einer anderen Maschine nimm die LAN-Adresse
-deiner Maschine statt <code>localhost</code>.</div>
+deiner Maschine statt <code>localhost</code>.
+Mit gesetzter Dashboard-Anmeldung öffnet eine von Hand eingetippte nackte Adresse nicht: gib dem Player die Playlist oder Verweisdatei, die die App ausgibt; sie trägt das Token des Jobs.</div>
 <div class="note"><b>Auth-Hinweis</b>Mit gesetztem API-Key verlangt das Öffnen eines
 geparkten Bibliothekseintrags über <code>/stream/&lt;id&gt;</code> ein Pro-Job-Token
 (<code>?t=…</code>) - Player können keine API-Keys mitschicken, also betten die
 <code>/m3u</code>-Übergabe und der <code>.strm</code>-Verweis es für dich ein; das
 Ausstellen (<code>/m3u</code>) verlangt den Key. Das reine Byte-Ausliefern eines
 schon aktiven Downloads bleibt offen, und Installationen ohne Key verhalten sich wie
-bisher.</div>
+bisher.
+Mit gesetzter Dashboard-Anmeldung ist es nicht offen: jede <code>/stream</code>-Anfrage braucht den Key, das Token des Jobs oder einen angemeldeten Browser. Die Übergaben oben tragen das Token schon, auch die Playlist für den gerade laufenden Download, Player funktionieren also weiter.</div>
 
 <p><b>Einen Ordner lange nach dem Download prüfen.</b> Jeder Download weist für
 jede geholte Datei eine Prüfsumme nach, und die <code>.par2</code>-Dateien, die
@@ -822,7 +824,7 @@ jeden Server in den Pool holen oder aus ihm herausnehmen. Jeder Server hat:</p>
 <div class="tblwrap"><table>
 <tr><th>Feld</th><th>Hinweise</th></tr>
 <tr><td>Host / Port</td><td>Nimm den SSL-Port <b>563</b>. TLS kostet nichts Messbares - nzbfast verschlüsselt immer.</td></tr>
-<tr><td>Benutzername / Passwort</td><td>Lokal in <code>config.local.json</code> gespeichert, nie zurück an den Browser gezeigt. Das Passwort beim Bearbeiten leer lassen behält das gespeicherte. Passwörter werden <a href="#passwords">auf der Platte verschleiert, nicht verschlüsselt</a>.</td></tr>
+<tr><td>Benutzername / Passwort</td><td>Lokal in <code>config.local.json</code> gespeichert, nie zurück an den Browser gezeigt. Das Passwort beim Bearbeiten leer lassen behält das gespeicherte, außer du änderst Host oder Port: dann wird es nicht übernommen, und du gibst es erneut ein. Passwörter werden <a href="#passwords">auf der Platte verschleiert, nicht verschlüsselt</a>.</td></tr>
 <tr><td>Verbindungen</td><td>Gleichzeitige Verbindungen pro Server. Nutz <b>Verbindungs-Tuning</b> (<a href="#performance">§14</a>), um den Sweet Spot jedes Providers zu finden, statt einfach hoch zu raten.</td></tr>
 <tr><td>Level (Tier)</td><td>0 = primär; höhere Level sind Fill-Server und werden nur nach Artikeln gefragt, die alle niedrigeren Level verpasst haben. Flatrate-Konten auf 0, Block-Konten auf 1+.</td></tr>
 <tr><td>Blockgröße (GB)</td><td>Für Block-Konten (Bezahlung pro GB): nzbfast zählt die Lebenszeitnutzung dagegen und lässt den Server aus, sobald der Block aufgebraucht ist (Warnung bei 85 %).</td></tr>
@@ -1085,7 +1087,7 @@ auch sie fragen kann. Was die Funktion tut und wie man damit sucht, steht in
 <tr><th>Feld</th><th>Was es tut</th></tr>
 <tr><td>Name</td><td>Ein Etikett deiner Wahl, und die Identität, unter der die Tageszähler und Grenzen geführt werden. Eine Zeile umzubenennen beginnt einen neuen Eintrag, also gib den Schlüssel neu ein.</td></tr>
 <tr><td>API-Adresse</td><td>Die API-Adresse der Seite. Ihre normale Webadresse genügt; ein Prowlarr- oder NZBHydra2-Eintrag sieht aus wie <code>http://host:9696/1/api</code>.</td></tr>
-<tr><td>API-Schlüssel</td><td>Von deiner Kontoseite auf dieser Seite. Bleibt auf dieser Maschine, geht nur an die Seite, der er gehört, wird nie wieder angezeigt und nie ins Log geschrieben. Leer lassen behält den gespeicherten.</td></tr>
+<tr><td>API-Schlüssel</td><td>Von deiner Kontoseite auf dieser Seite. Bleibt auf dieser Maschine, geht nur an die Seite, der er gehört, wird nie wieder angezeigt und nie ins Log geschrieben. Leer lassen behält den gespeicherten, solange die Adresse auf derselben Website bleibt; zeigt sie auf eine andere Website, gib den Schlüssel erneut ein.</td></tr>
 <tr><td>Suchen pro Tag</td><td>Wie viele Suchen dieses Konto pro Tag ausgeben darf. 0 = unbegrenzt, und die Vorgabe.</td></tr>
 <tr><td>Downloads pro Tag</td><td>Wie viele Grabs es pro Tag ausgeben darf. 0 = unbegrenzt. Beide Zähler starten um Mitternacht UTC neu.</td></tr>
 <tr><td>an, Testen</td><td><b>an</b> ist es, was eine Zeile durchsuchbar macht; nimm den Haken weg, um ein Konto zu behalten, ohne es zu nutzen. <b>Testen</b> fragt die Seite, was sie unterstützt, und zeigt die Antwort oder den Fehler an Ort und Stelle.</td></tr>

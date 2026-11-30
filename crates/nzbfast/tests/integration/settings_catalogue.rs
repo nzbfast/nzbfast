@@ -2068,7 +2068,9 @@ fn address_family_round_trips_and_clears() {
 /// string that may end in a proxy password, so the editor edits it as
 /// three fields - and this pins the property that makes that safe: the
 /// password is never echoed, and a blank password box keeps the stored
-/// one instead of wiping it, exactly like the server password beside it.
+/// one instead of wiping it, exactly like the server password beside it
+/// (and, like it since the 30 Nov 2026 Q5 ruling, only for the address
+/// it was saved for).
 #[test]
 fn socks5_and_bind_ip_round_trip_without_echoing_the_proxy_password() {
     let dir = scratch("socksbind");
@@ -2113,20 +2115,48 @@ fn socks5_and_bind_ip_round_trip_without_echoing_the_proxy_password() {
     );
 
     // The editor round-trip: a blank password box (the UI never receives
-    // the stored one, so it always posts blank) must not wipe it.
+    // the stored one, so it always posts blank) must not wipe it - while
+    // the proxy address is the one it was saved for.
     let again = http_post(
+        d.port,
+        "/api?mode=server_save&output=json",
+        r#"{"index":0,"server":{"host":"news.routed.example","port":563,"connections":8,
+            "bind_ip":"192.168.1.50","socks5":"127.0.0.1:1080",
+            "socks5_user":"pxu","socks5_pass":""}}"#,
+    );
+    assert!(again.contains("\"status\":true"), "resave failed: {again}");
+    assert!(
+        again.contains("\"secrets_not_kept\":[]"),
+        "nothing to retype: {again}"
+    );
+    let disk = std::fs::read_to_string(dir.join("config.json")).unwrap();
+    assert!(
+        disk.contains("pxu:pxsecret@127.0.0.1:1080"),
+        "a blank password box keeps the stored password: {disk}"
+    );
+
+    // Q5 (owner ruling, 30 Nov 2026, sweep item 54): a MOVED proxy does
+    // not inherit the credential. The password was given to the proxy at
+    // :1080; a blank box over :1081 stores none, keeps the user name, and
+    // the answer names what the user has to type again.
+    let moved = http_post(
         d.port,
         "/api?mode=server_save&output=json",
         r#"{"index":0,"server":{"host":"news.routed.example","port":563,"connections":8,
             "bind_ip":"192.168.1.50","socks5":"127.0.0.1:1081",
             "socks5_user":"pxu","socks5_pass":""}}"#,
     );
-    assert!(again.contains("\"status\":true"), "resave failed: {again}");
+    assert!(moved.contains("\"status\":true"), "resave failed: {moved}");
+    assert!(
+        moved.contains("\"secrets_not_kept\":[\"proxy_password\"]"),
+        "the save must say the proxy password was not kept: {moved}"
+    );
     let disk = std::fs::read_to_string(dir.join("config.json")).unwrap();
     assert!(
-        disk.contains("pxu:pxsecret@127.0.0.1:1081"),
-        "a blank password box keeps the stored password: {disk}"
+        !disk.contains("pxsecret") && disk.contains("pxu:@127.0.0.1:1081"),
+        "a moved proxy stores no password: {disk}"
     );
+    assert_eq!(srv(d.port)["has_socks5_pass"], false);
 
     // Clearing the user name removes the whole credential - the stored
     // password must not survive the user it belonged to.
@@ -2264,15 +2294,18 @@ fn http_proxy_round_trips_and_the_kill_switch_state_is_echoed() {
     assert!(!disk().contains("127.0.0.1:1080"), "{}", disk());
 
     // Switch to SOCKS5 with the password box blank: the credential moves
-    // with it, and the HTTP spec is gone.
+    // with it, and the HTTP spec is gone. The SAME address: since the Q5
+    // ruling (30 Nov 2026) a credential is kept only for the proxy
+    // host:port it was saved for, and a kind switch on one address is
+    // still that proxy.
     let switched = save(
         r#"{"index":0,"server":{"host":"news.tunnel.example","port":563,"connections":8,
-            "socks5":"127.0.0.1:1080","socks5_user":"hpu","socks5_pass":"",
+            "socks5":"127.0.0.1:8080","socks5_user":"hpu","socks5_pass":"",
             "http_proxy":"","http_proxy_user":"hpu","http_proxy_pass":""}}"#,
     );
     assert!(switched.contains("\"status\":true"), "{switched}");
     let on_disk = disk();
-    assert!(on_disk.contains("hpu:hpsecret@127.0.0.1:1080"), "{on_disk}");
+    assert!(on_disk.contains("hpu:hpsecret@127.0.0.1:8080"), "{on_disk}");
     assert!(!on_disk.contains("http_proxy"), "{on_disk}");
 
     // A bind address on no interface (TEST-NET-1): the card is told, in

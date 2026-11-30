@@ -244,8 +244,16 @@ public final class MockCore: CoreClient {
         notify()
     }
 
+    /// Refuses what the engine's planner refuses (`MockPlanner.refusal`), as a thrown
+    /// `CoreError` with the code in `lastError()`, the way `FfiCore` reports a NULL
+    /// `pf_plan_preview`.
     public func planPreview(_ spec: CreateSpec) throws -> PlanPreview {
-        MockPlanner.plan(spec: spec, sources: resolveSources(spec.sources))
+        let sources = resolveSources(spec.sources)
+        if let refused = MockPlanner.refusal(spec: spec, sources: sources) {
+            lock.withLock { _lastError = refused }
+            throw refused
+        }
+        return MockPlanner.plan(spec: spec, sources: sources)
     }
 
     /// The MOCK reports exactly what the real engine reports.
@@ -292,6 +300,25 @@ public final class MockCore: CoreClient {
     }
 
     public func settingsGet() throws -> CoreSettings { lock.withLock { settings } }
+
+    /// What the real core answers on a fresh session: `Settings::default()` in
+    /// `parfast_session::settings`, written out here because the mock IS the
+    /// simulated core. It is not `CoreSettings()`, whose initialisers are this
+    /// app's placeholders and differ in five places (recovery 10% against the
+    /// reference's 5, a 1 MiB block size, 200 recovery blocks and 100 MiB of
+    /// recovery where the core leaves the unchosen figures 0, and the old fast
+    /// solver on) - which is what "Reset to defaults" used to send (M58).
+    public static var coreDefaults: CoreSettings {
+        var s = CoreSettings()
+        s.create.block_size = 0
+        s.create.recovery_percent = 5
+        s.create.recovery_count = 0
+        s.create.recovery_size = 0
+        s.performance.fast_solver = false
+        return s
+    }
+
+    public func settingsDefaults() throws -> CoreSettings { Self.coreDefaults }
 
     public func settingsSet(_ newValue: CoreSettings) throws {
         // A plain replace, concurrency and post action included, and a kick
@@ -406,6 +433,11 @@ public final class MockCore: CoreClient {
         }
         if case .size(let n) = ps.rar.volumes, n < 65_536 {
             throw CoreError(code: "bad_spec", message: "a volume is at least 64 KiB")
+        }
+        // The core's `check_spec`: one volume is no split (N-APP-23 / F39).
+        if case .count(let n) = ps.rar.volumes, n < 2 {
+            throw CoreError(code: "bad_spec",
+                            message: "a volume count is at least 2; for one archive choose no split")
         }
         let sources = resolveSources(ps.sources)
         let bytes = sources.reduce(Int64(0)) { $0 + $1.size }

@@ -173,6 +173,26 @@ pub fn try_unrar_outcome(
     dir: &std::path::Path,
     password: Option<&str>,
 ) -> std::result::Result<UnpackOutcome, Option<String>> {
+    try_unrar_outcome_scoped(dir, password, None)
+}
+
+/// [`try_unrar_outcome`] over only the named stem groups that hold at
+/// least one of `only`'s volumes (every group when `None`).
+///
+/// The retry of a run that left groups packed (bug sweep 18 Nov 2026,
+/// F08): once a `.rev` reconstruction has rebuilt a leftover's missing
+/// volume, only THAT group is to be tried again. Re-running the whole
+/// directory would unpack the groups that already produced a second time,
+/// and their output, colliding with itself, would be published again under
+/// disambiguated names. A rebuilt volume joins its group by the same
+/// grouping rule, so the group still matches on its surviving volumes. A
+/// scoped call never takes the obfuscated hand-off: what it retries is a
+/// named group by construction.
+pub(crate) fn try_unrar_outcome_scoped(
+    dir: &std::path::Path,
+    password: Option<&str>,
+    only: Option<&std::collections::HashSet<PathBuf>>,
+) -> std::result::Result<UnpackOutcome, Option<String>> {
     note_disk_pass_opening();
     // Sibling binary, else PATH (see tools.rs). There is no third rung:
     // `tools.rs` opens with "nzbfast ships as ONE executable with NO
@@ -222,6 +242,9 @@ pub fn try_unrar_outcome(
                 .map(|(_, p)| p.clone());
         }
     }
+    if only.is_some() && first.is_none() {
+        return Err(None);
+    }
     let Some(first) = first else {
         // Obfuscated posts strip extensions and rename volumes to hex, so
         // NEITHER lookup above can see one: `extension()` is None, which
@@ -267,7 +290,7 @@ pub fn try_unrar_outcome(
         // `vouch::judge` can tell a small fragment from a main set that
         // lost its first volume.
         return obf_outcome(
-            extract_obfuscated_rar(dir, &obf, password, 1),
+            extract_obfuscated_rar(dir, &obf, password, true, None),
             password.is_some(),
         );
     };
@@ -295,7 +318,10 @@ pub fn try_unrar_outcome(
             .filter(|p| !published.contains(p))
             .collect()
     };
-    let groups = packed_groups(dir, &first);
+    let mut groups = packed_groups(dir, &first);
+    if let Some(only) = only {
+        groups.retain(|(_, g)| g.iter().any(|p| only.contains(p)));
+    }
     // Said ONCE, at the end, naming every set still packed - and only when
     // something else did unpack, which is the case that finishes the job
     // Completed. Per-group warnings scroll past mid-extraction and read
@@ -680,9 +706,7 @@ fn packed_groups(dir: &std::path::Path, first: &std::path::Path) -> Vec<(String,
     if let Ok(entries) = std::fs::read_dir(dir) {
         for e in entries.flatten() {
             let p = e.path();
-            let named_rar = p.extension().is_some_and(|x| x.eq_ignore_ascii_case("rar"));
-            let numeric = num_key(&p).is_some();
-            if p != first && (named_rar || numeric) && rar_magic(&p) {
+            if p != first && leftover_candidate(&p) {
                 by_stem.entry(group_key(&p)).or_default().push(p);
             }
         }
@@ -693,6 +717,39 @@ fn packed_groups(dir: &std::path::Path, first: &std::path::Path) -> Vec<(String,
     }
     groups.extend(by_stem);
     groups
+}
+
+/// May this file join a stem group in [`packed_groups`]? N-UNP-01 (19 Nov
+/// 2026 sweep): the walk used to admit only `.rar` and numeric names,
+/// both behind the `Rar!` magic, so two shapes beside a healthy companion
+/// set formed no group at all and the job completed with them packed and
+/// unnamed - no `.rev` rung, no recovery-record rung, no leftovers line:
+///
+/// - an old-style set whose `movie.rar` never arrived: `.r00`... are
+///   admitted now (with the magic, which every RAR volume carries), and
+///   [`first_rar_volume`] leads a set from `.rar` over `.rNN` so a set
+///   with its head still leads from it;
+/// - a named `.rar` whose first bytes are damaged: the magic is no longer
+///   required of a `.rar` whose NAME places it in a set. A hash-named one
+///   still needs it, so a non-archive file with a hash name and a `.rar`
+///   tail does not start a group of its own.
+///
+/// Numeric tails keep the magic, so a `.7z.001`, `.zip.001` or HJSplit
+/// `.001` part owned by another arm can never form a group.
+fn leftover_candidate(p: &std::path::Path) -> bool {
+    let name = p
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    if name.ends_with(".rar") {
+        return rar_magic(p) || !unpack::rar_name_carries_no_set(p);
+    }
+    let old_style = name.rfind('.').is_some_and(|i| {
+        let t = &name.as_bytes()[i + 1..];
+        (3..=4).contains(&t.len()) && t[0] == b'r' && t[1..].iter().all(u8::is_ascii_digit)
+    });
+    (old_style || numeric_vol_base(&name).is_some()) && rar_magic(p)
 }
 
 /// Every volume of the set `group_first` leads, for WEIGHING it (G2).
@@ -739,14 +796,12 @@ pub(crate) fn record_leftovers(
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
-            let named = p.extension().is_some_and(|x| x.eq_ignore_ascii_case("rar"))
-                && !(unpack::rar_name_carries_no_set(p) && rar_magic(p));
-            let numeric = p
-                .file_name()
-                .and_then(|n| numeric_vol_base(&n.to_string_lossy().to_lowercase()).map(|_| ()))
-                .is_some()
+            // The lead pick's own exclusion: a hash-named `.rar` with the
+            // magic belongs to the obfuscated arm.
+            let obfuscated = p.extension().is_some_and(|x| x.eq_ignore_ascii_case("rar"))
+                && unpack::rar_name_carries_no_set(p)
                 && rar_magic(p);
-            named || numeric
+            leftover_candidate(p) && !obfuscated
         })
         .collect();
     let Some(first) = first_rar_volume(&rars) else {
@@ -933,6 +988,8 @@ pub(crate) fn try_rev_reconstruct(dir: &std::path::Path) -> bool {
     // single byte was repaired.
     let mut rev_sources: Vec<FileSource> = Vec::new();
     let mut rev_meta: Vec<rars::rar50::Rev5VolumeRef> = Vec::new();
+    // The path of each verified `.rev`, aligned with the two above.
+    let mut rev_ok_paths: Vec<std::path::PathBuf> = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return false;
     };
@@ -973,6 +1030,7 @@ pub(crate) fn try_rev_reconstruct(dir: &std::path::Path) -> bool {
             Ok((source, meta)) => {
                 rev_sources.push(source);
                 rev_meta.push(meta);
+                rev_ok_paths.push(path.clone());
             }
             Err(RevOpen::Unreadable(e)) => {
                 warn!(target: "repair", "{name}: unreadable .rev ({e})");
@@ -1038,7 +1096,7 @@ pub(crate) fn try_rev_reconstruct(dir: &std::path::Path) -> bool {
     // are independent, so there is nothing to gain by stopping early.
     let mut rebuilt_any = false;
     for keep in &groups {
-        rebuilt_any |= try_rev_group(dir, budget, keep, &rev_sources, &rev_meta);
+        rebuilt_any |= try_rev_group(dir, budget, keep, &rev_sources, &rev_meta, &rev_ok_paths);
     }
     // RAR 3.x `.rev` sets (no leading signature) after the RAR5 ones, at
     // the same rung and so in the same place relative to PAR2. Its working
@@ -1391,6 +1449,7 @@ pub(crate) fn try_rev_group(
     keep: &[usize],
     rev_sources: &[rars::recovery::stream::FileSource],
     rev_meta: &[rars::rar50::Rev5VolumeRef],
+    rev_paths: &[std::path::PathBuf],
 ) -> bool {
     use rars::recovery::stream::{FileSource, RangeSource};
 
@@ -1451,15 +1510,27 @@ pub(crate) fn try_rev_group(
         return false;
     }
 
-    // Derive names for the rebuilt slots from a matched neighbour's
-    // `partNN` pattern (same zero-padding, slot index + 1).
-    let derive_name = |slot: usize| -> Option<String> {
-        let (i, known) = slot_name
+    // Derive names for the rebuilt slots from any matched neighbour, in
+    // whichever of the three volume namings the set uses - the `.partNN`
+    // pattern alone sent an old-style or numeric RAR 5 set's rebuild to
+    // the `rebuilt.partNN.rar` fallback (sweep 18 Nov 2026 B122).
+    let mut known_names: Vec<(usize, String)> = slot_name
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| n.clone().map(|n| (i, n)))
+        .collect();
+    if known_names.is_empty() {
+        // No volume matched a slot at all (N-UNP-02): name the set from
+        // this group's own `.rev` files rather than `rebuilt.partNN.rar`.
+        let unmatched: Vec<&std::path::PathBuf> = volumes
             .iter()
-            .enumerate()
-            .find_map(|(i, n)| n.as_ref().map(|n| (i, n.as_str())))?;
-        derive_part_name(known, i, slot)
-    };
+            .filter(|v| !slot_path.iter().any(|s| s.as_ref() == Some(*v)))
+            .collect();
+        let revs: Vec<&std::path::PathBuf> =
+            keep.iter().filter_map(|&i| rev_paths.get(i)).collect();
+        known_names = names_from_rev_stem(&revs, &unmatched, slots.len());
+    }
+    let derive_name = |slot: usize| rev3::derive_volume_name(&known_names, slot);
 
     // Intact volumes stay on disk and are read by range; only the missing
     // ones are reconstructed, each into its own temp beside the set.
@@ -1652,6 +1723,72 @@ pub(crate) fn try_rev_group(
     }
     cleanup_temps(&temps);
     rebuilt > 0
+}
+
+/// Slot names for a `.rev` group none of whose data volumes matched a
+/// slot (N-UNP-02, 19 Nov 2026 sweep). Without a matched neighbour
+/// [`rev3::derive_volume_name`] has nothing to derive from, and the
+/// rebuilds used to be published as `rebuilt.partNN.rar` BESIDE the
+/// damaged originals: the scoped retry after the rebuild, which knows
+/// only the volumes the first pass left packed, never looked at them,
+/// and the damaged set still on disk was then judged as a failed peer.
+///
+/// The `.rev` files carry the set's stem (`movie.part1.rev`), so:
+/// - a DAMAGED volume still on disk whose name is `<stem>.partNN.rar`
+///   for this group's stem names slot `NN - 1`, and the rebuild
+///   replaces it in place - the same thing a matched neighbour gives;
+/// - failing that (every volume gone), the `.rev` name's own `.partNN`
+///   width names slot 0, and the rest derive from it.
+///
+/// Another set's volume never qualifies: the stem must be this group's.
+/// Empty when the `.rev` names carry no `.partNN` (an obfuscated post),
+/// which leaves the `rebuilt.partNN.rar` fallback as before.
+fn names_from_rev_stem(
+    revs: &[&std::path::PathBuf],
+    unmatched: &[&std::path::PathBuf],
+    slots: usize,
+) -> Vec<(usize, String)> {
+    // `<stem>.partNN<tail>` -> (stem, NN, digit width), tail matched
+    // case-insensitively.
+    let split = |name: &str, tail: &str| -> Option<(String, usize, usize)> {
+        let p = rfind_ascii_ci(name, ".part")?;
+        let rest = &name[p + 5..];
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 || !rest[digits..].eq_ignore_ascii_case(tail) {
+            return None;
+        }
+        Some((name[..p].to_string(), rest[..digits].parse().ok()?, digits))
+    };
+    let leaf = |p: &std::path::PathBuf| p.file_name().map(|n| n.to_string_lossy().into_owned());
+    let stems: Vec<(String, usize, String)> = revs
+        .iter()
+        .filter_map(|r| {
+            let name = leaf(r)?;
+            let (stem, _, width) = split(&name, ".rev")?;
+            let ext = if name.ends_with(".REV") {
+                ".RAR"
+            } else {
+                ".rar"
+            };
+            Some((stem, width, ext.to_string()))
+        })
+        .collect();
+    let ours = |stem: &str| stems.iter().any(|(s, _, _)| s.eq_ignore_ascii_case(stem));
+    let found: Vec<(usize, String)> = unmatched
+        .iter()
+        .filter_map(|v| {
+            let name = leaf(v)?;
+            let (stem, n, _) = split(&name, ".rar")?;
+            (ours(&stem) && (1..=slots).contains(&n)).then(|| (n - 1, name))
+        })
+        .collect();
+    if !found.is_empty() {
+        return found;
+    }
+    stems
+        .first()
+        .map(|(stem, width, ext)| vec![(0, format!("{stem}.part{:0width$}{ext}", 1))])
+        .unwrap_or_default()
 }
 
 /// What one recovery-record repair of one volume actually did - split so
@@ -1946,7 +2083,10 @@ pub(crate) fn rr_repair_volume_in(
             // rebuilt from its record, which is how a repair that did not
             // happen read as one that did. It is now only ever the intact
             // case: a damaged group with no usable record is an error
-            // inside the walk rather than a silently skipped group (see
+            // inside the walk rather than a silently skipped group, and
+            // since 18 Nov 2026 (B168) so is a group with NO record at
+            // all when nothing else was rebuilt - it reads as "no usable
+            // recovery record" below, never as intact (see
             // `recovery::stream::repair_prefix_streaming`).
             if rebuilt.is_empty() {
                 info!(
@@ -2155,6 +2295,11 @@ pub(crate) fn stem_volume_set(
 }
 
 mod native;
+/// RAR5 file-copy and hard-link entries (`rar -oi` / `-oh`), written by
+/// the native pass from the members they name.
+mod redirect;
+#[cfg(test)]
+mod redirect_tests;
 /// Weaver parity item 8: RAR 3.x `.rev` recovery volumes.
 pub(crate) mod rev3;
 mod rrhint;
@@ -2523,6 +2668,19 @@ fn zip_pass(
         .map(|b| files[b[0]].0.name.clone())
         .collect();
     let resume = crate::resumeout::plan_pass(publish, &members);
+    // ...and the colliding buckets still get the CLEAR (N-UNP-04 sibling,
+    // 19 Nov 2026 sweep): `plan_pass` never saw their names, so a
+    // forfeited partial at their shared target stayed on disk and the
+    // publish step, which disambiguates rather than overwrite, shunted
+    // the real payload to a second name beside it.
+    crate::resumeout::clear_unresumed(
+        publish,
+        buckets
+            .iter()
+            .filter(|b| b.len() > 1)
+            .flat_map(|b| b.iter().map(|&i| files[i].0.name.clone())),
+        &resume,
+    );
     // TODO 205: the queue row's unpack lane over the nested pass, from
     // the same counter the bomb guard already keeps. The total is taken
     // from `files` rather than from the central directory, so it is the

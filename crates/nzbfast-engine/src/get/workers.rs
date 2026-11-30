@@ -937,6 +937,25 @@ fn decode_and_decrypt(
     Ok((dec, integrity))
 }
 
+/// How far past the NZB's posted bytes a self-consistent article's
+/// `=ybegin size=` may place its bytes, as a multiple of them. Used by
+/// [`clamp_to_declared_size`] only when the NZB declares bytes at all.
+///
+/// Why a ceiling and not the posted bytes themselves: those are the sum
+/// of the segments' `bytes=`, ENCODED, so for a complete NZB they sit at
+/// or above the decoded length (yEnc adds roughly 2 to 4 percent, plus
+/// headers) and a cap at 1x would already never cut an honest file. But
+/// the sum can UNDER-state a real file in one way: segments the NZB
+/// omits, drops as unfetchable (`dropped_segments`, counted in the total
+/// but never in the sum) or carries with no `bytes=`. The article's own
+/// consistent `size=` is the only witness to that, which is why it stays
+/// the bound up to here. 2x keeps every byte of a file that has lost up
+/// to about half its byte count from the NZB, far past what any ordinary
+/// PAR2 set can rebuild, so a file this cuts was not completable anyway;
+/// and it holds a hostile post's write extent to twice the size the user
+/// was shown, where a consistent `size=` alone allowed any offset at all.
+const POSTED_BYTES_SLACK: u64 = 2;
+
 /// Drop any bytes an article writes past the file's declared size,
 /// truncating `out` in place and returning the article CRC that still
 /// applies (`None` once truncated).
@@ -979,10 +998,26 @@ fn decode_and_decrypt(
 /// (`end <= size`) is never truncated by either rule - `room` is at
 /// least `len` by construction - so the only behaviour that moved is
 /// the self-inconsistent one, from "trust the lie" to "trust the NZB".
+/// (True of the 20 Sep change; since 30 Nov a consistent article whose
+/// bytes reach past [`POSTED_BYTES_SLACK`] times the posted bytes IS
+/// cut there - see below.)
 ///
 /// 21 Sep 2026: and `size=0` is a self-inconsistent shape too, which it
 /// was not read as. It used to return before any of the above - see the
 /// `bound` arms.
+///
+/// 30 Nov 2026: and a self-CONSISTENT article was never bounded by the
+/// NZB at all, which the paragraph above and the comment in
+/// `nzbkit::yenc::place_part` both claimed it was. Consistency is free:
+/// `=ybegin size=1099511627776` with `=ypart begin=1099511627677
+/// end=1099511627776` over 100 CRC-good bytes satisfies `end <= size`,
+/// so the first arm took the article's own terabyte as the bound and the
+/// part was written a terabyte into the file - a sparse multi-TiB output,
+/// or ENOSPC where the filesystem cannot hold a hole. `FileWriter::write_at`
+/// has no offset cap of its own, so nothing behind this caught it. The
+/// consistent arm is now capped at [`POSTED_BYTES_SLACK`] times the
+/// posted bytes; see that constant for why the cap is not the posted
+/// bytes themselves, and why it cannot cut an honest file.
 fn clamp_to_declared_size(
     out: &mut Vec<u8>,
     dec: &nzbkit::yenc::Meta,
@@ -1004,8 +1039,20 @@ fn clamp_to_declared_size(
     // shapes now. Only a post that declares no bytes at all on EITHER
     // side has nothing to bound against, and that is the one case left
     // unclamped.
+    //
+    // A CONSISTENT `size=` is still the bound when it is within
+    // `POSTED_BYTES_SLACK` of the posted bytes, which is every honest
+    // post; past that it is cut to the slack ceiling (30 Nov 2026, the
+    // terabyte-offset part in the doc comment above). `min` rather than a
+    // switch to `posted_bytes`, so a part that lies inside the ceiling
+    // keeps every byte whatever its `size=` says. Saturating, in u64.
     let bound = if dec.file_size > 0 && (dec.end <= dec.file_size || posted_bytes == 0) {
-        dec.file_size
+        if posted_bytes > 0 {
+            dec.file_size
+                .min(posted_bytes.saturating_mul(POSTED_BYTES_SLACK))
+        } else {
+            dec.file_size
+        }
     } else if posted_bytes > 0 {
         posted_bytes
     } else {
@@ -3064,6 +3111,7 @@ pub(super) fn spawn_tail_watchers(
     fetch_done: &Arc<AtomicU64>,
     decoded_bytes: &Arc<AtomicU64>,
     slot_file: &[usize],
+    extractor: &Arc<nzbkit::extract::Extractor>,
 ) -> TailWatchers {
     let prefetched: Arc<std::sync::Mutex<Vec<(usize, Vec<PathBuf>)>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -3124,6 +3172,7 @@ pub(super) fn spawn_tail_watchers(
         slot_file,
         nzb,
         out_dir,
+        extractor,
         &tail_demand,
         &ladder_over,
     );
@@ -3525,6 +3574,91 @@ mod commitment_tests {
         let mut article_crc = wire;
         clamp_to_declared_size(&mut out, &dec, &mut article_crc, 0);
         assert_eq!(out.len(), LEN);
+        assert_eq!(article_crc, wire);
+    }
+
+    /// Bug sweep 30 Nov 2026: a SELF-CONSISTENT part with a huge `size=`
+    /// was bounded by nothing but its own claim. `end <= size` here, so
+    /// the first arm took the article's terabyte as the bound, the room
+    /// was the whole payload, and the part was written ~1 TiB into the
+    /// file - a sparse balloon, or ENOSPC without sparse files. The NZB
+    /// says the file is a megabyte; the ceiling it implies cuts the part.
+    #[test]
+    fn a_consistent_terabyte_size_claim_is_still_bounded_by_the_posted_bytes() {
+        const TIB: u64 = 1 << 40;
+        const LEN: usize = 100;
+        const POSTED: u64 = 1_000_000;
+        let payload: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
+        let art = nzbkit::yenc::encode("x.bin", TIB, Some((1, 1)), TIB - 99, &payload);
+        let mut out = Vec::new();
+        let (dec, integrity) =
+            nzbkit::yenc_simd::decode_into_integrity(&art, &mut out, true).unwrap();
+        assert_eq!(dec.file_size, TIB);
+        assert_eq!(dec.begin, TIB - 99);
+        assert_eq!(dec.end, TIB);
+        assert!(
+            dec.end <= dec.file_size,
+            "the fixture must be self-consistent, or it exercises the \
+             contradicted arm the 20 Sep change already bounds"
+        );
+        assert_eq!(out, payload, "it decodes whole");
+        let mut article_crc = integrity.verified_article_crc;
+        assert!(article_crc.is_some(), "and its pcrc32 is good");
+
+        clamp_to_declared_size(&mut out, &dec, &mut article_crc, POSTED);
+        assert!(
+            out.is_empty(),
+            "a part a terabyte past a megabyte NZB writes nothing ({} bytes kept)",
+            out.len()
+        );
+        assert_eq!(article_crc, None, "and its CRC no longer applies");
+        assert_eq!(content_commitment(article_crc, &out), crc32fast::hash(&out));
+    }
+
+    /// The other side of that ceiling: an HONEST consistent `size=` that
+    /// the NZB's byte sum under-states - segments omitted from the NZB, so
+    /// the posted bytes are well short of the file - keeps every byte of
+    /// its last part, which sits past the posted bytes but inside the
+    /// slack. And a part inside the ceiling keeps its bytes even when its
+    /// `size=` reaches past it: the ceiling cuts only what lies beyond it.
+    #[test]
+    fn an_honest_size_the_posted_bytes_understate_is_not_clamped() {
+        // A 2,000,000-byte file in four 384,000-byte parts and a
+        // 464,000-byte last one. The NZB lists only three of the five
+        // segments, so it posts ~1.2 MB of encoded bytes against a file
+        // of 2 MB.
+        const SIZE: u64 = 2_000_000;
+        const POSTED: u64 = 1_200_000;
+        const OFFSET: u64 = 1_536_000;
+        const LEN: usize = 464_000;
+        let payload: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
+        let art = nzbkit::yenc::encode("x.bin", SIZE, Some((5, 5)), OFFSET + 1, &payload);
+        let mut out = Vec::new();
+        let (dec, integrity) =
+            nzbkit::yenc_simd::decode_into_integrity(&art, &mut out, true).unwrap();
+        assert_eq!(dec.end, SIZE, "the fixture is the file's honest last part");
+        assert!(
+            dec.end > POSTED,
+            "the part must sit past the posted bytes, or a cap at 1x would \
+             pass this too and it pins nothing"
+        );
+        let wire = integrity.verified_article_crc;
+        assert!(wire.is_some());
+        let mut article_crc = wire;
+        clamp_to_declared_size(&mut out, &dec, &mut article_crc, POSTED);
+        assert_eq!(out.len(), LEN, "an honest last part keeps every byte");
+        assert_eq!(out, payload);
+        assert_eq!(article_crc, wire, "nothing dropped, so the CRC stands");
+
+        // A `size=` far past the ceiling, on a part that lies inside it.
+        let art = nzbkit::yenc::encode("x.bin", 1 << 40, Some((5, 5)), OFFSET + 1, &payload);
+        let mut out = Vec::new();
+        let (dec, integrity) =
+            nzbkit::yenc_simd::decode_into_integrity(&art, &mut out, true).unwrap();
+        let wire = integrity.verified_article_crc;
+        let mut article_crc = wire;
+        clamp_to_declared_size(&mut out, &dec, &mut article_crc, POSTED);
+        assert_eq!(out.len(), LEN, "inside the ceiling, nothing is cut");
         assert_eq!(article_crc, wire);
     }
 

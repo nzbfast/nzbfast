@@ -254,6 +254,8 @@ fn scoped_with_observer(
         patch_existing,
         caller,
         settle_names_after_scan: false,
+        names: crate::disk::NamePolicy::Sanitized,
+        cli: None,
     };
     repair_dir_set(&mut cat, Some(*set_id), &ctx, true, observe)
 }

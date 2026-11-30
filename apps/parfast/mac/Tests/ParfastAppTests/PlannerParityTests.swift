@@ -85,8 +85,34 @@ final class PlannerParityTests: XCTestCase {
                          $0.std_naming = true; $0.first_recovery_block = 95 } }),
             ("a block size over the slice ceiling", [1024 * mib],
              { $0.with { $0.block = .size(4_096); $0.recovery = .count(2) } }),
-            ("a block count no block size can reach", [mib, mib, mib],
+            ("a block count below the file count, which is refused", [mib, mib, mib],
              { $0.with { $0.block = .count(2); $0.recovery = .count(1) } }),
+            ("a block size that is not a multiple of 4, which is refused", [10 * mib],
+             { $0.with { $0.block = .size(1_002); $0.recovery = .count(1) } }),
+            ("a first recovery block past the parser's 32768, which is refused", [10 * mib],
+             { $0.with { $0.block = .size(mib); $0.recovery = .count(1); $0.first_recovery_block = 40_000 } }),
+            ("a first recovery block at the parser's 32768, which is a plan", [10 * mib],
+             { $0.with { $0.block = .size(mib); $0.recovery = .count(1); $0.first_recovery_block = 32_768 } }),
+            // THE BYTE TARGET, priced by the reference's accounting (18 Nov 2026 Mythos
+            // sweep): each recovery file repeats the critical packets out of the size, so
+            // the count it buys depends on the volume scheme.
+            ("a byte target over the default scheme", [100 * mib],
+             { $0.with { $0.block = .size(mib); $0.recovery = .size(10 * mib) } }),
+            ("a byte target over scheme none", [100 * mib],
+             { $0.with { $0.block = .size(mib); $0.recovery = .size(10 * mib); $0.volumes = .none } }),
+            ("a byte target over uniform files it cannot fill, lowered", [1000 * mib],
+             { $0.with { $0.block = .size(mib); $0.recovery = .size(10 * mib)
+                         $0.volumes = .uniformFiles(31) } }),
+            ("a byte target under the largest-source ceiling", [20 * mib + mib / 2, 8 * mib],
+             { $0.with { $0.block = .size(mib); $0.recovery = .size(30 * mib)
+                         $0.volumes = .pow2LimitLargestSource } }),
+            ("a byte target that buys nothing", [mib],
+             { $0.with { $0.block = .size(mib); $0.recovery = .size(64 * 1024)
+                         $0.volumes = .uniformFiles(3) } }),
+            ("a uniform count above the recovery, clamped to it", [100 * mib],
+             { $0.with { $0.block = .size(mib); $0.recovery = .count(4); $0.volumes = .uniformFiles(7) } }),
+            ("the default block count over many files is a goal and not a -b", [3 * mib, 2 * mib, mib],
+             { $0.with { $0.block = .count(2000); $0.recovery = .count(3) } }),
         ]
 
         // One line per field per case, compared as two LISTS, so a failure names the case
@@ -100,11 +126,27 @@ final class PlannerParityTests: XCTestCase {
                 block: .size(mib), recovery: .count(1),
                 output: dir.appendingPathComponent("set.par2").path,
                 volumes: .pow2))
-            fromEngine += describe(tag, try core.planPreview(spec))
-            fromMock += describe(tag, MockPlanner.plan(spec: spec, sources: sources))
+            // A REFUSED plan is compared by its code: since 18 Nov 2026 the engine refuses
+            // a block size that is not a multiple of 4 and an explicit count below the files.
+            do {
+                fromEngine += describe(tag, try core.planPreview(spec))
+            } catch let refused as CoreError {
+                fromEngine.append("\(tag): refused = \(refused.code)")
+                // `bad_plan` is the CLI parser's own sentence, and the mock copies it.
+                if refused.code == "bad_plan" { fromEngine.append("\(tag): message = \(refused.message)") }
+            }
+            if let refused = MockPlanner.refusal(spec: spec, sources: sources) {
+                fromMock.append("\(tag): refused = \(refused.code)")
+                if refused.code == "bad_plan" { fromMock.append("\(tag): message = \(refused.message)") }
+            } else {
+                fromMock += describe(tag, MockPlanner.plan(spec: spec, sources: sources))
+            }
         }
 
-        XCTAssertEqual(fromEngine, fromMock)
+        // The FIRST lines that differ, named, ahead of the whole-list comparison.
+        let differ = zip(fromEngine, fromMock).filter { $0.0 != $0.1 }.prefix(8)
+            .map { "engine: \($0.0)\n  mock: \($0.1)" }
+        XCTAssertEqual(fromEngine, fromMock, "first differences:\n" + differ.joined(separator: "\n"))
     }
 
     /// Every field of one preview, as comparable lines.

@@ -1,4 +1,4 @@
-use alloc::{vec, vec::Vec};
+use alloc::vec::Vec;
 
 use crate::{
     BIT_MODEL_TOTAL_BITS, ByteReader, MOVE_BITS, RC_BIT_MODEL_OFFSET, Read, SHIFT_BITS, error_eof,
@@ -309,6 +309,7 @@ impl<R: RangeReader> RangeDecoder<R> {
             core::arch::asm!(r#"
                     // Setup constants
                     mov    {top_value_reg:w}, #{top_value}
+                    mov    {one:w}, #1
 
                 2:
                     // Calculate result = result << 1
@@ -327,8 +328,11 @@ impl<R: RangeReader> RangeDecoder<R> {
                     cmp    {pos}, {limit}
                     csel   {clamped_pos}, {limit}, {pos}, hi
 
-                    // Read byte and update code using indexed addressing
+                    // Read byte and update code using indexed addressing.
+                    // nzbfast: past the end the byte is 1, as the scalar
+                    // `read_u8` gives (ldrb leaves the flags alone).
                     ldrb   {tmp:w}, [{buf_ptr}, {clamped_pos}]
+                    csel   {tmp:w}, {one:w}, {tmp:w}, hi
                     orr    {code:w}, {code:w}, {tmp:w}
                     add    {pos}, {pos}, #1
 
@@ -357,6 +361,7 @@ impl<R: RangeReader> RangeDecoder<R> {
                 limit = in(reg) limit,
                 // Scratch registers
                 top_value_reg = out(reg) _,
+                one = out(reg) _,
                 clamped_pos = out(reg) _,
                 result_bit1 = out(reg) _,
                 tmp = out(reg) _,
@@ -367,9 +372,13 @@ impl<R: RangeReader> RangeDecoder<R> {
                 options(nostack, readonly, pure)
             );
 
-            // We clamp to the size of the buffer because `pos == buf.len()` signals
-            // that there is nothing more to read.
-            self.inner.set_pos(pos.min(buf.len()));
+            // nzbfast: NOT clamped back to `buf.len()`. Upstream did, which
+            // made an overrun read as a cleanly consumed chunk to
+            // `is_finished()` (`pos == buf.len()`). The scalar `read_u8`
+            // advances past the end one byte at a time, and `count <= 32`
+            // bounds the overshoot, so this leaves `pos` exactly where the
+            // scalar loop would. README-nzbfast.md item 16.
+            self.inner.set_pos(pos);
 
             result
         }
@@ -390,6 +399,7 @@ impl<R: RangeReader> RangeDecoder<R> {
             let limit = buf.len() - 1;
 
             core::arch::asm!(r#"
+                    mov    {one:e}, 1
                 2:
                     // First, calculate result = result << 1
                     shl    {result:e}, 1
@@ -403,13 +413,18 @@ impl<R: RangeReader> RangeDecoder<R> {
                     shl    {code:e}, {shift_bits}
                     shl    {range:e}, {shift_bits}
 
-                    // To prevent reading past the buffer, clamp the read index
+                    // To prevent reading past the buffer, clamp the read index.
+                    // nzbfast: UNSIGNED (cmova); upstream's signed cmovg
+                    // was only right while pos stayed below 2^63.
                     mov    {clamped_pos}, {pos}
                     cmp    {clamped_pos}, {limit}
-                    cmovg  {clamped_pos}, {limit}
+                    cmova  {clamped_pos}, {limit}
 
-                    // Read byte and update code
+                    // Read byte and update code. nzbfast: past the end the
+                    // byte is 1, as the scalar `read_u8` gives (movzx
+                    // leaves the flags alone).
                     movzx  {tmp_byte:e}, byte ptr [{buf_ptr} + {clamped_pos}]
+                    cmova  {tmp_byte:e}, {one:e}
                     or     {code:e}, {tmp_byte:e}
                     inc    {pos}
 
@@ -439,6 +454,7 @@ impl<R: RangeReader> RangeDecoder<R> {
                 limit = in(reg) limit,
                 // Scratch registers for temporaries
                 tmp_code = out(reg) _,
+                one = out(reg) _,
                 result_bit1 = out(reg) _,
                 clamped_pos = out(reg) _,
                 tmp_byte = out(reg) _,
@@ -449,9 +465,13 @@ impl<R: RangeReader> RangeDecoder<R> {
                 options(nostack, readonly, pure)
             );
 
-            // We clamp to the size of the buffer because `pos == buf.len()` signals
-            // that there is nothing more to read.
-            self.inner.set_pos(pos.min(buf.len()));
+            // nzbfast: NOT clamped back to `buf.len()`. Upstream did, which
+            // made an overrun read as a cleanly consumed chunk to
+            // `is_finished()` (`pos == buf.len()`). The scalar `read_u8`
+            // advances past the end one byte at a time, and `count <= 32`
+            // bounds the overshoot, so this leaves `pos` exactly where the
+            // scalar loop would. README-nzbfast.md item 16.
+            self.inner.set_pos(pos);
 
             result
         }
@@ -481,6 +501,7 @@ impl RangeDecoder<RangeDecoderBuffer> {
 
         self.range = 0xFFFFFFFFu32;
         let len = len - 5;
+        self.inner.grow_to(len);
         let pos = self.inner.buf.len() - len;
         let end = pos + len;
         self.inner.pos = pos;
@@ -500,6 +521,7 @@ impl RangeDecoder<RangeDecoderBuffer> {
         self.range = 0xFFFFFFFFu32;
         let payload = &data[5..];
         let len = payload.len();
+        self.inner.grow_to(len);
         let pos = self.inner.buf.len() - len;
         self.inner.pos = pos;
         self.inner.buf[pos..pos + len].copy_from_slice(payload);
@@ -513,10 +535,23 @@ impl RangeDecoder<RangeDecoderBuffer> {
 }
 
 impl RangeDecoderBuffer {
-    pub(crate) fn new(len: usize) -> Self {
+    /// nzbfast (README-nzbfast.md item 17): `_len` is the largest chunk
+    /// the caller will prepare, and is no longer reserved up front. The
+    /// buffer grows to the largest chunk actually prepared, the payload
+    /// always sitting at its END, so a reader that never sees a
+    /// compressed chunk (a run of stored chunks, which the MT reader
+    /// turns into one reader per unit) costs no allocation at all.
+    /// Upstream zero-filled the whole 64 KiB here, per reader.
+    pub(crate) fn new(_len: usize) -> Self {
         Self {
-            buf: vec![0; len],
-            pos: len,
+            buf: Vec::new(),
+            pos: 0,
+        }
+    }
+
+    fn grow_to(&mut self, len: usize) {
+        if self.buf.len() < len {
+            self.buf.resize(len, 0);
         }
     }
 }
@@ -749,7 +784,11 @@ impl RangeReader for RangeDecoderBuffer {
 
     #[inline(always)]
     fn is_buffer(&self) -> bool {
-        true
+        // nzbfast: the assembly paths compute `buf.len() - 1`, and a fresh
+        // LZMA2 reader's buffer is now empty until its first compressed
+        // chunk (README-nzbfast.md items 16 and 17), so an empty buffer
+        // takes the plain Rust path, as `SliceRangeReader` already does.
+        !self.buf.is_empty()
     }
 
     #[inline(always)]
@@ -796,5 +835,171 @@ mod try_read_u8_tests {
             rc.code, 0xAABB_CCDD,
             "the lead byte is not part of the code"
         );
+    }
+}
+
+/// nzbfast: README-nzbfast.md item 16 (19 Nov 2026 Neon sweep, N-UNP-29).
+#[cfg(test)]
+mod direct_bits_overrun_tests {
+    use super::{RangeDecoder, RangeDecoderBuffer, RangeReader, SliceRangeReader};
+
+    /// The same bytes as a `RangeDecoderBuffer`, but with `is_buffer()`
+    /// left at the trait's `false`, so `decode_direct_bits` takes the
+    /// plain Rust loop. That loop is the reference: it is what every
+    /// target without the assembly (armv7, and any build without the
+    /// `optimization` feature) runs.
+    struct Scalar(RangeDecoderBuffer);
+
+    impl RangeReader for Scalar {
+        fn read_u8(&mut self) -> u8 {
+            self.0.read_u8()
+        }
+        fn try_read_u8(&mut self) -> crate::Result<u8> {
+            self.0.try_read_u8()
+        }
+        fn read_u32_be(&mut self) -> crate::Result<u32> {
+            self.0.read_u32_be()
+        }
+    }
+
+    fn buffer(bytes: &[u8], pos: usize) -> RangeDecoderBuffer {
+        RangeDecoderBuffer {
+            buf: bytes.to_vec(),
+            pos,
+        }
+    }
+
+    /// Every state the fast path can be handed near the end of its
+    /// buffer, the overrun cases included, must come out identical to the
+    /// reference: the same result, the same `code` and `range`, and the
+    /// same `pos`. A `pos` past the end is the only thing `is_finished()`
+    /// can see an overrun by. NEGATIVE CONTROL, run: with the upstream
+    /// assembly (an overrun re-reads the LAST byte instead of
+    /// synthesising `1`, and `pos` is clamped back to `buf.len()`) this
+    /// fails on the first overrunning case on both aarch64 and x86_64.
+    /// On a target without the assembly both sides are the same loop and
+    /// the test is vacuous, which is correct.
+    #[test]
+    fn the_fast_path_matches_the_reference_past_the_end_of_its_buffer() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut overran = 0usize;
+        for case in 0..20_000usize {
+            let len = 1 + case % 9;
+            let mut bytes: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            // The interesting tail: a zero last byte is what the old
+            // clamp could not tell from a real one.
+            if case % 2 == 0 {
+                *bytes.last_mut().unwrap() = 0;
+            }
+            let pos = (next() as usize) % (len + 1);
+            // A real range coder never holds `range` below 2^16 between
+            // bits (one 8-bit normalize lifts it back over 2^24), and the
+            // assembly relies on that by normalizing at most once per bit,
+            // as xz's own decoder does. So the states stay in that domain.
+            let range = ((next() as u32) >> (next() as u32 % 16)).max(0x0001_0000);
+            let code = (next() as u32) % range;
+            let count = 1 + (next() as u32) % 32;
+
+            let mut fast = RangeDecoder {
+                inner: buffer(&bytes, pos),
+                range,
+                code,
+            };
+            let mut slow = RangeDecoder {
+                inner: Scalar(buffer(&bytes, pos)),
+                range,
+                code,
+            };
+            let a = fast.decode_direct_bits(count);
+            let b = slow.decode_direct_bits(count);
+            let ctx = format!(
+                "case {case}: bytes {bytes:02x?} pos {pos} range {range:#x} code {code:#x} count {count}"
+            );
+            assert_eq!(a, b, "result differs, {ctx}");
+            assert_eq!(fast.code, slow.code, "code differs, {ctx}");
+            assert_eq!(fast.range, slow.range, "range differs, {ctx}");
+            assert_eq!(fast.inner.pos, slow.inner.0.pos, "pos differs, {ctx}");
+            if slow.inner.0.pos > len {
+                overran += 1;
+                assert!(
+                    !fast.is_finished(),
+                    "an overrun must never read as a finished chunk, {ctx}"
+                );
+            }
+        }
+        assert!(
+            overran > 1000,
+            "the cases must reach the overrun ({overran})"
+        );
+    }
+
+    /// The slice reader takes the same assembly, so it is held to the
+    /// same reference. Its buffer is padded in production so a symbol
+    /// never overruns it, but the routine itself must not depend on that.
+    #[test]
+    fn the_slice_reader_fast_path_matches_the_reference_too() {
+        let bytes = [0x12u8, 0x34, 0x00];
+        for pos in 0..=bytes.len() {
+            let mut fast = RangeDecoder {
+                inner: SliceRangeReader {
+                    buf: &bytes,
+                    pos,
+                    real_len: bytes.len(),
+                    symbol_limit: 0,
+                },
+                range: 0x00FF_FFFF,
+                code: 0x0012_3456,
+            };
+            let mut slow = RangeDecoder {
+                inner: Scalar(buffer(&bytes, pos)),
+                range: 0x00FF_FFFF,
+                code: 0x0012_3456,
+            };
+            assert_eq!(fast.decode_direct_bits(32), slow.decode_direct_bits(32));
+            assert_eq!(fast.code, slow.code, "pos {pos}");
+            assert_eq!(fast.inner.pos, slow.inner.0.pos, "pos {pos}");
+        }
+    }
+
+    /// nzbfast item 17 (N-UNP-28): a fresh LZMA2 reader's buffer costs
+    /// nothing until a compressed chunk arrives, and then only that
+    /// chunk's size. It used to be a 64 KiB zero-fill per reader, and the
+    /// MT reader builds one per unit - per four input bytes for a stream
+    /// of stored dictionary resets. NEGATIVE CONTROL, run: with
+    /// `vec![0; len]` back in `RangeDecoderBuffer::new` the first
+    /// assertion fails.
+    #[test]
+    fn the_lzma2_buffer_is_allocated_by_the_chunk_not_the_reader() {
+        let mut rc = RangeDecoder::new_buffer(65536);
+        assert_eq!(rc.inner.buf.capacity(), 0, "nothing before the first chunk");
+        assert!(rc.is_finished(), "an empty reader holds nothing to decode");
+        let chunk = [0x00, 0x11, 0x22, 0x33, 0x44, 0xA1, 0xA2, 0xA3];
+        rc.prepare(&chunk[..], chunk.len()).unwrap();
+        assert_eq!(rc.inner.buf.len(), 3, "the payload and no more");
+        assert_eq!(rc.inner.pos, 0);
+        assert_eq!(rc.code, 0x1122_3344);
+        assert_eq!(rc.inner.read_u8(), 0xA1);
+        // A smaller chunk later reuses the buffer, payload at its end.
+        let small = [0x00, 0, 0, 0, 1, 0xB1];
+        rc.prepare_from_slice(&small).unwrap();
+        assert_eq!(rc.inner.buf.len(), 3);
+        assert_eq!(rc.inner.pos, 2);
+        assert_eq!(rc.inner.read_u8(), 0xB1);
+        assert!(!rc.is_finished(), "code is 1");
+    }
+
+    /// An empty `RangeDecoderBuffer` must not reach the assembly, which
+    /// computes `buf.len() - 1`. Item 17 makes an empty buffer the state
+    /// a fresh LZMA2 reader is in.
+    #[test]
+    fn an_empty_buffer_is_not_a_buffer_for_the_fast_path() {
+        assert!(!buffer(&[], 0).is_buffer());
+        assert!(buffer(&[0], 0).is_buffer());
     }
 }

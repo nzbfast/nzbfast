@@ -68,6 +68,42 @@ impl io::Read for BlockingTarSource {
 }
 
 impl Extractor {
+    /// The tar twin of [`Self::zip_awaits_size`] (N-UNP-07, 19 Nov 2026
+    /// Neon sweep - the B047 sibling that sweep missed): would
+    /// [`Self::try_attach_tar`] act on this head if only the slot's size
+    /// were trusted? The tar chase builds a CLOSED frontier from the
+    /// slot's size and clips every span past it in silence, so a bare
+    /// false-low `size=` from the random-size poster dropped the
+    /// archive's tail, and a demote materialized a truncated `.tar`. The
+    /// gate is zip's and 7z's verbatim - a claim ([`Slot::size`] non-zero)
+    /// that nothing has agreed with ([`Slot::size_agreed`] is 0) - and
+    /// deliberately NOT "claimed and the head is shorter than the
+    /// claim": a lie below the head's own length passes that test, and a
+    /// claim an earlier non-zero offset contested is no longer `Claimed`.
+    /// A single-article tar whose claim matches its bytes is already
+    /// exact, so it never parks.
+    pub(super) fn tar_awaits_size(
+        &self,
+        inner: &Inner,
+        slot: usize,
+        data: &[u8],
+        payload_name: bool,
+    ) -> bool {
+        let s = &inner.slots[slot];
+        if payload_name
+            || !inner.nested_on
+            || !inner.tar_on
+            || inner.protect_sources
+            || s.size == 0
+            || s.size_agreed() != 0
+            || s.size < (crate::tar::BLOCK * 3) as u64
+            || inner.self_weak.upgrade().is_none()
+        {
+            return false;
+        }
+        crate::tar::chase_eligible_name(&s.name) && crate::tar::looks_like_tar(data)
+    }
+
     /// Attach a tar container to the chase. Returns false when
     /// ineligible - the slot then classifies Plain and materializes as
     /// an ordinary `.tar` file, which is exactly what happened before
@@ -114,12 +150,12 @@ impl Extractor {
             || !inner.nested_on
             || !inner.tar_on
             || inner.protect_sources
-            || inner.slots[slot].size == 0
+            || inner.slots[slot].trusted_size() == 0
             || inner.self_weak.upgrade().is_none()
         {
             return Ok(false);
         }
-        let size = inner.slots[slot].size;
+        let size = inner.slots[slot].trusted_size();
         // One header block plus the end-of-archive marker is the
         // smallest thing that can be a tar at all.
         if size < (crate::tar::BLOCK * 3) as u64 {

@@ -252,10 +252,16 @@ pub fn parse_watchlist_xml(xml: &str) -> Result<(Vec<ListEntry>, usize), String>
     // rather than betting on which one this account's server sends.
     for local in ["Video", "Directory", "Metadata"] {
         for (tag, body) in blocks(xml, local) {
+            // Count BEFORE the kind filter: a season, episode, clip or
+            // artist still occupies one of the page's PAGE_SIZE slots, and
+            // counting only what we keep turns one such element on a full
+            // page into "short page, end of list" - after which the merge
+            // (which removes what it did not see) deletes every title on
+            // page two onward. An over-count costs one extra page fetch.
+            seen += 1;
             let Some(kind) = attr(tag, "type").and_then(kind_of) else {
                 continue;
             };
-            seen += 1;
             let raw = attr(tag, "title").map(unescape).unwrap_or_default();
             // The account endpoint DOES send a year attribute; only fall
             // back to reading one out of the title when it does not.
@@ -439,9 +445,25 @@ mod tests {
             </MediaContainer>";
         let (got, seen) = parse_watchlist_xml(xml).unwrap();
         assert_eq!(got.len(), 1);
-        // The empty title counted (it was a film), the artist did not
-        // (it was never a watchlist title of a kind we take).
-        assert_eq!(seen, 2);
+        // The empty title and the artist both counted: each took a slot
+        // on the page, whether or not it is a kind we keep.
+        assert_eq!(seen, 3);
+    }
+
+    /// Gemini4 AIU-15. A full page whose one non-film, non-show element
+    /// was filtered out must still read as FULL, or `fetch_account` stops
+    /// after page one and the list merge deletes everything after it.
+    #[test]
+    fn a_full_page_with_one_foreign_kind_still_reads_full() {
+        let mut xml = String::from("<MediaContainer>");
+        xml.push_str("<Directory type=\"season\" title=\"Season 1\"/>");
+        for i in 1..PAGE_SIZE {
+            xml.push_str(&format!("<Video type=\"movie\" title=\"Film {i}\"/>"));
+        }
+        xml.push_str("</MediaContainer>");
+        let (got, seen) = parse_watchlist_xml(&xml).unwrap();
+        assert_eq!(got.len(), PAGE_SIZE - 1);
+        assert_eq!(seen, PAGE_SIZE, "a full page must page on");
     }
 
     /// GH #91. `plex.tv/link` takes the short code, so the request must

@@ -31,14 +31,22 @@ fn seeding_prefers_evidence_in_the_designed_order() {
     // No entry at all: configured.
     assert_eq!(seed_connections(None, 2, NOW, 16), 16);
     // Trusted knee, no buckets: the knee.
-    let t = entry(8, false);
+    let mut t = entry(8, false);
+    t.checked = NOW - 3600;
     assert_eq!(seed_connections(Some(&t), 2, NOW, 16), 8);
+    // NP-17: an EXPIRED knee no longer seeds (no job applies it), and
+    // neither does one whose `checked` was reset by a shape change.
+    t.checked = NOW - EXPIRE_SECS - 1;
+    assert_eq!(seed_connections(Some(&t), 2, NOW, 16), 16);
+    t.checked = 0;
+    assert_eq!(seed_connections(Some(&t), 2, NOW, 16), 16);
     // A SUSPECT knee is a low reading awaiting corroboration and
     // must not seed - the configured count stands.
     let t = entry(8, true);
     assert_eq!(seed_connections(Some(&t), 2, NOW, 16), 16);
     // An evidenced bucket beats the knee.
     let mut t = entry(8, false);
+    t.checked = NOW - 3600;
     t.buckets = vec![bucket(2, 14, 40, NOW - 3600)];
     assert_eq!(seed_connections(Some(&t), 2, NOW, 16), 14);
     // ...but a 2-epoch bucket is a hint, and the knee wins.

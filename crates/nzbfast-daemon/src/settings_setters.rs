@@ -65,7 +65,11 @@ pub(super) fn set_speedlimit(
                                 .into(),
                         );
                     }
-                    anchor * pct / 100
+                    // In u128: `line_speed` is an unbounded parse_size,
+                    // and `anchor * pct` overflowed u64 for a large one
+                    // (B100) - a panic in a checked build, a wrap to a
+                    // tiny ceiling in release.
+                    u64::try_from(u128::from(anchor) * u128::from(pct) / 100).unwrap_or(u64::MAX)
                 }
             }
             _ => size()?,
@@ -420,6 +424,14 @@ pub fn set_fast_verify(
     v: &str,
 ) -> std::result::Result<(bool, Value), String> {
     let flag = || v == "1" || v.eq_ignore_ascii_case("true");
+    // This arm writes `verify_mode` too, so it takes that name's
+    // transaction as well as the `fast_verify` one its caller holds: a
+    // `set_verify_mode` racing it could otherwise save a mode this arm's
+    // live stores had already overruled (Gemini 4 sweep 10 Nov 2026,
+    // DT-11). Lock order is always `fast_verify` then `verify_mode`, and
+    // `set_verify_mode` never takes the first.
+    let tx = crate::settings::setting_tx("verify_mode");
+    let _held = tx.lock_ok();
     Ok({
         let on = flag();
         d.fast_verify.store(on, Ordering::Relaxed);
@@ -960,6 +972,15 @@ pub(super) fn set_indexers(
         // (get_config never echoes keys, so the UI round-trips
         // blanks); renaming an entry and blanking its key in the
         // same edit drops the key, which is the honest reading.
+        //
+        // Q5 (owner ruling, 30 Nov 2026, sweep item 54): and only
+        // while the entry's URL ORIGIN - scheme, host, port - is the
+        // one the key was saved for. Moving an entry to another site
+        // with the key box blank stores NO key, so the old indexer's
+        // key is never sent to a host it was not issued by; the
+        // dashboard sees `has_key` go false and asks for it again. A
+        // path edit on the same site (`/api`, a Prowlarr `/1/api`)
+        // keeps it.
         let text = v.trim();
         let mut list: Vec<crate::newznab::IndexerConfig> = if text.is_empty() {
             Vec::new()
@@ -984,6 +1005,7 @@ pub(super) fn set_indexers(
                     .collect();
                 if i.apikey.is_empty()
                     && let Some(old) = cur.iter().find(|o| o.name == i.name)
+                    && old.origin() == i.origin()
                 {
                     i.apikey = old.apikey.clone();
                 }
@@ -1469,14 +1491,30 @@ pub(super) fn set_arr_instances(
         // stored instance at the same (kind, url), or failing that
         // the same (kind, name) - correcting a typo'd host must not
         // throw the key away.
+        //
+        // The (kind, name) fallback only reaches a stored instance that
+        // no incoming row already matches by (kind, url), and only when
+        // exactly one is left - the `merge_notify_tokens` rule. Without
+        // it, adding a SECOND instance under an existing one's name with
+        // a blank key copied the first instance's key onto it (Gemini 4
+        // sweep 10 Nov 2026, AIU-S1).
         {
             let old = d.arr_instances.lock_ok().clone();
+            let claimed: Vec<bool> = old
+                .iter()
+                .map(|o| list.iter().any(|i| i.kind == o.kind && i.url == o.url))
+                .collect();
             for i in list.iter_mut().filter(|i| i.apikey.is_empty()) {
-                if let Some(o) = old
-                    .iter()
-                    .find(|o| o.kind == i.kind && o.url == i.url)
-                    .or_else(|| old.iter().find(|o| o.kind == i.kind && o.name == i.name))
-                {
+                let exact = old.iter().find(|o| o.kind == i.kind && o.url == i.url);
+                let prev = exact.or_else(|| {
+                    let mut by_name = old
+                        .iter()
+                        .enumerate()
+                        .filter(|(n, o)| !claimed[*n] && o.kind == i.kind && o.name == i.name)
+                        .map(|(_, o)| o);
+                    by_name.next().filter(|_| by_name.next().is_none())
+                });
+                if let Some(o) = prev {
                     i.apikey = o.apikey.clone();
                 }
             }

@@ -643,16 +643,32 @@ fn m_set_password(
             json!({"status": false, "error": "empty password"})
         } else {
             let hit = |j: &&Arc<Mutex<Job>>| j.lock_ok().nzo_id == id;
+            // Which list the record came from decides whether this is an
+            // UNLOCK: only a parked HISTORY record is unlocked here. A
+            // retried locked job goes back to the queue with
+            // `password_required` still up (the finish tail re-derives
+            // it), and treating that flag as "a history record" refused
+            // the password with "just deleted or retried" and skipped the
+            // save and the C1 hand-off to the live run (18 Nov 2026 sweep
+            // B103).
             let found = d
                 .queue
                 .lock_ok()
                 .iter()
                 .find(hit)
                 .cloned()
-                .or_else(|| d.history.lock_ok().iter().find(hit).cloned());
+                .map(|j| (j, false))
+                .or_else(|| {
+                    d.history
+                        .lock_ok()
+                        .iter()
+                        .find(hit)
+                        .cloned()
+                        .map(|j| (j, true))
+                });
             match found {
                 None => json!({"status": false, "error": "unknown nzo_id"}),
-                Some(job) => {
+                Some((job, from_history)) => {
                     // The snapshot (out_dir above all) and the
                     // `finalizing` raise are ONE job-lock
                     // acquisition: raised later, a recategorize
@@ -665,7 +681,8 @@ fn m_set_password(
                     let (locked, out_dir, name, cat, tv, nzb) = {
                         let mut j = job.lock_ok();
                         j.password = Some(pw.clone());
-                        if j.password_required && j.finalizing {
+                        let unlock = j.password_required && from_history;
+                        if unlock && j.finalizing {
                             // KEYED for i18n: this exact sentence is an `err.` key in
                             // web/i18n/extract.js and all 27 catalogues (census 16 Sep 2026,
                             // research/API-ERROR-KEY-CENSUS-2026-09-16.md). tErr() matches the
@@ -675,11 +692,11 @@ fn m_set_password(
                                     "error": "an unlock is already running for this job - \
                                               try again when it settles"}));
                         }
-                        if j.password_required {
+                        if unlock {
                             j.finalizing = true;
                         }
                         (
-                            j.password_required,
+                            unlock,
                             j.out_dir.clone(),
                             j.name.clone(),
                             j.category.clone(),
@@ -735,6 +752,11 @@ fn m_set_password(
                         // the event ring, not in an answer the
                         // dashboard would read as a rejection.
                         d.history_publish_change(&job, "the archive password");
+                        d.save_queue();
+                    } else if !from_history {
+                        // A queued job's password reaches the queue
+                        // store now, not on whichever mutation saves
+                        // next - a restart in between used to lose it.
                         d.save_queue();
                     }
                     // C1: the job may be DOWNLOADING right now.
@@ -816,6 +838,7 @@ fn m_set_password(
                                 let mut j = job2.lock_ok();
                                 j.password_required = false;
                                 j.state = JobState::Failed;
+                                j.unlock_cause.clear();
                                 j.fail_message = why;
                                 j.fail_code = Some(nzbfast_core::failkind::FailKind::Local);
                                 j.move_pending = false;
@@ -823,22 +846,56 @@ fn m_set_password(
                                 d2.history_publish_change(&job2, "the executable refusal");
                                 d2.save_queue();
                             } else if unlocked.is_ok() {
+                                // N-API-01 (19 Nov 2026 Neon sweep): does
+                                // this unlock ANSWER the record's failure?
+                                // Asked before anything is renamed or
+                                // filed, the rule `settle_locked_failure`
+                                // holds: a job that failed for another
+                                // reason keeps its verdict AND its folder.
+                                // Judged on the parked cause, not the row's
+                                // reason a wrong attempt overwrote (F06),
+                                // and a legacy pre-TODO-358 row parked as
+                                // Completed with an empty reason counts.
+                                let answers = {
+                                    let j = job2.lock_ok();
+                                    let cause = if j.unlock_cause.is_empty() {
+                                        &j.fail_message
+                                    } else {
+                                        &j.unlock_cause
+                                    };
+                                    j.state == JobState::Completed
+                                        || crate::diag::unlock_answers(cause)
+                                };
                                 let post_year = match post_year_of(&nzb) {
                                     0 => crate::identify::current_year(),
                                     y => y,
                                 };
-                                let done = crate::naming::finalize_names(
-                                    &d2,
-                                    &out_dir,
-                                    &FinalizeJob {
-                                        name: &name,
-                                        cat: &cat,
-                                        tv_sort: tv,
-                                        post_year,
-                                    },
-                                );
+                                let done = answers.then(|| {
+                                    crate::naming::finalize_names(
+                                        &d2,
+                                        &out_dir,
+                                        &FinalizeJob {
+                                            name: &name,
+                                            cat: &cat,
+                                            tv_sort: tv,
+                                            post_year,
+                                        },
+                                    )
+                                });
                                 let mut j = job2.lock_ok();
                                 j.password_required = false;
+                                // Judged on the CAUSE the record was
+                                // parked with, not on the row's current
+                                // reason, which a wrong attempt below
+                                // overwrites with its own note - so the
+                                // answer no longer depends on whether
+                                // the first password was wrong (18 Nov
+                                // 2026 sweep F06). A cause the unlock
+                                // does not answer comes back as the
+                                // reason, over that note.
+                                if !j.unlock_cause.is_empty() {
+                                    j.fail_message = std::mem::take(&mut j.unlock_cause);
+                                }
                                 // EVERY story the refused arm below can
                                 // have written ends here - see
                                 // [`crate::diag::unlock_answers`], which
@@ -860,8 +917,12 @@ fn m_set_password(
                                         j.state = JobState::Completed;
                                     }
                                 }
-                                if !done.identify.is_empty() {
-                                    j.identify = done.identify;
+                                let (identify, moved, suffix, filed_title) = match done {
+                                    Some(d) => (d.identify, d.moved, d.suffix, d.filed_title),
+                                    None => Default::default(),
+                                };
+                                if !identify.is_empty() {
+                                    j.identify = identify;
                                 }
                                 // C: the relocation runs on the mover
                                 // worker now. Same contract as the
@@ -872,16 +933,26 @@ fn m_set_password(
                                 j.move_split.clear();
                                 j.move_failed.clear();
                                 j.move_attempts = 0;
-                                j.move_pending = d2.move_destination_configured(&j.category);
-                                let moved_to = done.moved.clone();
-                                if let Some(dest) = done.moved {
+                                // N-API-01: gated exactly as the completion
+                                // tail gates it (`job.rs`). Only a
+                                // COMPLETED record owes a move, and a
+                                // write-through job is already at its
+                                // destination - outside the download root,
+                                // where the mover's relative path falls back
+                                // to `category/<folder>` and would rip a
+                                // shared `Show/Season NN` out of its show.
+                                j.move_pending = j.state == JobState::Completed
+                                    && !j.write_through
+                                    && d2.move_destination_configured(&j.category);
+                                let moved_to = moved.clone();
+                                if let Some(dest) = moved {
                                     j.filed = j.tv_sort && is_season_dir(&dest);
                                     // The suffix and episode title
                                     // filing just used, kept for
                                     // the delete that will need
                                     // them later.
-                                    j.filed_suffix = j.filed.then_some(done.suffix);
-                                    j.filed_title = j.filed.then_some(done.filed_title);
+                                    j.filed_suffix = j.filed.then_some(suffix);
+                                    j.filed_title = j.filed.then_some(filed_title);
                                     j.out_dir = dest;
                                 }
                                 let owes_move = j.move_pending;
@@ -891,6 +962,14 @@ fn m_set_password(
                                 // hazard on the unlock path.
                                 d2.history_publish_move(&job2, &out_dir, moved_to.as_deref());
                                 d2.save_queue();
+                                // N-API-01 sibling: `finalizing` drops
+                                // BEFORE the enqueue. Dropped at closure
+                                // exit it was still up if the mover lane
+                                // popped the job first, and `mover_process`
+                                // returns false on a finalizing job without
+                                // a requeue - stranding it in Moving until
+                                // a restart.
+                                drop(_clear);
                                 if owes_move {
                                     d2.mover_enqueue(&job2);
                                 }
@@ -908,6 +987,13 @@ fn m_set_password(
                                         "password did not unlock the archive"
                                     };
                                 let mut j = job2.lock_ok();
+                                // The note goes over the reason, so keep
+                                // the cause it replaces - once, so a
+                                // second wrong attempt does not save the
+                                // first one's note as the cause.
+                                if j.unlock_cause.is_empty() {
+                                    j.unlock_cause = std::mem::take(&mut j.fail_message);
+                                }
                                 j.fail_message =
                                     crate::diag::unpack_failure(unlocked.err().flatten(), fallback);
                                 drop(j);
@@ -1926,7 +2012,10 @@ pub(crate) fn dispatch(
             let id = params.get("value").cloned().unwrap_or_default();
             // The *arrs adopt the returned nzo_id as the new
             // tracking id (SAB may reissue; we keep it stable).
-            json!({"status": d.retry(&id), "nzo_id": id})
+            match d.retry_checked(&id) {
+                Ok(()) => json!({"status": true, "nzo_id": id}),
+                Err(e) => json!({"status": false, "error": e, "nzo_id": id}),
+            }
         }
         // Re-attempt ONLY the move to the completed folder for a
         // Completed history job whose move failed (Job::move_failed).
@@ -2140,9 +2229,16 @@ pub fn requeue_category(
         };
         (live, name, cat)
     };
-    let (dir, _) = refile_out_dir(&d.out_root.read_ok().clone(), &cat, &name, &|p| {
-        d.dir_claim(p)
-    });
+    // DT-04 (Gemini 4 sweep, 10 Nov 2026): the base a fresh add of this
+    // category is placed under - the category's own folder, `cat_meta.dir`
+    // rename included, or its destination when the category writes
+    // through - and the claim a FRESH placement asks for, which is what
+    // this is: a folder holding files no record names is somebody
+    // else's, and the move below would merge this job's partials into
+    // it. The base used to be spelled `out_root/<category>` here, and
+    // the record's `write_through` flag was left as it was.
+    let (root, write_through) = d.placement_root(&cat);
+    let (dir, replaces) = refile_out_dir(&root, "", &name, &|p| d.dir_claim_for_add(p));
     // The publish and the fence are ONE job-lock critical section, and
     // they have to be: `start_next` flips the state to Downloading and
     // snapshots `out_dir` in a critical section of its own, so anything
@@ -2164,6 +2260,11 @@ pub fn requeue_category(
         }
         let old_cat = std::mem::replace(&mut g.category, cat.clone());
         let old_dir = std::mem::replace(&mut g.out_dir, dir.clone());
+        // The two facts that travel with the directory: whether the
+        // mover owes this job a visit at completion, and which previous
+        // result (if any) it takes over once it verifies.
+        let old_write_through = std::mem::replace(&mut g.write_through, write_through);
+        let old_replaces = std::mem::replace(&mut g.replaces, replaces);
         g.relocating += 1;
         (
             Relocation {
@@ -2171,6 +2272,8 @@ pub fn requeue_category(
                 old_cat,
                 old_dir: old_dir.clone(),
                 new_dir: dir.clone(),
+                old_write_through,
+                old_replaces,
             },
             old_dir,
         )
@@ -2279,6 +2382,8 @@ pub struct Relocation {
     old_cat: String,
     old_dir: PathBuf,
     new_dir: PathBuf,
+    old_write_through: bool,
+    old_replaces: Option<PathBuf>,
 }
 
 impl Relocation {
@@ -2293,6 +2398,8 @@ impl Relocation {
             let mut g = self.job.lock_ok();
             g.category = self.old_cat.clone();
             g.out_dir = self.old_dir.clone();
+            g.write_through = self.old_write_through;
+            g.replaces = self.old_replaces.clone();
         }
         if self.new_dir != self.old_dir
             && self.new_dir.exists()
@@ -2349,3 +2456,6 @@ mod cancelundo_tests;
 
 #[cfg(test)]
 mod histundo_tests;
+
+#[cfg(test)]
+mod unlock_tests;

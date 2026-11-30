@@ -227,8 +227,9 @@ pub fn pick_failure_link(canonical: &str, alias: &str) -> String {
 
 // The authority parsers behind these checks live in nzbkit::urlauth so
 // the fuzz harness can reach them: `url_authority_diff` pins them
-// differentially against the `url` crate - the parser ureq actually
-// dials with. They are still hand-rolled (the daemon links no URL
+// differentially against the `url` crate, the parser ureq 2 dialled
+// with (ureq 3 parses with `http::Uri`; the module docs there say what
+// that leaves the oracle). They are still hand-rolled (the daemon links no URL
 // crate); see the module docs there for the parsing contract and the
 // backslash-authority trap.
 pub use nzbkit::urlauth::url_host;

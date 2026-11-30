@@ -125,8 +125,10 @@ parked. That race is why the same binary on the same idle box measured
 2.6 s and 8.2 s for the same GiB.
 
 **What it is now.** The dispatcher budgets on units IN FLIGHT -
-dispatched minus received, a quantity a worker cannot empty out from
-under it - and reads ahead until `max_workers + 1` are outstanding. Every
+dispatched minus returned to the consumer (item 15; it read "minus
+received" until then, which let parked out-of-order results escape the
+budget), a quantity a worker cannot empty out from under it - and reads
+ahead until `max_workers + 1` are outstanding. Every
 arm of the wait returns to the outer loop, so the read-ahead gets another
 look. Worker spawning moved onto the same quantity for the same reason.
 The result channel's bound went from 1 to `max_workers`, so a worker that
@@ -267,3 +269,175 @@ dictionary value, `tests::WORKER_PANIC_DICT`, checked once per unit and
 compiled out of every other build. Test
 `tests::a_panicking_worker_errors_instead_of_wedging`, watchdog-shaped;
 without the guard it times out at 20 s. Found by the 9 Nov 2026 sweep.
+
+## 13. `src/lzma2_reader_mt.rs` - an oversized work unit decodes serially
+
+A worker decodes its whole work unit into one `Vec` before the consumer
+sees byte 1, and a unit is everything between two dictionary resets,
+which the STREAM places. A 7-Zip archive written without multi-threading
+(`-mmt=off`, or py7zr) is one unit for the whole folder, so on a 64-bit
+multi-core host a legitimate 20 GiB member was materialised as a 20 GiB
+`Vec` (and its compressed bytes as another buffer up to the same size) -
+and a few hundred KB of crafted dependent chunks declared tens of GiB
+the same way, ahead of every downstream bomb guard (Gemini4 sweep VC-09,
+10 Nov 2026).
+
+The dispatcher now watches the unit's declared decoded size
+(`current_work_unit_decoded`, item 9) and, past `WORK_UNIT_DECODED_CAP`
+(256 MiB - 7-Zip's own multi-threaded blocks are 4 x the dictionary, so
+at `-mx9` they still parallelise), stops dispatching: the units already
+in flight drain in order, then the held-back unit's bytes are replayed
+into an ordinary `Lzma2Reader` chained onto the rest of the input, which
+yields output in 1 MiB steps on the calling thread. The unit begins on a
+dictionary reset, as every unit does, so a fresh reader decodes it
+exactly as a worker would. `inner` became an `Option` so the fallback
+can take it, and the cap is a field (`unit_cap`) so tests can lower it.
+Tests `tests::an_oversized_work_unit_decodes_serially_and_matches`
+(every fixture, three worker counts, three consumer read sizes, against
+`Lzma2Reader`; fails without the fallback) and
+`tests::units_dispatched_before_an_oversized_one_drain_first` (two
+blocks, the second over the cap).
+
+## 14. Four small decoder fixes (Gemini4 sweep, 10 Nov 2026)
+
+- **`src/filter/bcj2.rs` - dry inputs are an error, not EOF (VC-11).**
+  When every sub-stream ran dry with output still declared,
+  `Bcj2Reader::read` returned `Ok(0)`, which `ArchiveReader::read_file`
+  took for a clean end and delivered the member truncated (nzbfast's own
+  extractors compare the length and were not exposed). It now answers
+  `bcj2 unexpected EOF`. Test `filter::bcj2::eof_tests`. Also
+  `bcj2/decode.rs`: the three `self.ip +=` are `wrapping_add`, as the
+  x86 address arithmetic they feed already wraps; checked, they panicked
+  past 4 GiB of output under overflow checks.
+- **`src/filter/bcj/riscv.rs` - the PC wraps (VC-12).** `(self.pos + i)`
+  was a checked add, unlike every sibling BCJ filter, so a start
+  position near `usize::MAX` (or 4 GiB of output on 32-bit) panicked.
+  Test `filter::bcj::tests::large_start_pos_does_not_panic_riscv` (fails
+  without the change).
+- **`src/decoder.rs` - rep distances are not sign-extended (VC-13).**
+  `reps` holds distances as `i32` (shared with the encoder), and
+  `as usize` sign-extended a distance in `2 GiB..4 GiB - 2` to a huge
+  offset on a 64-bit target, failing a legitimate archive with a
+  dictionary over 2 GiB as "dist overflow". The four use sites go through
+  `rep_dist`, which zero-extends through `u32`; the end-marker test on
+  `-1` is unchanged. Changing the field's type was rejected because the
+  encoder shares it.
+- **`src/lzma2_reader.rs` - a zero dictionary is floored (VC-14 (1)).**
+  `Lzma2Reader::new(r, 0, None)` built a zero-length window and panicked
+  in `reset` on `buf_size - 1`; it is floored at `DICT_SIZE_MIN` as
+  `Lzma2Stream::new` already was. The rest of VC-14 is in feature-off
+  code (`xz`, `lzip`) and was not changed.
+  Tests `decoder::nzbfast_item14_tests`.
+
+## 15. Four bounds on hostile streams (Mythos sweep, 18 Nov 2026)
+
+- **`src/lzma2_reader_mt.rs` - the read-ahead counts to the RETURN
+  (B176).** `in_flight()` was dispatched minus results RECEIVED, so a
+  result that arrived out of order and was parked in
+  `out_of_order_chunks` gave its slot back while its decoded bytes stayed
+  alive. Behind one slow head unit the dispatcher kept reading, the fast
+  tail units kept parking, and the map grew at the workers' decode rate
+  without bound - which also falsified the "bound on how many decoded
+  buffers can be alive" claim in item 6. It is now dispatched minus
+  RETURNED, so a parked unit holds its slot until the consumer takes it;
+  the head unit is always among the in-flight units, so it cannot wedge.
+  Test `tests::parked_results_hold_their_read_ahead_slot` (unit 0 held
+  back 500 ms through a test hook, 200 fast stored units behind it; the
+  old accounting parks ~200 at once and fails the `<= dispatch_target`
+  assertion). The same parking shape in `xz/reader_mt.rs` and
+  `work_pool.rs` is NOT changed: both are behind the `xz` / `lzip`
+  features, which nzbfast's build leaves off (`cargo tree -e features`).
+- **`src/lzma2_reader_mt.rs` - a unit's window follows what it decodes
+  (B175).** Every unit built its `Lzma2Reader` at the stream's declared
+  dictionary, and the first read zero-fills the whole window, so a
+  one-byte unit under a 64 MiB dictionary cost a 64 MiB memset and a
+  stream of `01 00 00 xx` chunks (each a dictionary reset, so each its
+  own unit) pinned every worker for hours on a few MiB. A unit starts on
+  a reset and is held to `decoded_len` by `Read::take`, so no match can
+  reach further back than the unit has produced: `unit_window` clamps
+  the window to `decoded_len` (kept whole when a preset dictionary sits
+  ahead of the unit; 7z never sets one). Tests
+  `tests::the_unit_window_follows_what_the_unit_decodes` and
+  `tests::one_byte_units_do_not_allocate_the_declared_dictionary` (4096
+  one-byte units, 64 MiB dictionary, the largest window a worker asked
+  for read through a test hook; against the old code it reads 64 MiB and
+  the test took 230 s on the dev Mac, against ~1 s).
+- **`src/lzma2_reader_mt.rs` - the COMPRESSED unit is capped too
+  (B174).** Item 13's fallback watched only the DECLARED decoded size, so
+  compressed chunks each declaring one decoded byte while carrying 64 KiB
+  grew `current_work_unit` to the whole pack stream, 1:1 with the input
+  and outside every budget, before anything was dispatched. The same
+  `unit_cap` now also applies to the unit's compressed length; an honest
+  unit's compressed size never exceeds its decoded size by more than
+  chunk overhead. Test
+  `tests::a_unit_growing_only_in_compressed_bytes_is_held_to_the_cap`
+  (counts the input taken: the old code takes all ~4 MiB).
+- **`src/lzma_reader.rs` - LZMA1 input errors surface (B177).** The
+  stream range decoder's per-byte read turns any failure into the byte
+  `1` (upstream's deliberate hot-path trade), and `LzmaReader` had no
+  other read site, so a short pack stream, an `EIO` or the 7z chase
+  refusing bytes decoded on over synthetic bytes until a distance check
+  happened to trip ("dist overflow", filed as corruption or a bad
+  password) or the declared size was reached - a CRC-less member came
+  back a full-length success. The inner reader is now wrapped in
+  `ErrLatch`, whose `read_exact` keeps the first error, and
+  `LzmaReader::read` checks it once per decode call and returns it. The
+  byte path is unchanged. An honest stream never reads past its own end
+  (the decoder's last normalize consumes exactly the encoder's flush
+  bytes), which `tests::an_honest_stream_through_the_latch_decodes_exactly`
+  pins with a source that ERRORS past its last byte. Tests
+  `tests::an_inner_read_error_surfaces_as_itself` and
+  `tests::an_early_end_of_input_surfaces_as_unexpected_eof` (both fail
+  with the check disabled). The LZMA2 path is not affected: it reads
+  from a `RangeDecoderBuffer` it filled itself.
+
+## 16. `src/range_dec.rs` - the assembly direct-bits path keeps an overrun visible (Neon sweep, 19 Nov 2026, N-UNP-29)
+
+`decode_direct_bits_aarch64` and `decode_direct_bits_x86_64` (the
+`optimization` feature, which sevenz-rust2 turns on) clamped a read past
+the end of the chunk buffer to the LAST byte, and then clamped `pos` back
+down to `buf.len()`. The scalar path reads the byte `1` past the end and
+lets `pos` run on, and `Lzma2Reader` relies on that: `is_finished()` is
+`pos == buf.len() && code == 0`, so a chunk whose last direct bits
+normalized past its end, with a zero final byte and `code` landing on 0,
+read as cleanly consumed on x86_64 and aarch64 and as corrupt everywhere
+else. Both routines now select `1` for an out-of-range read and leave
+`pos` where the scalar loop would (the overshoot is at most 32, one per
+bit). The x86_64 compare is now unsigned (`cmova`; upstream's `cmovg` was
+signed). `RangeDecoderBuffer::is_buffer` is `!buf.is_empty()`, as
+`SliceRangeReader`'s already was, because item 17 makes an empty buffer
+a real state and the assembly computes `buf.len() - 1`.
+
+Tests in `range_dec::direct_bits_overrun_tests`: a 20,000-case
+differential of the fast path against the scalar loop over the same
+bytes near and past the end of the buffer (result, `code`, `range` and
+`pos`), the same for `SliceRangeReader`, and the empty-buffer check. Run
+on aarch64 natively and on x86_64 under Rosetta
+(`cargo test -p lzma-rust2 --lib --target x86_64-apple-darwin`); with
+the upstream assembly the differential fails on both. The generated
+states keep `range >= 2^16`, which every real range-coder state does; the
+assembly normalizes at most once per bit, as xz's decoder does, and below
+2^16 it would differ from the scalar loop for that reason alone.
+
+## 17. `src/range_dec.rs` + `src/lzma2_reader_mt.rs` - per-unit allocations follow the unit (Neon sweep, 19 Nov 2026, N-UNP-28)
+
+Item 15 (B175) clamped the per-unit window, but every MT work unit still
+cost a flat `Vec::with_capacity(1 MiB)` on the dispatcher and a 64 KiB
+zero-filled `RangeDecoderBuffer` in the worker's `Lzma2Reader::new`. A
+stream of `01 00 00 xx` chunks (each a dictionary reset, so each its own
+unit) paid both per four input bytes; on musl 1 MiB is past the heap
+bins, so that was an mmap and munmap per unit.
+
+- The next unit's buffer is sized from the unit just sent, capped at the
+  old 1 MiB, so an honest stream of large units keeps the reservation it
+  always had. Test `tests::tiny_units_do_not_reserve_a_megabyte_each`.
+- `RangeDecoderBuffer::new` allocates nothing. `prepare` and
+  `prepare_from_slice` grow the buffer to the chunk being prepared (the
+  payload still sits at its END, so `pos` and `is_finished()` keep their
+  meaning), so a reader that only sees stored chunks costs nothing and
+  one that sees compressed chunks costs the largest of them. Test
+  `range_dec::direct_bits_overrun_tests::the_lzma2_buffer_is_allocated_by_the_chunk_not_the_reader`.
+
+What is left per unit is the `LzDecoder` window, floored at
+`DICT_SIZE_MIN` (4 KiB) and allocated lazily on first use; that floor is
+upstream's and was left alone.

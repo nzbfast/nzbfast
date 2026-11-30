@@ -229,7 +229,7 @@ impl Extractor {
             // seen-so-far bytes seed the frontier buffer, and this span
             // (whose header part the parser just consumed) feeds it too.
             if self.try_attach_chase(inner, slot, &b)? {
-                return self.chase_span(inner, slot, offset, data);
+                return self.chase_span(inner, slot, offset, data, repair);
             }
             self.fallback_slot_or_group(inner, slot, blocker_reason(&b))?;
             if matches!(inner.slots[slot].mode, SlotMode::Discard) {
@@ -374,28 +374,38 @@ impl Extractor {
             // the volume NAMES (.rar < .r00 < .r01, .partNN). RAR5's header
             // number is authoritative and survives renames, so it stays
             // preferred there.
+            //
+            // A name that gives NO index (dotless, or an obfuscated
+            // non-RAR extension) used to come back as `usize::MAX`, so
+            // the frontier registered at `vols[usize::MAX]` while the
+            // worker waited on volume 0 - the whole archive held in RAM
+            // until finish declared the set empty and demoted it
+            // (N-UNP-13, 19 Nov 2026 Neon sweep). Such a volume is index
+            // 0 only when its entry neither continues nor continues on:
+            // a single-volume archive. A split entry cannot be placed
+            // without an index and declines to the disk path.
+            //
+            // A STATED LIMIT: the head of an unindexed MULTI-volume set
+            // whose first member fits inside it also reads unsplit here
+            // (only article 0's headers are parsed), so it attaches at 0
+            // and the chase decodes that member, then waits for a volume
+            // 1 nothing can register and demotes at finish - the same
+            // ending as before this fix, reached later. Telling the two
+            // apart needs the RAR4 main header's MHD_VOLUME flag on
+            // `VolumeMapper`, which is `nzbkit-base`'s parser.
             let vol_index = if v4 {
-                Self::v4_vol_index(&inner.slots[slot].name)
+                match Self::v4_vol_index(&inner.slots[slot].name) {
+                    Some(i) => i,
+                    None if !e.split_before && !e.split_after => 0,
+                    None => return Ok(false),
+                }
             } else {
                 m.volume_number.unwrap_or(0) as usize
             };
             (e.name.clone(), vol_index, v4, m.archive_base())
         };
         let key = Self::set_chase_group(inner, slot, &name, v4);
-        let grp = inner.groups.entry(key.clone()).or_insert_with(|| Group {
-            slots: Vec::new(),
-            bases: HashMap::new(),
-            resolve_stamp: None,
-            arith_provisional: HashMap::new(),
-            arith_ever: false,
-            fallback: false,
-            fallback_reason: None,
-            out_names: HashMap::new(),
-            routed: HashMap::new(),
-            routed_plain: HashMap::new(),
-            chase: None,
-            zip_splits_open: Vec::new(),
-        });
+        let grp = inner.groups.entry(key.clone()).or_insert_with(Group::new);
         if grp.fallback {
             return Ok(false); // joins the fallback via today's path
         }
@@ -509,7 +519,7 @@ impl Extractor {
         // decoded yet, so this is the cheap case: never start. (Nothing
         // has been READ yet either, so the buffer's own served-aware
         // `conflicted` cannot see it - ask for any rewrite at all.)
-        let seeded_conflict = buf.rewritten().is_some();
+        let seeded_rewrite = buf.rewritten();
         // An SFX volume (TODO 94 C follow-up): the archive starts `base`
         // bytes into the file, behind the launcher stub. The engine never
         // learns that - `chase_next_volume*` hands it an `OffsetSource`
@@ -524,6 +534,14 @@ impl Extractor {
             st.vols.insert(vol_index, ChaseVol { buf, slot });
         }
         ctl.cv.notify_all();
+        // A RAR4 slot whose size was ALREADY Agreed when it attached (a
+        // body article landed before the head, so the write that made it
+        // Agreed found no chase to close) was born open and stayed open
+        // until the exact witness - normally the volume's last article -
+        // with the whole volume held in RAM behind `chase_wait_volume`'s
+        // v4 wait (Mythos B043). The agreed close is idempotent and a
+        // no-op for RAR5 and for a Claimed slot.
+        self.close_v4_chase_on_agreed(inner, slot)?;
         if fresh {
             let weak = inner.self_weak.clone();
             let pw = inner.password.clone();
@@ -535,7 +553,13 @@ impl Extractor {
                 .map_err(io::Error::other)?;
             *ctl.worker.lock_ok() = Some(handle);
         }
-        if seeded_conflict {
+        if let Some(low) = seeded_rewrite {
+            // Seeded from the slot's pre-attach holds, which are article
+            // deliveries: two of them disagreed (N-UNP-09). Latched for
+            // settle as `chase_span` latches a live one; where a repair
+            // was among them a recovery set covers the slot, so the
+            // PAR2-less refusal that reads this never sees it.
+            Self::note_article_conflict(inner, slot, low, 1);
             self.fallback_slot_or_group(inner, slot, "repair rewrote chased bytes")?;
             return Ok(true);
         }
@@ -631,6 +655,7 @@ impl Extractor {
         slot: usize,
         offset: u64,
         data: &[u8],
+        repair: bool,
     ) -> io::Result<()> {
         // Anything below the trim point is not the buffer's to reconcile
         // - it is already in the archive file, at identity offsets (the
@@ -667,6 +692,9 @@ impl Extractor {
                     && have[..] == data[..n]
             };
             if !agrees {
+                if !repair {
+                    Self::note_article_conflict(inner, slot, offset, n as u64);
+                }
                 buf.mark_conflict();
                 self.plain_span(inner, slot, offset, &data[..n])?;
             }
@@ -693,12 +721,29 @@ impl Extractor {
                 }
             };
         };
+        let seq_before = ch.buf.rewrite_count();
         let stored = ch.buf.write_span(offset, data);
-        let conflicted = ch.buf.conflicted();
+        // N-UNP-09 (19 Nov 2026 Neon sweep): an ARTICLE that changed
+        // bytes the buffer already held is two articles of one post
+        // disagreeing about a range, never a repair - and it must not
+        // stay a chase. The verifier may already have vouched the block
+        // from the first copy, so the decode would read (and a
+        // drop-behind trim could drop) the second copy's unvouched bytes
+        // before settle ever asked for a read-back. Forfeit now, the way
+        // a seeded conflict at attach already does, and latch the range
+        // on the slot for `slot_had_rewrite` and
+        // `slot_had_conflicting_rewrite`, which otherwise saw no writer
+        // to ask.
+        let article_differed = !repair && ch.buf.rewrite_count() != seq_before;
+        let conflicted = ch.buf.conflicted() || article_differed;
         if stored > ch.charged {
             let delta = stored - ch.charged;
             ch.charged = stored;
             inner.budget.add(delta);
+        }
+        if article_differed {
+            Self::note_article_conflict(inner, slot, offset, data.len() as u64);
+            return self.chase_forfeit(inner, slot, "articles disagree about chased bytes");
         }
         if conflicted {
             // A repair rewrote bytes the chase had already decoded. The
@@ -1262,7 +1307,10 @@ impl Extractor {
             // the way `chase_watermark_bytes` clamps it: a wholly
             // consumed volume's `low_water` cell is `u64::MAX`.
             super::chasestat::trim_watermark(
-                volumes.iter().map(|(b, _, wm)| (*wm).min(b.total())).sum(),
+                volumes
+                    .iter()
+                    .map(|(b, _, wm)| Self::consumed_of(b, *wm))
+                    .fold(0, u64::saturating_add),
             );
         }
         let floor = (inner.budget.cap() / 2) as u64;
@@ -1519,15 +1567,34 @@ impl Extractor {
         let mut contiguous = true;
         for (buf, _, wm) in volumes {
             let total = buf.total();
-            consumed += (*wm).min(total);
+            consumed = consumed.saturating_add(Self::consumed_of(buf, *wm));
             if contiguous {
                 let f = buf.frontier().min(total);
-                arrived += f;
+                arrived = arrived.saturating_add(f);
                 contiguous = f >= total;
             }
         }
         arrived > 0 && consumed as f64 >= Self::RAR_DROP_PACE * arrived as f64
     }
+    /// How much of one volume the engine has consumed, for a SUM across
+    /// volumes. A wholly consumed volume's watermark is `u64::MAX`, and a
+    /// volume whose total is still open (TODO 118.2 (b)) has a total of
+    /// `OPEN_TOTAL`, which is `u64::MAX` too - so `wm.min(total)` alone
+    /// handed the sum a `u64::MAX` term and the next addition overflowed
+    /// (a panic under the routing lock in a debug build, a wrap to a small
+    /// figure that read as "not keeping pace" in release; Mythos B046). An
+    /// open total clamps to what has arrived, as `chase_watermark_bytes`
+    /// does; callers still sum with saturation.
+    fn consumed_of(buf: &FrontierBuffer, wm: u64) -> u64 {
+        let total = buf.total();
+        let bound = if total == OPEN_TOTAL {
+            buf.frontier()
+        } else {
+            total
+        };
+        wm.min(bound)
+    }
+
     /// Can a chase that keeps pace carry THIS set inside the cap at all?
     ///
     /// The pace gate above is a RATE test and knows nothing about how big
@@ -2296,6 +2363,16 @@ impl Extractor {
         }
     }
 
+    /// Latch the first article-vs-article disagreement on a chased
+    /// slot ([`Slot::article_conflict`]). Sticky: the first range is
+    /// the one the refusal quotes.
+    pub(super) fn note_article_conflict(inner: &mut Inner, slot: usize, offset: u64, len: u64) {
+        if let Some(s) = inner.slots.get_mut(slot)
+            && s.article_conflict.is_none()
+        {
+            s.article_conflict = Some((offset, len.max(1)));
+        }
+    }
     /// Give up on whatever CONTAINER this slot belongs to.
     ///
     /// A 7z slot is one part of a container, and a byte split has no
@@ -2425,7 +2502,7 @@ impl Extractor {
                 mark,
             )
         } else {
-            rars::rar50::extract_volume_sequence_to_with_progress(
+            rars::rar50::extract_volume_sequence_to_with_progress_and_redirections(
                 |index| Self::chase_next_volume(&ctl, index, pw.as_deref()),
                 crate::mem::rar_read_options(pw.as_deref()),
                 |meta| {
@@ -2439,6 +2516,21 @@ impl Extractor {
                     )
                 },
                 mark,
+                // A file copy or hard link (`rar -oi` / `-oh`) names a
+                // member this chase has already handed to the child, whose
+                // output path is the child's to choose. The disk pass
+                // writes it from the extracted member instead, so the chase
+                // ends here and the set demotes to it - never the silent
+                // skip that returned Ok with the file missing (sweep A17).
+                // A symlink or junction keeps its old handling: skipped.
+                // Called only for a redirection entry, so a set without
+                // one never reaches this closure.
+                |_, redirection| {
+                    if crate::rar::rar5_redirect_copies_a_member(redirection.redirection_type) {
+                        return Err(io::Error::other(super::LINK_ENTRY_REASON).into());
+                    }
+                    Ok(())
+                },
             )
         };
         super::chasestat::worker_ran(worker_t);
@@ -2463,14 +2555,17 @@ impl Extractor {
     /// Natural 0-based volume index from a RAR4 volume NAME. Old-style
     /// naming is already 0-based (`.rar` then `.r00`, `.r01`, rolling to
     /// `.s00`…); `.partNN.rar` and bare-numeric `.001` naming start at 1,
-    /// so those shift down by one.
-    fn v4_vol_index(name: &str) -> usize {
+    /// so those shift down by one. `None` when the name carries no index
+    /// at all (`vol_sort_key` answers `u64::MAX`) - tested BEFORE any
+    /// cast, because on a 32-bit target `u32::MAX as usize` is
+    /// `usize::MAX` too.
+    fn v4_vol_index(name: &str) -> Option<usize> {
         let lower = name.to_ascii_lowercase();
         if let Some(p) = lower.rfind(".part") {
             let tail = &lower[p + 5..];
             let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
             if let Ok(n) = digits.parse::<u64>() {
-                return (n.saturating_sub(1)) as usize;
+                return usize::try_from(n.saturating_sub(1)).ok();
             }
         }
         if let Some(p) = lower.rfind('.') {
@@ -2479,10 +2574,13 @@ impl Extractor {
                 && tail.bytes().all(|c| c.is_ascii_digit())
                 && let Ok(n) = tail.parse::<u64>()
             {
-                return (n.saturating_sub(1)) as usize;
+                return usize::try_from(n.saturating_sub(1)).ok();
             }
         }
-        crate::extract::vol_sort_key(name).0 as usize
+        match crate::extract::vol_sort_key(name).0 {
+            u64::MAX => None,
+            n => usize::try_from(n).ok(),
+        }
     }
     /// The wait shared by both families: block until routing registers
     /// volume `index` (volumes classify in any order), then hand back
@@ -2533,6 +2631,10 @@ impl Extractor {
                     return Ok(None);
                 }
                 let t = super::chasestat::mark();
+                #[cfg(test)]
+                if let Some(hook) = ctl.pre_wait.lock_ok().as_ref() {
+                    hook();
+                }
                 st = ctl.cv.wait(st).unwrap();
                 super::chasestat::vol_park(t);
             }
@@ -3001,6 +3103,11 @@ pub(super) struct ChaseCtl {
         expect(dead_code, reason = "read only by the RAR chase worker")
     )]
     pub(super) progress_wake_at: AtomicU64,
+    /// Test-only: runs in `chase_wait_volume` between its predicate check
+    /// and its `wait`, with `shared` held - the window a lost wakeup
+    /// falls into (Mythos B045).
+    #[cfg(test)]
+    pub(super) pre_wait: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 /// One registered volume of a chased set. Its size is the buffer's
@@ -3038,6 +3145,8 @@ impl ChaseCtl {
             v4,
             progress_consumed: AtomicU64::new(0),
             progress_wake_at: AtomicU64::new(0),
+            #[cfg(test)]
+            pre_wait: Mutex::new(None),
         }
     }
 

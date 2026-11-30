@@ -560,6 +560,12 @@ pub struct InnerLevel {
     pub recovery_pct: u32,
 }
 
+/// The deepest nested stack a profile may ask for. The catalog's
+/// deepest row is ten levels, written as ten `[[container.inner]]`
+/// tables; this leaves room for a deeper corpus leg and refuses the
+/// typed extra digit that would have asked for billions.
+pub const MAX_NESTED_DEPTH: u32 = 32;
+
 impl Container {
     /// How many levels sit ABOVE the payload archive: `nested`, or the
     /// length of the per-level list when one is written.
@@ -1595,6 +1601,9 @@ pub enum Contradiction {
     /// H2: `[container] nested` written beside `[[container.inner]]`,
     /// which are two spellings of the same depth.
     NestedBesideInnerLevels { nested: u32, levels: usize },
+    /// H2: a stack deeper than [`MAX_NESTED_DEPTH`], which builds one
+    /// whole archive per level before a byte is posted.
+    NestedTooDeep { depth: u32, max: u32 },
     /// H2: an inner level whose `kind` is `none`, which is not a level.
     InnerLevelWithoutAnArchive(usize),
     /// H2: `[[container.inner]]` written with no `[container] kind`, so
@@ -1822,7 +1831,9 @@ impl fmt::Display for Contradiction {
                 f,
                 "[source] {name:?} asks for split = {split} over {bytes} bytes. A split is \
                  two parts or more - one part is the file - and every part has to carry at \
-                 least a byte"
+                 least a byte. Parts are cut the way a splitter cuts them, every part but the \
+                 last at one fixed size (the length divided by the count, rounded up) and the \
+                 last short, so a count that leaves the last part nothing is refused too"
             ),
             Self::SplitCannotHold(why) => write!(
                 f,
@@ -1830,6 +1841,13 @@ impl fmt::Display for Contradiction {
                  and lands it joined, so what the client must end with is that file and \
                  nothing else - an end state this generator can derive only over a post it \
                  can describe whole"
+            ),
+            Self::NestedTooDeep { depth, max } => write!(
+                f,
+                "[container] asks for {depth} levels above the payload archive, over the \
+                 {max}-level ceiling: every level is a whole archive of the one below it, \
+                 built before anything is posted, so a typed extra digit is a refusal here \
+                 rather than a stack the runner cannot hold"
             ),
             Self::NestedBesideInnerLevels { nested, levels } => write!(
                 f,
@@ -2107,6 +2125,14 @@ impl Profile {
     /// inner level that is not a level.
     fn check_nesting_levels(&self) -> Result<(), Contradiction> {
         let c = &self.container;
+        // Mythos 18 Nov sweep B157: `nested` was unbounded, and the
+        // container plane clones one level per unit of depth up front.
+        if c.depth() > MAX_NESTED_DEPTH {
+            return Err(Contradiction::NestedTooDeep {
+                depth: c.depth(),
+                max: MAX_NESTED_DEPTH,
+            });
+        }
         if c.inner.is_empty() {
             return Ok(());
         }
@@ -2208,7 +2234,15 @@ impl Profile {
         let Some(f) = splits.first() else {
             return Ok(());
         };
-        if f.split < 2 || u64::from(f.split) > f.bytes {
+        // The cut is fixed-size parts with a short tail
+        // (`crate::split::part_len`), so a shape whose last part would
+        // come out EMPTY - 9 bytes in four parts is 3 + 3 + 3 + 0 - is
+        // not a split either (Mythos 18 Nov sweep B151).
+        if f.split < 2
+            || u64::from(f.split) > f.bytes
+            || (u64::from(f.split) - 1) * crate::split::part_len(f.bytes, u64::from(f.split))
+                >= f.bytes
+        {
             return Err(Contradiction::SplitCountNotAPart {
                 name: f.name.clone(),
                 split: f.split,
@@ -2416,7 +2450,20 @@ impl Profile {
     /// schema's.
     fn recovery_members(&self) -> Option<usize> {
         match self.container.kind {
-            ContainerKind::None => Some(self.source.files.len()),
+            // A split whose set names the PARTS describes `split` members,
+            // not the one source (Gemini 4 sweep PF-24): `covers = "first"`
+            // over a two-part split is a real choice, not one file.
+            ContainerKind::None => Some(
+                match self
+                    .source
+                    .files
+                    .first()
+                    .filter(|f| f.split > 0 && f.split_names == SplitNames::Parts)
+                {
+                    Some(f) => f.split as usize,
+                    None => self.source.files.len(),
+                },
+            ),
             // A container with no volume limit is one volume, whatever
             // it holds.
             _ if self.container.volume_bytes == 0 => Some(1),
@@ -2451,6 +2498,51 @@ files = [{ name = "a.bin", bytes = 4096 }]
             Err(other) => panic!("wanted a contradiction, got {other}"),
             Ok(_) => panic!("wanted a refusal, the profile loaded"),
         }
+    }
+
+    /// Mythos 18 Nov sweep B151: a split whose fixed-size cut leaves the
+    /// last part empty is refused, and one that leaves it short is not.
+    #[test]
+    fn a_split_whose_last_part_would_be_empty_is_refused() {
+        let split = |bytes: u32, n: u32| {
+            format!(
+                "[layout]\nname = \"t\"\nseed = 1\n\n[source]\n\
+                 files = [{{ name = \"a.bin\", bytes = {bytes}, split = {n} }}]\n"
+            )
+        };
+        assert!(matches!(
+            refusal(&split(9, 4)),
+            Contradiction::SplitCountNotAPart {
+                split: 4,
+                bytes: 9,
+                ..
+            }
+        ));
+        assert!(
+            Profile::parse(&split(10, 4)).is_ok(),
+            "3 + 3 + 3 + 1 is a split"
+        );
+        assert!(Profile::parse(&split(1000, 3)).is_ok(), "334 + 334 + 332");
+    }
+
+    /// Mythos 18 Nov sweep B157: `nested` is bounded, because the
+    /// container plane clones one level per unit of depth up front.
+    #[test]
+    fn a_nested_stack_past_the_ceiling_is_refused() {
+        let nested =
+            |n: u32| format!("{MINIMAL}\n[container]\nkind = \"rar-stored\"\nnested = {n}\n");
+        assert!(matches!(
+            refusal(&nested(u32::MAX)),
+            Contradiction::NestedTooDeep {
+                depth: u32::MAX,
+                max: MAX_NESTED_DEPTH
+            }
+        ));
+        assert!(matches!(
+            refusal(&nested(MAX_NESTED_DEPTH + 1)),
+            Contradiction::NestedTooDeep { .. }
+        ));
+        assert!(Profile::parse(&nested(MAX_NESTED_DEPTH)).is_ok());
     }
 
     /// v0 is the draft-3 schema; bumping this is a catalog migration.

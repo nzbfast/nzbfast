@@ -129,6 +129,26 @@ impl HoldsBudget {
     }
 }
 
+/// The budget's charge is mirrored into the process-wide `memgauge`
+/// Holds gauge on every `add` and taken back on every `sub`, so whatever
+/// is still charged when the budget goes must be taken back HERE. The
+/// budget is one `Arc` shared down the extractor chain (the ledger seat
+/// holds only a `Weak`), so this runs once, when the last extractor of
+/// the chain drops - a cancelled, failed or resumed job included, none of
+/// which runs `finish` - and never double-subtracts a child's share.
+/// Before this the gauge kept the bytes for the life of the daemon, and
+/// the pool's fleet-growth gate reads that gauge (`holds_allow_growth`),
+/// so a dropped job holding half the cap clamped every later job's fleet
+/// at `LINE_CAP_MAX_FLEET` until a restart (Mythos B041).
+impl Drop for HoldsBudget {
+    fn drop(&mut self) {
+        let n = *self.bytes.get_mut();
+        if n > 0 {
+            crate::memgauge::sub(crate::memgauge::Sub::Holds, n as u64);
+        }
+    }
+}
+
 /// One held span's bytes: in RAM (charging [`HoldsBudget`]) or paged out
 /// to the chain's scratch file (charging [`HoldsScratch`]). Paging is the
 /// budget-breach relief valve: the span keeps its slot MAPPED - it stays
@@ -835,7 +855,9 @@ impl Extractor {
                     let (head, logical) = Self::split_target(inner, slot, off);
                     self.rar_span(inner, head, logical, &bytes, None, false, None)
                 }
-                SlotMode::RarChase | SlotMode::SevenZ => self.chase_span(inner, slot, off, &bytes),
+                SlotMode::RarChase | SlotMode::SevenZ => {
+                    self.chase_span(inner, slot, off, &bytes, false)
+                }
                 SlotMode::Discard => Ok(()),
                 _ => self.plain_span(inner, slot, off, &bytes),
             };
@@ -2010,6 +2032,174 @@ mod tests {
         let rep = ex.finish().unwrap();
         assert!(rep.fallbacks.is_empty(), "{:?}", rep.fallbacks);
         assert_eq!(std::fs::read(dir.join(inner)).unwrap(), data);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Mythos B041: what the budget still holds when the last extractor
+    /// of a chain drops - a cancelled or failed job, which runs no
+    /// `finish` - leaves the process Holds gauge, and only once for a
+    /// budget a parent and child share. The charge is huge on purpose:
+    /// other tests in this process charge the same gauge without the
+    /// census lock, and a figure nothing else comes near keeps the
+    /// assertion out of their noise. NEGATIVE CONTROL, run: without
+    /// `impl Drop for HoldsBudget` the gauge stays up by the whole charge.
+    #[test]
+    fn a_dropped_chain_gives_its_holds_back_to_the_process_gauge() {
+        use crate::memgauge::{Sub, cur, one_gauge_test_at_a_time};
+        let _serial = one_gauge_test_at_a_time();
+        let big = (1u64 << 40).min(usize::MAX as u64 / 4) as usize;
+        let near = |a: u64, b: u64| a.abs_diff(b) < big as u64 / 2;
+        let dir = tmpdir("holds-gauge-drop");
+        let before = cur(Sub::Holds);
+        let ex = Extractor::new(&dir, 2, true);
+        let budget = ex.holds_budget_for_tests();
+        budget.add(big);
+        assert!(
+            near(cur(Sub::Holds), before + big as u64),
+            "the charge never reached the gauge"
+        );
+        drop(budget);
+        drop(ex);
+        assert!(
+            near(cur(Sub::Holds), before),
+            "a dropped extractor left {} B on the process Holds gauge",
+            cur(Sub::Holds).saturating_sub(before)
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The shared half: a clone of the budget outliving one holder keeps
+    /// the charge until the LAST holder goes, so nothing is subtracted
+    /// twice.
+    #[test]
+    fn a_shared_budget_is_given_back_once_when_its_last_holder_drops() {
+        use crate::memgauge::{Sub, cur, one_gauge_test_at_a_time};
+        let _serial = one_gauge_test_at_a_time();
+        let big = (1u64 << 40).min(usize::MAX as u64 / 4) as usize;
+        let near = |a: u64, b: u64| a.abs_diff(b) < big as u64 / 2;
+        let before = cur(Sub::Holds);
+        let parent = Arc::new(HoldsBudget::new(1 << 20));
+        let child = Arc::clone(&parent);
+        parent.add(big);
+        drop(parent);
+        assert!(
+            near(cur(Sub::Holds), before + big as u64),
+            "a live holder lost its charge"
+        );
+        drop(child);
+        assert!(near(cur(Sub::Holds), before));
+    }
+
+    /// N-UNP-10 (19 Nov 2026 Neon sweep), B040's forward half: the same
+    /// demote, landing while a span's FORWARD is being written by the
+    /// nested child. The child's job pwrite into its inner file fails
+    /// NotConnected (the parent's demote abandoned it), the child cannot
+    /// re-route a slot that is now `Discard`, and `deliver_routed`'s `?`
+    /// then failed the parent's write before the RarFallback re-route
+    /// that puts the span into the materialized volume - the B040 hole
+    /// one route over. The child's own `after_unlock` places the demote
+    /// in that window.
+    /// NEGATIVE CONTROL, run: without the re-resolve `write` returns
+    /// NotConnected here.
+    #[test]
+    fn a_demote_while_the_child_writes_a_forward_keeps_the_span() {
+        let a = payload(300_000, 83);
+        let b = payload(150_000, 84);
+        let inner_arch = fixtures::rar5_volume(&[
+            ("A.mkv", 300_000, &a, false, false),
+            ("B.mkv", 150_000, &b, false, false),
+        ]);
+        let n = inner_arch.len();
+        let (c1, c2) = (n / 3 + 1, n / 3 + 1 + n / 3);
+        let vols: Vec<Vec<u8>> = fixtures::rar5_volume_set(&[
+            &[("inner.rar", n as u64, &inner_arch[..c1], false, true)],
+            &[("inner.rar", n as u64, &inner_arch[c1..c2], true, true)],
+            &[("inner.rar", n as u64, &inner_arch[c2..], true, false)],
+        ]);
+        let dir = tmpdir("nunp10-fwd-race");
+        let ex = Arc::new(Extractor::new(&dir, 3, true));
+        ex.anchor();
+        let art = 7000usize;
+        let name = |vi: usize| format!("obf{:02x}.bin", (vi as u8) ^ 0x3c);
+        let put = |vi: usize, s: usize| {
+            let v = &vols[vi];
+            let e = (s + art).min(v.len());
+            ex.write(vi, &name(vi), v.len() as u64, s as u64, &v[s..e])
+        };
+        for s in (0..3 * art).step_by(art) {
+            put(0, s).unwrap();
+        }
+        let child = ex
+            .inner
+            .lock_ok()
+            .child
+            .clone()
+            .expect("fixture: the inner archive must be routed to a child");
+        let parent = ex.clone();
+        *child.after_unlock.lock_ok() = Some(Box::new(move |_child: &Extractor| {
+            parent.materialize(0).unwrap();
+        }));
+        let wrote = put(0, 3 * art);
+        assert!(child.after_unlock.lock_ok().is_none(), "the hook never ran");
+        assert!(wrote.is_ok(), "the span was lost: {:?}", wrote.err());
+        for (vi, v) in vols.iter().enumerate() {
+            let from = if vi == 0 { 4 * art } else { 0 };
+            for s in (from..v.len()).step_by(art) {
+                put(vi, s).unwrap();
+            }
+        }
+        let rep = ex.finish().unwrap();
+        assert!(!rep.fallbacks.is_empty(), "the demote did not happen");
+        for (vi, v) in vols.iter().enumerate() {
+            assert!(
+                std::fs::read(dir.join(name(vi))).ok().as_deref() == Some(&v[..]),
+                "volume {vi} did not materialize byte-exact"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Mythos B040: a group demote that lands after the routing lock
+    /// drops abandons the inner writer this span's queued job aims at.
+    /// The job's pwrite then fails NotConnected, and that `?` returned
+    /// before the RarFallback re-route - the one step that puts the span
+    /// into the materialized volume - so the volume had a hole there and
+    /// the article was reported as a failed write. The hook below IS the
+    /// concurrent demote, placed deterministically in that window.
+    /// NEGATIVE CONTROL, run: with the job loop's `?` back, `write`
+    /// returns NotConnected and the volume reads zeros over the span.
+    #[test]
+    fn a_demote_between_the_lock_and_the_pwrite_keeps_the_span() {
+        let a = payload(150_000, 61);
+        let b = payload(20_000, 62);
+        let vol = fixtures::rar5_volume(&[
+            ("a.bin", a.len() as u64, &a, false, false),
+            ("b.bin", b.len() as u64, &b, false, false),
+        ]);
+        let dir = tmpdir("b040-race");
+        let ex = Extractor::new(&dir, 1, true);
+        let total = vol.len() as u64;
+        let art = 7000usize;
+        // The head article maps the set; the second is pure a.bin data,
+        // queued as a job against a.bin's inner writer.
+        ex.write(0, "v.rar", total, 0, &vol[..art]).unwrap();
+        *ex.after_unlock.lock_ok() = Some(Box::new(|ex: &Extractor| {
+            ex.materialize(0).unwrap();
+        }));
+        let wrote = ex.write(0, "v.rar", total, art as u64, &vol[art..2 * art]);
+        assert!(ex.after_unlock.lock_ok().is_none(), "the hook never ran");
+        assert!(wrote.is_ok(), "the span was lost: {:?}", wrote.err());
+        for s in (2 * art..vol.len()).step_by(art) {
+            let e = (s + art).min(vol.len());
+            ex.write(0, "v.rar", total, s as u64, &vol[s..e]).unwrap();
+        }
+        let rep = ex.finish().unwrap();
+        assert!(!rep.fallbacks.is_empty(), "the demote did not happen");
+        assert_eq!(
+            std::fs::read(dir.join("v.rar")).unwrap(),
+            vol,
+            "the materialized volume has a hole"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

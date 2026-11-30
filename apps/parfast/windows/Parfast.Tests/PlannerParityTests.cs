@@ -105,7 +105,15 @@ public sealed class PlannerParityTests : IDisposable
                 Describe(fromMock, tag, MockPlanner.Plan(spec, sources));
             }
 
-            Assert.Equal(fromEngine, fromMock);
+            // The FIRST lines that differ, named, rather than xunit's truncated collection
+            // diff, which stops before the field it is pointing at.
+            var differ = fromEngine.Zip(fromMock)
+                .Where(pair => pair.First != pair.Second)
+                .Take(8)
+                .Select(pair => $"engine: {pair.First}\n  mock: {pair.Second}");
+            Assert.True(fromEngine.SequenceEqual(fromMock),
+                $"{fromEngine.Count} engine lines, {fromMock.Count} mock lines; first differences:\n"
+                + string.Join("\n", differ));
         }
     }
 
@@ -113,6 +121,20 @@ public sealed class PlannerParityTests : IDisposable
     private static void Describe(List<string> into, string tag, PlanPreview p)
     {
         void Add(string field, object value) => into.Add($"{tag}: {field} = {value}");
+
+        // A REFUSED plan is compared by its code: since 18 Nov 2026 the engine refuses a
+        // block size that is not a multiple of 4 and an explicit count below the files.
+        if (p.Refused is { } refused)
+        {
+            Add("refused", refused.Code);
+            // `bad_plan` is the CLI parser's own sentence, and the mock copies it.
+            if (refused.Code == "bad_plan")
+            {
+                Add("refused message", refused.Message);
+            }
+
+            return;
+        }
 
         Add("block_size", p.BlockSize);
         Add("block_count", p.BlockCount);
@@ -204,8 +226,52 @@ public sealed class PlannerParityTests : IDisposable
             });
         yield return ("a block size over the slice ceiling", [1024 * mib],
             s => s with { Block = BlockSpec.BySize(4_096), Recovery = RecoverySpec.ByCount(2) });
-        yield return ("a block count no block size can reach", [mib, mib, mib],
+        yield return ("a block count below the file count, which is refused", [mib, mib, mib],
             s => s with { Block = BlockSpec.ByCount(2), Recovery = RecoverySpec.ByCount(1) });
+        yield return ("a block size that is not a multiple of 4, which is refused", [10 * mib],
+            s => s with { Block = BlockSpec.BySize(1_002), Recovery = RecoverySpec.ByCount(1) });
+        yield return ("a first recovery block past the parser's 32768, which is refused", [10 * mib],
+            s => s with { Block = BlockSpec.BySize(mib), Recovery = RecoverySpec.ByCount(1), FirstRecoveryBlock = 40_000 });
+        yield return ("a first recovery block at the parser's 32768, which is a plan", [10 * mib],
+            s => s with { Block = BlockSpec.BySize(mib), Recovery = RecoverySpec.ByCount(1), FirstRecoveryBlock = 32_768 });
+
+        // THE BYTE TARGET, priced by the reference's accounting (18 Nov 2026 Mythos sweep):
+        // each recovery file repeats the critical packets out of the size, so the count it
+        // buys depends on the volume scheme.
+        yield return ("a byte target over the default scheme", [100 * mib],
+            s => s with { Block = BlockSpec.BySize(mib), Recovery = RecoverySpec.BySize(10 * mib) });
+        yield return ("a byte target over scheme none", [100 * mib],
+            s => s with
+            {
+                Block = BlockSpec.BySize(mib), Recovery = RecoverySpec.BySize(10 * mib),
+                Volumes = VolumeSpec.None(),
+            });
+        yield return ("a byte target over uniform files it cannot fill, lowered", [1000 * mib],
+            s => s with
+            {
+                Block = BlockSpec.BySize(mib), Recovery = RecoverySpec.BySize(10 * mib),
+                Volumes = VolumeSpec.UniformFiles(31),
+            });
+        yield return ("a byte target under the largest-source ceiling", [(20 * mib) + (mib / 2), 8 * mib],
+            s => s with
+            {
+                Block = BlockSpec.BySize(mib), Recovery = RecoverySpec.BySize(30 * mib),
+                Volumes = VolumeSpec.Pow2LargestSource(),
+            });
+        yield return ("a byte target that buys nothing", [mib],
+            s => s with
+            {
+                Block = BlockSpec.BySize(mib), Recovery = RecoverySpec.BySize(64 * 1024),
+                Volumes = VolumeSpec.UniformFiles(3),
+            });
+        yield return ("a uniform count above the recovery, clamped to it", [100 * mib],
+            s => s with
+            {
+                Block = BlockSpec.BySize(mib), Recovery = RecoverySpec.ByCount(4),
+                Volumes = VolumeSpec.UniformFiles(7),
+            });
+        yield return ("the default block count over many files is a goal and not a -b", [3 * mib, 2 * mib, mib],
+            s => s with { Block = BlockSpec.ByCount(2000), Recovery = RecoverySpec.ByCount(3) });
         yield return ("a volume count above the CLI's cap", [1000 * mib],
             s => s with
             {

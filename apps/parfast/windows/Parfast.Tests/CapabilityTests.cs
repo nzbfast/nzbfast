@@ -49,7 +49,7 @@ public class CapabilityTests
         // assertion so the survivors agree. Its mac counterpart is
         // MockCoreTests.testTheMockClaimsExactlyWhatTheRealEngineClaims, and the
         // two mocks are meant to answer identically.
-        var caps = new MockCore().Capabilities;
+        var caps = new MockCore(clock: false).Capabilities;
         Assert.True(caps.StdNaming);
         Assert.False(caps.UnicodePolicy);
         Assert.True(caps.Comment);
@@ -122,7 +122,7 @@ public class CapabilityTests
         // honours it. Whether the shipped engine really does is a different
         // question and the answer today is no for a create - see
         // ProgressViewModel.CanPause's remark and the handoff it cites.
-        var core = new MockCore();
+        var core = new MockCore(clock: false);
         var shell = new ShellViewModel(core, new ImmediateDispatcher(), null, null, FakeStat);
         shell.Create.Add([@"D:\work\a.bin"]);
         shell.Progress.Open(shell.Create.Start());
@@ -143,7 +143,7 @@ public class CapabilityTests
         // copy table rather than a literal in the view model.
         var core = new MockCore
         {
-            Capabilities = new MockCore().Capabilities with { PauseInFold = false },
+            Capabilities = new MockCore(clock: false).Capabilities with { PauseInFold = false },
         };
         var shell = new ShellViewModel(core, new ImmediateDispatcher(), null, null, FakeStat);
         shell.Create.Add([@"D:\work\a.bin"]);
@@ -165,7 +165,7 @@ public class CapabilityTests
         // both arms are pinned so the fallback does not rot. The number itself
         // is a separate matter - against the real engine a create's bar pins at
         // 90% - and that is an engine meter bug, recorded in the handoff.
-        var core = new MockCore();
+        var core = new MockCore(clock: false);
         var shell = new ShellViewModel(core, new ImmediateDispatcher(), null, null, FakeStat);
         shell.Create.Add([@"D:\work\a.bin"]);
         shell.Progress.Open(shell.Create.Start());
@@ -179,7 +179,7 @@ public class CapabilityTests
         // it leaves the hashing phase.
         var blind = new MockCore
         {
-            Capabilities = new MockCore().Capabilities with { ProgressInFold = false },
+            Capabilities = new MockCore(clock: false).Capabilities with { ProgressInFold = false },
         };
         var other = new ShellViewModel(blind, new ImmediateDispatcher(), null, null, FakeStat);
         other.Create.Add([@"D:\work\a.bin"]);
@@ -200,7 +200,7 @@ public class CapabilityTests
     [Fact]
     public void AVerifyCanBePausedWhileItRuns()
     {
-        var core = new MockCore();
+        var core = new MockCore(clock: false);
         var shell = new ShellViewModel(core, new ImmediateDispatcher());
         shell.Verify.Open(@"D:\sets\10k.par2", autoRepair: false);
         shell.Progress.Open(shell.Verify.JobId);
@@ -216,7 +216,7 @@ public class CapabilityTests
         // The core reports it due and refuses to do it; the host does it and says
         // so. Clearing matters: an uncleared action would be re-performed on every
         // snapshot, which for "shut down" is a shutdown attempt ten times a second.
-        var core = new MockCore();
+        var core = new MockCore(clock: false);
         var host = new NullShellHost();
         var shell = new ShellViewModel(core, new ImmediateDispatcher(), host);
 
@@ -233,7 +233,7 @@ public class CapabilityTests
     [Fact]
     public void ARefusedPostQueueActionIsStillClearedRatherThanRetriedForever()
     {
-        var core = new MockCore();
+        var core = new MockCore(clock: false);
         var host = new NullShellHost { AllowPostQueueAction = false };
         var shell = new ShellViewModel(core, new ImmediateDispatcher(), host);
 
@@ -252,7 +252,7 @@ public class CapabilityTests
     [Fact]
     public void TheQueueStoreIsOpenedAtTheHostsPathWhenItNamesOne()
     {
-        var core = new MockCore();
+        var core = new MockCore(clock: false);
         var host = new NullShellHost { QueueStorePath = @"C:\ProgramData\parfast-test\queue.json" };
         _ = new ShellViewModel(core, new ImmediateDispatcher(), host);
         Assert.Equal(host.QueueStorePath, core.LastQueueStorePath);
@@ -265,7 +265,7 @@ public class CapabilityTests
         // recorded as an open gap), so this screen WILL hit that path on a real
         // build. An empty table reads as "nothing was checked", which is a result
         // rather than a missing capability, and that is the lie this note prevents.
-        var core = new MockCore();
+        var core = new MockCore(clock: false);
         var shell = new ShellViewModel(core, new ImmediateDispatcher());
         shell.Checksums.Open(@"D:\sets\damaged.sfv");
         core.Advance(TimeSpan.FromSeconds(12));

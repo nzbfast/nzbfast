@@ -499,7 +499,15 @@ pub fn sparse_frame(f: &std::fs::File, file_len: u64) -> Option<SparseFrame> {
         }
         off += len;
     }
-    Some(SparseFrame { bytes, recovery })
+    // The walk must END EXACTLY at the file's end. Leaving 1..=63 bytes
+    // behind used to frame cleanly, and that is the shape a damaged
+    // RecvSlic length makes when its false end lands just short of EOF:
+    // the packets it swallowed are then not whole inside its span (the
+    // last one straddles the false end), so the span rescan that
+    // `par2::verify_recovery_file` relies on cut it off and the recovery
+    // count came up short (Gemini 4 sweep PF-02). A short tail is an
+    // anomaly like any other here; the whole read resyncs past it.
+    (off == file_len).then_some(SparseFrame { bytes, recovery })
 }
 
 /// A deferred span's MD5, checked: `Some(packet)` when the bytes

@@ -100,7 +100,25 @@ const LZMA2_CHUNK_BYTES: u64 = 8 << 20;
 fn lzma2_configuration() -> EncoderConfiguration {
     // The pool's width comes from the one place the fleet reads it, so
     // `NZBFAST_CPU_WORKERS` caps this writer like every other pool.
-    let threads = u32::try_from(nzbkit::mem::cpu_workers().max(1)).unwrap_or(u32::MAX);
+    lzma2_configuration_for(nzbkit::mem::cpu_workers())
+}
+
+/// [`lzma2_configuration`] at an explicit width, so a test can build
+/// the one-core box's archive on any box.
+///
+/// **Never fewer than two threads**, and that floor is the determinism
+/// contract rather than a speed choice (Mythos 18 Nov sweep B153). The
+/// writer routes one thread to its SINGLE-threaded encoder, which
+/// honours [`LZMA2_CHUNK_BYTES`] differently: it starts a new chunk only
+/// once the bytes it has already ENCODED pass the size, after flushing
+/// everything pending in its window, so its resets land past 8 MiB at
+/// offsets the data decides. The multi-threaded encoder cuts at exactly
+/// every 8 MiB of input. So a one-core box (or `NZBFAST_CPU_WORKERS=1`)
+/// wrote a different archive for any member over one chunk. Two threads
+/// on one core is the multi-threaded encoder with an idle worker: the
+/// same bytes, a little slower.
+fn lzma2_configuration_for(workers: usize) -> EncoderConfiguration {
+    let threads = u32::try_from(workers.max(2)).unwrap_or(u32::MAX);
     EncoderConfiguration::from(Lzma2Options::from_level_mt(
         LZMA2_PRESET,
         threads,
@@ -400,6 +418,61 @@ mod tests {
                 .expect("the archive parses")
                 .as_deref(),
             Some(COPY_ID)
+        );
+    }
+
+    /// Mythos 18 Nov sweep B153: the archive a ONE-worker box builds
+    /// over a member past one chunk is the archive every other box
+    /// builds. One worker used to select the single-threaded encoder,
+    /// whose chunk resets land where its encoded output decides rather
+    /// than at exact 8 MiB input offsets.
+    ///
+    /// The negative control is in the test: the pre-fix one-thread
+    /// spelling must DIFFER from the multi-threaded bytes, which proves
+    /// the comparison can see the divergence the floor closes.
+    #[test]
+    fn a_one_worker_box_writes_the_archive_every_box_writes() {
+        let mut seed = 0x2545_f491u32;
+        let mut noise = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        };
+        // Compressible but mixed, so LZMA2's own chunk boundaries do not
+        // line up with 8 MiB by accident.
+        let member: Vec<u8> = (0..(LZMA2_CHUNK_BYTES as usize + 400_000))
+            .map(|i| {
+                if i % 100 < 70 {
+                    b'a' + (i % 23) as u8
+                } else {
+                    noise()
+                }
+            })
+            .collect();
+        let pack = |config: EncoderConfiguration| {
+            let mut w = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+            w.set_content_methods(vec![config]);
+            w.set_encrypt_header(false);
+            w.push_archive_entry(
+                ArchiveEntry::new_file("m.bin"),
+                Some(Cursor::new(member.clone())),
+            )
+            .unwrap();
+            w.finish().unwrap().into_inner()
+        };
+        let one = pack(lzma2_configuration_for(1));
+        let four = pack(lzma2_configuration_for(4));
+        assert_eq!(one, four, "the archive depended on the worker count");
+        let old_one_thread = pack(EncoderConfiguration::from(Lzma2Options::from_level_mt(
+            LZMA2_PRESET,
+            1,
+            LZMA2_CHUNK_BYTES,
+        )));
+        assert_ne!(
+            old_one_thread, four,
+            "the single-threaded encoder matched the multi-threaded one, so this test \
+             cannot see the divergence it guards"
         );
     }
 

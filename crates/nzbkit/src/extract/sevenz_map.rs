@@ -446,6 +446,13 @@ impl Extractor {
         // a RAR volume forms its group, so a 7z container and a RAR set
         // that really do share an inner file still land in one group.
         let key = Self::canon_key(inner, &map[0].name);
+        // A group of this key that already fell back (another archive of
+        // the job sharing the first member's name) is no group to install
+        // into, for the reason `direct_attach` gives (N-UNP-06); the
+        // worker keeps the container on its frontier.
+        if inner.groups.get(&key).is_some_and(|g| g.fallback) {
+            return Ok(false);
+        }
         for &(m, idx) in &placed {
             self.direct_install(inner, m, idx, part_size, &map, &key);
         }
@@ -532,10 +539,33 @@ impl Extractor {
         } else {
             part_size
         };
-        if idx == 0 || idx > n || inner.slots[slot].size != expected {
+        if idx == 0 || idx > n || inner.slots[slot].trusted_size() != expected {
             return Ok(false);
         }
         let key = Self::canon_key(inner, &map[0].name);
+        // N-UNP-06 (19 Nov 2026 Neon sweep): never into a group that has
+        // already fallen back. `direct_install` flips the part straight
+        // to `Rar` in that group, past `rar_span`'s fallback guard, and
+        // every settle step skips a fallen-back group - so the part never
+        // reached disk and its sparse inner file was synced and reported
+        // extracted. Nor a second copy of a part already installed, which
+        // would interleave two slots' bytes into one member's offsets.
+        // Refused here, the caller's EE-04 arm refuses the whole set and
+        // the part lands as a plain file for the disk pass.
+        if let Some(g) = inner.groups.get(&key)
+            && (g.fallback
+                || g.direct_slots.iter().any(|&s| {
+                    s != slot
+                        && ctl
+                            .set
+                            .part_of(s)
+                            .map(|(i, _)| i)
+                            .or_else(|| sevenz_part_name(&inner.slots[s].name).map(|(_, i)| i))
+                            == Some(idx)
+                }))
+        {
+            return Ok(false);
+        }
         self.direct_install(inner, slot, idx, part_size, &map, &key);
         self.drain_holds(inner, slot)?;
         Ok(true)
@@ -559,7 +589,7 @@ impl Extractor {
         map: &Arc<Vec<DirectMember>>,
         key: &str,
     ) {
-        let size = inner.slots[slot].size;
+        let size = inner.slots[slot].trusted_size();
         let pstart = (idx as u64 - 1) * part_size;
         let pend = pstart.saturating_add(size);
         let mut entries: Vec<FileEntry> = Vec::new();
@@ -596,6 +626,11 @@ impl Extractor {
             });
             bases.push(s - m.start);
         }
+        // Read BEFORE the mode flips: a part still in `SevenZ` mode holds
+        // its container's real format here (7z by default, zip and tar
+        // stamp theirs), and the group keeps it so a demote is marked for
+        // the container's own disk pass (`fallback_group`).
+        let fmt = inner.slots[slot].container_fmt;
         inner.slots[slot].mode = SlotMode::Rar;
         inner.slots[slot].mapper = Some(VolumeMapper::synthetic(size, entries));
         inner.slots[slot].group = Some(key.to_string());
@@ -612,6 +647,10 @@ impl Extractor {
             .groups
             .entry(key.to_string())
             .or_insert_with(Group::new);
+        grp.direct_fmt.get_or_insert(fmt);
+        if !grp.direct_slots.contains(&slot) {
+            grp.direct_slots.push(slot);
+        }
         if !grp.slots.contains(&slot) {
             grp.slots.push(slot);
         }
@@ -756,6 +795,152 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// B050 (18 Nov 2026 sweep): a direct-mapped container that demotes
+    /// is still the CONTAINER's disk pass's to settle, so its reason
+    /// carries that format's prefix - here an honest stored-CRC miss on
+    /// the one member. Unmarked, the caller's RAR ladder took the group
+    /// and ran unrar over a directory holding only the `.7z`.
+    /// NEGATIVE CONTROL, run: without the `direct_fmt` arm in
+    /// `fallback_group` the reason is the bare CRC message.
+    #[test]
+    fn a_direct_mapped_container_that_demotes_keeps_its_disk_pass_prefix() {
+        let f = payload(300_000, 152);
+        let mut arch = sevenz_archive(
+            &[("F.bin", &f)],
+            Some(vec![sevenz_rust2::EncoderConfiguration::new(
+                sevenz_rust2::EncoderMethod::COPY,
+            )]),
+            false,
+        );
+        // A Copy folder's member bytes follow the 32-byte start header;
+        // the archive's header still carries the pristine CRC.
+        arch[32 + 150_000] ^= 0x5A;
+        let dir = tmpdir("7z-direct-demote");
+        let ex = Arc::new(Extractor::new(&dir, 1, true));
+        ex.anchor();
+        // Head and tail first, then wait for the promote, then the body -
+        // the order `a_copy_container_maps_direct_and_retains_nothing`
+        // uses, so the body is routed by the map rather than the worker.
+        let n = arch.len();
+        let chunk = 16 << 10;
+        let put = |off: usize, end: usize| {
+            ex.write(0, "small.7z", n as u64, off as u64, &arch[off..end.min(n)])
+                .unwrap();
+        };
+        put(0, chunk);
+        let tail_from = n.saturating_sub(chunk * 2).max(chunk);
+        put(tail_from, n);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while direct_mapped_parts(&ex) == 0 {
+            assert!(std::time::Instant::now() < deadline, "the map never fired");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut off = chunk;
+        while off < tail_from {
+            put(off, off + chunk);
+            off += chunk;
+        }
+        let rep = finish_within(&ex, 60).unwrap();
+        assert!(!rep.fallbacks.is_empty(), "a CRC miss published");
+        for (_, why) in &rep.fallbacks {
+            assert!(
+                why.starts_with(SEVENZ_DISK_FALLBACK_PREFIX),
+                "unmarked direct-map demote: {why:?}"
+            );
+        }
+        assert!(!dir.join("F.bin").exists(), "corrupt output survived");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// B050, the mixed group: a direct-installed container and a real
+    /// RAR volume can share one group (an inner file both carry), and the
+    /// container marker must not reach it, or the RAR volumes leave the
+    /// unrar ladder. Only a group whose EVERY member was direct-installed
+    /// is marked. NEGATIVE CONTROL, run: without the all-members filter in
+    /// `fallback_group` this reason carries the 7z prefix.
+    #[test]
+    fn a_group_that_also_holds_a_rar_volume_is_not_container_marked() {
+        let f = payload(200_000, 154);
+        let arch = sevenz_archive(
+            &[("F.bin", &f)],
+            Some(vec![sevenz_rust2::EncoderConfiguration::new(
+                sevenz_rust2::EncoderMethod::COPY,
+            )]),
+            false,
+        );
+        let dir = tmpdir("7z-direct-mixed");
+        let ex = Arc::new(Extractor::new(&dir, 2, true));
+        ex.anchor();
+        let n = arch.len();
+        let chunk = 16 << 10;
+        ex.write(0, "small.7z", n as u64, 0, &arch[..chunk])
+            .unwrap();
+        let tail_from = n.saturating_sub(chunk * 2).max(chunk);
+        ex.write(
+            0,
+            "small.7z",
+            n as u64,
+            tail_from as u64,
+            &arch[tail_from..],
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while direct_mapped_parts(&ex) == 0 {
+            assert!(std::time::Instant::now() < deadline, "the map never fired");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let why = {
+            let mut g = ex.inner.lock_ok();
+            let inner = &mut *g;
+            let key = inner.slots[0].group.clone().expect("the part is grouped");
+            // A RAR volume joining the group by its shared key, as
+            // `chase.rs` and the mapper's own grouping do.
+            inner.slots[1].mode = SlotMode::Rar;
+            inner.slots[1].group = Some(key.clone());
+            inner.groups.get_mut(&key).unwrap().slots.push(1);
+            ex.fallback_group(inner, &key, "inner file failed its stored CRC")
+                .unwrap();
+            inner.groups[&key].fallback_reason.clone().unwrap()
+        };
+        for prefix in [
+            SEVENZ_DISK_FALLBACK_PREFIX,
+            ZIP_DISK_FALLBACK_PREFIX,
+            TAR_DISK_FALLBACK_PREFIX,
+        ] {
+            assert!(!why.starts_with(prefix), "a mixed group was marked {why:?}");
+        }
+        drop(ex);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// B050's control: a REAL RAR group's demote stays unprefixed, so the
+    /// marking cannot steer a RAR set away from its own ladder.
+    #[test]
+    fn a_rar_group_demote_carries_no_container_prefix() {
+        let f = payload(300_000, 153);
+        let pristine_crc = crc32fast::hash(&f);
+        let mut damaged = f.clone();
+        damaged[140_000] ^= 0x5A;
+        let vol = crate::rar::fixtures::rar5_volume_n_crc(
+            &[("F.mkv", 300_000, &damaged, false, false, Some(pristine_crc))],
+            0,
+        );
+        let dir = tmpdir("rar-demote-unmarked");
+        let ex = Extractor::new(&dir, 1, true);
+        feed(&ex, 0, "o.rar", &vol, 7000, 153);
+        let rep = ex.finish().unwrap();
+        assert_eq!(rep.fallbacks.len(), 1, "{:?}", rep.fallbacks);
+        let why = &rep.fallbacks[0].1;
+        for prefix in [
+            SEVENZ_DISK_FALLBACK_PREFIX,
+            ZIP_DISK_FALLBACK_PREFIX,
+            TAR_DISK_FALLBACK_PREFIX,
+        ] {
+            assert!(!why.starts_with(prefix), "a RAR demote marked {why:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The shipped shape: a Copy container SPLIT across parts, every
     /// arrival order. A member crossing a part seam becomes two mapped
     /// pieces, one `split_after` and one `split_before`, with the base
@@ -802,6 +987,109 @@ mod tests {
             assert_eq!(dir_files(&dir), vec!["F.bin".to_string()], "order {t}");
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    /// EE-04: a part that classifies AFTER the promote and whose poster
+    /// randomized its `size=`. The engine corroborated its real length,
+    /// so `trusted_size` is right and `size` is the lie; the attach has
+    /// to read the trusted one. Reading the lie refused the map, fell
+    /// through to the frontier join of a worker that had already exited,
+    /// and the part's bytes went nowhere.
+    #[test]
+    fn a_late_part_with_a_false_size_claim_attaches_to_the_map_once_corroborated() {
+        let f = payload(900_000, 157);
+        let arch = sevenz_archive(
+            &[("F.bin", &f)],
+            Some(vec![sevenz_rust2::EncoderConfiguration::new(
+                sevenz_rust2::EncoderMethod::COPY,
+            )]),
+            false,
+        );
+        let parts = split_7z(&arch, 3);
+        assert_eq!(parts.len(), 3, "fixture must really split");
+        let dir = tmpdir("7z-direct-late-lie");
+        let ex = Arc::new(Extractor::new(&dir, 3, true));
+        ex.anchor();
+        feed(&ex, 0, "big.7z.001", &parts[0], 7000, 81);
+        feed(&ex, 2, "big.7z.003", &parts[2], 7000, 83);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while direct_mapped_parts(&ex) < 2 {
+            assert!(std::time::Instant::now() < deadline, "the map never fired");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // The engine's exact witness lands before the part's first write,
+        // and every article then repeats a randomized declaration.
+        let p = &parts[1];
+        ex.corroborate_size(1, p.len() as u64).unwrap();
+        let lie = p.len() as u64 + 12_345;
+        let art = 7000;
+        for s in (0..p.len()).step_by(art) {
+            let e = (s + art).min(p.len());
+            ex.write(1, "big.7z.002", lie, s as u64, &p[s..e]).unwrap();
+        }
+        let rep = finish_within(&ex, 60).unwrap();
+        assert!(rep.fallbacks.is_empty(), "{:?}", rep.fallbacks);
+        assert_eq!(direct_mapped_parts(&ex), 3);
+        assert_eq!(std::fs::read(dir.join("F.bin")).unwrap(), f);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// N-UNP-06 (19 Nov 2026 Neon sweep): a part classifying AFTER its
+    /// direct-mapped container's group already fell back must not take
+    /// the map. `direct_install` flips it straight to `Rar` in that group,
+    /// which bypasses `rar_span`'s fallback guard: the part's bytes went
+    /// into a fresh sparse inner file that no settle step visits (every
+    /// one skips a fallen-back group), so the `.7z.002` never reached
+    /// disk and a partial `F.bin` was synced and reported extracted.
+    /// NEGATIVE CONTROL, run: without the check `big.7z.002` is missing
+    /// and `F.bin` survives.
+    #[test]
+    fn a_late_part_never_attaches_to_a_fallen_back_map() {
+        let f = payload(900_000, 161);
+        let arch = sevenz_archive(
+            &[("F.bin", &f)],
+            Some(vec![sevenz_rust2::EncoderConfiguration::new(
+                sevenz_rust2::EncoderMethod::COPY,
+            )]),
+            false,
+        );
+        let parts = split_7z(&arch, 3);
+        assert_eq!(parts.len(), 3, "fixture must really split");
+        let dir = tmpdir("7z-direct-late-after-fallback");
+        let ex = Arc::new(Extractor::new(&dir, 3, true));
+        ex.anchor();
+        feed(&ex, 0, "big.7z.001", &parts[0], 7000, 91);
+        feed(&ex, 2, "big.7z.003", &parts[2], 7000, 93);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while direct_mapped_parts(&ex) < 2 {
+            assert!(std::time::Instant::now() < deadline, "the map never fired");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // Something demotes the group (a backlog error, the held-bytes
+        // cap) while `.002` is still unclassified.
+        {
+            let mut g = ex.inner.lock_ok();
+            let keys: Vec<String> = g.groups.keys().cloned().collect();
+            assert_eq!(keys.len(), 1, "fixture: one group, {keys:?}");
+            ex.fallback_group(&mut g, &keys[0], "test demote").unwrap();
+        }
+        feed(&ex, 1, "big.7z.002", &parts[1], 7000, 92);
+        let rep = finish_within(&ex, 60).unwrap();
+        assert!(!rep.fallbacks.is_empty());
+        for (i, p) in parts.iter().enumerate() {
+            let name = format!("big.7z.{:03}", i + 1);
+            assert!(
+                std::fs::read(dir.join(&name)).ok().as_deref() == Some(&p[..]),
+                "{name} did not materialize byte-exact"
+            );
+        }
+        assert!(!dir.join("F.bin").exists(), "a partial member survived");
+        assert!(
+            !rep.extracted.iter().any(|(n, _)| n == "F.bin"),
+            "a partial member was reported extracted: {:?}",
+            rep.extracted
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Several members in ONE Copy folder (`7z a` writes a solid block

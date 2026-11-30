@@ -190,6 +190,39 @@ impl IndexerConfig {
         }
     }
 
+    /// `scheme://host:port` of the URL, scheme and host lowercased and
+    /// the scheme's default port filled in, so `https://Ex.com` and
+    /// `https://ex.com:443/api` are one origin. The unit a stored API key
+    /// is tied to when the entry is SAVED (Q5, 30 Nov 2026): a blank key
+    /// box keeps the key only while this is unchanged. Any user-info is
+    /// dropped, and a URL this cannot read yields whatever it can, which
+    /// only ever makes two origins compare UNEQUAL - the safe direction.
+    pub fn origin(&self) -> String {
+        let u = self.url.trim();
+        let (scheme, rest) = u.split_once("://").unwrap_or(("", u));
+        let scheme = scheme.to_ascii_lowercase();
+        let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let auth = auth.rsplit_once('@').map_or(auth, |(_, h)| h);
+        let (host, port) = match auth.strip_prefix('[') {
+            // An IPv6 literal: the port, if any, follows the bracket.
+            Some(r) => match r.split_once(']') {
+                Some((h, p)) => (format!("[{h}]"), p.strip_prefix(':')),
+                None => (auth.to_string(), None),
+            },
+            None => match auth.rsplit_once(':') {
+                Some((h, p)) => (h.to_string(), Some(p)),
+                None => (auth.to_string(), None),
+            },
+        };
+        let port = match (port.filter(|p| !p.is_empty()), scheme.as_str()) {
+            (Some(p), _) => p.to_string(),
+            (None, "http") => "80".into(),
+            (None, "https") => "443".into(),
+            (None, _) => String::new(),
+        };
+        format!("{scheme}://{}:{port}", host.to_ascii_lowercase())
+    }
+
     /// What makes this entry a distinct FAR END, for keying per-endpoint
     /// runtime state (caps, limit backoffs).
     ///
@@ -276,12 +309,18 @@ pub fn plan_query(caps: Option<&Caps>, q: &SearchQuery) -> SearchQuery {
     // the episode fields either ride along or were never asked for.
     // Untested and unreachable until the wall's pull-search learned to
     // send an id at all (it had none to send before TODO 187).
-    let episode_ok = (q.season.is_none() && q.ep.is_none()) || (has(tv, "season") && has(tv, "ep"));
+    //
+    // A SEASON PACK (season, no episode) needs only the `season` param;
+    // demanding `ep` too sent it down to the free-text fold, which then
+    // dropped the season entirely and searched the bare show title
+    // (Gemini4 AIU-18).
+    let fields_ok = has(tv, "season") && (q.ep.is_none() || has(tv, "ep"));
+    let episode_ok = (q.season.is_none() && q.ep.is_none()) || fields_ok;
     if !q.tvdbid.is_empty() && has(tv, "tvdbid") && episode_ok {
         out.imdbid.clear();
         return out;
     }
-    if (q.season.is_some() || q.ep.is_some()) && has(tv, "season") && has(tv, "ep") {
+    if (q.season.is_some() || q.ep.is_some()) && fields_ok {
         out.tvdbid.clear();
         out.imdbid.clear();
         return out;
@@ -299,6 +338,8 @@ pub fn plan_query(caps: Option<&Caps>, q: &SearchQuery) -> SearchQuery {
     out.tvdbid.clear();
     if let (Some(s), Some(e)) = (q.season, q.ep) {
         out.q = format!("{} s{s:02}e{e:02}", q.q).trim().to_string();
+    } else if let (Some(s), None) = (q.season, q.ep) {
+        out.q = format!("{} s{s:02}", q.q).trim().to_string();
     }
     out.season = None;
     out.ep = None;
@@ -798,8 +839,138 @@ impl Usage {
     }
 }
 
+/// Is a fetched grab body an INDEXER REFUSAL rather than an NZB? A
+/// Newznab indexer answers a grab over its download limit (500/501), a
+/// bad key (100-199) or any API error with HTTP 200 and an `<error/>`
+/// document, and a site in maintenance or behind a login serves a 200
+/// HTML page. Both fail the NZB parse exactly like a corrupt NZB does,
+/// and the RSS poller marked a corrupt NZB's guid seen for good - so a
+/// day over quota silently dropped every release that arrived in it
+/// (bug sweep 18 Nov 2026, B132). A refusal is about the account or the
+/// site, not the release, so it is worth another poll. Returns what to
+/// log. A malformed `<nzb>` is NOT a refusal and stays final.
+///
+/// This answers "refused or not" and nothing finer; a caller that has to
+/// tell a refusing ACCOUNT from one dead ITEM uses
+/// [`classify_grab_refusal`].
+pub fn grab_refusal(body: &[u8]) -> Option<String> {
+    classify_grab_refusal(body).map(|r| r.what)
+}
+
+/// Whom a [`GrabRefusal`] is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalScope {
+    /// The account or the whole API: a bad or suspended key (100-199),
+    /// the request or download limit (500/501), the API switched off
+    /// (910). Every further grab this pass would be refused the same way.
+    Account,
+    /// This one release and nothing else: `300 No such item`, the
+    /// Newznab `t=get` answer for a removed NZB. Final for the item, and
+    /// says nothing about the next one (bug sweep 20 Nov 2026,
+    /// indexer-1: B132 broke the whole feed pass on it).
+    Item,
+    /// Could be either, and nothing in the body says which: an HTML page
+    /// (a maintenance or login page is the site, a "not found" page is
+    /// the link), a request verdict (200-203) or any other code. Never
+    /// final, because guessing "item" wrongly loses the release for good.
+    Unknown,
+}
+
+/// A fetched grab body that is an indexer refusal, with what to log and
+/// whom it is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrabRefusal {
+    pub scope: RefusalScope,
+    pub what: String,
+}
+
+/// [`grab_refusal`] with the [`RefusalScope`] attached.
+pub fn classify_grab_refusal(body: &[u8]) -> Option<GrabRefusal> {
+    let head = &body[..body.len().min(64 * 1024)];
+    let text = String::from_utf8_lossy(head);
+    if let Some(e) = parse_error(&text) {
+        let scope = match &e {
+            NewznabError::Auth(..) | NewznabError::Limit(..) => RefusalScope::Account,
+            NewznabError::Api(300, _) => RefusalScope::Item,
+            NewznabError::Api(910, _) => RefusalScope::Account,
+            NewznabError::Api(..) => RefusalScope::Unknown,
+        };
+        return Some(GrabRefusal {
+            scope,
+            what: e.to_string(),
+        });
+    }
+    let lower = text
+        .trim_start_matches('\u{feff}')
+        .trim_start()
+        .to_ascii_lowercase();
+    if lower.starts_with("<!doctype html") || lower.starts_with("<html") {
+        return Some(GrabRefusal {
+            scope: RefusalScope::Unknown,
+            what: "the indexer served an HTML page, not an NZB".into(),
+        });
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
+    /// The poller's refusal test: an indexer error document or an HTML
+    /// page is a refusal worth retrying; an NZB, even a broken one, is
+    /// not (B132).
+    #[test]
+    fn a_grab_refusal_is_told_apart_from_a_bad_nzb() {
+        let limit = br#"<?xml version="1.0" encoding="UTF-8"?>
+<error code="501" description="Download limit reached"/>"#;
+        assert!(grab_refusal(limit).is_some());
+        assert!(
+            grab_refusal(
+                b"\xef\xbb\xbf<error code=\"100\" description=\"Incorrect user credentials\"/>"
+            )
+            .is_some()
+        );
+        assert!(
+            grab_refusal(b"<!DOCTYPE html><html><body>Down for maintenance</body></html>")
+                .is_some()
+        );
+        assert!(grab_refusal(b"  <html><head><title>Login</title></head></html>").is_some());
+        // Controls: an NZB, a truncated NZB and arbitrary bytes are not.
+        assert!(
+            grab_refusal(
+                br#"<?xml version="1.0"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"></nzb>"#
+            )
+            .is_none()
+        );
+        assert!(grab_refusal(b"<?xml version=\"1.0\"?><nzb><file").is_none());
+        assert!(grab_refusal(&[0x1f, 0x8b, 0x08, 0x00]).is_none());
+    }
+
+    /// indexer-1 (bug sweep 20 Nov 2026): a refusal says whom it is
+    /// about, so the RSS poller can mark a dead item seen without ending
+    /// the pass, and end it only for the account.
+    #[test]
+    fn a_grab_refusal_says_whether_it_is_the_account_or_the_item() {
+        let scope = |b: &[u8]| classify_grab_refusal(b).map(|r| r.scope);
+        let err = |code: u16| format!(r#"<error code="{code}" description="x"/>"#).into_bytes();
+        for code in [100, 101, 102, 500, 501, 910] {
+            assert_eq!(scope(&err(code)), Some(RefusalScope::Account), "{code}");
+        }
+        assert_eq!(scope(&err(300)), Some(RefusalScope::Item));
+        for code in [200, 201, 202, 203, 900, 404] {
+            assert_eq!(scope(&err(code)), Some(RefusalScope::Unknown), "{code}");
+        }
+        assert_eq!(
+            scope(b"<!DOCTYPE html><html><body>Not found</body></html>"),
+            Some(RefusalScope::Unknown)
+        );
+        assert_eq!(scope(b"<?xml version=\"1.0\"?><nzb><file"), None);
+        // The wrapper still answers for every one of them.
+        assert_eq!(
+            grab_refusal(&err(300)),
+            classify_grab_refusal(&err(300)).map(|r| r.what)
+        );
+    }
+
     use super::*;
 
     fn cfg(url: &str) -> IndexerConfig {
@@ -835,6 +1006,33 @@ mod tests {
             cfg("http://nas:9696/1/api/").endpoint(),
             "http://nas:9696/1/api"
         );
+    }
+
+    /// Q5 (30 Nov 2026): the unit a saved key is tied to. Path, case and
+    /// a spelled-out default port are the same site; scheme, host and
+    /// port are not.
+    #[test]
+    fn origin_is_scheme_host_port() {
+        let o = |u: &str| cfg(u).origin();
+        assert_eq!(o("https://idx.example"), "https://idx.example:443");
+        for same in [
+            "https://IDX.example/api",
+            " https://idx.example:443/ ",
+            "HTTPS://idx.example/1/api?x=1",
+            "https://user:pw@idx.example/api",
+        ] {
+            assert_eq!(o(same), o("https://idx.example"), "{same}");
+        }
+        for moved in [
+            "http://idx.example",
+            "https://other.example",
+            "https://idx.example:8443",
+            "https://idx.example.evil.example",
+        ] {
+            assert_ne!(o(moved), o("https://idx.example"), "{moved}");
+        }
+        assert_eq!(o("http://[::1]:9696/1/api"), "http://[::1]:9696");
+        assert_eq!(o("http://nas:9696/1/api"), "http://nas:9696");
     }
 
     #[test]
@@ -992,6 +1190,31 @@ mod tests {
         assert!(p.tvdbid.is_empty() && p.season.is_none());
         let u = search_url(&cfg("https://x"), &p);
         assert!(u.contains("t=search&") && !u.contains("season="), "{u}");
+
+        // Gemini4 AIU-18: a season pack (season, no episode). With
+        // `season` advertised it rides as the param; without it, it
+        // folds into q - never dropped to the bare show title.
+        let packq = SearchQuery {
+            ep: None,
+            tvdbid: String::new(),
+            ..tvq.clone()
+        };
+        let p = plan_query(Some(&caps_with(&["q", "season"], &[])), &packq);
+        assert_eq!((p.q.as_str(), p.season, p.ep), ("Show Name", Some(1), None));
+        assert!(search_url(&cfg("https://x"), &p).contains("t=tvsearch&"));
+        let p = plan_query(Some(&caps_with(&[], &[])), &packq);
+        assert_eq!((p.q.as_str(), p.season), ("Show Name s01", None));
+        let p = plan_query(None, &packq);
+        assert_eq!(p.q, "Show Name s01");
+        // ...and an id-advertising indexer keeps the id with the season.
+        let p = plan_query(
+            Some(&caps_with(&["q", "tvdbid", "season"], &[])),
+            &SearchQuery {
+                ep: None,
+                ..tvq.clone()
+            },
+        );
+        assert_eq!((p.tvdbid.as_str(), p.season), ("12345", Some(1)));
 
         // Movies: imdbid only when advertised, and the tt is stripped.
         let mq = SearchQuery {

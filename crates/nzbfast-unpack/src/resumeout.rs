@@ -249,7 +249,27 @@ pub(crate) fn plan_pass(
     members: &[String],
 ) -> std::collections::HashMap<String, (PathBuf, u64, u32)> {
     let mut resume = plan(dir);
-    resume.retain(|name, _| members.iter().filter(|m| *m == name).count() == 1);
+    // A name counts as a duplicate when another entry lands on the SAME
+    // published path, not only when the strings match (N-UNP-04, 19 Nov
+    // 2026 sweep): `sub/film.mkv`, `sub\\film.mkv` and `./sub/film.mkv`
+    // all sanitize to one file, and the clear below keys on that path, so
+    // a raw-string count kept the first in the plan while the clear
+    // deleted its partial for the second - and the pass then opened the
+    // resumed member at its mark and failed with ENOENT. The key is
+    // case-folded unconditionally: on a case-insensitive volume
+    // `sub/Film.mkv` is the same file too, and on a case-sensitive one
+    // the fold costs only a re-extract from byte zero, the old cost.
+    let target = |m: &str| -> String {
+        match sanitized_entry_path(dir, m) {
+            Some(p) => nzbkit::disk::case_fold_key(&p.to_string_lossy()),
+            None => format!("\u{0}{m}"),
+        }
+    };
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for m in members {
+        *seen.entry(target(m)).or_default() += 1;
+    }
+    resume.retain(|name, _| seen.get(&target(name)) == Some(&1));
     clear_unresumed(dir, members.iter().cloned(), &resume);
     if !resume.is_empty() {
         let bytes: u64 = resume.values().map(|(_, len, _)| *len).sum();
@@ -582,103 +602,11 @@ pub(crate) fn sanitized_entry_path_for(
     name: &str,
     windows: bool,
 ) -> Option<PathBuf> {
-    use std::path::Component;
-    // RAR4-era archives store Windows-style separators; normalize so the
-    // name splits into components on every platform. The ORIGINAL is
-    // kept because the flat fallback at the foot of this function has
-    // to be byte-identical to the in-stream side's, which is handed the
-    // name as posted.
-    let original = name;
-    let name = name.replace('\\', "/");
-    let entry = std::path::Path::new(name.trim_start_matches('/'));
-    let mut target = dir.to_path_buf();
-    let mut pushed = false;
-    for component in entry.components() {
-        match component {
-            Component::Normal(part) => {
-                // `Components` only parses a drive/UNC prefix at byte 0, so a
-                // LATER component can still carry one ("sub/C:evil.dll") - and
-                // `PathBuf::push` re-parses what it is given and CLEARS the
-                // buffer when the pushed piece has a prefix, dropping the
-                // staging dir entirely. Sanitize every component (which maps
-                // ':' on Windows) so no entry name can escape.
-                //
-                // CAPPED, and the cap belongs HERE rather than at any of the
-                // writers. This function's result is not only the path the
-                // entry is written to, it IS the filesystem-identity key the
-                // module compares on - `extract_one_zip`'s duplicate-target
-                // dedup, and `resumeout::plan`'s "did the chase publish
-                // exactly here" test. Capping at a writer would shorten one
-                // end of that comparison and not the other, which splits the
-                // key: two members that resolve to one path would stop being
-                // seen as one and race on the pool, each verifying only its
-                // own CRC over interleaved bytes. Both ends are this one
-                // value, so they cannot part. Nothing that works today
-                // changes either - an entry with a component over 255 bytes
-                // is `ENAMETOOLONG` at `create_dir_all` or `File::create`
-                // today, so every name this shortens is one the write
-                // refused outright. It also spells an overlong FLAT member
-                // exactly as `sanitize_out_name` does, so a resume that
-                // falls back to byte zero today now matches.
-                let part =
-                    nzbkit::disk::sanitize_filename_capped_for(&part.to_string_lossy(), windows);
-                target.push(part);
-                pushed = true;
-            }
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
-        }
-    }
-    // Belt and braces: nothing above may leave `dir`.
-    if !(pushed && target.starts_with(dir)) {
-        return None;
-    }
-    // THE WHOLE-NAME BUDGET, and it answers with a NAME rather than
-    // with `None`. Capping per component above bounds each piece and
-    // says nothing about their sum: an entry carrying MANY legal
-    // components joins to a path past the filesystem's own ceiling,
-    // and there is no per-component shortening that fixes that. What
-    // it cost while this was missing was measured on 31 Aug 2026 - an
-    // entry of 8 components of 200 bytes took `extract_one_zip` down
-    // with `ENAMETOOLONG` at `create_dir_all`, before a single byte of
-    // the archive was written, so an ordinary sibling member in the
-    // same zip was not extracted either. One awkward entry, and the
-    // user gets nothing.
-    //
-    // Refusing here would have bought exactly that same outcome by a
-    // shorter route (`None` -> the caller bails), so the answer is the
-    // FLAT capped form - the identical fallback
-    // `nzbkit::disk::sanitize_out_name_for` takes for its own
-    // whole-name cap, through the identical function, so the two
-    // sanitizers spell an over-budget member the same way and
-    // `resumeout::plan` matches instead of falling back to byte zero.
-    // The archive still extracts; one member lands beside its tree
-    // rather than inside it.
-    //
-    // ROOT-INDEPENDENT, deliberately, and that is the constraint that
-    // rules out the obvious alternative of shortening components until
-    // the joined path fits. This value is the filesystem-IDENTITY key
-    // the module compares on (see the cap note above), and it is
-    // computed under TWO different roots in one job - the staging dir
-    // here, the publish dir in `resumeout::plan` - so a budget spent
-    // against the root would have the two ends disagree about whether
-    // to shorten and split the key. The measurement says a root-aware
-    // budget could not be exact anyway: the kernel's ceiling applies
-    // to the RESOLVED path, so an ancestor symlink moves it (8 bytes
-    // through `/tmp` on this fleet's Macs) and no caller can compute
-    // the real number from the string it holds.
-    // `starts_with` above already proved the strip cannot fail; a
-    // refactor that breaks that is a containment failure, so it takes
-    // the hostile answer rather than the over-budget one. Borrowed,
-    // not allocated: every component came back from
-    // `sanitize_filename_capped_for` as a `String`.
-    let rel = target.strip_prefix(dir).ok()?.to_string_lossy();
-    if !nzbkit::disk::relpath_within_total(&rel) {
-        return Some(dir.join(nzbkit::disk::sanitize_filename_capped_for(
-            original, windows,
-        )));
-    }
-    Some(target)
+    // Moved to `nzbkit::entrypath` (18 Nov 2026 sweep B202) so the
+    // delivery check in `nzbfast-core::diag`, a layer below this crate,
+    // asks the SAME question the extractor answers instead of rebuilding
+    // a raw-name path that a sanitised write never lands at.
+    nzbkit::entrypath::entry_path_for(dir, name, windows)
 }
 
 #[cfg(test)]
@@ -1012,6 +940,39 @@ mod tests {
             "a file the ledger never armed is not the arm's to delete"
         );
         keep(std::slice::from_ref(&resumed));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// N-UNP-04 (19 Nov 2026 sweep): two entry names that differ as
+    /// STRINGS and land on one path - `sub/film.mkv` and `sub\\film.mkv`
+    /// both sanitize to `dir/sub/film.mkv`. The duplicate rule compared
+    /// raw names, so the first stayed in the plan while the clear, which
+    /// keys on the published path, deleted its partial for the second:
+    /// the pass then opened the resumed member at its mark and failed
+    /// with ENOENT. A shared target is a collision and resumes nothing.
+    #[test]
+    fn names_that_share_a_published_path_never_resume() {
+        let dir = tmpdir("alias");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let p = dir.join("sub").join("film.mkv");
+        std::fs::write(&p, vec![3u8; 64]).unwrap();
+        for alias in ["sub\\film.mkv", "./sub/film.mkv", "sub/FILM.mkv"] {
+            std::fs::write(&p, vec![3u8; 64]).unwrap();
+            let _arm = ResumeArm::new(&[out("sub/film.mkv", &p, 64)]);
+            let members = ["sub/film.mkv".to_string(), alias.to_string()];
+            let resume = plan_pass(&dir, &members);
+            for (name, (path, _, _)) in &resume {
+                assert!(
+                    path.exists(),
+                    "{alias}: {name} resumes at {} which the clear deleted",
+                    path.display()
+                );
+            }
+            assert!(
+                resume.is_empty(),
+                "{alias}: a shared target must not resume"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

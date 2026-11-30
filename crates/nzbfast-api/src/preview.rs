@@ -26,8 +26,10 @@
 //! - **No force-start.** `/stream` against a never-fetched library entry
 //!   starts the download; that is a queue mutation past a user pause and
 //!   it belongs to the play button, not to a preview.
-//! - **No keyless access.** `/stream` is open because media players
-//!   cannot send API keys. The dashboard always can, so every response
+//! - **No keyless access.** `/stream` is open on an install with no
+//!   dashboard login because media players cannot send API keys (with a
+//!   login it takes the key, the token or a session too, since 30 Nov
+//!   2026). The dashboard always can, so every response
 //!   here needs the key or the per-job token.
 //! - **No open door at `metadata-only`.** The `preview` setting gates
 //!   this endpoint at BOTH `off` and `metadata-only`: a user who asked
@@ -57,6 +59,11 @@ fn preview_wait() -> Duration {
 /// The ceiling a body waits before it gives up and closes the response.
 /// The same five minutes `/stream` allows, for the same reason: a
 /// stalled provider should buffer the player, not corrupt the stream.
+/// Measured per STALL, from the last byte the session produced, exactly
+/// as `/stream` resets its own counter per blocked read - it used to be
+/// measured from the start of the response, so once a body was five
+/// minutes old the first 15 s stall ended it (20 Nov 2026 sweep,
+/// api-http-3).
 const BODY_CEILING: Duration = Duration::from_secs(300);
 
 /// Counts the wait-loop sleeps in [`LiveSource::read_at_wait`], so the
@@ -389,7 +396,14 @@ struct PreviewBody {
     buf: Vec<u8>,
     at: usize,
     done: bool,
-    started: Instant,
+    /// When the session last produced output (or the body was built):
+    /// the start of the current stall, which is what [`BODY_CEILING`]
+    /// is measured from.
+    last_progress: Instant,
+    /// One `pull`'s wait, [`preview_wait`] in production.
+    wait: Duration,
+    /// [`BODY_CEILING`] in production; a field so a test can shorten it.
+    ceiling: Duration,
     name: String,
 }
 
@@ -405,13 +419,14 @@ impl Read for PreviewBody {
             if self.done {
                 return Ok(0);
             }
-            match self.session.pull(self.src.as_ref(), preview_wait()) {
+            match self.session.pull(self.src.as_ref(), self.wait) {
                 Ok(Emit::Init(b)) | Ok(Emit::Fragment(b)) => {
                     self.buf = b;
                     self.at = 0;
+                    self.last_progress = Instant::now();
                 }
                 Ok(Emit::NotYet { need_off }) => {
-                    if self.started.elapsed() >= BODY_CEILING {
+                    if self.last_progress.elapsed() >= self.ceiling {
                         // Closing the stream is honest: MediaSource sees
                         // the network end, and the page reopens with a
                         // start time rather than staring at a still
@@ -669,7 +684,9 @@ fn serve_remux(
         buf: Vec::new(),
         at: 0,
         done: false,
-        started: Instant::now(),
+        last_progress: Instant::now(),
+        wait: preview_wait(),
+        ceiling: BODY_CEILING,
         name: name.to_string(),
     };
     // No Content-Length: the output does not exist yet and its size is
@@ -1173,7 +1190,9 @@ mod tests {
             buf: Vec::new(),
             at: 0,
             done: false,
-            started: Instant::now(),
+            last_progress: Instant::now(),
+            wait: preview_wait(),
+            ceiling: BODY_CEILING,
             name: "f.mkv".into(),
         };
         let mut out = Vec::new();
@@ -1187,6 +1206,85 @@ mod tests {
         // A second read past the end stays at the end.
         let mut more = [0u8; 16];
         assert_eq!(body.read(&mut more).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// api-http-3 (20 Nov 2026 sweep): the give-up ceiling is measured
+    /// from the last output, not from the start of the response. A body
+    /// already older than the ceiling that hits a short stall must wait
+    /// it out and carry on once the bytes land - it used to end the
+    /// response at the first gap.
+    #[test]
+    fn an_old_body_survives_a_stall_shorter_than_the_ceiling() {
+        let dir = scratch("oldstall");
+        let path = dir.join("movie.mkv");
+        let data = testmux::mkv_remux_fixture();
+        // The whole remux, for comparison.
+        let full = {
+            let p = dir.join("full.mkv");
+            std::fs::write(&p, &data).unwrap();
+            let src = DiskSource {
+                f: std::fs::File::open(&p).unwrap(),
+                size: data.len() as u64,
+            };
+            let session = RemuxSession::new(&src, None, Duration::ZERO).unwrap();
+            let mut body = PreviewBody {
+                session,
+                src: Box::new(src),
+                buf: Vec::new(),
+                at: 0,
+                done: false,
+                last_progress: Instant::now(),
+                wait: Duration::ZERO,
+                ceiling: BODY_CEILING,
+                name: "full.mkv".into(),
+            };
+            let mut out = Vec::new();
+            body.read_to_end(&mut out).unwrap();
+            out
+        };
+        let w = Arc::new(nzbkit::disk::FileWriter::create(&path, data.len() as u64).unwrap());
+        let half = data.len() / 2;
+        w.write_at(0, &data[..half]).unwrap();
+        let tail = data.len() - 8_192;
+        w.write_at(tail as u64, &data[tail..]).unwrap();
+        let src = live_source(&w);
+        let session = RemuxSession::new(&src, None, Duration::ZERO).unwrap();
+        let ceiling = Duration::from_secs(10);
+        let mut body = PreviewBody {
+            session,
+            src: Box::new(src),
+            buf: Vec::new(),
+            at: 0,
+            done: false,
+            // Built long before: the response is "older than the ceiling".
+            last_progress: Instant::now()
+                .checked_sub(Duration::from_secs(60))
+                .unwrap_or_else(Instant::now),
+            wait: Duration::from_millis(20),
+            ceiling,
+            name: "movie.mkv".into(),
+        };
+        // The rest lands 300 ms into the stall, far inside the ceiling.
+        let w2 = w.clone();
+        let rest = data[half..tail].to_vec();
+        let lander = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            w2.write_at(half as u64, &rest).unwrap();
+        });
+        let t0 = Instant::now();
+        let mut out = Vec::new();
+        body.read_to_end(&mut out).unwrap();
+        lander.join().unwrap();
+        assert!(
+            t0.elapsed() < ceiling,
+            "the body waited out the whole ceiling"
+        );
+        assert_eq!(
+            out.len(),
+            full.len(),
+            "the body gave up at the stall instead of carrying on"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

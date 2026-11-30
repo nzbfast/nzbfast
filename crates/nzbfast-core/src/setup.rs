@@ -46,6 +46,17 @@ fn pause() -> io::Result<()> {
     prompt("\nPress Return to continue.").map(|_| ())
 }
 
+/// The wizard's TLS answer for `port`: an explicit yes or no wins, and
+/// an empty (or unrecognised) answer takes the port's usual default -
+/// plaintext on 119, TLS everywhere else.
+fn tls_for(port: u16, answer: &str) -> bool {
+    match answer.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => true,
+        "n" | "no" => false,
+        _ => port != 119,
+    }
+}
+
 /// Human-readable one-liner for a server object.
 fn describe(s: &Value) -> String {
     let host = s.get("host").and_then(Value::as_str).unwrap_or("?");
@@ -187,7 +198,18 @@ fn add_server(existing: usize) -> Result<Value> {
             p.parse().unwrap_or(563)
         }
     };
-    let tls = port != 119;
+    // Asked, with the port's usual answer as the default: plaintext
+    // alternate ports (23, 80, 8080, 9000 ...) exist for ISPs that block
+    // 119, and inferring TLS from `port != 119` alone wrote an unusable
+    // server for every one of them (18 Nov 2026 sweep B131).
+    let tls = tls_for(
+        port,
+        &prompt(if port == 119 {
+            "  Use TLS/SSL? [y/N]: "
+        } else {
+            "  Use TLS/SSL? [Y/n]: "
+        })?,
+    );
     let user = prompt("  Username: ")?;
     let pass = rpassword::prompt_password("  Password (hidden as you type): ")?;
     let connections: u32 = {
@@ -280,21 +302,6 @@ fn indexing_summary(config_path: &Path) -> String {
     }
 }
 
-/// Forget the stored answer so the question can be asked again.
-fn clear_interests(config_path: &Path) {
-    let settings = config_path.with_file_name("settings.json");
-    let Ok(bytes) = std::fs::read(&settings) else {
-        return;
-    };
-    let Ok(Value::Object(mut map)) = serde_json::from_slice::<Value>(&bytes) else {
-        return;
-    };
-    map.remove("index_interests");
-    if let Ok(text) = serde_json::to_string_pretty(&Value::Object(map)) {
-        let _ = crate::persist::write_atomic(&settings, text.as_bytes());
-    }
-}
-
 /// Ask what the indexer should look for.
 ///
 /// The index is what fills the poster wall and what the watchlist
@@ -308,10 +315,15 @@ fn clear_interests(config_path: &Path) {
 /// first connection - so the wizard prints exactly which groups each
 /// answer stands for, and the daemon subscribes the ones that provider
 /// actually carries.
-fn ask_interests(config_path: &Path) -> Result<()> {
+fn ask_interests(config_path: &Path, again: bool) -> Result<()> {
     let settings = config_path.with_file_name("settings.json");
-    // Already answered (including answered "nothing")? Don't ask again.
-    if let Ok(bytes) = std::fs::read(&settings)
+    // Already answered (including answered "nothing")? Don't ask again -
+    // unless the menu's "i" asked to, which is why that is a flag rather
+    // than a delete-then-ask (NP-22): clearing the stored answer BEFORE
+    // reading the new one lost it whenever the prompt did not complete
+    // (Ctrl-D, a closed terminal), leaving the index switched off.
+    if !again
+        && let Ok(bytes) = std::fs::read(&settings)
         && let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes)
         && map.contains_key("index_interests")
     {
@@ -367,9 +379,9 @@ Enter the numbers you want, separated by commas (e.g. 1,3)."
     // load rather than from nothing.
     if crate::persist::json_store_unreadable(&settings) {
         println!(
-            "  (not recording your answer: {} exists but won't parse - \
+            "  (not recording your answer: the settings store won't parse ({}) - \
              fix or remove it first, then run setup again)",
-            settings.display()
+            crate::persist::unreadable_store_files(&settings)
         );
         return Ok(());
     }
@@ -454,7 +466,7 @@ pub fn run(config_path: &Path) -> Result<bool> {
         write_servers(config_path, &servers)?;
         println!("\nSaved.");
         // Straight on to the one other question worth asking a new user.
-        ask_interests(config_path)?;
+        ask_interests(config_path, false)?;
     }
 
     // Management menu.
@@ -501,10 +513,9 @@ pub fn run(config_path: &Path) -> Result<bool> {
                 }
             }
             "i" => {
-                // Re-asking is the same question, so drop the stored
-                // answer first: ask_interests is a no-op once answered.
-                clear_interests(config_path);
-                ask_interests(config_path)?;
+                // Re-asking is the same question; the old answer stands
+                // until a new one is written.
+                ask_interests(config_path, true)?;
             }
             "q" => return Ok(false),
             _ => {}
@@ -654,6 +665,21 @@ mod tests {
         assert_eq!(read_servers(&cfg).len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B131: the TLS default follows the port, but the user's answer
+    /// decides - a plaintext alternate port must be writable.
+    #[test]
+    fn tls_is_asked_and_the_port_only_sets_the_default() {
+        assert!(!tls_for(80, "n"), "an explicit no on a non-119 port");
+        assert!(!tls_for(8080, " No "));
+        assert!(tls_for(8080, ""), "the default for a non-119 port is TLS");
+        assert!(
+            tls_for(563, "maybe"),
+            "an unrecognised answer is the default"
+        );
+        assert!(!tls_for(119, ""), "the default for 119 is plaintext");
+        assert!(tls_for(119, "y"), "an explicit yes on 119");
     }
 
     #[test]

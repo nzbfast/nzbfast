@@ -2095,6 +2095,23 @@ fn a_successful_unlock_clears_the_bomb_reason_too() {
     assert!(!super::unlock_answers(""));
 }
 
+/// The engine's unpack verdict is a Reason a successful unlock answers,
+/// in every form `get::tail` writes it - the automatic ladder already
+/// treated it so, and the manual one must agree whichever password came
+/// first (18 Nov 2026 sweep F06).
+#[test]
+fn a_successful_unlock_answers_the_engine_unpack_verdict() {
+    for msg in [
+        "an archive in the output directory could not be unpacked",
+        "an archive in the output directory could not be unpacked - the verified files are \
+         still in the output directory",
+        "movie.7z in the output directory could not be unpacked",
+    ] {
+        assert!(super::unlock_answers(msg), "{msg}");
+    }
+    assert!(!super::unlock_answers("stopped by user"));
+}
+
 /// TODO 305: the two clauses this module writes about a dead RECOVERY
 /// set are the evidence `failkind::another_copy_can_help` reads, so the
 /// round trip against the producer is a test and not a hope.
@@ -2198,4 +2215,46 @@ fn the_recovery_evidence_reads_back() {
         !can(&plain),
         "nothing here says the recovery half died: {plain}"
     );
+}
+
+/// B202 (18 Nov 2026 sweep): a zip is delivered when every entry sits
+/// where the EXTRACTOR wrote it - its sanitised spelling (`.DS_Store`
+/// becomes `_DS_Store` everywhere, `?` becomes `_` on Windows) - not
+/// under the raw archive name. One rewritten name used to make the whole
+/// spent container read as "left packed" forever. A ':' is legal on unix
+/// and written verbatim, and the check refused it outright.
+#[test]
+fn a_zip_delivered_under_sanitised_names_reads_as_delivered() {
+    use nzbkit::zip::fixtures::{Spec, zip_of};
+    let dir = std::env::temp_dir().join(format!("nzbfast-b202-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut names = vec![".DS_Store", "Some Album/01 Who Are You?.flac", "plain.txt"];
+    if cfg!(unix) {
+        names.push("Movie: Part 2.mkv");
+    }
+    let specs: Vec<Spec> = names
+        .iter()
+        .map(|n| Spec::deflated(n, n.as_bytes()))
+        .collect();
+    std::fs::write(dir.join("set.zip"), zip_of(&specs)).unwrap();
+    // Lay the payload down exactly where an extractor puts it.
+    for n in &names {
+        let p = nzbkit::entrypath::entry_path_for(&dir, n, cfg!(windows)).expect("a safe name");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, n.as_bytes()).unwrap();
+    }
+    let finding = nzbkit::zip::scan(&dir)
+        .into_iter()
+        .find(|f| f.name.ends_with("set.zip"))
+        .expect("the zip is found");
+    assert!(
+        super::zip_already_delivered(&dir, &finding),
+        "a zip whose every entry is on disk read as undelivered"
+    );
+    // Control: one entry missing is still a gap.
+    let gone = nzbkit::entrypath::entry_path_for(&dir, "plain.txt", cfg!(windows)).unwrap();
+    std::fs::remove_file(gone).unwrap();
+    assert!(!super::zip_already_delivered(&dir, &finding));
+    let _ = std::fs::remove_dir_all(&dir);
 }

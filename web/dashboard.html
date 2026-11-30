@@ -5192,7 +5192,10 @@ function provSortSecs(){
 // per-job server-bytes baseline (stats bytes are session-cumulative; the
 // delta since the job went active is its contribution).
 let lastQ=null, lastStats=null, lastMbps=0;
-let openDrawer=null, qDragging=null, dragEndAt=0;
+// dragEndAt starts at -Infinity, not 0: performance.now() counts from page
+// load too, so a 0 here made the ghost-click guard swallow every row click
+// in the page's first 350 ms, before any drag had happened.
+let openDrawer=null, qDragging=null, dragEndAt=-Infinity;
 let jobBase={id:null,bytes:{}};
 
 // One shared API-key prompt across ALL concurrent calls. The dashboard fires
@@ -5214,6 +5217,14 @@ let keyPrompt = null;
 // tab or a browser restart still asks afresh.
 let keyDeclined = sessionStorage.nzbfastKeyDeclined === '1';
 function authFail(j){ return !!j && (j.error === 'API Key Incorrect' || j.error === 'API Key Required'); }
+// A keyless install whose dashboard login is switched on answers "Login
+// Required" (AIU-01): there is no key to ask for, so the way in is the
+// sign-in form, never the key prompt. True when it has sent us there.
+function signInIfAsked(j){
+  if(!(j && j.error === 'Login Required')) return false;
+  location.assign('/login');
+  return true;
+}
 function keyNotice(on){
   const el = document.getElementById('keynotice');
   if (!el) return;
@@ -5613,6 +5624,7 @@ async function api(mode, extra, authKey, post){
   const j = await readJson(r);
   // authKey set = an explicit one-shot credential (the apikey bootstrap):
   // never prompt for it, surface the error instead.
+  if (authKey == null && signInIfAsked(j)) return j;
   if (authFail(j) && authKey == null){
     // A dead session's token was refused: retry under the key first.
     if (sessionLapsed(hdrs)) return api(mode, extra, undefined, post);
@@ -6035,6 +6047,11 @@ async function pollIdxStats(){
     if(el) el.style.display='none';
     return;
   }
+  // AIU-25: api() resolves a blip as {status:false} rather than throwing,
+  // and that answer has no `groups` - which renderIdxStatus reads as
+  // "Indexing is off". Leave the last good figures on screen; the next
+  // poll repaints.
+  if(!s || s.status===false) return;
   try{ renderIdxPill(s); }catch(e){}
   try{ renderIdxStatus(s); }catch(e){}
   // Poll fast while a scan runs so the header count visibly moves - and
@@ -7670,9 +7687,11 @@ async function tick(){
         pwLiveAsked.add(s.nzo_id);
         snd('password');
         say('password', t('say.password','Password needed for {name}.',{name:sayShort(s.filename||s.name)}));
-        setTimeout(()=>unlockJob(s.nzo_id), 100);
+        pwAskQueue.push({id:s.nzo_id, name:s.filename||s.name||''});
       }
     }
+    // Drained by every poll, so an ask that had to wait opens on the next.
+    if(pwAskQueue.length) setTimeout(pwAskDrain, 100);
     // Watch-folder files still sitting in the folder, one line each.
     const wf=q.watch_failed||[];
     const wfEl=document.getElementById('watchFailed');
@@ -8159,7 +8178,9 @@ function unforceBtn(s){
 // the way back to the hold for a copy that was a held duplicate.
 function forceBlock(s){
   if(!isForced(s)) return '';
-  const id=escA(s.nzo_id);
+  // Raw: jsArg does the escaping. An escA here first was a second layer the
+  // browser never undoes, so the handler got `&amp;` for `&`.
+  const id=s.nzo_id;
   return `<div style="font-size:12px;margin-top:7px">${esc(forcedTip())}<br>`
     +`<button class="ghost mini" onclick="event.stopPropagation();unforceJobs([${jsArg(id)}])">⏬ ${esc(t('queue.unforce','stop forcing'))}</button>`
     +(s.held_for?` <button class="ghost mini" title="${escA(t('queue.rehold.title','Put this copy back on hold as a duplicate, the way it was before you pressed download anyway. It stays in the queue, stopped.'))}" onclick="event.stopPropagation();reholdJob(${jsArg(id)})">⏸ ${esc(t('queue.rehold','put back on hold'))}</button>`:'')
@@ -8981,9 +9002,18 @@ function probeFetch(id){
   // have left) is the ONE refusal that is not settled, and the box has
   // to keep asking or it would say "no video file" about a file that is
   // whole and lands seconds later.
+  //
+  // B188: a request that never got an answer is NOT one of those. A
+  // rejected fetch (the daemon restarting, the link dropping) and a body
+  // that is not JSON from anything but a 4xx (a proxy's 502 page) were
+  // filed as the settled "no video file to read here", and the box never
+  // asked again for the life of the page. They are `transient` now, which
+  // keeps asking on the same slow clock. A non-JSON 4xx (the plaintext
+  // auth refusals) stays settled, as above.
+  const TRANSIENT={media:null,pending:false,transient:true};
   fetch('/preview/probe/'+encodeURIComponent(id), {headers: authHeaders(key, false)})
-    .then(r=>r.json().catch(()=>({media:null,pending:false})))
-    .catch(()=>({media:null,pending:false}))
+    .then(r=>r.json().catch(()=>(r.status>=400&&r.status<500?{media:null,pending:false}:TRANSIENT)))
+    .catch(()=>TRANSIENT)
     .then(j=>{
       e.busy=false; e.at=performance.now(); e.j=j;
       const box=document.getElementById('pv-'+id);
@@ -8998,7 +9028,7 @@ function probeFetch(id){
 // Worth asking again: more of the file is still landing, or the payload
 // is being moved to its final folder. Everything else - an answer, or a
 // refusal about a job that will not change - is settled.
-function probeUnsettled(j){ return !!(j&&(j.pending||j.moving)); }
+function probeUnsettled(j){ return !!(j&&(j.pending||j.moving||j.transient)); }
 // Language names come from the browser, in the reader's own language:
 // "German" in English, "Deutsch" in German. No catalogue key needed.
 const _langName={};
@@ -9017,6 +9047,8 @@ function probeBody(id){
   const m=j.media;
   if(!m) return `<span class="dim">${esc(j.moving
     ? t('probe.moving','the files are being moved to their final folder - this reads again when the move lands')
+    : j.transient
+    ? t('probe.retry','could not reach nzbfast just now - trying again')
     : j.pending
     ? t('probe.pending','not enough of the file has arrived yet')
     : t('probe.none','no video file to read here'))}</span>`;
@@ -10482,7 +10514,22 @@ async function scanNow(btn,depth){ await busy(btn,t('busy.starting','Starting…
 // failed enqueue as {status:false}, and this used to say "Added to the
 // queue" over every one of them. web/wall.html's grab is the same
 // contract written out longhand.
-async function grab(id,btn){ await busy(btn,t('busy.getting','Getting…'), async()=>{ mustOk(await api('index_get',`&id=${id}`)); tick(); toast(t('toast.queued','Added to the queue.')); }); }
+//
+// `held` is the addfile contract (the upload path below reads it the
+// same way): a release the daemon parked as a paused duplicate has not
+// joined the queue to run, and "Added to the queue" said it had (sweep
+// front-misc-3, 20 Nov 2026). THIS IS ONLY THE PAGE HALF: as of 20 Nov
+// 2026 the daemon's index_get (m_index_get in
+// crates/nzbfast-api/src/api/index.rs) does NOT send `held` yet, so this
+// branch never fires and a held grab still toasts as queued. The finding
+// stays open until index_get returns `held` the way addfile does. An
+// answer without the field reads as not held.
+async function grab(id,btn){ await busy(btn,t('busy.getting','Getting…'), async()=>{
+  const j=mustOk(await api('index_get',`&id=${id}`)); tick();
+  toast((j.held||[]).length
+    ? t('toast.addedHeld','Added, but held as a duplicate of something you already have: it waits, paused, until that copy fails. Use ⏫ on the row to download it anyway.')
+    : t('toast.queued','Added to the queue.'));
+}); }
 
 // "What is happening right now" sub-line under the active row's progress
 // bar (Gary, 2 Aug: a 30-40 s flatline had no explanation anywhere).
@@ -12133,6 +12180,9 @@ async function setPrio(id,v){
   if(document.activeElement) document.activeElement.blur();   // release the :focus render guard
   const j=await api('queue',`&name=priority&value=${id}&value2=${v}`);
   if(j.status) toast(t('toast.prio','Priority updated.'));
+  // A refusal used to say nothing at all, so the select read as having
+  // taken the new priority (front-misc-4, the same rule as qOp).
+  else toast(tErr(j.error)||t('toast.nochange','Nothing to change. The item may have just finished.'), true);
   tick();
 }
 // One-step reorder from the row's ↑/↓ buttons - same SAB switch op the
@@ -12646,6 +12696,11 @@ async function refreshWatchStatus(){
   if(!WATCH_OK) return;   // see loadWatchlist
   try{
     const j=await api('watchlist_status');
+    // AIU-25: api() never throws, so a blip arrives as {status:false} with
+    // no items. Read as "nothing is watched" it reset every slot count to
+    // zero, and the NEXT good poll then chimed "Watchlist grabbed" for
+    // every title that already had a grab. Keep the last good state.
+    if(!j || j.status===false) return;
     wlStatusById=Object.fromEntries((j.items||[]).map(i=>[String(i.id),i]));
     // §151: the rows the list sources own arrive here, not in the
     // `watchlist` setting - that one is the editor's own array. Redraw
@@ -12670,7 +12725,8 @@ async function refreshWatchStatus(){
     }
     wlSlotCounts=counts;
     paintWatchStatus();
-    renderCalendar(await api('watch_calendar'));
+    const cal=await api('watch_calendar');
+    if(cal && cal.status!==false) renderCalendar(cal);
   }catch(e){}
 }
 // M23d "coming up": aired-or-airing episodes of watched shows over a
@@ -12707,9 +12763,12 @@ async function loadWatchlist(){
   try{
     const c=(await api('get_config')).config.nzbfast;
     wlCats=c.custom_categories||[];
-    wlOwn=c.watchlist||[];
     renderListSrc(c.list_sources||[]);
-    if(!document.querySelector('#wlrows :focus')) renderWatchlist(wlOwn);
+    // wlOwn is what the rows on screen were drawn from, and saveWatchlist
+    // reads "loaded here, not on screen" as "removed here" (B179) - so it
+    // moves only with a repaint. Skipped while someone is typing in a row,
+    // an item this load brought stays "added elsewhere" and survives.
+    if(!document.querySelector('#wlrows :focus')){ wlOwn=c.watchlist||[]; renderWatchlist(wlOwn); }
     const s=await api('index_stats');
     // Three states, not two: matching locally, matching only through
     // your indexer accounts (the built-in indexer is off, which is now
@@ -12762,21 +12821,44 @@ async function saveWatchlist(btn){ await busy(btn,t('busy.applying','Applying…
   // the WHOLE `watchlist` setting - so including them would copy a
   // source's rows into the user's own array, where the next sync could
   // no longer find or update them.
+  //
+  // B179: these rows are what this page LOADED, and the wall (or another
+  // tab) can have added watches since. Writing the rows alone replaced
+  // the server's list with that snapshot and silently dropped them, so
+  // re-read the list first: an id this page never loaded was added
+  // elsewhere and is kept; an id it loaded and no longer shows was
+  // removed here and stays removed. A refused re-read refuses the save -
+  // reading it as "no watchlist" is how wall.html once wiped one (AIU-22).
+  const fresh=await api('get_config');
+  const cur=fresh&&fresh.config&&fresh.config.nzbfast;
+  if(!cur){ toast(t('err.wlReread','Could not re-read the watchlist, so nothing was saved. Try again.'), true); return; }
+  const loaded=new Set(wlOwn.map(w=>String(w.id)));
+  const curList=cur.watchlist||[];
+  const byId=new Map(curList.map(w=>[String(w.id),w]));
+  const elsewhere=curList.filter(w=>!loaded.has(String(w.id)));
+  // B180: the editor has controls for only some of a WatchItem's fields
+  // (no min_age, max_age or enabled), so each row starts from the stored
+  // item and overlays what the row shows - rebuilding it from a fixed
+  // field list dropped the age window and re-enabled a disabled watch.
   const rows=[...document.querySelectorAll('#wlrows .wlrow:not([data-src])')].map((r,i)=>{
     const g=k=>{const el=r.querySelector(`[data-k=${k}]`);return el.type==='checkbox'?el.checked:el.value.trim();};
     if(!r.dataset.id) r.dataset.id=Date.now()+i;
     const kind=g('kind'), mv=kind==='movie';
-    const w={ id:+r.dataset.id, kind, title:g('title'),
+    const orig=byId.get(String(r.dataset.id))||wlOwn.find(w=>String(w.id)===String(r.dataset.id))||{enabled:true};
+    const w={ ...orig, id:+r.dataset.id, kind, title:g('title'),
       seasons:mv?'':g('seasons'), episodes:mv?'':g('episodes'),
       min_quality:g('min'), target_quality:g('target'), upgrade:g('upgrade'),
-      delete_old:g('delete'), category:g('category'), enabled:true };
+      delete_old:g('delete'), category:g('category') };
+    delete w.year;
     const y=+g('year'); if(y&&kind!=='tv') w.year=y;
     return w;
-  }).filter(w=>w.title);
+  }).filter(w=>w.title).concat(elsewhere);
   // setCfg answers false on a refused save and has already toasted the
   // daemon's reason; claiming "applied" over the top of it would leave
   // the person believing a list the daemon never took (review finding F-18).
   if(!await setCfg('watchlist', rows.length?JSON.stringify(rows):'')) return;
+  wlOwn=rows;
+  if(elsewhere.length) renderWatchlist(wlOwn);
   toast(t('toast.wlApplied','Watchlist applied. Checking now.'));
   setTimeout(refreshWatchStatus, 1500);
 }); }
@@ -12869,8 +12951,8 @@ async function watchFrom(kind,title,year,btn){ await busy(btn,'…', async()=>{
   // title would sit there under a green promise nothing reloads away
   // (review finding F-18, the same guard saveWatchlist takes over this setting).
   if(!await setCfg('watchlist', JSON.stringify(list))) return;
-  wlOwn=list;
-  if(!document.querySelector('#wlrows :focus')) renderWatchlist(list);
+  // Same rule as loadWatchlist (B179): wlOwn moves only with a repaint.
+  if(!document.querySelector('#wlrows :focus')){ wlOwn=list; renderWatchlist(list); }
   refreshWatchStatus();
   toast('☆ '+(kind==='tv'?t('toast.wlAddedTv','Watching {title}. New episodes grab automatically.',{title})
              :kind==='movie'?t('toast.wlAddedMovie','Watching {title}. Better versions grab automatically.',{title})
@@ -12997,7 +13079,12 @@ async function qOp(name,id){
   // row does - so this stays right if a queued row ever grows one.
   if(name==='pause') notePauseCost([id]);
   const j=await api('queue',`&name=${name}&value=${id}`);
-  if(!j.status) toast(t('toast.nochange','Nothing to change. The item may have just finished.'), true);
+  // The daemon's own reason first, as qBulk does: api() answers an
+  // unreached daemon as 'could not reach nzbfast' and an HTTP failure
+  // as 'HTTP <n>', and the fixed sentence stated a guess about the job
+  // over both (sweep front-misc-4, 20 Nov 2026). It stays the fallback
+  // for a refusal that carries no reason.
+  if(!j.status) toast(tErr(j.error)||t('toast.nochange','Nothing to change. The item may have just finished.'), true);
   // GH #86: the row's own ✕ has no confirm in front of it and never did.
   // What it gains is the way back, on the sentence that says what it
   // did - which is also why stopJob below could drop its dialog: the
@@ -13177,7 +13264,9 @@ async function forceJob(id){
 async function retryJob(id){
   const j=await api('retry',`&value=${id}`);
   if(j.status) toast(t('toast.retried','Requeued: resuming from what already arrived.'));
-  else toast(t('toast.retryfail','Retry failed: item not found.'), true);
+  // The daemon's reason when it gives one (front-misc-4): a daemon that
+  // could not be reached is not an item that was not found.
+  else toast(tErr(j.error)||t('toast.retryfail','Retry failed: item not found.'), true);
   tick();
 }
 // C: the "File moves" pacing setting - one value, three modes:
@@ -13216,15 +13305,17 @@ async function movePaceChanged(){
 async function retryMove(id){
   const j=await api('retry_move',`&value=${encodeURIComponent(id)}`);
   if(j.status) toast(t('toast.moveretry','Moving the files again…'));
-  else toast(t('toast.moveretryfail','The move could not start: the files may already be moving.'), true);
+  else toast(tErr(j.error)||t('toast.moveretryfail','The move could not start: the files may already be moving.'), true);
   tick();
 }
 // M24: passworded archive - send the password, daemon unpacks the
 // verified volumes in the background (badge clears on the next poll).
-async function unlockJob(id){
+async function unlockJob(id, name){
   // `password:true` so it is not shoulder-read and not offered to a
   // browser's autofill - the field this replaces was a plain prompt().
-  const pw=await askText({text:t('prompt.password','Archive password:'), password:true});
+  // `name` comes from the automatic ask (B187), which is the one caller
+  // not standing on the job's own row.
+  const pw=await askText({text:name?t('prompt.password.job','Archive password for {name}:',{name}):t('prompt.password','Archive password:'), password:true});
   if(!pw) return;
   // The password travels in a POST body, never on the request line: a
   // query string lands in reverse-proxy logs, browser history and any
@@ -13750,7 +13841,7 @@ async function qBulkPrio(sel){
   // Same POST-body id list as qBulk: the selection can outgrow the line.
   const j=await apiPost('queue',{name:'priority', value:ids.join(','), value2:String(v)});
   if(j.status) toast(t('toast.prio','Priority updated.'));
-  else toast(t('toast.nochange','Nothing to change. The item may have just finished.'), true);
+  else toast(tErr(j.error)||t('toast.nochange','Nothing to change. The item may have just finished.'), true);
   tick();
 }
 // Category has no comma-separated arm (mode=change_cat is single-id),
@@ -14018,8 +14109,16 @@ addEventListener('keydown', e=>{
     return;
   }
   const hd=document.getElementById('helpDrawer');
+  // #pvov is the in-page preview player. It was missing from this list
+  // until 20 Nov 2026 (sweep front-misc-2): with the video focused,
+  // Space reached the switch below, which swallowed the video's own
+  // play/pause and paused the whole queue - including the download
+  // feeding the preview - while Delete/x/j/k acted on rows hidden
+  // behind the player. The list is hand-kept, so a modal added to the
+  // page needs its id here too (layoutModeEsc below detects modals
+  // structurally instead, and says why).
   if(inSettings
-    ||document.querySelector('#fsov.on,#adov.on,#keyov.on,#gbov.on,#cuov.on,#fuov.on,#askov.on,#impov.on,#stopped.on')
+    ||document.querySelector('#fsov.on,#adov.on,#keyov.on,#gbov.on,#cuov.on,#fuov.on,#askov.on,#impov.on,#pvov.on,#stopped.on')
     ||(hd&&hd.classList.contains('open'))
     ||document.getElementById('ctxmenu')) return;
   switch(e.key){
@@ -15534,12 +15633,24 @@ function ladderChartHover(ev){
 
 // M18 connection tuning: ladder one server through rising socket counts.
 async function runLadder(btn){ await busy(btn,t('busy.testing','Testing…'), async()=>{
-  const idx=document.getElementById('ladderSrv').value||0;
+  const lsel=document.getElementById('ladderSrv');
+  // B181: the result is applied to this server by what it IS, so a
+  // reorder or delete between the test and the apply cannot land the
+  // recommendation on whichever server moved into this slot.
+  const lopt=lsel.options[lsel.selectedIndex];
+  const shown=srvList[+(lsel.value||0)]||{};
+  const bkey=(lopt&&lopt.dataset.key)||srvKey(shown), bhost=(lopt&&lopt.textContent)||shown.host;
+  // N-API-03: and the test itself runs on the server the <select> names,
+  // resolved against a fresh read - a stale index ran it (and spent a
+  // paid block's bytes) on whichever server had moved into that slot.
+  const now=await srvNowRecord(bkey,+(lsel.value||0)); if(now.i<0) return;
+  const idx=now.i;
   // A block account pays per byte, and this test downloads real
   // articles on purpose. The auto prober never touches such a server;
   // the manual button stays available because it is the user choosing
-  // to spend - but it has to say so before it does.
-  const bs=srvList[+idx]||{};
+  // to spend - but it has to say so before it does. Judged on the
+  // server's CURRENT record, the one the test will actually dial.
+  const bs=now.s||{};
   if((bs.block_account||bs.block_bytes) &&
      !confirm(t('ladder.blockconfirm','{host} is an account you paid for up front, so this test will spend data you bought. The test downloads real articles for up to a few minutes. Run it anyway?',{host:bs.host||''}))) return;
   const fixed=parseInt(document.getElementById('ladderN').value)||0;
@@ -15558,6 +15669,7 @@ async function runLadder(btn){ await busy(btn,t('busy.testing','Testing…'), as
   // wrong ladder is worse than none - say what to do, not just "error".
   if(j.no_real_articles){ o.innerHTML=`<span class="bad">${esc(t('ladder.noarticles','Nothing has been downloaded on this install yet, so there are no real articles to measure this server with. Complete a download first, then test again.'))}</span>`; return; }
   if(j.error){ o.innerHTML=`<span class="bad">${esc(tErr(j.error))}</span>`; return; }
+  if(srvHostDiffers(j.host,bhost)){ o.innerHTML=`<span class="bad">${esc(t('srv.listchanged','The server list has changed since this was shown. Check it and try again.'))}</span>`; return; }
   // Cancelled: say what was measured and that nothing was applied. A
   // truncated climb has no knee in it, so printing a recommendation
   // here would be inventing one from wherever the user lost patience.
@@ -15608,15 +15720,22 @@ async function runLadder(btn){ await busy(btn,t('busy.testing','Testing…'), as
   o.innerHTML=verdict+
     (j.account_limit?` <span class="dim">${t('ladder.configured','Configured limit {n}.',{n:j.account_limit})}</span>`:'')+esc(extra)+
     lineReading(gbpsToMbps(peak), j.line_speed)+
-    ` <button class="ghost mini" onclick="applyConns(${idx},${j.recommended},this)">${t('ladder.apply','Apply {n} to this server',{n:j.recommended})}</button>`;
+    ` <button class="ghost mini" onclick="applyConns(${jsArg(bkey)},${j.recommended},this,${+idx})">${t('ladder.apply','Apply {n} to this server',{n:j.recommended})}</button>`;
 }); }
 // Remember a benchmark result: write the knee into the server's own
 // connection setting (per-server, overrides the global for this host -
 // the global Connections still caps per download).
-async function applyConns(idx,n,btn){ await busy(btn,t('busy.applying','Applying…'), async()=>{
+//
+// B181: `key` is srvKey() of the server that was measured, resolved to
+// its index in the list as it is NOW. The index the test ran at is
+// stale the moment anything reorders or deletes a server - "Sort
+// servers fastest-first" just below is one such thing - and writing it
+// saved one provider's limit onto another.
+async function applyConns(key,n,btn,hint){ await busy(btn,t('busy.applying','Applying…'), async()=>{
   const c=((await api('get_config')).config||{}).nzbfast||{};
+  const idx=srvIndexOf(c.servers||[], key, hint);
   const s=(c.servers||[])[idx];
-  if(!s){ toast(t('toast.nosrv','Server not found.'), true); return; }
+  if(!s){ toast(t('toast.nosrv','Server not found.')+' '+t('srv.listchanged','The server list has changed since this was shown. Check it and try again.'), true); return; }
   const j=await apiPost('server_save',{index:+idx, server:{host:s.host,port:s.port,tls:s.tls,
     username:s.username,password:'',connections:n,level:s.level,group:s.group,
     retention_days:s.retention_days,block_bytes:s.block_bytes||0}});
@@ -15626,7 +15745,16 @@ async function applyConns(idx,n,btn){ await busy(btn,t('busy.applying','Applying
 async function sortServersBySpeed(btn){ await busy(btn,t('busy.sorting','Sorting…'), async()=>{
   const all=window._ladderAll||[];
   if(all.length<2){ toast(t('toast.testfirst','Run Test all first.'), true); return; }
-  const order=[...all].sort((a,b)=>b.peak-a.peak).map(r=>r.idx);
+  // B181: map each tested server to where it sits NOW. The indexes the
+  // test ran at go stale with the first reorder, so a second click sent
+  // the old permutation against the new order and scrambled it.
+  const cfg=await api('get_config');
+  const cur=((cfg&&cfg.config||{}).nzbfast||{}).servers;
+  if(!cur){ toast(tErr(cfg&&cfg.error)||t('toast.reorderfail','Reorder failed.'), true); return; }
+  const order=[...all].sort((a,b)=>b.peak-a.peak).map(r=>srvIndexOf(cur, r.key, r.idx));
+  if(order.length!==cur.length||order.some(i=>i<0)||new Set(order).size!==order.length){
+    toast(t('srv.listchanged','The server list has changed since this was shown. Check it and try again.'), true); return;
+  }
   const j=await apiPost('server_reorder',{order});
   if(j.status){ toast(t('toast.reordered','Servers reordered fastest-first.')); fillLadderServers(); loadSettings(); }
   else toast(tErr(j.error)||t('toast.reorderfail','Reorder failed.'), true);
@@ -15634,11 +15762,16 @@ async function sortServersBySpeed(btn){ await busy(btn,t('busy.sorting','Sorting
 // Test all: ladder every provider (progressive rows), then burst the
 // whole pool together at the current Connections setting.
 async function runLadderAll(btn){ await busy(btn,t('busy.testing','Testing…'), async()=>{
-  const sel=document.getElementById('ladderSrv');
-  const hosts=[...sel.options].map(o=>o.textContent);
+  // B182: the list as it is now, not as the <select> was filled at page
+  // load - after an add or delete those labels named the wrong servers
+  // and a new one was never tested.
+  const cfg0=await api('get_config');
+  const cur0=((cfg0&&cfg0.config||{}).nzbfast||{}).servers;
+  if(!cur0){ toast(tErr(cfg0&&cfg0.error)||t('err.failed','failed'), true); return; }
+  const hosts=cur0.map(s=>s.host), keys=cur0.map(srvKey);
   if(!hosts.length){ toast(t('toast.nosrvs','No servers configured.'), true); return; }
   // Same warning the single Test gives: paid bytes are paid bytes.
-  const flagged=(srvList||[]).filter(s=>s.block_account||s.block_bytes).map(s=>s.host);
+  const flagged=cur0.filter(s=>s.block_account||s.block_bytes).map(s=>s.host);
   if(flagged.length &&
      !confirm(t('ladder.blockconfirm.all','{hosts}: you paid for these up front, so testing them will spend data you bought. The tests download real articles for up to a few minutes per server. Run them anyway?',{hosts:flagged.join(', ')}))) return;
   const o=document.getElementById('ladderOut'), tbl=document.getElementById('ladderTbl');
@@ -15665,12 +15798,15 @@ async function runLadderAll(btn){ await busy(btn,t('busy.testing','Testing…'),
     // into every row that follows. Rows already filled stay as they are.
     if(j.downloading){ o.innerHTML=`<span>${esc(t('set.srv.carry.busy','Not tested: a download is running. This test opens its own connections, so running it now would take capacity from the job. Unpacking and repair count as running too - try again when nothing is left in the queue.'))}</span>`; return; }
     const row=document.getElementById('lad'+i);
-    if(j.error){ row.innerHTML=`<td>${esc(hosts[i])}</td><td class="bad" colspan="3">${esc(j.no_real_articles?t('ladder.noarticles.short','no downloaded articles to measure with yet'):tErr(j.error))}</td>`; window._ladderAll.push({idx:i,peak:0}); continue; }
+    if(j.error){ row.innerHTML=`<td>${esc(hosts[i])}</td><td class="bad" colspan="3">${esc(j.no_real_articles?t('ladder.noarticles.short','no downloaded articles to measure with yet'):tErr(j.error))}</td>`; window._ladderAll.push({idx:i,key:keys[i],peak:0}); continue; }
+    // The test runs by index, so a list changed mid-sweep would measure
+    // a different server under this row's name: stop rather than file it.
+    if(srvHostDiffers(j.host,hosts[i])){ o.innerHTML=`<span class="bad">${esc(t('srv.listchanged','The server list has changed since this was shown. Check it and try again.'))}</span>`; window._ladderAll=[]; return; }
     const peak=j.peak_gbps*1000/8;
-    window._ladderAll.push({idx:i,peak});
+    window._ladderAll.push({idx:i,key:keys[i],peak});
     if(peak>peakBest){ peakBest=peak; peakHost=hosts[i]; }
     row.innerHTML=`<td>${esc(hosts[i])}</td><td class="mono">${j.recommended}
-        <button class="ghost mini" onclick="applyConns(${i},${j.recommended},this)" title="${escA(t('ladder.applyone.title',"Save this as {host}'s connection limit",{host:hosts[i]}))}">${t('ladder.applyone','apply')}</button></td>
+        <button class="ghost mini" onclick="applyConns(${jsArg(keys[i])},${j.recommended},this,${i})" title="${escA(t('ladder.applyone.title',"Save this as {host}'s connection limit",{host:hosts[i]}))}">${t('ladder.applyone','apply')}</button></td>
       <td class="mono">${fmtRate(peak)}</td>
       <td><div class="bar" style="max-width:180px"><i style="width:0%"></i></div></td>`;
   }
@@ -15703,12 +15839,43 @@ async function runLadderAll(btn){ await busy(btn,t('busy.testing','Testing…'),
   }
 }); }
 
-// Populate the tuning server list once the page knows the servers.
+// B181-B183: a server's identity, for the paths that act on a server
+// some time after a list was drawn. Its index is only where it sat then.
+// Host, port and account together, because two accounts on one host are
+// two servers (TODO 208's same-host rule).
+function srvKey(s){ return s?[String(s.host||'').toLowerCase(),+s.port||0,String(s.username||'')].join('|'):''; }
+// The index `key` names in `list` now, or -1 when it is gone. Two
+// entries can share a key (the daemon does not refuse a duplicate
+// host+port+account), and those are the same server to every question
+// this asks - so `hint`, the index the caller drew the row at, wins when
+// it is one of them. Without it a duplicate pair refused Remove on both
+// rows forever, and could not be cleaned up from this page. A key that
+// names several servers and none at the hint is still -1.
+function srvIndexOf(list,key,hint){
+  const hits=[]; (list||[]).forEach((s,i)=>{ if(key&&srvKey(s)===key) hits.push(i); });
+  if(hits.length===1) return hits[0];
+  return hits.includes(+hint)?+hint:-1;
+}
+// A daemon answer naming a different host from the one this page meant.
+// Silent when the answer names none, so an older daemon keeps working.
+function srvHostDiffers(got,want){ return !!got&&String(got).toLowerCase()!==String(want||'').toLowerCase(); }
+// Populate the tuning server list from a server list. B182: it is
+// refilled every time the page learns the servers (noteServerConfig), not
+// once at load, so an add, delete or reorder is reflected without a
+// reload; the selection follows its server, not its slot.
+function paintLadderServers(list){
+  const sel=document.getElementById('ladderSrv'); if(!sel) return;
+  const o=sel.options[sel.selectedIndex], was=o?o.dataset.key:'';
+  sel.innerHTML=(list||[]).map((s,i)=>`<option value="${i}" data-key="${escA(srvKey(s))}">${esc(s.host)}</option>`).join('');
+  const k=[...sel.options].findIndex(x=>x.dataset.key===was);
+  if(k>=0) sel.selectedIndex=k;
+}
 async function fillLadderServers(){
   try{
-    const c=((await api('get_config')).config||{}).nzbfast||{};
-    const sel=document.getElementById('ladderSrv');
-    sel.innerHTML=(c.servers||[]).map((s,i)=>`<option value="${i}">${esc(s.host)}</option>`).join('');
+    const cfg=await api('get_config');
+    // AIU-25: a failed read is not "no servers" - keep what is listed.
+    if(!cfg || cfg.status===false || !cfg.config) return;
+    paintLadderServers((cfg.config.nzbfast||{}).servers||[]);
   }catch(e){}
 }
 fillLadderServers();
@@ -15945,6 +16112,26 @@ let notifyOn=localStorage.nzbfastNotify==='on';
 // every queue poll; and the running jobs already asked mid-download, so
 // a Cancel is never re-prompted.
 let pwPromptMode='done', pwLiveAsked=new Set();
+// B187: the "ask at once" prompts wait their turn. askText answers any
+// dialog already up as cancelled, so two jobs raising password_needed in
+// one poll cancelled the first job's prompt (never asked again: it is in
+// pwLiveAsked) under an identical second one, and a prompt firing while
+// someone typed a speed limit or a folder name took that dialog over and
+// posted the rest of their typing as a password. An automatic ask now
+// opens only when no dialog is up, one at a time, and names its job.
+const pwAskQueue=[];
+function pwAskDrain(){
+  if(askCtx) return;
+  while(pwAskQueue.length){
+    const a=pwAskQueue.shift();
+    // A job that waited may have been answered from its own row since,
+    // or have left the queue: the latest poll says whether to still ask.
+    const s=((lastQ||{}).slots||[]).find(x=>x.nzo_id===a.id);
+    if(!s || !s.password_needed) continue;
+    unlockJob(a.id, a.name).finally(()=>setTimeout(pwAskDrain, 0));
+    return;
+  }
+}
 // §129 1b(b): ids this page has ALREADY chimed for itself. The two
 // doors that add from this page (the .nzb drop/picker and the NZBLNK
 // box) sound "added" off their own API answer, because that answer is
@@ -17084,7 +17271,7 @@ async function uploadNzbs(files, stream){
 // SAME choices instead of re-opening the dialog over them.
 async function uploadNzbsWith(nzbs, stream, opt){
   let ok=0, held=0;
-  for(const f of nzbs){
+  for(const [i, f] of nzbs.entries()){
     try{
       const fd=new FormData(); fd.append('nzbfile', f, f.name);
       // The archive password rides the multipart body (serve/http.rs
@@ -17104,10 +17291,28 @@ async function uploadNzbsWith(nzbs, stream, opt){
       const q=`mode=addfile${wantStream?'&stream=1':''}`
         +(opt.cat?`&cat=${encodeURIComponent(opt.cat)}`:'')
         +(opt.prio!==''?`&priority=${encodeURIComponent(opt.prio)}`:'');
+      const hdrs=authHeaders(sent, false);
       const r=await fetch(`/api?${q}`,
-        {method:'POST',body:fd,headers: authHeaders(sent, false)});
+        {method:'POST',body:fd,headers: hdrs});
       const j=await r.json().catch(()=>({}));
-      if(authFail(j)){ if(await ensureKey(sent)) return uploadNzbsWith(nzbs, stream, opt); return; }
+      // AIU-24: a refusal retries from THIS file, not the first - the
+      // files before it were already added, and re-sending them queued
+      // duplicates. A dead session retries under the key first, and a
+      // fresh launch-URL key is adopted silently, as api() does, before
+      // anybody is asked for anything. A stream request only streams the
+      // first file of the drop, so a retry past it is a plain add.
+      if(signInIfAsked(j)) return;
+      if(authFail(j)){
+        const rest=nzbs.slice(i), again=stream&&ok===0;
+        if(sessionLapsed(hdrs)) return uploadNzbsWith(rest, again, opt);
+        if(urlKey && urlKey!==sent){
+          const uk=urlKey; urlKey='';
+          adoptKey(uk);
+          return uploadNzbsWith(rest, again, opt);
+        }
+        if(await ensureKey(sent)) return uploadNzbsWith(rest, again, opt);
+        return;
+      }
       if(j.status){
         ok++;
         // Truth-audit I: a job the daemon parked as a held ALTERNATIVE
@@ -17425,6 +17630,26 @@ addEventListener('drop', e=>{
 
 // --- Settings view (M16): read get_config, write mode=config / server_* ---
 let inSettings=false, srvList=[], srvEditIdx=-1, srvTuned={}, srvAutoConn=false;
+// B183: the list the Settings rows were last DRAWN from, and the server
+// the editor was opened on. srvList is refreshed without a redraw (any
+// setCfg, loadSetup), and the daemon's server doors act on an index
+// alone - so a Remove, Save, Enable or reveal from a row drawn before
+// another window deleted or reordered a server landed on whichever
+// server had moved into that slot. Each of them now names the server
+// it means and resolves it against a fresh read (srvNowIndex).
+let srvDrawn=[], srvEditKey='';
+async function srvNowIndex(key,hint){ return (await srvNowRecord(key,hint)).i; }
+// srvNowIndex plus the server's CURRENT record, for a caller that has to
+// judge the server itself (the ladder's paid-block confirm) and not only
+// address it. `s` is null whenever `i` is -1.
+async function srvNowRecord(key,hint){
+  const cfg=await api('get_config');
+  const cur=((cfg&&cfg.config||{}).nzbfast||{}).servers;
+  if(!cur){ toast(tErr(cfg&&cfg.error)||t('err.failed','failed'), true); return {i:-1, s:null}; }
+  const i=srvIndexOf(cur,key,hint);
+  if(i<0){ toast(t('srv.listchanged','The server list has changed since this was shown. Check it and try again.'), true); loadSettings(); }
+  return {i, s:i>=0?cur[i]:null};
+}
 // Mirrors conntune::STALE_SECS / EXPIRE_SECS / knee_applies
 // (crates/nzbfast-core/src/conntune.rs). A stored knee past its re-probe
 // appointment still caps jobs and every surface says how old it is; one
@@ -17457,6 +17682,7 @@ let srvAsked={};
 let srvMax={};
 function noteServerConfig(c){
   srvList=c.servers||[]; srvTuned=c.conntune||{}; srvAutoConn=!!c.auto_connections;
+  paintLadderServers(srvList);
   const g=+c.connections||0;
   srvAsked={}; srvMax={};
   for(const s of srvList){
@@ -17760,15 +17986,26 @@ function sizeStr(b){
 async function apiPost(mode, body, authKey){
   // Same hold as api(): a handoff in flight is a key on its way.
   if (authKey == null && keyHandoff) await keyHandoff;
+  // ...and the same wait on an open key modal (AIU-24), rather than racing
+  // more refusals past it.
+  if (authKey == null && keyPrompt && !(await keyPrompt))
+    return {status:false, error:'API Key Required'};
   const sent = authKey != null ? authKey : key;
   const epoch = keyEpoch;
   // TODO 19: same credential choice api() makes, for the same reasons.
   const hdrs = authHeaders(sent, authKey != null);
-  const r=await fetch(`/api?mode=${mode}`,
-    {method:'POST', body:JSON.stringify(body), headers: hdrs});
+  // AIU-24: a fetch that REJECTS (daemon restarting, network gone) is the
+  // same resolved {status:false} api() answers, not an unhandled rejection
+  // that leaves the caller's control stuck mid-action.
+  let r;
+  try {
+    r=await fetch(`/api?mode=${mode}`,
+      {method:'POST', body:JSON.stringify(body), headers: hdrs});
+  } catch(e) { return fetchFail(); }
   const j=await readJson(r);
   // Never prompt for a one-shot credential: surface the error instead,
   // exactly as `api` does.
+  if(authKey == null && signInIfAsked(j)) return j;
   if(authFail(j) && authKey == null){
     // Same stale-refusal rules as api(): a rotation in flight, a key
     // that moved on, or a sibling tab that already re-paired all mean
@@ -17778,6 +18015,12 @@ async function apiPost(mode, body, authKey){
     if (keyEpoch !== epoch && key !== sent) return apiPost(mode, body);
     const stored = localStorage.nzbfastKey || '';
     if (stored && stored !== sent && stored !== key){ adoptKey(stored); return apiPost(mode, body); }
+    // The silent re-pair api() makes off a fresh launch-URL key (AIU-24).
+    if (urlKey && urlKey !== sent){
+      const uk = urlKey; urlKey = '';
+      adoptKey(uk);
+      return apiPost(mode, body);
+    }
     if (await ensureKey(sent)) return apiPost(mode, body);
   }
   return j;
@@ -19010,7 +19253,8 @@ async function saveFeeds(btn){ await busy(btn,t('busy.applying','Applying…'), 
 }); }
 // M35 pull-search indexers editor: rows ↔ the daemon's indexers JSON.
 // get_config never echoes an apikey (has_key only); a blank key field on
-// save keeps the stored one, so a round-trip cannot erase it.
+// save keeps the stored one, so a round-trip cannot erase it - while the
+// URL stays on the same site (Q5, 30 Nov 2026: scheme, host and port).
 function idxRowHtml(x){
   // TODO 297: `kind` decides which protocol this entry speaks. Absent on
   // every entry saved before it landed, and absent means Newznab - the
@@ -19088,9 +19332,18 @@ function idxRowData(r){
       groups:g('groups').split(',').map(x=>x.trim()).filter(Boolean) } };
 }
 async function saveIdx(btn){ await busy(btn,t('busy.applying','Applying…'), async()=>{
-  const rows=[...document.querySelectorAll('#idxrows .idxrow')].map(idxRowData)
-    .filter(x=>x.name||x.url);
-  await setCfg('indexers', rows.length?JSON.stringify(rows):'');
+  const els=[...document.querySelectorAll('#idxrows .idxrow')];
+  const rows=els.map(idxRowData);
+  // Q5 (30 Nov 2026): rows that HAD a saved key and were sent with the
+  // box blank. The daemon keeps the key only while the URL stays on the
+  // same site; it decides, and the fresh read below reports any of these
+  // that came back keyless, rather than this page re-deriving the rule.
+  const blanked=new Set(rows.filter((x,k)=>els[k].dataset.haskey&&!x.apikey&&x.name).map(x=>x.name));
+  const sent=rows.filter(x=>x.name||x.url);
+  if(!await setCfg('indexers', sent.length?JSON.stringify(sent):'')||!blanked.size) return;
+  const now=(((await api('get_config')).config||{}).nzbfast||{}).indexers;
+  const lost=(Array.isArray(now)?now:[]).filter(i=>blanked.has(i.name)&&!i.has_key).map(i=>i.name);
+  if(lost.length) toast(t('nnab.keyNotKept','Saved, but the saved API key was not kept for {names}: the address moved to another site or the entry was renamed. Type the key again.',{names:lost.join(', ')}), true);
 }); }
 async function testIdx(btn){
   const row=btn.closest('.idxrow'), out=row.querySelector('[data-k=result]');
@@ -19665,6 +19918,7 @@ function capChip(cl, conns, today){
   return ` · <span class="warn" title="${escA(capTitle)}">${capText}</span>`;
 }
 function renderServers(){
+  srvDrawn=srvList.slice();
   const on=srvList.filter(s=>s.enabled!==false).length;
   document.getElementById('srvcount').textContent=srvList.length?` · ${t('set.srv.count','{on} of {n} active',{on,n:srvList.length})}`:'';
   // Busiest server's lifetime article tries - the baseline for telling a
@@ -19798,10 +20052,15 @@ function backboneHints(){
 // screen (open the editor, put the cursor in the field to change). "Test
 // all" passes false: five servers each grabbing focus would be chaos.
 async function _testSrv(i, remedy){
-  const s=srvList[i]; if(!s) return {};
+  // N-API-03: the row as it was DRAWN, resolved against a fresh read. The
+  // daemon borrows the stored password of whatever sits at `index`, so a
+  // stale index sent this row's host another provider's password.
+  const s=srvDrawn[i]||srvList[i]; if(!s) return {};
   const out=document.getElementById('srvtest'+i);
   if(out){ out.style.color=''; out.textContent=' · '+t('set.srv.test.running','testing…'); }
-  const j=await apiPost('server_test',{index:i, server:{host:s.host,port:s.port,tls:s.tls,
+  const now=await srvNowIndex(srvKey(s),i);
+  if(now<0){ if(out) out.textContent=''; return {}; }
+  const j=await apiPost('server_test',{index:now, server:{host:s.host,port:s.port,tls:s.tls,
     username:s.username,password:'',connections:s.connections,level:s.level,group:s.group,
     retention_days:s.retention_days}});
   if(out){
@@ -19829,14 +20088,18 @@ async function _testSrv(i, remedy){
 }
 async function testServerRow(i,btn){ await busy(btn,t('busy.testing','Testing…'), ()=>_testSrv(i,true)); }
 async function testAllServers(btn){ await busy(btn,t('busy.testing','Testing…'), async()=>{
-  await Promise.all(srvList.map((s,i)=>_testSrv(i)));
+  // srvDrawn, so `i` is the row it names: _testSrv reads srvDrawn[i] and
+  // writes #srvtest<i>.
+  await Promise.all((srvDrawn.length?srvDrawn:srvList).map((s,i)=>_testSrv(i)));
 }); }
 // The tick is the control AND the state readout, so a failed call has to
 // put it back where it was - busy()'s label swap doesn't apply here.
 async function toggleServer(i,on,box){
   box.disabled=true;
   try{
-    const j=await api('server_enable',`&value=${i}&value2=${on}`);
+    const now=await srvNowIndex(srvKey(srvDrawn[i]),i);
+    if(now<0){ box.checked=!on; return; }
+    const j=await api('server_enable',`&value=${now}&value2=${on}`);
     if(!j.status){ box.checked=!on; toast(tErr(j.error)||t('err.failed','failed'), true); return; }
     toast(on?t('toast.srvOn','Server enabled. Back in the pool from the next download.'):t('toast.srvOff','Server disabled: kept in the list, out of the pool from the next download. A download already running keeps the connections it has.'));
     loadSettings();
@@ -19928,17 +20191,18 @@ async function importServers(btn){
 }
 function editServer(i){
   srvEditIdx=i;
+  srvEditKey=i>=0?srvKey(srvDrawn[i]||srvList[i]):'';
   // connections: 100 is the allowance most providers sell; the grant
   // probe and auto-tune knee trim a provider that grants less, so a big
   // default is free where a small one quietly caps every fast server.
-  const s=i>=0?srvList[i]:{port:563,tls:true,connections:100,level:0,retention_days:0};
+  const s=i>=0?(srvDrawn[i]||srvList[i]):{port:563,tls:true,connections:100,level:0,retention_days:0};
   const put=(id,v)=>document.getElementById(id).value=v;
   put('sv_host',s.host||''); put('sv_port',s.port||563);
   document.getElementById('sv_tls').checked=s.tls!==false;
   put('sv_user',s.username||''); put('sv_pass','');
   document.getElementById('sv_pass').type='password';
   document.getElementById('sv_passhint').textContent=
-    i>=0&&s.has_password?t('set.srv.pass.keep','stored: leave blank to keep'):t('set.srv.pass.hint',"from your provider's welcome email");
+    i>=0&&s.has_password?t('set.srv.pass.keepHost','stored: leave blank to keep, unless you change the host or port'):t('set.srv.pass.hint',"from your provider's welcome email");
   document.getElementById('sv_reveal').style.display=(i>=0&&s.has_password)?'':'none';
   put('sv_conns',s.connections||100); put('sv_level',s.level||0);
   document.getElementById('sv_pin').checked=!!s.pin_connections;
@@ -19991,7 +20255,7 @@ function editServer(i){
   const viaHttp=!s.socks5&&!!s.http_proxy;
   put('sv_socksuser', (viaHttp?s.http_proxy_user:s.socks5_user)||''); put('sv_sockspass','');
   document.getElementById('sv_sockspasshint').textContent=
-    (i>=0&&(viaHttp?s.has_http_proxy_pass:s.has_socks5_pass))?t('set.srv.pass.keep','stored: leave blank to keep'):'';
+    (i>=0&&(viaHttp?s.has_http_proxy_pass:s.has_socks5_pass))?t('set.srv.proxypass.keep','stored: leave blank to keep, unless you change the proxy address'):'';
   document.getElementById('srvform').style.display='';
   document.getElementById('sv_host').focus();
 }
@@ -20087,10 +20351,13 @@ function showIdleEffective(e){
 // refuses the pair if they disagree; the lifetime usage history is
 // kept, only the block's baseline moves.
 async function blockRefilled(btn){ await busy(btn,t('busy.saving','Saving…'), async()=>{
-  const s=srvEditIdx>=0?srvList[srvEditIdx]:null;
+  const s=srvEditIdx>=0?(srvDrawn[srvEditIdx]||srvList[srvEditIdx]):null;
   if(!s||!s.host) return;
   if(!confirm(t('set.srv.blockref.confirm','Restart the used counter for {host} at zero? Do this after buying a new block - the usage history is kept.',{host:s.host}))) return;
-  const j=await api('server_block_refilled',`&value=${encodeURIComponent(s.host)}&index=${srvEditIdx}`);
+  // N-API-03: two block accounts may share one host, which is all the
+  // daemon checks, so the index must be the account the editor shows.
+  const now=await srvNowIndex(srvEditKey||srvKey(s),srvEditIdx); if(now<0) return;
+  const j=await api('server_block_refilled',`&value=${encodeURIComponent(s.host)}&index=${now}`);
   if(!j.status){ toast(tErr(j.error)||t('err.failed','failed'), true); return; }
   toast(t('toast.blockref','Block counter restarted at zero.'));
   document.getElementById('sv_blockrefrow').style.display='none';
@@ -20098,7 +20365,8 @@ async function blockRefilled(btn){ await busy(btn,t('busy.saving','Saving…'), 
 }); }
 async function revealServerPass(){
   if(srvEditIdx<0) return;
-  const j=await api('server_secret',`&value=${srvEditIdx}`);
+  const now=await srvNowIndex(srvEditKey,srvEditIdx); if(now<0) return;
+  const j=await api('server_secret',`&value=${now}`);
   if(!j.status){ toast(tErr(j.error)||t('err.failed','failed'), true); return; }
   const el=document.getElementById('sv_pass');
   el.value=j.password||''; el.type='text';
@@ -20144,14 +20412,28 @@ function srvFormData(){
 // hoists over it and strips the decimals off every size and speed.
 function intOrBlank(v){ return v===''||isNaN(+v) ? '' : Math.max(0,Math.floor(+v)); }
 async function saveServer(btn){ await busy(btn,t('busy.saving','Saving…'), async()=>{
-  const j=await apiPost('server_save',{index:srvEditIdx, server:srvFormData()});
+  let index=srvEditIdx;
+  if(index>=0){ index=await srvNowIndex(srvEditKey,srvEditIdx); if(index<0) return; }
+  const j=await apiPost('server_save',{index, server:srvFormData()});
   if(!j.status){ toast(tErr(j.error)||t('err.rejected','rejected'), true); return; }
-  toast(t('toast.srvSaved','Server saved: applies from the next download.'));
+  // Q5 (30 Nov 2026): a blank password box keeps a stored secret only
+  // for the destination it was saved for. The daemon names what it did
+  // NOT carry over a moved host/port or proxy address, and the user is
+  // told here, at the save, rather than by the next failed sign-in.
+  const nk=Array.isArray(j.secrets_not_kept)?j.secrets_not_kept:[];
+  toast([t('toast.srvSaved','Server saved: applies from the next download.'),
+    ...(nk.includes('password')?[t('srv.pwNotKept','The host or port changed, so the saved password was not kept. Edit the server and type the password again.')]:[]),
+    ...(nk.includes('proxy_password')?[t('srv.proxyPwNotKept','The proxy address changed, so the saved proxy password was not kept. Edit the server and type it again.')]:[])
+  ].join(' '), nk.length>0);
   document.getElementById('srvform').style.display='none';
   loadSettings();
 }); }
 async function testServer(btn){ await busy(btn,t('busy.testing','Testing…'), async()=>{
-  const j=await apiPost('server_test',{index:srvEditIdx, server:srvFormData()});
+  // N-API-03: resolve the edited server first, as saveServer does - a
+  // blank password borrows the stored one at `index`. -1 is a new server.
+  let index=srvEditIdx;
+  if(index>=0){ index=await srvNowIndex(srvEditKey,srvEditIdx); if(index<0) return; }
+  const j=await apiPost('server_test',{index, server:srvFormData()});
   if(j.status) toast(t('toast.connected','Connected: {greeting}',{greeting:j.greeting||'OK'}));
   else toast(t('toast.connfail','Connection failed: {err}',{err:tErr(j.error)||t('err.unknown','unknown error')}), true);
 }); }
@@ -20193,7 +20475,10 @@ async function measureCarry(btn,withOff){
   await busy(btn,t('busy.measuring','Measuring…'), async()=>{
     const out=document.getElementById('sv_carryres');
     out.textContent=t('set.srv.carry.running','Measuring - this takes about a quarter of a minute.');
-    const j=await apiPost('server_carry',{index:srvEditIdx, server:srvFormData(), include_off:!!withOff});
+    // N-API-03: same resolve as testServer, for the same borrowed password.
+    let index=srvEditIdx;
+    if(index>=0){ index=await srvNowIndex(srvEditKey,srvEditIdx); if(index<0){ out.textContent=''; return; } }
+    const j=await apiPost('server_carry',{index, server:srvFormData(), include_off:!!withOff});
     if(!j.status){
       // Two of the daemon's answers are REFUSALS and not failures, and
       // each names itself on the response so this panel can say what
@@ -20343,9 +20628,11 @@ async function benchWarm(btn){ await busy(btn,t('busy.measuring','Measuring…')
   }
 }); }
 async function delServer(i,btn){
-  if(!confirm(t('confirm.delsrv','Remove {host}? Downloads stop using it from the next job.',{host:srvList[i].host}))) return;
+  const s=srvDrawn[i]; if(!s) return;
+  if(!confirm(t('confirm.delsrv','Remove {host}? Downloads stop using it from the next job.',{host:s.host}))) return;
   await busy(btn,'…', async()=>{
-    const j=await api('server_delete',`&value=${i}`);
+    const now=await srvNowIndex(srvKey(s),i); if(now<0) return;
+    const j=await api('server_delete',`&value=${now}`);
     if(!j.status){ toast(tErr(j.error)||t('err.rejected','rejected'), true); return; }
     toast(t('toast.srvRemoved','Server removed.')); loadSettings();
   });
@@ -20476,7 +20763,7 @@ async function refreshPredbCorr(){
           {s:n('suggested'),a:n('applied'),c:n('confirmed'),r:n('rejected')})
       : '';
     const seed=s.seed_running
-      ? t('predb.seed.running','importing: {msg}',{msg:s.seed_status||'…'})
+      ? t('predb.seed.running','importing: {msg}',{msg:esc(s.seed_status||'…')})
       : (s.seed_status?esc(s.seed_status):'');
     setHtml('predbSeedState', [line,seed].filter(Boolean).join('<br>'));
     const btn=document.getElementById('predbSeedBtn');
@@ -21624,7 +21911,12 @@ async function applyRole(btn){
 
 async function checkWelcome(){
   try{
-    const c=((await api('get_config')).config||{}).nzbfast||{};
+    const cfg=await api('get_config');
+    // AIU-25: a failed read is not an empty config. Taken as one it hid the
+    // welcome card and published `{}` as `window._lastCfg` to the role
+    // presets and the setup checklist. The next load asks again.
+    if(!cfg || cfg.status===false || !cfg.config) return;
+    const c=cfg.config.nzbfast||{};
     // Shared with the role presets and the setup checklist, which both
     // read the live config rather than being handed a copy of it.
     window._lastCfg=c;
@@ -22235,9 +22527,10 @@ function toggleLayoutEdit(fromSettings){ setLayoutEdit(!LAYOUT_MODE, fromSetting
 //
 // Detected structurally rather than from a list of overlay ids. There is
 // a hardcoded list of exactly this kind further up (the shortcut-key
-// guard) and it is ALREADY two overlays out of date - #pvov and #shov are
-// missing from it - which is the whole argument against writing a second
-// one. Any modal here carries role=dialog because a screen reader needs
+// guard), and it has already gone out of date twice - #shov and #pvov
+// were each missing from it until someone found the hole (#shov got its
+// own branch there, #pvov was added to the list on 20 Nov 2026) - which
+// is the whole argument against writing a second one. Any modal here carries role=dialog because a screen reader needs
 // it to, and getClientRects() is empty when it is not on screen
 // (offsetParent would be wrong: these overlays are fixed-position, so it
 // reads null even when they are up). A lane that adds a modal tomorrow is

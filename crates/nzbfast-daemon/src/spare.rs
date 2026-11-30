@@ -852,11 +852,23 @@ impl Daemon {
     /// make a held row runnable (`apply_priority`, `apply_pause`, a
     /// retry) ends at one of those two doors, which is why the rule
     /// lives here and not at each release.
-    pub fn refuse_twin_start(&self, r: &Arc<Mutex<Job>>) -> bool {
+    pub fn refuse_twin_start(self: &Arc<Self>, r: &Arc<Mutex<Job>>) -> bool {
         let Some(orig) = self.live_original_of_twin(r) else {
             return false;
         };
-        self.drop_twin(r, &orig.id, &orig.name, "is still downloading it")
+        let owner_dir = self
+            .queue
+            .lock_ok()
+            .iter()
+            .find(|j| j.lock_ok().nzo_id == orig.id)
+            .map(|j| j.lock_ok().out_dir.clone());
+        self.drop_twin(
+            r,
+            &orig.id,
+            &orig.name,
+            "is still downloading it",
+            owner_dir.as_deref(),
+        )
     }
 
     /// The completion half: `owner` just COMPLETED, so every row still
@@ -948,7 +960,13 @@ impl Daemon {
         };
         for t in waiting {
             if same_post(&t) {
-                self.drop_twin(&t, owner, &name, "has just finished it");
+                self.drop_twin(
+                    &t,
+                    owner,
+                    &name,
+                    "has just finished it",
+                    owner_dir.as_deref(),
+                );
             }
         }
         for t in on_the_wire {
@@ -1105,44 +1123,63 @@ impl Daemon {
         true
     }
 
-    /// Remove `r` from the queue as a twin of `orig_id`, and unlink its
-    /// spool copy. `false` (and nothing touched) when the row is no
-    /// longer a plain waiting row - started, deleted, or already gone -
-    /// which is the start door's cue to let the ordinary checks decide.
-    fn drop_twin(&self, r: &Arc<Mutex<Job>>, orig_id: &str, orig_name: &str, why: &str) -> bool {
+    /// Remove `r` from the queue as a twin of `orig_id`, with its spool
+    /// copy and whatever it already fetched. `false` (and nothing
+    /// touched) when the row is no longer a plain waiting row - started,
+    /// deleted, or already gone - which is the start door's cue to let
+    /// the ordinary checks decide.
+    ///
+    /// THROUGH THE QUEUE DELETE'S CUSTODY BATCH, as
+    /// [`Self::drop_stopped_twin`] is. A waiting twin is not always an
+    /// empty one: a twin released while its owner was paused can fetch
+    /// part of the post, be paused back to `Queued`, and then reach this
+    /// door - and the row and its spool copy used to go with no
+    /// tombstone and no custody, leaving its partial folder and any
+    /// early-published copies on disk with nothing naming them (Gemini 4
+    /// sweep 10 Nov 2026, DT-06). `owner_dir` is the original's folder
+    /// when it is known, and a folder the two share is never the twin's
+    /// to delete.
+    fn drop_twin(
+        self: &Arc<Self>,
+        r: &Arc<Mutex<Job>>,
+        orig_id: &str,
+        orig_name: &str,
+        why: &str,
+        owner_dir: Option<&Path>,
+    ) -> bool {
+        // Before the queue lock, for the reason `sidecar_owner` gives.
+        let sidecar = self.sidecar_owner();
         let rid = r.lock_ok().nzo_id.clone();
         // A row a prefetch is downloading is a Queued row with bytes
         // landing. Stopping that is the delete path's business, not a
         // silent retain, so it is left to run - the sidecar's own picker
         // is the door that keeps a twin from ever getting there.
-        let on_the_wire = self
-            .sidecar
-            .lock_ok()
-            .as_ref()
-            .is_some_and(|s| s.nzo_id == rid);
-        if on_the_wire {
+        if sidecar.as_ref().is_some_and(|(sid, _)| *sid == rid) {
             return false;
         }
-        let (id, path, name) = {
+        let mut custody = CustodyBatch::default();
+        let mut held = std::collections::HashMap::new();
+        let (id, name) = {
             let mut q = self.queue.lock_ok();
             let Some(pos) = q.iter().position(|j| Arc::ptr_eq(j, r)) else {
                 return false;
             };
-            {
-                let g = r.lock_ok();
-                if g.state != JobState::Queued || g.tombstone || g.relocating > 0 {
-                    return false;
-                }
+            let mut g = r.lock_ok();
+            if g.state != JobState::Queued || g.tombstone || g.relocating > 0 {
+                return false;
             }
+            // Tombstoned as the queue delete does for a row leaving right
+            // here, so nothing can park or start it again.
+            g.tombstone = true;
+            let del_files = owner_dir != Some(g.out_dir.as_path());
+            custody.plan(self, &mut g, sidecar.as_ref(), del_files);
+            park_or_drop_spool(&mut g, del_files, false, &mut held);
+            let out = (g.nzo_id.clone(), g.name.clone());
+            drop(g);
             q.remove(pos);
-            let g = r.lock_ok();
-            (g.nzo_id.clone(), g.nzb_path.clone(), g.name.clone())
+            out
         };
-        // `drop_spool` and not a bare unlink, for the reason
-        // `finish_spare_drop` gives: `recover_orphaned_spool` adopts any
-        // spooled NZB no record names, and a refused unlink would put
-        // this very row back at the next start.
-        drop_spool(&path);
+        custody.settle(self, sidecar.as_ref(), &mut held);
         let msg = format!(
             "{id} ({name:?}) was not downloaded: it is the same post as {orig_name:?} \
              ({orig_id}), which {why} - fetching it too would download the same \

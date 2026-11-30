@@ -929,6 +929,13 @@ impl FrontierBuffer {
         self.state.lock_ok().rewritten_low
     }
 
+    /// How many deliveries so far changed a retained byte - see
+    /// `FrontierState::rewrite_seq`. `chase_span` compares it across one
+    /// delivery to learn whether THAT delivery differed.
+    pub(super) fn rewrite_count(&self) -> u64 {
+        self.state.lock_ok().rewrite_seq
+    }
+
     /// One past the highest offset the decode has read. The rewrite
     /// judgement itself reads `st.served` under the lock it already
     /// holds, so this accessor is for readers OUTSIDE that path: the

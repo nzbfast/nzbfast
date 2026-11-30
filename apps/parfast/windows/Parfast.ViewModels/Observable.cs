@@ -101,25 +101,35 @@ public sealed class Rows<T> : ObservableCollection<T>
             existing[key(item)] = item;
         }
 
+        // Each existing item is reused AT MOST ONCE. With two incoming items under
+        // one key (two set members sharing a name, before the core sent `slot`),
+        // the second lookup found the item the first had already placed at an
+        // earlier index and moved it FORWARD, e.g. Move(0, 1) on a one-item
+        // collection, which throws ArgumentOutOfRangeException and took the UI
+        // down (Gemini 4 sweep PF-14). A key already used, or an item already
+        // placed before `i`, is a fresh insert instead.
         for (var i = 0; i < list.Count; i++)
         {
             var k = key(list[i]);
-            if (i < Count && Equals(key(this[i]), k))
+            if (i < Count && Equals(key(this[i]), k) && existing.Remove(k))
             {
                 update(this[i], list[i]);
                 continue;
             }
 
-            if (existing.TryGetValue(k, out var found))
+            if (existing.Remove(k, out var found))
             {
-                update(found, list[i]);
                 var at = IndexOf(found);
-                if (at != i)
+                if (at >= i)
                 {
-                    Move(at, i);
-                }
+                    update(found, list[i]);
+                    if (at != i)
+                    {
+                        Move(at, i);
+                    }
 
-                continue;
+                    continue;
+                }
             }
 
             Insert(i, list[i]);

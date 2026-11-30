@@ -274,6 +274,15 @@ pub fn extract_nested_why(
         nzbkit::extract::nested_depth_cap(),
         why,
         cancel,
+        // The entry level's own archives are spendable exactly when the
+        // caller entered below the user's own set: the daemon tail enters
+        // at depth 1 over a job directory it downloaded, the offline
+        // `extract` command at depth 0 over the user's files.
+        depth >= 1,
+        // Computed ONCE, from the directory the ladder entered at: every
+        // nested level parks beside the job, not inside it (B116).
+        crate::smart::trash_staging_dir(dir).as_deref(),
+        &[],
     )
 }
 
@@ -295,6 +304,28 @@ fn extract_nested_capped(
     cap: usize,
     why: &mut Option<String>,
     cancel: Option<&crate::streamhub::SideCancel>,
+    // May this level DELETE the input archives it fully denested? True
+    // only when an outer pass (or the in-stream store extractor) produced
+    // them. NOT the same thing as `depth >= 1`: a `pre_sub_dirs` seed is
+    // entered one level down but holds whatever was already on disk, so
+    // under an offline `extract` (depth 0) a `CD1/movie.rar` is the
+    // user's own file, and sweeping it at depth 1 hard-deleted it and its
+    // PAR2 set (sweep 18 Nov 2026 B114). A seed inherits this level's
+    // answer; a layer this pass produced is always spendable.
+    spend: bool,
+    // Where the obfuscated arm parks recoverable deletes, carried down
+    // unchanged from the entry - see `extract_obfuscated_rar`.
+    staging: Option<&std::path::Path>,
+    // Directories the CALLER visits itself, at this level's own depth.
+    // They (and everything below them) are never seeded here as
+    // pre-existing subfolders: a pass that produced archives in both
+    // `Pack/` and `Pack/Sub/` entered `Pack/Sub` twice - once seeded from
+    // the `Pack` visit and once from the caller - and the second visit
+    // re-extracted what the first could not sweep as `extracted-1-`
+    // duplicates (sweep 18 Nov 2026 B113). Excluding the seed rather than
+    // the visit keeps each directory at the depth it was found at, so the
+    // nested depth cap still counts ARCHIVE layers and not folder depth.
+    claimed: &[PathBuf],
 ) -> Result<NestOutcome> {
     use nzbkit::extract::release_stem;
     // Nested-level PAR2 repair - the per-level twin of extract_local's
@@ -360,6 +391,7 @@ fn extract_nested_capped(
             .filter(|p| looks_like_named_rar(p) || is_extractable_archive(p))
             .filter_map(|p| p.parent().map(|d| d.to_path_buf()))
             .filter(|d| d.as_path() != dir)
+            .filter(|d| !claimed.iter().any(|c| d.starts_with(c)))
             .filter(|d| {
                 d.strip_prefix(dir).is_ok_and(|rel| {
                     !rel.components()
@@ -382,11 +414,42 @@ fn extract_nested_capped(
     // `Rar!`-magic file beside them (a `.rev`) would be the lone survivor
     // and read as "exactly one set present": the guard that exists to
     // refuse ambiguity would have deleted the recovery data instead.
-    let entry_archives: Vec<PathBuf> = before
-        .iter()
-        .filter(|p| p.parent() == Some(dir) && is_extractable_archive(p))
-        .cloned()
-        .collect();
+    // (Since bug sweep 20 Nov 2026, unpack-1, a RAR5 `.rev` answers no to
+    // `is_extractable_archive` and so is never on this list at all; the
+    // hazard above still describes any other lone `Rar!`-magic survivor.)
+    //
+    // A file that answers yes ONLY through `nzbkit::zip::is_container` is
+    // kept on the list only when `zip::scan` - the collector the zip arm
+    // actually reads - returns it as a part. The two disagree on purpose
+    // about a numeric part whose stem is a final payload (`Book.epub.001`,
+    // `comic.cbz.001`: a byte split of the deliverable, PK magic on part
+    // 1), and about a numeric run whose part 1 carries no zip magic while
+    // a later part does. No arm opens either shape, so nothing denested
+    // it, and listing it here let a level that produced something ELSE
+    // read it as the one release set it had spent and hard-delete the
+    // only copy (bug sweep 20 Nov 2026, unpack-3). Scanned only where the
+    // sweep can fire, like the split membership below.
+    let entry_archives: Vec<PathBuf> = {
+        let zip_parts: std::collections::HashSet<PathBuf> = if spend {
+            nzbkit::zip::scan(dir)
+                .into_iter()
+                .flat_map(|f| f.parts)
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
+        before
+            .iter()
+            .filter(|p| p.parent() == Some(dir) && is_extractable_archive(p))
+            .filter(|p| {
+                !spend
+                    || zip_parts.contains(*p)
+                    || !nzbkit::zip::is_container(p)
+                    || is_extractable_archive_beside_zip(p)
+            })
+            .cloned()
+            .collect()
+    };
     // The MEMBERSHIP of any split container among them, captured here for
     // exactly the reason `entry_archives` is: the sweep below has to know
     // what a head belongs to before anything moves.
@@ -410,9 +473,9 @@ fn extract_nested_capped(
     // The grammar is the extractor's own - gapless from 1, one file per
     // index, one numbering width, uniform part sizes, a head on part 1
     // and on none of the others - rather than a second opinion about the
-    // same files. Asked only where the sweep can fire; depth 0 never
-    // deletes, so it never pays the scan.
-    let entry_split_sets: Vec<Vec<PathBuf>> = if depth == 0 {
+    // same files. Asked only where the sweep can fire; a level that may
+    // not spend its inputs never deletes, so it never pays the scan.
+    let entry_split_sets: Vec<Vec<PathBuf>> = if !spend {
         Vec::new()
     } else {
         crate::splitjoin::collect_container_split_sets(dir)
@@ -422,7 +485,16 @@ fn extract_nested_capped(
             .collect()
     };
     let mut refused: Vec<PathBuf> = Vec::new();
-    let top = extract_one_level_at(dir, password, depth, true, &mut refused, why)?;
+    let top = extract_one_level_at(
+        dir,
+        password,
+        depth,
+        spend,
+        staging,
+        true,
+        &mut refused,
+        why,
+    )?;
     if top == Some(NestOutcome::Failed) {
         // A format we support, present and not produced -> loud fail.
         // Nothing deeper can redeem it, so stop here.
@@ -445,20 +517,21 @@ fn extract_nested_capped(
     // Spent-intermediate sweep: an archive we were handed at this level and
     // then fully denested (its payload now sits beside it) is disposable
     // furniture; leaving it behind is what stranded `level2.rar,level3.rar`
-    // on disk after a password-chain nest. `depth >= 1` is the safety gate:
+    // on disk after a password-chain nest. `spend` is the safety gate:
     // depth 0 is the user's actual downloaded set (or an offline `extract`
     // target) - never swept here, its retention is finalize/policy's call -
-    // whereas a deeper level is only ever reached because an outer pass
-    // (or the in-stream store extractor) already produced these archives,
-    // so they ARE intermediates. Runs only on a fully-successful denest;
+    // and so is a pre-existing subfolder seeded from it (B114); only a
+    // level an outer pass (or the in-stream store extractor) produced
+    // holds intermediates. Runs only on a fully-successful denest;
     // a partial failure keeps every volume for a manual retry. Captured
     // from `before` (the input set), whose files the Case A dance leaves in
     // place, so these paths stay valid at sweep time. Only top-level input
     // archives - a pre-existing SUBFOLDER archive (a `pre_sub_dirs` seed)
-    // is swept when its own recursion reaches it as that level's input.
+    // is swept when its own recursion reaches it as that level's input,
+    // and only if that recursion inherited `spend`.
     // `entry_archives` is captured above, before the extraction runs.
     let sweep_spent_entry = |succeeded: bool| {
-        if !succeeded || depth == 0 || entry_archives.is_empty() {
+        if !succeeded || !spend || entry_archives.is_empty() {
             return;
         }
         use std::collections::HashSet;
@@ -537,7 +610,7 @@ fn extract_nested_capped(
         ) {
             // A plain remove_file, deliberately NOT the trash-aware
             // helpers (see the delete_to_trash audit): this branch only
-            // runs at depth > 0, so every one of these volumes was
+            // runs on a `spend` level, so every one of these volumes was
             // MATERIALIZED BY OUR OWN outer extraction seconds ago - the
             // exact bytes a clean one-pass job consumes in-stream and
             // never writes at all. The user's post (the outer set) is
@@ -619,11 +692,22 @@ fn extract_nested_capped(
         .filter(|p| is_new_nested_archive(p))
         .filter_map(|p| p.parent().map(|d| d.to_path_buf()))
         .collect();
+    // A directory that is ONLY a seed holds the files it already held,
+    // so it inherits this level's `spend`; one that also gained an
+    // archive from this pass stays unspendable when this level is, which
+    // keeps the user's file beside the produced one (the safe side).
+    let seeded: std::collections::HashSet<PathBuf> = pre_sub_dirs.iter().cloned().collect();
     inner_dirs.extend(pre_sub_dirs);
     inner_dirs.sort();
     inner_dirs.dedup();
 
+    let visits = inner_dirs.clone();
     for idir in inner_dirs {
+        let siblings: Vec<PathBuf> = visits
+            .iter()
+            .filter(|v| **v != idir && v.as_path() != dir)
+            .cloned()
+            .collect();
         if idir == dir {
             // An inner archive at the top level shares the directory with
             // the outer volume set - move just this pass's new top-level
@@ -656,14 +740,23 @@ fn extract_nested_capped(
                     }
                 }
             }
-            ok = ok.and(extract_nested_capped(
+            // NOT `?` here: an error inside the recursion (a read_dir that
+            // fails under EMFILE or on a network share) returned before
+            // the lift below, stranding this pass's fresh output in a
+            // hidden `.nzbfast-nest` every walker skips by prefix (sweep
+            // 18 Nov 2026 B115). Lift first, then propagate.
+            let inner = extract_nested_capped(
                 &sub,
                 password,
                 depth + 1,
                 child_cap,
                 why,
                 cancel,
-            )?);
+                // The scratch dir holds only what this pass produced.
+                true,
+                staging,
+                &[],
+            );
             if lift_nest_outputs(&sub, dir) {
                 let _ = std::fs::remove_dir_all(&sub);
             } else {
@@ -677,6 +770,7 @@ fn extract_nested_capped(
                 );
                 ok = ok.and(NestOutcome::Failed);
             }
+            ok = ok.and(inner?);
         } else {
             // A fresh subdir holds only this pass's output - safe to recurse
             // in place (the outer volumes are elsewhere).
@@ -687,6 +781,11 @@ fn extract_nested_capped(
                 child_cap,
                 why,
                 cancel,
+                !seeded.contains(&idir) || spend,
+                staging,
+                // Every OTHER directory this loop visits is not this
+                // visit's to seed (B113).
+                &siblings,
             )?);
         }
     }
@@ -748,9 +847,23 @@ impl OuterSetGuard {
         }
     }
 
+    /// A WinRAR numeric volume (`film.001`, Rar! magic) is keyed by its
+    /// numeric base, in a namespace no release stem can produce, because
+    /// `release_stem` keeps the bare `.00N` tail and so gave every volume
+    /// of such a set a key of its own. A `.002` rebuilt by unrar or by the
+    /// `.rev` rung then matched none of its siblings, read as a NEW
+    /// archive, and was handed to the nested pass alone - which failed it
+    /// after the set had already delivered its payload (bug sweep
+    /// 18 Nov 2026, F10). The same rule the ladder's own grouping uses
+    /// (`rarfix::packed_groups`).
     fn key(p: &PathBuf) -> Option<(PathBuf, String)> {
         let dir = p.parent()?.to_path_buf();
-        let stem = nzbkit::extract::release_stem(&p.file_name()?.to_string_lossy());
+        let name = p.file_name()?.to_string_lossy();
+        let lower = name.to_lowercase();
+        let stem = match crate::rarfix::numeric_vol_base(&lower) {
+            Some(base) if rar_magic(p) => format!("\u{0}num:{base}"),
+            _ => nzbkit::extract::release_stem(&name),
+        };
         Some((dir, stem))
     }
 
@@ -877,6 +990,39 @@ pub(crate) fn lift_scratch_into(
     prefix: &str,
     what: &str,
 ) -> bool {
+    lift_scratch_into_reserving(sub, dir, prefix, what, &[])
+}
+
+/// [`lift_scratch_into`] that also treats every path in `reserved` as
+/// occupied, whether or not anything is there now.
+///
+/// The volume-eating unpack (TODO 101) deletes each source volume as the
+/// decoder finishes with it, so by publish time the filesystem says a
+/// member named like a volume (`X.part1.rar` inside `X.part1.rar`) has a
+/// free path - and every caller then sweeps the volume list it read, by
+/// PATH, deleting the member that re-occupied it (sweep 18 Nov 2026
+/// B120). The eaten paths are reserved here instead, so such a member is
+/// published as `{prefix}-N-<name>` exactly as it is without eating, and
+/// nothing at a volume's path is ever ours to keep. Compared by name
+/// ignoring ASCII case: on a case-insensitive volume `x.PART1.rar` IS
+/// the eaten `X.part1.rar`, and the caller's delete would find it.
+fn lift_scratch_into_reserving(
+    sub: &std::path::Path,
+    dir: &std::path::Path,
+    prefix: &str,
+    what: &str,
+    reserved: &[PathBuf],
+) -> bool {
+    let is_reserved = |p: &std::path::Path| {
+        reserved.iter().any(|r| {
+            r.parent() == p.parent()
+                && r.file_name().zip(p.file_name()).is_some_and(|(a, b)| {
+                    a.to_string_lossy()
+                        .eq_ignore_ascii_case(&b.to_string_lossy())
+                })
+        })
+    };
+    let occupied = |p: &std::path::Path| p.symlink_metadata().is_ok() || is_reserved(p);
     let entries = match std::fs::read_dir(sub) {
         Ok(e) => e,
         Err(_) => return false,
@@ -901,7 +1047,7 @@ pub(crate) fn lift_scratch_into(
             .symlink_metadata()
             .is_ok_and(|m| m.file_type().is_dir());
         if e.file_type().is_ok_and(|t| t.is_dir()) && target_is_real_dir {
-            clean &= lift_scratch_into(&p, &target, prefix, what);
+            clean &= lift_scratch_into_reserving(&p, &target, prefix, what, reserved);
             // Only an emptied source dir goes; a stranded entry keeps it.
             clean &= std::fs::remove_dir(&p).is_ok();
             continue;
@@ -909,7 +1055,7 @@ pub(crate) fn lift_scratch_into(
         // symlink_metadata, not exists(): a dangling symlink at the target
         // is still an occupied name, and a rename onto it would replace the
         // link rather than reveal what it pointed at.
-        let dest = if target.symlink_metadata().is_ok() {
+        let dest = if occupied(&target) {
             // CAPPED on the composed name. `name` is an extracted
             // member's own name, so it is a `sanitize_out_name` result
             // and is routinely AT the 255-byte component cap - capping
@@ -933,7 +1079,7 @@ pub(crate) fn lift_scratch_into(
                     "{prefix}-{n}-{}",
                     name.to_string_lossy()
                 )));
-                if cand.symlink_metadata().is_err() {
+                if !occupied(&cand) {
                     break cand;
                 }
                 n += 1;
@@ -1026,8 +1172,25 @@ impl ExtractStaging {
     /// with anything already there is disambiguated rather than replacing
     /// it, so an archive that legitimately carries a member named like one
     /// of its own volumes yields both the member and the intact volume.
-    pub(crate) fn publish_into(mut self, dest: &std::path::Path) -> Result<()> {
-        if lift_scratch_into(&self.dir, dest, "extracted", "publishing extraction") {
+    pub(crate) fn publish_into(self, dest: &std::path::Path) -> Result<()> {
+        self.publish_into_reserving(dest, &[])
+    }
+
+    /// [`Self::publish_into`] with `reserved` paths treated as occupied -
+    /// the source volumes a volume-eating pass has already deleted. See
+    /// [`lift_scratch_into_reserving`].
+    pub(crate) fn publish_into_reserving(
+        mut self,
+        dest: &std::path::Path,
+        reserved: &[PathBuf],
+    ) -> Result<()> {
+        if lift_scratch_into_reserving(
+            &self.dir,
+            dest,
+            "extracted",
+            "publishing extraction",
+            reserved,
+        ) {
             return Ok(()); // drop removes the emptied dir
         }
         self.keep = true;
@@ -1090,10 +1253,32 @@ fn unpack_named_rar(
     let mark = crate::unpackprog::mark();
     // The spent volumes this arm does not read: `try_unrar` never swept
     // them either, and the nested pass owns its own before/after diff.
-    let attempt = |dir: &std::path::Path, why: &mut Option<String>| {
+    //
+    // `leftovers` is whether a run that unpacked SOMETHING but left a
+    // group packed may still take that group through the `.rev` rung -
+    // the first rung only; the second already follows a reconstruction.
+    let attempt = |dir: &std::path::Path, why: &mut Option<String>, leftovers: bool| {
         mark.rewind();
         match crate::rarfix::try_unrar_outcome(dir, password) {
-            Ok(outcome) => Some(judge_named_rar_leftovers(&outcome, why)),
+            Ok(outcome) => {
+                let mut first_why = None;
+                let o = judge_named_rar_leftovers(&outcome, &mut first_why);
+                if leftovers && o == NestOutcome::Failed {
+                    if let Some(retried) = retry_leftovers_after_rev(dir, password, &outcome, why) {
+                        return Some(retried);
+                    }
+                    // …and the recovery-record half of the same gap
+                    // (B111): with no `.rev` to rebuild from, the third
+                    // rung below is unreachable for these leftovers.
+                    if let Some(retried) = retry_leftovers_after_rr(dir, password, &outcome, why) {
+                        return Some(retried);
+                    }
+                }
+                if let Some(w) = first_why {
+                    why.get_or_insert(w);
+                }
+                Some(o)
+            }
             Err(Some(w)) => {
                 *why = Some(w);
                 Some(NestOutcome::Failed)
@@ -1101,23 +1286,133 @@ fn unpack_named_rar(
             Err(None) => None,
         }
     };
-    if let Some(o) = attempt(dir, why) {
+    if let Some(o) = attempt(dir, why, true) {
         return o;
     }
     if try_rev_reconstruct(dir)
-        && let Some(o) = attempt(dir, why)
+        && let Some(o) = attempt(dir, why, false)
     {
         return o;
     }
     warn!(target: "extract", "extraction failed - trying recovery-record self-repair…");
     mark.rewind();
-    match crate::rarfix::try_rar_rr_repair_hinted_outcome(dir, password, None, None) {
+    match crate::rarfix::try_rar_rr_repair_hinted_outcome(dir, password, None, None, None) {
         Ok(outcome) => judge_named_rar_leftovers(&outcome, why),
         Err(Some(w)) => {
             *why = Some(w);
             NestOutcome::Failed
         }
         Err(None) => NestOutcome::Failed,
+    }
+}
+
+/// The `.rev` rung for the groups a SUCCESSFUL ladder run left packed
+/// (bug sweep 18 Nov 2026, F08).
+///
+/// The ladder answers `Ok` as soon as any group produced, so a healthy
+/// `sample.rar` beside a main set that lost a volume made the first rung
+/// of [`unpack_named_rar`] return - judged `Failed` on the leftover, but
+/// returned all the same - and the `.rev` reconstruction that rung only
+/// reaches on `Err` was never tried: the sample was delivered and the
+/// repairable main payload was not. This takes the leftovers through
+/// the reconstruction and retries ONLY them (see
+/// [`crate::rarfix::try_unrar_outcome_scoped`]), so the group that
+/// already produced is neither unpacked twice nor forgotten: the merged
+/// outcome keeps its yardstick and the retry's leftovers.
+///
+/// `None` - nothing rebuilt, or the retry produced nothing - leaves the
+/// caller's first verdict standing. A bomb verdict on a leftover ends
+/// the arm before any of this, for the reason [`unpack_named_rar`]
+/// gives: a rebuilt set goes straight back to the engine that refused
+/// for want of space.
+///
+/// The unpack lane is NOT rewound before the retry: the group that
+/// produced was banked by the first run and is not run again, so a
+/// rewind would drop it.
+fn retry_leftovers_after_rev(
+    dir: &std::path::Path,
+    password: Option<&str>,
+    outcome: &crate::rarfix::UnpackOutcome,
+    why: &mut Option<String>,
+) -> Option<NestOutcome> {
+    if outcome.packed.is_empty() || outcome.packed.iter().any(|g| g.reason.is_some()) {
+        return None;
+    }
+    if !try_rev_reconstruct(dir) {
+        return None;
+    }
+    let only: std::collections::HashSet<PathBuf> = outcome
+        .packed
+        .iter()
+        .flat_map(|g| g.volumes.iter().cloned())
+        .collect();
+    match crate::rarfix::try_unrar_outcome_scoped(dir, password, Some(&only)) {
+        Ok(retry) => {
+            let merged = crate::rarfix::UnpackOutcome {
+                spent: outcome.spent.iter().cloned().chain(retry.spent).collect(),
+                packed: retry.packed,
+                largest_produced: outcome.largest_produced.max(retry.largest_produced),
+            };
+            Some(judge_named_rar_leftovers(&merged, why))
+        }
+        Err(Some(w)) => {
+            why.get_or_insert(w);
+            Some(NestOutcome::Failed)
+        }
+        Err(None) => None,
+    }
+}
+
+/// The recovery-record rung for the groups a SUCCESSFUL ladder run left
+/// packed (bug sweep 18 Nov 2026, B111) - the RR twin of
+/// [`retry_leftovers_after_rev`].
+///
+/// The ladder answers `Ok` as soon as any group produced, so a healthy
+/// `sample.rar` beside a main set with a few damaged bytes and a
+/// recovery record made the first rung of [`unpack_named_rar`] return
+/// `Failed` before its third rung could repair the set - and deleting
+/// the sample made the same set extract: the verdict depended on an
+/// unrelated neighbour. This runs the records over the leftovers'
+/// volumes ONLY and retries only those groups, so the group that
+/// produced is neither unpacked twice nor forgotten.
+///
+/// `None` - nothing the records could save - leaves the caller's first
+/// verdict standing. A bomb verdict on a leftover ends the arm before
+/// any of this, for the reason [`unpack_named_rar`] gives. The unpack
+/// lane is not rewound, for the reason [`retry_leftovers_after_rev`]
+/// gives.
+fn retry_leftovers_after_rr(
+    dir: &std::path::Path,
+    password: Option<&str>,
+    outcome: &crate::rarfix::UnpackOutcome,
+    why: &mut Option<String>,
+) -> Option<NestOutcome> {
+    if outcome.packed.is_empty() || outcome.packed.iter().any(|g| g.reason.is_some()) {
+        return None;
+    }
+    let only: std::collections::HashSet<PathBuf> = outcome
+        .packed
+        .iter()
+        .flat_map(|g| g.volumes.iter().cloned())
+        .collect();
+    warn!(
+        target: "extract",
+        "a set stayed packed beside one that unpacked - trying recovery-record self-repair on it…"
+    );
+    match crate::rarfix::try_rar_rr_repair_hinted_outcome(dir, password, None, None, Some(&only)) {
+        Ok(retry) => {
+            let merged = crate::rarfix::UnpackOutcome {
+                spent: outcome.spent.iter().cloned().chain(retry.spent).collect(),
+                packed: retry.packed,
+                largest_produced: outcome.largest_produced.max(retry.largest_produced),
+            };
+            Some(judge_named_rar_leftovers(&merged, why))
+        }
+        Err(Some(w)) => {
+            why.get_or_insert(w);
+            Some(NestOutcome::Failed)
+        }
+        Err(None) => None,
     }
 }
 
@@ -1189,7 +1484,16 @@ pub(crate) fn extract_one_level(
     password: Option<&str>,
     depth: usize,
 ) -> Result<Option<NestOutcome>> {
-    extract_one_level_at(dir, password, depth, true, &mut Vec::new(), &mut None)
+    extract_one_level_at(
+        dir,
+        password,
+        depth,
+        depth >= 1,
+        None,
+        true,
+        &mut Vec::new(),
+        &mut None,
+    )
 }
 
 /// One extraction pass over `dir`, unpacking EVERY archive family present.
@@ -1217,6 +1521,10 @@ pub(crate) fn extract_one_level_at(
     dir: &std::path::Path,
     password: Option<&str>,
     depth: usize,
+    // May the obfuscated arm spend (eat, then sweep) the volumes it
+    // extracted? See `extract_nested_capped`'s parameter of this name.
+    spend: bool,
+    staging: Option<&std::path::Path>,
     rescue: bool,
     refused: &mut Vec<PathBuf>,
     why: &mut Option<String>,
@@ -1289,6 +1597,18 @@ pub(crate) fn extract_one_level_at(
     // a broken `subs.7z` beside a rescued split RAR stayed broken (review
     // F-01, 22 Aug 2026), so these fold back in after the rescue.
     let mut others: Option<NestOutcome> = None;
+    // The RAR arms' verdicts over sets the split rescue does NOT own
+    // (EE-13). Their verdict is one value for every RAR set here, and the
+    // rescue below replaces it - which forgave a broken `main.part01.rar`
+    // whenever a `subs.rar.001` split beside it joined cleanly. When a
+    // RAR volume outside the split parts exists, the arm's verdict is
+    // kept and folded in after the rescue like `others`. Conservative on
+    // one shape: a named ladder that delivered the foreign set but was
+    // failed by the split's part 1 outweighing it stays failed, which is
+    // what it was before the rescue existed.
+    let mut rar_kept: Option<NestOutcome> = None;
+    let rar_outside = !arrived_containers.is_empty()
+        && crate::splitjoin::rar_volume_outside(dir, &arrived_containers);
     let claim = |o: NestOutcome, out: &mut Option<NestOutcome>| {
         *out = Some(out.map_or(o, |prev| prev.and(o)));
     };
@@ -1297,13 +1617,17 @@ pub(crate) fn extract_one_level_at(
     //    the Rar! magic). Native rars first (bundled unrar fallback), then
     //    the two recovery rungs - see `unpack_named_rar`.
     if named_rar {
-        claim(unpack_named_rar(dir, password, why), &mut out);
+        let o = unpack_named_rar(dir, password, why);
+        claim(o, &mut out);
+        if rar_outside {
+            claim(o, &mut rar_kept);
+        }
     }
     // 2. Obfuscated RAR: extensionless files carrying the Rar! magic, with
     //    no filename order - ordered by the RAR header volume number.
     let obf = entries_left(&obf);
     if !obf.is_empty() {
-        let r = extract_obfuscated_rar(dir, &obf, level_pw, depth);
+        let r = extract_obfuscated_rar(dir, &obf, level_pw, spend, staging);
         refused.extend(r.strays.iter().cloned());
         // A pass whose ONLY casualty was a mid-set fragment claims
         // `Produced`, the identity of the `and` lattice: it cannot mask
@@ -1315,6 +1639,9 @@ pub(crate) fn extract_one_level_at(
         // other door.
         if r.failed {
             claim(NestOutcome::Failed, &mut out);
+            if rar_outside {
+                claim(NestOutcome::Failed, &mut rar_kept);
+            }
         } else if r.ok() || depth > 0 {
             claim(NestOutcome::Produced, &mut out);
         }
@@ -1480,12 +1807,19 @@ pub(crate) fn extract_one_level_at(
     //    just said so. `rescue_split_of_container` re-judges the joined
     //    container, so its answer replaces the RAR arms' verdict - and
     //    ONLY theirs: every other arm's verdict (`others`) still stands.
+    //    Never after a refusal that named its reason: today that is only
+    //    a bomb verdict, which is about the DISK, and a join writes the
+    //    whole container a second time onto the volume that just ran
+    //    out (EE-13).
     if let Some(o) = out
         && !o.produced()
+        && why.is_none()
         && !arrived_containers.is_empty()
-        && let Some(rescued) = rescue_split_of_container(dir, &arrived_containers, level_pw, depth)?
+        && let Some(rescued) =
+            rescue_split_of_container(dir, &arrived_containers, level_pw, depth, staging)?
     {
-        return Ok(Some(others.map_or(rescued, |x| x.and(rescued))));
+        let v = others.map_or(rescued, |x| x.and(rescued));
+        return Ok(Some(rar_kept.map_or(v, |x| x.and(v))));
     }
     if let Some(out) = out {
         return Ok(Some(out));
@@ -1508,11 +1842,18 @@ pub(crate) fn extract_one_level_at(
     // design and are exactly what this door is FOR letting out: the file
     // is the deliverable, so "no extractor claimed it" is the job done
     // right, not a routing failure.
+    // A RAR5 recovery volume (`Rar!\x1aRev`) passes `rar_magic` too, and
+    // is not an archive at all: it is the spare parity of a `rar -rv`
+    // set, the repair rung owns it, and the obfuscated collector refuses
+    // it on purpose. In the one-pass shape the volumes it protects never
+    // touch the disk, so it is routinely the only `Rar!` file left at a
+    // level no arm claimed - and reading it as a stray failed a job
+    // whose every byte had arrived (bug sweep 20 Nov 2026, unpack-1).
     let stray = std::fs::read_dir(dir)?.flatten().find(|e| {
         let p = e.path();
         e.file_type().is_ok_and(|t| t.is_file())
             && nzbkit::extract::archive_sniff_eligible(&p)
-            && (rar_magic(&p) || sevenz_magic(&p))
+            && ((rar_magic(&p) && !rar_recovery_volume_magic(&p)) || sevenz_magic(&p))
     });
     if let Some(e) = stray {
         warn!(
@@ -1784,11 +2125,41 @@ mod uncovered_hole_tests {
     }
 }
 
+/// Test seam for B115: make [`dir_has_nested_extractable`] fail on a
+/// nest scratch dir, the way a read_dir under EMFILE or on a dropped
+/// share does, so the lift-before-propagate order can be pinned.
+#[cfg(test)]
+pub(crate) mod scratch_read_fault {
+    std::thread_local!(static ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    pub(crate) struct Arm;
+    impl Arm {
+        pub(crate) fn new() -> Self {
+            ARMED.with(|a| a.set(true));
+            Arm
+        }
+    }
+    impl Drop for Arm {
+        fn drop(&mut self) {
+            ARMED.with(|a| a.set(false));
+        }
+    }
+    pub(crate) fn armed_for(dir: &std::path::Path) -> bool {
+        ARMED.with(|a| a.get())
+            && dir
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(".nzbfast-nest"))
+    }
+}
+
 /// Does `dir` hold anything the nested pass could try to extract? Named
 /// RAR volumes count by NAME alone - a damaged volume whose signature
 /// bytes were destroyed (the exact case the nested PAR2 pass exists to
 /// heal) fails every magic sniff but still announces itself as `.rar`.
 pub(crate) fn dir_has_nested_extractable(dir: &std::path::Path) -> Result<bool> {
+    #[cfg(test)]
+    if scratch_read_fault::armed_for(dir) {
+        anyhow::bail!("injected read_dir failure on {}", dir.display());
+    }
     Ok(std::fs::read_dir(dir)?.flatten().any(|e| {
         let p = e.path();
         e.file_type().is_ok_and(|t| t.is_file())
@@ -2268,9 +2639,30 @@ pub(crate) fn dir_has_named_rar(dir: &std::path::Path) -> Result<bool> {
 /// NAMED payload file never reaches the sniff to begin with. A tar the
 /// arm REFUSES never reaches the sweep either: the ladder records it as
 /// refused, which drops it before the stem count.
+///
+/// A RAR5 RECOVERY VOLUME (`Rar!\x1aRev`) answers no, although it passes
+/// `rar_magic`: no arm extracts it (the obfuscated collector refuses it
+/// on purpose), so a yes here made it an entry archive and seeded a
+/// subfolder holding only a `.rev` as a level to descend into, where the
+/// stray-archive backstop (which carries the same exclusion) then failed
+/// the job over it (bug sweep 20 Nov 2026, unpack-1). The spent-entry
+/// sweep therefore LEAVES a RAR5 `.rev` in place: it is no longer an entry
+/// archive, and the sweep's sidecar arm never matches it either, because
+/// `release_stem` does not strip `.rev` (`Rel.part01.rev` reduces to
+/// `rel.part01.rev`, its whole name lowercased, so it never equals the set's `rel`). Keeping the
+/// recovery data is the safe side of that; removing it would need a
+/// `.rev` rule in `release_stem`, not a yes here.
 pub fn is_extractable_archive(path: &std::path::Path) -> bool {
-    (nzbkit::extract::archive_sniff_eligible(path) && (rar_magic(path) || sevenz_magic(path)))
-        || nzbkit::zip::is_container(path)
+    is_extractable_archive_beside_zip(path) || nzbkit::zip::is_container(path)
+}
+
+/// [`is_extractable_archive`] without its zip term: the RAR, 7z and tar
+/// answers. `extract_nested_capped` asks it to tell a file that is an
+/// archive on some other arm's terms from one that is listed only because
+/// `zip::is_container` said yes (unpack-3, at `entry_archives`).
+fn is_extractable_archive_beside_zip(path: &std::path::Path) -> bool {
+    (nzbkit::extract::archive_sniff_eligible(path)
+        && ((rar_magic(path) && !rar_recovery_volume_magic(path)) || sevenz_magic(path)))
         || is_tar_container(path)
 }
 
@@ -2773,6 +3165,12 @@ mod named_payload_tests;
 #[path = "unpack/partial_set_tests.rs"]
 mod partial_set_tests;
 
+/// Bug sweep 20 Nov 2026, unpack-1 and unpack-3: files that answer
+/// `is_extractable_archive` yes while no arm will ever open them.
+#[cfg(test)]
+#[path = "unpack/sweep_2026_11_20_tests.rs"]
+mod sweep_2026_11_20_tests;
+
 #[cfg(test)]
 mod obfuscated_rar_extension_tests {
     use super::*;
@@ -2859,3 +3257,9 @@ mod obfuscated_rar_extension_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Sweep 18 Nov 2026 B113 and B115: each nested directory is visited
+/// once, and a failed recursion still lifts the scratch dir back.
+#[cfg(test)]
+#[path = "unpack/nested_visit_tests.rs"]
+mod nested_visit_tests;

@@ -34,31 +34,63 @@ namespace Parfast.Core;
 /// <c>_wakeDelegate</c> is that pin, and it is why the callback is not a
 /// lambda passed inline.</item>
 /// <item>The session is thread-safe on the Rust side, so no lock is taken
-/// here. What is not thread-safe is disposal, so <see cref="Dispose"/> and
-/// every call check the handle.</item>
+/// here. What is not thread-safe is disposal: pf_session_free requires that no
+/// other thread is inside any pf_* call. So the session is a
+/// <see cref="SessionHandle"/>, which the marshaller ref-counts across every
+/// call, and the free runs only once the last call in flight has returned
+/// (N-APP-11). A raw nint checked against a flag let Dispose free the session
+/// under a call another thread was still making.</item>
 /// </list>
 /// </remarks>
 public sealed class FfiCore : ICoreClient
 {
     private const string Library = "parfast_ffi";
 
-    private readonly nint _session;
+    private readonly SessionHandle _session;
 
-    /// <summary>
-    /// The pin. Assigned once in the constructor and never reassigned: this
-    /// field is the only thing keeping the marshalled thunk alive while Rust
-    /// holds a function pointer to it.
-    /// </summary>
-    private readonly WakeFn _wakeDelegate;
+    /// <summary>0 while live, 1 once <see cref="Dispose"/> has begun. An int for
+    /// <see cref="Interlocked"/>: two threads disposing at once both passed a plain
+    /// bool check and freed the session twice (Gemini 4 sweep PF-15).</summary>
+    private int _disposed;
 
-    private bool _disposed;
-
-    private FfiCore(nint session)
+    private FfiCore(SessionHandle session)
     {
         _session = session;
-        _wakeDelegate = OnWake;
-        pf_session_set_wake(_session, _wakeDelegate, nint.Zero);
+        WakeFn wake = OnWake;
+        session.Wake = wake;
+        pf_session_set_wake(_session, wake, nint.Zero);
         Capabilities = ReadJson<Capabilities>(pf_capabilities(_session)) ?? Capabilities.Unknown;
+    }
+
+    /// <summary>
+    /// The session pointer, owned. The marshaller adds a reference for the
+    /// length of every pf_* call that takes it, so <see cref="ReleaseHandle"/>
+    /// (and with it pf_session_free) runs only when no call is in flight.
+    /// </summary>
+    private sealed class SessionHandle : SafeHandle
+    {
+        public SessionHandle(nint session)
+            : base(nint.Zero, ownsHandle: true) => SetHandle(session);
+
+        /// <summary>
+        /// The pin. It lives HERE and not on FfiCore: if FfiCore is finalized
+        /// without Dispose, this handle's ReleaseHandle still clears the wake on
+        /// the finalizer thread, and the delegate Rust points at must be alive
+        /// until that clear has returned.
+        /// </summary>
+        public WakeFn? Wake { get; set; }
+
+        public override bool IsInvalid => handle == nint.Zero;
+
+        protected override bool ReleaseHandle()
+        {
+            // Removing the wake is a FENCE (PF-15): it returns once no other
+            // thread is inside the callback, so the pin may go after it.
+            pf_session_set_wake_raw(handle, null, nint.Zero);
+            pf_session_free_raw(handle);
+            GC.KeepAlive(Wake);
+            return true;
+        }
     }
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -85,7 +117,20 @@ public sealed class FfiCore : ICoreClient
                 return null;
             }
 
-            return new FfiCore(session);
+            // Owned from here, so a constructor that throws (an older library
+            // missing pf_capabilities, after pf_session_set_wake succeeded)
+            // frees the session and clears the wake instead of leaking both
+            // with Rust holding a pointer to a delegate nothing pins (N-APP-11).
+            var handle = new SessionHandle(session);
+            try
+            {
+                return new FfiCore(handle);
+            }
+            catch
+            {
+                handle.Dispose();
+                throw;
+            }
         }
         catch (DllNotFoundException e)
         {
@@ -130,10 +175,30 @@ public sealed class FfiCore : ICoreClient
     public JobSnapshot? Snapshot(long id) =>
         ReadJson<JobSnapshot>(pf_job_snapshot(Live(), id)) is { } job ? Named(job) : null;
 
-    public QueueSnapshot QueueSnapshot() =>
-        ReadJson<QueueSnapshot>(pf_queue_snapshot(Live())) is { } queue
-            ? queue with { Jobs = queue.Jobs.Select(Named).ToList() }
-            : Contracts.QueueSnapshot.Empty;
+    /// <remarks>
+    /// Decoded per job (ParfastJson.ReadQueue, M17), so one job this build cannot
+    /// read loses only its unreadable field. Empty only for a reply that is not
+    /// JSON at all; the panes that track a job by id keep their last picture
+    /// then, and the Queue page reads empty until the next good poll.
+    /// </remarks>
+    public QueueSnapshot QueueSnapshot()
+    {
+        var json = TakeString(pf_queue_snapshot(Live()));
+        if (json is null)
+        {
+            return Contracts.QueueSnapshot.Empty;
+        }
+
+        var queue = ParfastJson.ReadQueue(json, out var error);
+        if (error is not null)
+        {
+            LastJsonError = $"{nameof(Contracts.QueueSnapshot)}: {error}";
+        }
+
+        return queue is null
+            ? Contracts.QueueSnapshot.Empty
+            : queue with { Jobs = queue.Jobs.Select(Named).ToList() };
+    }
 
     private JobSnapshot Named(JobSnapshot job) =>
         string.IsNullOrEmpty(job.Title) && string.IsNullOrEmpty(job.Name) && _names.TryGetValue(job.Id, out var name)
@@ -181,15 +246,39 @@ public sealed class FfiCore : ICoreClient
 
     public int ClearDigestCache() => pf_digest_cache_clear(Live());
 
-    public PlanPreview PlanPreview(CreateSpec spec) =>
-        ReadJson<PlanPreview>(pf_plan_preview(Live(), ParfastJson.Write(spec))) ?? Contracts.PlanPreview.Empty;
+    /// <remarks>
+    /// A NULL answer is a REFUSAL, with the reason in pf_last_error, and it rides back on
+    /// <see cref="Contracts.PlanPreview.Refused"/> so the pane can say it.
+    /// </remarks>
+    public PlanPreview PlanPreview(CreateSpec spec)
+    {
+        var ptr = pf_plan_preview(Live(), ParfastJson.Write(spec));
+        if (ptr == 0)
+        {
+            return Contracts.PlanPreview.Empty with
+            {
+                Refused = LastError() ?? new JobError { Code = "refused", Message = "the engine refused the plan" },
+            };
+        }
+
+        return ReadJson<PlanPreview>(ptr) ?? Contracts.PlanPreview.Empty;
+    }
 
     public ParfastSettings GetSettings() => ReadJson<ParfastSettings>(pf_settings_get(Live())) ?? new ParfastSettings();
 
     public bool SetSettings(ParfastSettings settings) =>
         pf_settings_set(Live(), ParfastJson.Write(settings)) == 0;
 
-    public JobError? LastError() => ReadJson<JobError>(pf_last_error(Live()));
+    /// <remarks>
+    /// pf_last_error answers "{}" when no error is set, which decodes as a JobError
+    /// with an empty code and message - non-null, so it beat every
+    /// <c>LastError() ?? fallback</c> and the pane showed a blank refusal (N-APP-24).
+    /// </remarks>
+    public JobError? LastError() =>
+        ReadJson<JobError>(pf_last_error(Live())) is { } error
+        && (error.Code.Length > 0 || error.Message.Length > 0)
+            ? error
+            : null;
 
     public string? TakeDecodeError()
     {
@@ -200,25 +289,39 @@ public sealed class FfiCore : ICoreClient
 
     public void Dispose()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
         }
 
-        _disposed = true;
-
-        // Clear the callback BEFORE freeing the session: a wake in flight on
-        // another thread must not find a half-freed session, and Rust drops its
-        // function pointer here while the delegate is still pinned by this
-        // object, which stays alive until this method returns.
+        // Clear the callback BEFORE closing the handle. The library FENCES this
+        // call since PF-15: it returns only once no other thread is still inside
+        // the callback, so no wake can run into a closing session, and the
+        // release below never runs on a wake thread. Then closing the handle
+        // frees the session as soon as the last pf_* call in flight on another
+        // thread returns - immediately when there is none.
+        Wake = null;
         pf_session_set_wake(_session, null, nint.Zero);
-        pf_session_free(_session);
+        _session.Dispose();
     }
 
-    private void OnWake(nint ctx) => Wake?.Invoke();
+    private void OnWake(nint ctx)
+    {
+        // This runs on a Rust thread through a reverse P/Invoke, and an exception
+        // that escapes it tears the process down. A subscriber that calls back
+        // in while Dispose is closing the handle gets ObjectDisposedException;
+        // the session is going away, so that wake has nothing left to say.
+        try
+        {
+            Wake?.Invoke();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
 
-    private nint Live() =>
-        _disposed ? throw new ObjectDisposedException(nameof(FfiCore)) : _session;
+    private SessionHandle Live() =>
+        Volatile.Read(ref _disposed) != 0 ? throw new ObjectDisposedException(nameof(FfiCore)) : _session;
 
     /// <summary>
     /// Reads a library-owned string and frees it. Every <c>char *</c> return
@@ -242,7 +345,7 @@ public sealed class FfiCore : ICoreClient
         }
     }
 
-    private static T? ReadJson<T>(nint ptr)
+    private T? ReadJson<T>(nint ptr)
     {
         var json = TakeString(ptr);
         if (json is null)
@@ -264,8 +367,10 @@ public sealed class FfiCore : ICoreClient
         return value;
     }
 
-    /// <summary>The last JSON the poll could not read, for the log drawer.</summary>
-    public static string? LastJsonError { get; private set; }
+    /// <summary>The last JSON the poll could not read, for the log drawer. Per
+    /// session: a static one carried one core's decode error into another's
+    /// log (N-APP-11 sibling).</summary>
+    public string? LastJsonError { get; private set; }
 
     // The header of plan section 4.5, one DllImport per function, in the same
     // order. StringMarshalling.Utf8 is what makes "every string is UTF-8" true
@@ -274,75 +379,80 @@ public sealed class FfiCore : ICoreClient
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
     private static extern nint pf_session_new([MarshalAs(UnmanagedType.LPUTF8Str)] string? settingsJson);
 
-    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
-    private static extern void pf_session_free(nint session);
+    // The session is freed ONLY by SessionHandle.ReleaseHandle, which holds the
+    // raw pointer, so these two take a nint under their own names.
+    [DllImport(Library, EntryPoint = "pf_session_free", CallingConvention = CallingConvention.Cdecl)]
+    private static extern void pf_session_free_raw(nint session);
+
+    [DllImport(Library, EntryPoint = "pf_session_set_wake", CallingConvention = CallingConvention.Cdecl)]
+    private static extern void pf_session_set_wake_raw(nint session, WakeFn? wake, nint ctx);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
-    private static extern void pf_session_set_wake(nint session, WakeFn? wake, nint ctx);
+    private static extern void pf_session_set_wake(SessionHandle session, WakeFn? wake, nint ctx);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
-    private static extern long pf_job_submit(nint session, [MarshalAs(UnmanagedType.LPUTF8Str)] string specJson);
+    private static extern long pf_job_submit(SessionHandle session, [MarshalAs(UnmanagedType.LPUTF8Str)] string specJson);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
-    private static extern nint pf_job_snapshot(nint session, long id);
+    private static extern nint pf_job_snapshot(SessionHandle session, long id);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
-    private static extern nint pf_queue_snapshot(nint session);
+    private static extern nint pf_queue_snapshot(SessionHandle session);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
-    private static extern int pf_job_cancel(nint session, long id);
+    private static extern int pf_job_cancel(SessionHandle session, long id);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
-    private static extern int pf_job_pause(nint session, long id);
+    private static extern int pf_job_pause(SessionHandle session, long id);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
-    private static extern int pf_job_resume(nint session, long id);
+    private static extern int pf_job_resume(SessionHandle session, long id);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
-    private static extern int pf_job_remove(nint session, long id);
+    private static extern int pf_job_remove(SessionHandle session, long id);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
-    private static extern int pf_job_set_low_priority(nint session, long id, [MarshalAs(UnmanagedType.I1)] bool on);
+    private static extern int pf_job_set_low_priority(SessionHandle session, long id, [MarshalAs(UnmanagedType.I1)] bool on);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
-    private static extern int pf_queue_set_paused(nint session, [MarshalAs(UnmanagedType.I1)] bool paused);
+    private static extern int pf_queue_set_paused(SessionHandle session, [MarshalAs(UnmanagedType.I1)] bool paused);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
-    private static extern int pf_queue_set_concurrency(nint session, uint n);
+    private static extern int pf_queue_set_concurrency(SessionHandle session, uint n);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
     private static extern int pf_queue_set_post_action(
-        nint session, [MarshalAs(UnmanagedType.LPUTF8Str)] string action);
+        SessionHandle session, [MarshalAs(UnmanagedType.LPUTF8Str)] string action);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
-    private static extern int pf_queue_clear_post_action(nint session);
+    private static extern int pf_queue_clear_post_action(SessionHandle session);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
-    private static extern int pf_job_run_next(nint session, long id);
+    private static extern int pf_job_run_next(SessionHandle session, long id);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
     private static extern int pf_queue_open_store(
-        nint session, [MarshalAs(UnmanagedType.LPUTF8Str)] string path);
+        SessionHandle session, [MarshalAs(UnmanagedType.LPUTF8Str)] string path);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
-    private static extern int pf_digest_cache_clear(nint session);
+    private static extern int pf_digest_cache_clear(SessionHandle session);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
     private static extern nint pf_plan_preview(
-        nint session, [MarshalAs(UnmanagedType.LPUTF8Str)] string createSpecJson);
+        SessionHandle session, [MarshalAs(UnmanagedType.LPUTF8Str)] string createSpecJson);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
-    private static extern nint pf_capabilities(nint session);
+    private static extern nint pf_capabilities(SessionHandle session);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
-    private static extern nint pf_settings_get(nint session);
+    private static extern nint pf_settings_get(SessionHandle session);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
     private static extern int pf_settings_set(
-        nint session, [MarshalAs(UnmanagedType.LPUTF8Str)] string settingsJson);
+        SessionHandle session, [MarshalAs(UnmanagedType.LPUTF8Str)] string settingsJson);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
-    private static extern nint pf_last_error(nint session);
+    private static extern nint pf_last_error(SessionHandle session);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     private static extern void pf_string_free(nint s);

@@ -2600,3 +2600,193 @@ fn a_split_tweaked_entry_is_judged_under_its_own_password_after_a_rekey() {
     assert_eq!(std::fs::read(dir.join("film.mkv")).unwrap(), plain);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// EE-06: a crafted continuation volume can hand the crypto state a
+/// cipher span near `u64::MAX` (the base is header arithmetic and the
+/// declared size is the poster's). `plan_advance`'s
+/// `next_multiple_of(CRYPTO_CHUNK)` overflowed there - a debug panic, and
+/// in release a wrap to 0 that walked 2^44 checkpoints into memory. The
+/// span is refused on entry instead, for ingest and for repair alike.
+#[test]
+fn a_cipher_span_near_u64_max_is_refused_not_planned() {
+    let plain = payload(4096, 19);
+    let f = fixtures::encrypt_file("pw", &plain, 9);
+    let keys = rarcrypt::derive_keys(&f.password, &f.salt, f.lg2_count).unwrap();
+    let cs = CryptoState::new(
+        keys.aes(),
+        f.iv,
+        u64::MAX - 64,
+        None,
+        true,
+        true,
+        "huge.bin".to_string(),
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let dir = tmpdir("ee06-near-max");
+    let w = crate::disk::FileWriter::create(&dir.join("huge.bin"), 4096).unwrap();
+    let data = vec![0u8; 64];
+    for at in [0xFFFF_FFFF_FFF0_0010u64, u64::MAX - 32, u64::MAX - 63] {
+        assert!(cs.ingest(&w, at, &data).is_err(), "ingest at {at:#x}");
+        assert!(cs.patch(&w, at, &data).is_err(), "patch at {at:#x}");
+    }
+    assert!(cs.st.lock_ok().checkpoints.is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// B049 (18 Nov 2026 sweep): cipher past `cipher_len` - a crafted header
+/// whose data runs on past align16(unpacked) - is dropped at the
+/// boundary. Before the clip each such article became an undecryptable
+/// run and `merge_at` concatenated it with the previous one, so behind a
+/// hole the retained head grew by an article per article.
+/// NEGATIVE CONTROL, run: without the clip the run past the hole holds
+/// both 64 KiB articles.
+#[test]
+fn cipher_past_the_stream_end_is_not_retained() {
+    let plain = payload(16, 31);
+    let f = fixtures::encrypt_file("pw", &plain, 11);
+    let cs = direct_state(&f, crc32fast::hash(&plain), "b049.bin");
+    assert_eq!(cs.cipher_len, 16);
+    let dir = tmpdir("b049-past-end");
+    let w = crate::disk::FileWriter::create(&dir.join("b049.bin"), 16).unwrap();
+    cs.ingest(&w, 0, &f.cipher).unwrap();
+    let junk = vec![0x5Au8; 64 << 10];
+    cs.ingest(&w, 128 << 10, &junk).unwrap();
+    cs.ingest(&w, 192 << 10, &junk).unwrap();
+    {
+        let st = cs.st.lock_ok();
+        let held: usize = st.runs.values().map(|r| r.head.len() + r.tail.len()).sum();
+        assert!(held <= 32, "{held} bytes retained for a 16-byte stream");
+        assert!(
+            st.runs.keys().all(|&s| s < cs.cipher_len),
+            "a run starts past the stream: {:?}",
+            st.runs.keys().collect::<Vec<_>>()
+        );
+    }
+    assert!(cs.complete(), "the stream itself still completes");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// B049's control: a span STRADDLING the end keeps the bytes it needs -
+/// the final pad block decrypts and the stream completes byte-exact.
+#[test]
+fn a_span_straddling_the_stream_end_still_completes() {
+    let plain = payload(20, 32);
+    let f = fixtures::encrypt_file("pw", &plain, 12);
+    assert_eq!(f.cipher.len(), 32);
+    let cs = direct_state(&f, crc32fast::hash(&plain), "b049s.bin");
+    let dir = tmpdir("b049-straddle");
+    let w = crate::disk::FileWriter::create(&dir.join("b049s.bin"), 20).unwrap();
+    let mut posted = f.cipher.clone();
+    posted.extend_from_slice(&[0xEE; 48]);
+    cs.ingest(&w, 0, &posted).unwrap();
+    assert!(cs.complete(), "the clipped span lost the final block");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// N-UNP-05 (19 Nov 2026 Neon sweep): a mapped repair whose window
+/// overlaps the last cipher block of a run's retained head
+/// (`[p_lo - 16, p_lo)`) must re-derive the posted bytes at `p_lo` from
+/// the PRE-patch chain. `patch_locked` used to splice the repair into
+/// `run.head` first and then read `[p_lo, hi)` back through
+/// `read_posted_locked`, which anchors on that same (now repaired) head
+/// block - so the plaintext at `p_lo`, decrypted against the damaged
+/// block, was re-encrypted with the repaired one and came back
+/// unrepaired (pure-head patch) or as CBC garbage over valid plaintext
+/// (straddling patch).
+/// NEGATIVE CONTROL, run: with the read after the splice both arms
+/// leave the plaintext wrong and `read_posted` disagrees with the cipher.
+#[test]
+fn a_patch_over_a_runs_head_block_rederives_from_the_pre_patch_chain() {
+    let plain = payload(20_003, 47);
+    let f = fixtures::encrypt_file("hunter2", &plain, 29);
+    let rs = 1_000usize;
+    let p_lo = rs.next_multiple_of(16) + 16;
+    // (patch start, patch end) relative to the run's p_lo.
+    for (name, a, b) in [
+        ("pure-head", p_lo - 20, p_lo - 4),
+        ("straddle", p_lo - 8, p_lo + 40),
+        ("exact-block", p_lo - 16, p_lo),
+    ] {
+        let dir = tmpdir(&format!("nunp05-{name}"));
+        let cs = direct_state(&f, crc32fast::hash(&plain), "movie.mkv");
+        let w =
+            crate::disk::FileWriter::create(&dir.join("movie.mkv"), plain.len() as u64).unwrap();
+        // The wire delivered a damaged head block: the plaintext at p_lo
+        // decrypts against it and is wrong on disk until repair.
+        let mut damaged = f.cipher.clone();
+        for byte in &mut damaged[p_lo - 8..p_lo - 4] {
+            *byte ^= 0xC3;
+        }
+        // Prefix missing: the run starts at rs > 0.
+        cs.ingest(&w, rs as u64, &damaged[rs..]).unwrap();
+        assert_eq!(
+            cs.st.lock_ok().runs.values().next().map(|r| r.p_lo),
+            Some(p_lo as u64),
+            "{name}: fixture must produce a run anchored at p_lo"
+        );
+        cs.patch(&w, a as u64, &f.cipher[a..b]).unwrap();
+        cs.ingest(&w, 0, &f.cipher[..rs]).unwrap();
+        assert!(cs.complete(), "{name}: not one run");
+        let mut posted = vec![0u8; f.cipher.len()];
+        cs.read_posted(&w, 0, &mut posted).unwrap();
+        let bad: Vec<usize> = (0..posted.len())
+            .filter(|&i| posted[i] != f.cipher[i])
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "{name}: posted view diverges at {:?}..{:?} ({} bytes)",
+            bad.first(),
+            bad.last(),
+            bad.len()
+        );
+        // No `crc_verdict` here: a repair inside a run moves the run's
+        // composed CRC to `stale` by design, recomputed from disk at the
+        // extractor's verify - the plaintext below is the real check.
+        drop(w);
+        assert!(
+            std::fs::read(dir.join("movie.mkv")).unwrap() == plain,
+            "{name}: plaintext not repaired"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// N-UNP-14 (19 Nov 2026 Neon sweep): a group publishes all of its
+/// encrypted files or none, so a file that passes beside one that fails
+/// is deleted by the group's demote - and must not be reported in
+/// `ExtractReport::decrypted`. `encrypted_verdicts` pushed each passing
+/// output as it went, before the group's last verdict was in.
+/// NEGATIVE CONTROL, run: without the per-group buffer `decrypted`
+/// still names `a.txt` after the demote unlinked it.
+#[test]
+fn a_demoted_group_reports_none_of_its_files_decrypted() {
+    let a = payload(40_003, 55);
+    let mut fa = fixtures::encrypt_file("hunter2", &a, 41);
+    fa.with_crc = true;
+    fa.tweaked = false;
+    let b = payload(60_011, 56);
+    let mut fb = fixtures::encrypt_file("hunter2", &b, 43);
+    // Nothing here can check a digest-only file, so it fails the group.
+    fb.with_hash = true;
+    fb.with_crc = false;
+    let vol = fixtures::rar5_volume_enc(
+        &[
+            ("a.txt", &fa, 0..fa.cipher.len(), false, false),
+            ("b.bin", &fb, 0..fb.cipher.len(), false, false),
+        ],
+        None,
+    );
+    let dir = tmpdir("nunp14-group-decrypted");
+    let ex = Extractor::new(&dir, 1, true);
+    ex.set_password("hunter2");
+    feed(&ex, 0, "v.rar", &vol, 7000, 57);
+    let rep = ex.finish().unwrap();
+    assert!(!rep.fallbacks.is_empty(), "the group must demote");
+    assert!(!dir.join("a.txt").exists(), "the demote deletes a.txt");
+    assert!(
+        rep.decrypted.is_empty(),
+        "a deleted file was reported decrypted: {:?}",
+        rep.decrypted
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

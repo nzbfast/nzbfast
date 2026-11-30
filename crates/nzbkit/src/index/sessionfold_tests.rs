@@ -737,3 +737,65 @@ fn a_session_fold_slice_declines_a_session_it_has_no_time_for() {
     // the fixture guard's number and is never asserted.
     teardown(&dir, ix);
 }
+
+/// N-IDX-01, both halves, with no clock in the assertion. Every
+/// discovery read is made to cost more than the whole budget, so each
+/// call can afford exactly one merge - the guaranteed first unit - and
+/// the window holds three sessions a GATE refuses (wrong part cover, no
+/// row changed) ahead of one that folds.
+///
+/// Before the fix the read itself spent the first-unit guarantee, so no
+/// call merged anything and none moved the cursor: a livelock. Counting
+/// only work fixes that, and is still not enough on its own: the window
+/// parks at its start, so every call would spend its one merge on the
+/// FIRST refused session for ever. The resume point is what walks it.
+#[test]
+fn a_dear_read_and_a_refused_prefix_still_reach_the_session_behind_them() {
+    let (dir, mut ix) = fixture("livelock");
+    const POSTED: i64 = 5_000_000;
+    for k in 0..3 {
+        let poster = format!("bad{k}@h.tld");
+        let stems: Vec<String> = STEMS.iter().map(|s| format!("{s}b{k}")).collect();
+        for stem in &stems {
+            sess_file(&mut ix, "a.b.tv", &poster, stem, POSTED);
+        }
+        // The wrong-cover member of the test above: passes every screen,
+        // refused inside `session_fold_members`, nothing written.
+        let rid: i64 = ix
+            .db
+            .query_row("SELECT id FROM releases WHERE stem=?1", [&stems[4]], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let segs: Vec<segcodec::Seg> = (2..=4u32)
+            .map(|p| (p, format!("<{}-{p}@sess>", stems[4]), 50_000_000u64))
+            .collect();
+        ix.db
+            .execute(
+                "UPDATE files SET segments=?2, nsegs=3 WHERE release_id=?1",
+                rusqlite::params![rid, segcodec::encode(&segs)],
+            )
+            .unwrap();
+    }
+    // Ingested last, so its lowest member id sorts after every refused one.
+    for stem in &STEMS {
+        sess_file(&mut ix, "a.b.tv", "good@h.tld", stem, POSTED);
+    }
+    super::foldpace::set_scan_sleep(std::time::Duration::from_millis(60));
+    let budget = std::time::Duration::from_millis(40);
+    let mut folded = 0;
+    let mut calls = 0;
+    while folded == 0 && calls < 8 {
+        let (_, n, _) = ix.session_fold(6_000_000, budget).unwrap();
+        folded += n;
+        calls += 1;
+    }
+    super::foldpace::set_scan_sleep(std::time::Duration::ZERO);
+    assert_eq!(
+        folded, 4,
+        "after {calls} one-merge slices the good session never folded"
+    );
+    // One merge per call: three refusals, then the fold.
+    assert_eq!(calls, 4);
+    teardown(&dir, ix);
+}

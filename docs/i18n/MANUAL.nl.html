@@ -756,14 +756,16 @@ wanneer je hem voor het eerst opent.</li>
 </ul>
 <div class="note"><b>Over spelers</b>VLC, IINA, mpv en Infuse openen allemaal
 <code>/stream</code>-URL's. Om vanaf een andere machine te controleren, gebruik het LAN-adres van
-je machine in plaats van <code>localhost</code>.</div>
+je machine in plaats van <code>localhost</code>.
+Met een dashboardaanmelding ingesteld opent een kaal adres dat je met de hand intypt niet: geef de speler de afspeellijst of het verwijsbestand dat de app uitdeelt, dat het token van de taak draagt.</div>
 <div class="note"><b>Over authenticatie</b>Met een ingestelde API-sleutel vereist het
 openen van een geparkeerd bibliotheekitem via <code>/stream/&lt;id&gt;</code> een
 taakgebonden token (<code>?t=…</code>) - spelers kunnen geen API-sleutels meesturen,
 dus de <code>/m3u</code>-handoff en de <code>.strm</code>-pointer bedden hem voor je
 in; het uitgeven ervan (<code>/m3u</code>) vereist de sleutel. Het gewone byte-serveren
 van een al actieve download blijft open, en installaties zonder sleutel gedragen zich
-als vanouds.</div>
+als vanouds.
+Met een dashboardaanmelding ingesteld is het niet open: elk <code>/stream</code>-verzoek vereist de sleutel, het token van de taak of een aangemelde browser. De handoffs hierboven dragen het token al, ook de afspeellijst voor wat er nu downloadt, dus spelers blijven werken.</div>
 
 <p><b>Een map lang na afloop controleren.</b> Elke download bewijst een
 controlesom voor elk bestand dat hij ophaalt, en de <code>.par2</code>-bestanden
@@ -793,7 +795,7 @@ server in of uit de pool halen. Elke server heeft:</p>
 <div class="tblwrap"><table>
 <tr><th>Veld</th><th>Toelichting</th></tr>
 <tr><td>Host / poort</td><td>Gebruik SSL-poort <b>563</b>. TLS kost niets meetbaars - nzbfast versleutelt altijd.</td></tr>
-<tr><td>Gebruikersnaam / wachtwoord</td><td>Lokaal opgeslagen in <code>config.local.json</code>, nooit terug naar de browser gestuurd. Laat je het wachtwoord bij bewerken leeg, dan blijft het opgeslagen wachtwoord staan. Wachtwoorden zijn <a href="#passwords">op schijf versluierd, niet versleuteld</a>.</td></tr>
+<tr><td>Gebruikersnaam / wachtwoord</td><td>Lokaal opgeslagen in <code>config.local.json</code>, nooit terug naar de browser gestuurd. Laat je het wachtwoord bij bewerken leeg, dan blijft het opgeslagen wachtwoord staan, tenzij je host of poort wijzigt: dan blijft het niet staan, en typ je het opnieuw. Wachtwoorden zijn <a href="#passwords">op schijf versluierd, niet versleuteld</a>.</td></tr>
 <tr><td>Verbindingen</td><td>Gelijktijdige verbindingen per server. Gebruik <b>Verbindingstuning</b> (<a href="#performance">§14</a>) om de sweet spot van elke provider te vinden in plaats van hoog te gokken.</td></tr>
 <tr><td>Niveau (tier)</td><td>0 = primair; hogere niveaus zijn fill-servers, die alleen artikelen gevraagd worden die elk lager niveau miste. Zet onbeperkte accounts op 0, blokaccounts op 1+.</td></tr>
 <tr><td>Blokgrootte (GB)</td><td>Voor blokaccounts (betalen per GB): nzbfast houdt hiertegen het totale verbruik bij en stopt met de server zodra het blok op is (waarschuwing bij 85%).</td></tr>
@@ -1045,7 +1047,7 @@ wall ze ook kan bevragen. Wat de functie doet, en hoe je ermee zoekt, staat in
 <tr><th>Veld</th><th>Wat het doet</th></tr>
 <tr><td>Naam</td><td>Een etiket van je keuze, en de identiteit waaronder de dagtellers en limieten worden bijgehouden. Een regel hernoemen begint een nieuwe regel, dus voer de sleutel opnieuw in.</td></tr>
 <tr><td>API-adres</td><td>Het API-adres van de site. Het gewone webadres volstaat; een Prowlarr- of NZBHydra2-regel ziet eruit als <code>http://host:9696/1/api</code>.</td></tr>
-<tr><td>API-sleutel</td><td>Van je accountpagina op die site. Blijft op deze machine, gaat alleen naar de site waar hij bij hoort, wordt nooit meer getoond en nooit in het log geschreven. Leeg houdt de opgeslagen sleutel.</td></tr>
+<tr><td>API-sleutel</td><td>Van je accountpagina op die site. Blijft op deze machine, gaat alleen naar de site waar hij bij hoort, wordt nooit meer getoond en nooit in het log geschreven. Leeg houdt de opgeslagen sleutel zolang het adres op dezelfde site blijft; verplaats je het naar een andere site, typ de sleutel dan opnieuw.</td></tr>
 <tr><td>Zoekopdrachten per dag</td><td>Hoeveel zoekopdrachten dit account per dag mag uitgeven. 0 = onbeperkt, en de standaard.</td></tr>
 <tr><td>Downloads per dag</td><td>Hoeveel grabs het per dag mag uitgeven. 0 = onbeperkt. Beide tellers beginnen om middernacht UTC opnieuw.</td></tr>
 <tr><td>aan, Testen</td><td><b>aan</b> is wat een regel doorzoekbaar maakt; haal het vinkje weg om een account te bewaren zonder het te gebruiken. <b>Testen</b> vraagt de site wat hij ondersteunt en toont het antwoord, of de fout, ter plekke.</td></tr>

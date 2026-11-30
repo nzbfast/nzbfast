@@ -92,7 +92,12 @@ public static class Fmt
             return "0.0 s";
         }
 
-        var t = TimeSpan.FromMilliseconds(ms);
+        // The wire saturates elapsed_ms / eta_ms to long.MaxValue, which is past
+        // TimeSpan's range, and FromMilliseconds throws there - on the UI thread.
+        // Clamp with the INTEGER bound: TimeSpan.MaxValue.TotalMilliseconds is a
+        // double that rounds up past the range and throws too (N-APP-08, F34).
+        const long MaxMs = long.MaxValue / TimeSpan.TicksPerMillisecond; // TimeSpan.MaxValue.Ticks is long.MaxValue
+        var t = TimeSpan.FromMilliseconds(Math.Min(ms, MaxMs));
         if (t.TotalSeconds < 60)
         {
             return string.Create(CultureInfo.InvariantCulture, $"{t.TotalSeconds:0.0} s");
@@ -125,6 +130,20 @@ public static class Fmt
             ? local.ToString("HH:mm", CultureInfo.CurrentCulture)
             : local.ToString("d MMM HH:mm", CultureInfo.CurrentCulture);
     }
+
+    /// <summary>
+    /// What a size box COMMITS: <paramref name="current"/> when the text is
+    /// exactly what the box shows for it, else <see cref="ParseSize"/>.
+    /// </summary>
+    /// <remarks>
+    /// The boxes commit on every LostFocus, and <see cref="Bytes"/> shows three
+    /// significant figures, so a click into the box and out again with no typing
+    /// parsed the ROUNDED text back: a 5,000,000 byte block size shown as "4.77
+    /// MiB" became 5,001,707, not a multiple of 4, and 1,000,000 became 1,000,448
+    /// (18 Nov 2026 Mythos sweep, M56). Text the user did not change is no edit.
+    /// </remarks>
+    public static long? ParseSizeEdit(string? text, long current) =>
+        string.Equals(text?.Trim(), Bytes(current), StringComparison.Ordinal) ? current : ParseSize(text);
 
     /// <summary>
     /// Parses a size a user typed, accepting a unit suffix: 1M, 1 MiB, 768000,

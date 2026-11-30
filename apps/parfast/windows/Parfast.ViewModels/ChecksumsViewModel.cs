@@ -43,8 +43,24 @@ public sealed class ChecksumsViewModel : Observable
     private string _output = string.Empty;
     private bool _relative = true;
     private string? _checksumFile;
-    private JobSnapshot? _job;
-    private long _jobId = -1;
+
+    // ONE JOB PER SUB-MODE (18 Nov 2026 sweep, 12). Both used to share one id and
+    // one snapshot, so a create submitted after a verify overwrote the verify's
+    // summary with the create's totals (one good, zero mismatched) while the
+    // verify's Mismatch rows and file name stayed on screen: a green summary over
+    // a failed manifest. The verify's file name, rows and summary now all come
+    // from the verify job, and the create's from its own.
+    private JobSnapshot? _verifyJob;
+    private long _verifyJobId = -1;
+
+    // The finished verify job whose entries Rows already holds. A finished job
+    // stays in every queue snapshot, and resetting 10,000 rows on each 10-20 Hz
+    // wake from some OTHER job froze the UI thread and threw away the scroll
+    // position (N-APP-09). -1 = none, and every new verify resets it.
+    private long _rowsJobId = -1;
+    private string? _verifiedFile;
+    private JobSnapshot? _createJob;
+    private long _createJobId = -1;
 
     public ChecksumsViewModel(
         ICoreClient core,
@@ -59,7 +75,7 @@ public sealed class ChecksumsViewModel : Observable
                 : null;
         });
         CreateCommand = new Command(StartCreate, () => Sources.Count > 0 && !string.IsNullOrEmpty(_output));
-        VerifyAgainCommand = new Command(StartVerify, () => _checksumFile is not null);
+        VerifyAgainCommand = new Command(StartVerify, () => _checksumFile is not null && !IsBusy);
     }
 
     public Rows<SourceRow> Sources { get; } = [];
@@ -78,7 +94,9 @@ public sealed class ChecksumsViewModel : Observable
         {
             if (Set(ref _verifying, value))
             {
-                RaiseAll(nameof(Creating), nameof(HasContent));
+                RaiseAll(nameof(Creating), nameof(HasContent), nameof(JobId), nameof(Result), nameof(IsBusy),
+                    nameof(Progress), nameof(SummaryText), nameof(SummaryTone), nameof(PassFraction),
+                    nameof(ShowNoDetailNote));
             }
         }
     }
@@ -115,9 +133,17 @@ public sealed class ChecksumsViewModel : Observable
         set => Set(ref _relative, value);
     }
 
-    public string? ChecksumFile => _checksumFile;
+    /// <summary>The checksum file the Verify sub-mode's job checked.</summary>
+    public string? ChecksumFile => _verifiedFile ?? _checksumFile;
 
-    public long JobId => _jobId;
+    /// <summary>The job of the sub-mode on screen.</summary>
+    public long JobId => _verifying ? _verifyJobId : _createJobId;
+
+    /// <summary>The Verify sub-mode's job, which owns the rows and the summary.</summary>
+    public long VerifyJobId => _verifyJobId;
+
+    /// <summary>The Create sub-mode's job.</summary>
+    public long CreateJobId => _createJobId;
 
     public bool HasContent => _verifying ? Rows.Count > 0 || Result is not null : Sources.Count > 0;
 
@@ -141,20 +167,59 @@ public sealed class ChecksumsViewModel : Observable
 
     public string NoDetailNote => Strings.ChecksumsNoDetail;
 
-    public ChecksumResult? Result => _job?.Result?.Checksum;
+    /// <summary>
+    /// The result of the sub-mode on screen: the verify's in Verify, where it sits
+    /// beside that same job's rows and file name, and the create's in Create.
+    /// </summary>
+    public ChecksumResult? Result => CurrentJob?.Result?.Checksum;
 
-    public bool IsBusy => _job?.IsActive == true;
+    private JobSnapshot? CurrentJob => _verifying ? _verifyJob : _createJob;
 
-    public double Progress => _job?.Progress ?? 0;
+    // Unfinished, not IsActive: a Queued job is busy too, or Verify again stays
+    // enabled and stacks duplicate verifies behind a paused queue (N-APP-15).
+    public bool IsBusy => CurrentJob is { IsFinished: false };
 
+    public double Progress => CurrentJob?.Progress ?? 0;
+
+    /// <remarks>
+    /// A job that ENDED WITH NO RESULT says how it ended. A checksum file the core
+    /// refuses (empty, not UTF-8, mixed shapes) answers Failed with an error and
+    /// no result, and this read only the result, so the pane showed the file's
+    /// name over an empty table, which reads as a manifest with no entries (18
+    /// Nov 2026 Mythos sweep, M55). The wording is the verify pane's for the same
+    /// case.
+    /// </remarks>
     public string SummaryText => Result is { } r
         ? Strings.Fill(Strings.ChecksumsResult, "ok", Fmt.Count(r.Ok), "mismatch", Fmt.Count(r.Mismatch), "missing", Fmt.Count(r.Missing))
+          + OmittedSuffix(r)
+        : CurrentJob is { IsFinished: true } job ? EndedText(job)
+        : string.Empty;
+
+    /// <summary>
+    /// "and N more" when the core capped the rows (<c>entries_omitted</c>): the table
+    /// shows only what it was sent, and the counts beside it cover the whole manifest,
+    /// so without this a capped table read as the whole of it. English: the shared
+    /// table has no key for it yet.
+    /// </summary>
+    public static string OmittedSuffix(ChecksumResult result) => result.EntriesOmitted > 0
+        ? $"; {Fmt.Count(result.Entries.Count)} listed, and {Fmt.Count(result.EntriesOmitted)} more"
         : string.Empty;
 
     public PillTone SummaryTone => Result is null
-        ? PillTone.Neutral
+        ? CurrentJob is { State: JobState.Failed } ? PillTone.Bad : PillTone.Neutral
         : Result.Mismatch + Result.Missing == 0 ? PillTone.Good
         : Result.Mismatch > 0 ? PillTone.Bad : PillTone.Warn;
+
+    private string EndedText(JobSnapshot job) => job.State switch
+    {
+        JobState.Failed => string.IsNullOrEmpty(job.Error?.Message)
+            ? Strings.QueueStateFailed
+            : Strings.Fill(Strings.NotifyFailed,
+                "job", PathUtil.FileName(_verifying ? ChecksumFile : _output), "reason", job.Error.Message),
+        JobState.Interrupted => Strings.QueueStateInterrupted,
+        JobState.Cancelled => Strings.VerifyPillCancelled,
+        _ => string.Empty,
+    };
 
     /// <summary>The pass fraction the simple bar draws instead of a block map.</summary>
     public double PassFraction => Result is { Total: > 0 } r ? (double)r.Ok / r.Total : 0;
@@ -193,16 +258,32 @@ public sealed class ChecksumsViewModel : Observable
 
     public void Apply(QueueSnapshot queue)
     {
-        var job = queue.Jobs.FirstOrDefault(j => j.Id == _jobId);
-        if (job is null)
+        var verify = _verifyJobId >= 0 ? queue.Jobs.FirstOrDefault(j => j.Id == _verifyJobId) : null;
+        var create = _createJobId >= 0 ? queue.Jobs.FirstOrDefault(j => j.Id == _createJobId) : null;
+        if (verify is null && create is null)
         {
             return;
         }
 
-        _job = job;
-        if (job.Result?.Checksum?.Entries.Count > 0)
+        if (create is not null)
         {
-            Rows.Reset(job.Result.Checksum.Entries.Select(e => new ChecksumRow(e)));
+            _createJob = create;
+        }
+
+        if (verify is not null)
+        {
+            _verifyJob = verify;
+
+            // The rows are the VERIFY job's and only its: a create's result carries
+            // totals and no rows, and must never touch them.
+            if (verify.Result?.Checksum?.Entries.Count > 0 && _rowsJobId != verify.Id)
+            {
+                Rows.Reset(verify.Result.Checksum.Entries.Select(e => new ChecksumRow(e)));
+                if (verify.IsFinished)
+                {
+                    _rowsJobId = verify.Id;
+                }
+            }
         }
 
         RaiseAll(nameof(Result), nameof(IsBusy), nameof(Progress), nameof(SummaryText), nameof(SummaryTone),
@@ -228,7 +309,8 @@ public sealed class ChecksumsViewModel : Observable
 
     private void StartCreate()
     {
-        _jobId = _core.Submit(JobSpec.ForChecksumCreate(new ChecksumCreateSpec
+        _createJob = null;
+        _createJobId = _core.Submit(JobSpec.ForChecksumCreate(new ChecksumCreateSpec
         {
             Sources = Sources.Select(s => new SourceSpec { Path = s.Path, Recursive = s.IsFolder ? true : null })
                 .ToList(),
@@ -236,7 +318,8 @@ public sealed class ChecksumsViewModel : Observable
             Output = _output,
             Relative = _relative,
         }));
-        Raise(nameof(JobId));
+        RaiseAll(nameof(JobId), nameof(Result), nameof(IsBusy), nameof(Progress), nameof(SummaryText),
+            nameof(SummaryTone), nameof(PassFraction), nameof(HasContent));
     }
 
     private void StartVerify()
@@ -246,8 +329,20 @@ public sealed class ChecksumsViewModel : Observable
             return;
         }
 
-        _jobId = _core.Submit(JobSpec.ForChecksumVerify(new ChecksumVerifySpec { File = _checksumFile }));
-        Raise(nameof(JobId));
+        // A new verify starts from nothing: the previous verify's rows, summary
+        // and file name belong to a different result.
+        _verifyJob = null;
+        _verifiedFile = _checksumFile;
+        _rowsJobId = -1;
+        Rows.Clear();
+        // Forget the old id BEFORE submitting: the submit wakes the poll, which
+        // can run before Submit returns, and with the old id still here it
+        // refilled the previous verify's rows under the new one.
+        _verifyJobId = -1;
+        _verifyJobId = _core.Submit(JobSpec.ForChecksumVerify(new ChecksumVerifySpec { File = _checksumFile }));
+        RaiseAll(nameof(JobId), nameof(ChecksumFile), nameof(Result), nameof(IsBusy), nameof(Progress),
+            nameof(SummaryText), nameof(SummaryTone), nameof(PassFraction), nameof(HasContent),
+            nameof(ShowNoDetailNote));
     }
 
     /// <summary>
@@ -272,6 +367,12 @@ public sealed class ChecksumsViewModel : Observable
         if (string.IsNullOrEmpty(stem))
         {
             stem = PathUtil.FileName(parent);
+        }
+
+        if (string.IsNullOrEmpty(stem))
+        {
+            // A drive root has no name to fall back on; "D:\.sfv" was the answer (N-APP-24).
+            stem = "checksums";
         }
 
         var suggested = PathUtil.Combine(parent, stem + ExtensionOf(_format));

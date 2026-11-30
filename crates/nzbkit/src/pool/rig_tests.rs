@@ -362,11 +362,18 @@ async fn flap_breaker_clamps_a_flapping_server_to_one_keeper() {
     let (shared, _) = Shared::new(reqs, &servers);
     shared.alive[1].store(1, Ordering::Relaxed);
 
-    for _ in 0..(FLAP_DEATHS - 1) {
+    // Each death is of a freshly dialled session: deaths with no redial
+    // between them are one episode (20 Nov 2026 sweep pool-nntp-1).
+    let fresh_death = || {
+        let t = SessionTally::up(&shared, 0);
         shared.note_flap(0);
+        drop(t);
+    };
+    for _ in 0..(FLAP_DEATHS - 1) {
+        fresh_death();
     }
     assert!(!shared.is_flapping(0), "one short of the threshold");
-    shared.note_flap(0);
+    fresh_death();
     assert!(shared.is_flapping(0));
     assert!(shared.other_live(0), "steady is live");
 

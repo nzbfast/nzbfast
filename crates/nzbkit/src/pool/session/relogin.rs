@@ -72,7 +72,9 @@ pub(super) async fn recover(
 ) -> bool {
     let cmd = match kind {
         SessionRefusal::AuthRequired => {
-            let (Some(user), Some(pass)) = (&server.username, &server.password) else {
+            // The same rule as the connect path's login: a username
+            // alone asks for one (`ServerConfig::login`).
+            let Some((user, pass)) = server.login() else {
                 return false;
             };
             if sess.relogin_at == Some(sess.responses) {

@@ -421,5 +421,158 @@ fn old_style_names_map_to_slots_and_back() {
     assert_eq!(derive_old_name("set.r02", 3, 0).as_deref(), Some("set.rar"));
     assert_eq!(derive_old_name("SET.R02", 3, 1).as_deref(), Some("SET.R00"));
     assert_eq!(derive_old_name("set.r02", 2, 1), None, "wrong ordinal");
-    assert_eq!(derive_old_name("set.rar", 0, 101), None, "past .r99");
+    // Past `.r99` the letter rolls over, as `vol_sort_key` reads it
+    // (B122): slot 101 is `.s00`, and the letters run out after `.z99`.
+    assert_eq!(
+        derive_old_name("set.rar", 0, 101).as_deref(),
+        Some("set.s00")
+    );
+    assert_eq!(
+        derive_old_name("set.rar", 0, 105).as_deref(),
+        Some("set.s04")
+    );
+    assert_eq!(
+        derive_old_name("set.rar", 0, 900).as_deref(),
+        Some("set.z99")
+    );
+    assert_eq!(derive_old_name("set.rar", 0, 901), None, "past .z99");
+    // A rolled-over name is a neighbour too, both ways, casing kept.
+    assert_eq!(
+        derive_old_name("set.s00", 101, 1).as_deref(),
+        Some("set.r00")
+    );
+    assert_eq!(
+        derive_old_name("SET.S04", 105, 0).as_deref(),
+        Some("SET.RAR")
+    );
+    assert_eq!(
+        derive_old_name("SET.S04", 105, 102).as_deref(),
+        Some("SET.S01")
+    );
+    assert_eq!(derive_old_name("set.s00", 100, 1), None, "wrong ordinal");
+    // A `.partN` in the STEM is not the ordinal: the extension is.
+    assert_eq!(
+        derive_old_name("Kill.Bill.Part1.DVDRip.r05", 6, 3).as_deref(),
+        Some("Kill.Bill.Part1.DVDRip.r02")
+    );
+    // The shared deriver the RAR 5 path now asks as well: any neighbour,
+    // any of the three namings - the first that parses wins.
+    let known = vec![(0usize, "x.001".to_string()), (1, "x.002".to_string())];
+    assert_eq!(derive_volume_name(&known, 3).as_deref(), Some("x.004"));
+    let known = vec![(105usize, "x.s04".to_string())];
+    assert_eq!(derive_volume_name(&known, 104).as_deref(), Some("x.s03"));
+    // Round trip: every slot the scheme can name is the slot it reads as.
+    for slot in 1..=900usize {
+        let name = derive_old_name("set.rar", 0, slot).unwrap();
+        assert_eq!(
+            nzbkit::extract::vol_sort_key(&name).0,
+            slot as u64,
+            "{name}"
+        );
+    }
+}
+
+/// The same four data volumes under WinRAR numeric names (`.001` ...).
+fn numeric_name(base: &str, slot: usize) -> String {
+    format!("{base}.{:03}", slot + 1)
+}
+
+/// The real set with its data volumes renamed to `<base>.001` ... `.004`,
+/// the `.rev` files keeping their own names.
+fn numeric_set(dir: &Path, base: &str) -> Vec<Vec<u8>> {
+    let vols = volumes();
+    for (slot, bytes) in vols.iter().enumerate() {
+        std::fs::write(dir.join(numeric_name(base, slot)), bytes).unwrap();
+    }
+    for n in 1..=2 {
+        let name = format!("rev_newstyle.part{n}.rev");
+        std::fs::write(dir.join(&name), fixture(&name)).unwrap();
+    }
+    vols
+}
+
+/// F09 (bug sweep 18 Nov 2026): a numeric set that lost its middle volume
+/// is ONE release with three survivors, not three one-survivor releases.
+/// Keyed by `release_stem`, which keeps the bare `.00N` tail, the rung
+/// counted three missing slots against two rows and refused; the same
+/// bytes under `.partN.rar` names repaired. The rebuild is published
+/// under the set's own numeric name and the set then extracts byte-exact.
+/// A data basename different from the `.rev` files' changes nothing.
+#[test]
+fn a_numeric_set_missing_its_middle_volume_is_rebuilt_under_its_numeric_name() {
+    let intact = scratch("numeric-intact");
+    real_set(&intact);
+    assert_eq!(
+        extract_one_level(&intact, None, 0).unwrap(),
+        Some(NestOutcome::Produced)
+    );
+    let expected = std::fs::read(intact.join(MEMBER)).unwrap();
+
+    for base in ["rev_newstyle", "sample"] {
+        let dir = scratch(&format!("numeric-{base}"));
+        let vols = numeric_set(&dir, base);
+        std::fs::remove_file(dir.join(numeric_name(base, 1))).unwrap();
+        assert!(try_rev3_reconstruct(&dir, ROOMY), "{base}: rebuilt");
+        assert_eq!(
+            std::fs::read(dir.join(numeric_name(base, 1))).unwrap(),
+            vols[1],
+            "{base}: rebuilt under its numeric name, byte-identical"
+        );
+        assert!(
+            !snapshot(&dir)
+                .keys()
+                .any(|n| n.starts_with("rebuilt") || n.starts_with("revtmp")),
+            "{base}: no fallback name, no staging temp"
+        );
+        assert_eq!(
+            extract_one_level(&dir, None, 0).unwrap(),
+            Some(NestOutcome::Produced),
+            "{base}"
+        );
+        assert_eq!(std::fs::read(dir.join(MEMBER)).unwrap(), expected, "{base}");
+    }
+}
+
+/// The control for F09: grouping by numeric base must not merge what is
+/// genuinely apart. Two numeric bases are two releases, a byte-split
+/// `film.rar.001` keeps the base `film.rar`, and a numeric name WITHOUT
+/// the Rar! magic is not keyed as a numeric volume at all.
+#[test]
+fn numeric_set_keys_keep_independent_sets_and_byte_splits_apart() {
+    let dir = scratch("numeric-keys");
+    let vol = fixture(&volume_name(0));
+    for name in ["film.001", "film.002", "other.001", "film.rar.001"] {
+        std::fs::write(dir.join(name), &vol).unwrap();
+    }
+    std::fs::write(dir.join("film.003"), b"not a rar volume").unwrap();
+    let key = |n: &str| set_key(&dir.join(n));
+    assert_eq!(key("film.001"), key("film.002"), "one numeric series");
+    assert_ne!(key("film.001"), key("other.001"), "independent sets");
+    assert_ne!(key("film.001"), key("film.rar.001"), "a byte-split part");
+    assert_ne!(key("film.001"), key("film.003"), "no magic, no series");
+    // Conventional names keep their release stem.
+    std::fs::write(dir.join("film.part1.rar"), &vol).unwrap();
+    std::fs::write(dir.join("film.part2.rar"), &vol).unwrap();
+    assert_eq!(key("film.part1.rar"), key("film.part2.rar"));
+}
+
+/// The numeric name a slot derives, and the shapes it refuses.
+#[test]
+fn numeric_names_map_back_to_slots() {
+    assert_eq!(
+        derive_numeric_name("set.001", 0, 1).as_deref(),
+        Some("set.002")
+    );
+    assert_eq!(
+        derive_numeric_name("Set.003", 2, 0).as_deref(),
+        Some("Set.001")
+    );
+    assert_eq!(
+        derive_numeric_name("set.0001", 0, 41).as_deref(),
+        Some("set.0042")
+    );
+    assert_eq!(derive_numeric_name("set.003", 1, 0), None, "wrong ordinal");
+    assert_eq!(derive_numeric_name("set.99", 98, 99), None, "past .99");
+    assert_eq!(derive_numeric_name("set.part1.rar", 0, 1), None);
+    assert_eq!(name_slot("set.002"), Some(1));
 }

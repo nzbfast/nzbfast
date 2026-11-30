@@ -271,31 +271,62 @@ pub(super) fn held_downloaded_files(
 /// gone, and the job completed reporting the partial removed while the
 /// holed `movie-grp.nfo` sat in the directory. Every short slot carrying
 /// a spared name now has its live, rename-aware `slot_path` removed as
-/// well. "Short" is the census's own test (`missing` or `remaining`), so
-/// only the slots it spared are reached. The subject spelling is still
+/// well. "Short" is the census's own test (`missing` or `remaining`, and
+/// since the 20 Nov 2026 sweep's engine-4 `errors`, which the census's
+/// coverage branch now spares furniture for), so only the slots it
+/// spared are reached. The subject spelling is still
 /// tried: a slot whose every article was lost has no writer and no path.
 pub(super) fn drop_spared_metadata(
     out_dir: &Path,
     spared: &[String],
     slots: &[Arc<FileSlot>],
     extractor: &nzbkit::extract::Extractor,
+    // B083: what the in-stream extraction produced (out-dir-relative
+    // names), so a member it wrote at the spared subject's name is never
+    // taken for the spared slot's partial.
+    extracted: &[String],
 ) -> Vec<String> {
     if spared.is_empty() {
         return Vec::new();
     }
+    let fold = |p: &Path| p.to_string_lossy().to_lowercase();
     let mut gone = Vec::new();
     let mut kept = Vec::new();
     for name in spared {
-        let mut paths = vec![nzbkit::disk::join_out_name(
-            out_dir,
-            &nzbkit::disk::sanitize_out_name(name),
-        )];
+        let is_spared_slot = |s: &FileSlot| {
+            // `errors` too since the 20 Nov 2026 sweep's engine-4: the
+            // census spares out-of-set furniture whose gap is a
+            // CRC-failed article, and that slot's holed file must be
+            // removed here exactly as a 430'd one is.
+            let short = s.missing.load(Ordering::Relaxed) > 0
+                || s.remaining.load(Ordering::Relaxed) > 0
+                || s.errors.load(Ordering::Relaxed) > 0;
+            &s.hint == name && !s.is_par2() && short
+        };
+        let bare = nzbkit::disk::join_out_name(out_dir, &nzbkit::disk::sanitize_out_name(name));
+        // B083 (18 Nov 2026 sweep): the SUBJECT spelling is tried for a
+        // spared slot that has no writer, and such a slot never claimed
+        // that name - so the file there can be somebody else's: a member
+        // the in-stream extraction wrote (a RAR's inner release.nfo
+        // beside a 430'd loose copy), or a second slot posted under the
+        // same subject that arrived whole. It was unlinked at rc=0 either
+        // way. The bare path is left alone when either owns it; the name
+        // still counts as gone, since the spared slot wrote nothing there.
+        let bare_folded = fold(&bare);
+        let bare_out = nzbkit::disk::out_name_of(out_dir, &bare).to_lowercase();
+        let someone_elses = extracted.iter().any(|e| e.to_lowercase() == bare_out)
+            || slots.iter().enumerate().any(|(i, s)| {
+                !is_spared_slot(s)
+                    && extractor
+                        .slot_path(i)
+                        .is_some_and(|p| fold(&p) == bare_folded)
+            });
+        let mut paths = Vec::new();
+        if !someone_elses {
+            paths.push(bare);
+        }
         for (i, s) in slots.iter().enumerate() {
-            let short =
-                s.missing.load(Ordering::Relaxed) > 0 || s.remaining.load(Ordering::Relaxed) > 0;
-            if &s.hint == name
-                && !s.is_par2()
-                && short
+            if is_spared_slot(s)
                 && let Some(p) = extractor.slot_path(i)
                 && !paths.contains(&p)
             {
@@ -304,6 +335,21 @@ pub(super) fn drop_spared_metadata(
         }
         let mut removed = true;
         for p in &paths {
+            // EE-01: never unlink a file whose OWN name is payload. The
+            // census spares by subject, and a subject `02.nfo` can sit
+            // on disk as a verified `extra.mkv`. Refusing counts as
+            // kept, so the caller fails the job rather than deleting.
+            let on_disk = nzbkit::disk::out_name_of(out_dir, p);
+            if !crate::get::census::on_disk_name_is_furniture(&on_disk) {
+                warn!(
+                    target: "get",
+                    "not removing {}: spared as metadata `{name}`, but the file \
+                     on disk is not metadata",
+                    p.display()
+                );
+                removed = false;
+                continue;
+            }
             match std::fs::remove_file(p) {
                 // Never written at all is the same outcome we want.
                 Ok(()) => {}
@@ -327,3 +373,7 @@ pub(super) fn drop_spared_metadata(
     }
     kept
 }
+
+#[cfg(test)]
+#[path = "disposition_tests.rs"]
+mod disposition_tests;

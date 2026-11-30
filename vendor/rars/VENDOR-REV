@@ -435,3 +435,18 @@ local-drift: none at the sync. On 22 Aug 2026 the whole vendored tree
   byte-identical to the fork, and src/codec/rar29.rs differs from it by
   the same 66 fork-only lines it did before the port, so the next sync
   from fdb7030 or later carries the change and deletes nothing.
+  18 Nov 2026, VENDOR-FIRST, LOCAL DRIFT until ported (claim
+  mythos-sweep-18nov-unpack-rars-post): the Mythos sweep's rars-decode and
+  rars-codec fixes landed here only, as six commits, each with its own
+  VENDORING.md row naming its files and sha: 16e3c7edab (B159 header-block
+  caps), dc3909266a (B162 KDF caps), fc332d4a38 (B165 VM work budget, B169
+  stacked filters), c3a0605563 (B170 align shortcut, B171 tape u32 gate),
+  3dbf3916dd (B166 RR record ceiling, B168 unverifiable group) and
+  4e1c22094d (B160 fallback budget, B161 pool packed bytes). Fork-first was
+  not possible: mine/perf (fdb7030) does not carry the 9-10 Nov vendor
+  commits these sit on. sync-from-fork.sh was NOT run and must not be until
+  the reconciliation item runs - a sync would delete all six. A seventh
+  row lands the Fable review's fixes to those commits (RR grouping cost,
+  RARVM budget across non-solid resets, RAR 2.x SUB_HEAD not counted
+  unknown, pool charge). The fork/vendor reconciliation backlog grew by
+  these SEVEN rows.

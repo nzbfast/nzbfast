@@ -430,10 +430,20 @@ pub fn merge(src: &ListSource, have: &[WatchItem], outcome: &SyncOutcome) -> Vec
 /// that is already being watched properly. Matching a duplicate is the
 /// same normalised-title test the watchlist matches releases with, plus
 /// the year when both sides pin one.
+///
+/// The same holds BETWEEN synced items: two sources carrying one title
+/// (two household accounts, an RSS address beside a linked account) or
+/// one RSS source whose year changed between fetches each mint their own
+/// id, so the test runs against everything already kept, not just the
+/// user's rows (19 Nov 2026 sweep N-IDX-06). The first synced copy wins,
+/// which is only a stable answer while `synced` keeps one order across
+/// syncs - slots are keyed on the item id, so a winner that flipped
+/// would re-grab every episode under the other id. The daemon holds it
+/// in configured source order with [`order_by_sources`].
 pub fn union_watchlist(user: &[WatchItem], synced: &[SyncedItem]) -> Vec<WatchItem> {
     let mut out = user.to_vec();
     for s in synced {
-        let dupe = user.iter().any(|u| {
+        let dupe = out.iter().any(|u| {
             u.kind == s.item.kind
                 && crate::wall::norm_title(&u.title) == crate::wall::norm_title(&s.item.title)
                 && match (u.year, s.item.year) {
@@ -446,6 +456,20 @@ pub fn union_watchlist(user: &[WatchItem], synced: &[SyncedItem]) -> Vec<WatchIt
         }
     }
     out
+}
+
+/// Stably sort synced items into configured source order: every item of
+/// the first source in `sources`, then the second's, each source keeping
+/// its own internal order, and items of an unknown source last. This is
+/// what makes [`union_watchlist`]'s "first synced copy wins" name the
+/// same source on every pass rather than whichever source synced last.
+pub fn order_by_sources(items: &mut [SyncedItem], sources: &[ListSource]) {
+    items.sort_by_key(|i| {
+        sources
+            .iter()
+            .position(|s| s.id == i.src)
+            .unwrap_or(usize::MAX)
+    });
 }
 
 #[cfg(test)]
@@ -641,5 +665,63 @@ mod tests {
         assert_eq!(bad.items_seen, 12);
         assert_eq!(bad.last_sync, 200);
         assert_eq!(bad.last_error, "HTTP 401");
+    }
+
+    /// Two sources carrying one title must watch it ONCE (N-IDX-06). A
+    /// copy per source would each take a slot and each grab, and the
+    /// second grab would park on the M14f duplicate hold for ever. The
+    /// first synced copy wins, so callers keep `synced` in configured
+    /// source order ([`order_by_sources`]).
+    #[test]
+    fn two_sources_with_one_title_watch_it_once() {
+        let a = ListSource {
+            id: 1,
+            ..src("rss")
+        };
+        let b = ListSource {
+            id: 2,
+            ..src("rss")
+        };
+        let bear = entry("tv", "The Bear", None);
+        let synced = vec![
+            SyncedItem {
+                src: 1,
+                item: to_watch_item(&a, &bear),
+            },
+            SyncedItem {
+                src: 2,
+                item: to_watch_item(&b, &bear),
+            },
+        ];
+        assert_ne!(synced[0].item.id, synced[1].item.id);
+        let out = union_watchlist(&[], &synced);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].id, synced[0].item.id, "the first source wins");
+    }
+
+    /// The stable order that makes "the first source wins" mean the same
+    /// source on every pass, whichever source synced last.
+    #[test]
+    fn synced_items_order_by_configured_source_position() {
+        let a = ListSource {
+            id: 1,
+            ..src("rss")
+        };
+        let b = ListSource {
+            id: 2,
+            ..src("rss")
+        };
+        let mk = |s: &ListSource, t: &str| SyncedItem {
+            src: s.id,
+            item: to_watch_item(s, &entry("tv", t, None)),
+        };
+        let mut items = vec![mk(&b, "x"), mk(&a, "y"), mk(&b, "z"), mk(&a, "w")];
+        order_by_sources(&mut items, &[a.clone(), b.clone()]);
+        let got: Vec<(u64, &str)> = items
+            .iter()
+            .map(|i| (i.src, i.item.title.as_str()))
+            .collect();
+        // Stable within a source: each source keeps its own order.
+        assert_eq!(got, vec![(1, "y"), (1, "w"), (2, "x"), (2, "z")]);
     }
 }

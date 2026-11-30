@@ -32,7 +32,7 @@
 //! read-back and the no-IFSC whole-file check always keep full MD5.
 
 use crate::sync::{MutexExt, RwLockExt};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -194,11 +194,11 @@ impl VerifyGate {
     // release - within 100 ms - `offset < cached` short-circuits and
     // that buffer never consults the gate again. A slot whose binding
     // was dropped in stream may still REBIND on a later article
-    // (`rejudge_binding`'s failure branch says so, and `try_match`
-    // re-engages from zero), so clearing the cell would leave the
-    // rebound slot's reader permanently ungated: verification then
-    // finds Bad blocks, and the mapped repair rewrites bytes the chase
-    // already consumed - the `"repair rewrote chased bytes"` demote
+    // (`rejudge_binding`'s failure branch says so), so clearing the
+    // cell would leave the rebound slot's reader permanently ungated:
+    // verification then finds Bad blocks, and the mapped repair
+    // rewrites bytes the chase already consumed - the
+    // `"repair rewrote chased bytes"` demote
     // this gate exists to make structurally unreachable.
     //
     // So a stale finite cell is left standing until finish, where
@@ -207,6 +207,20 @@ impl VerifyGate {
     // waiting is bounded and is the one-pass extraction of that chase
     // group, not correctness; the cost of releasing early is silent
     // corruption.
+    //
+    // NOTHING LOWERS A CELL EITHER, and this note said otherwise until
+    // the 30 Nov 2026 sweep (A10): it read "`try_match` re-engages from
+    // zero", and no code ever did. `engage` writes only into a `None`
+    // cell and `advance` drops any value below the current one, so a
+    // REBOUND slot keeps the dropped binding's mark, and the new
+    // binding's publishes are dropped until they pass it. The same holds
+    // across `LiveVerifier::force_readback`, which resets the verdicts,
+    // the vouch bitmap and the prefix digest but leaves this cell where
+    // it stood; its own body says why that is not an over-report anyone
+    // acts on. What keeps the rebound case bounded is the frontier latch
+    // above (a reader already holds whatever limit it saw, lowered cell
+    // or not) and the `"repair rewrote chased bytes"` forfeit behind it,
+    // not a reset that does not exist.
 
     /// Monotonic advance (a lower value than the current one is a stale
     /// racer and is dropped).
@@ -1630,19 +1644,9 @@ impl LiveVerifier {
                 continue;
             };
             let tbs = set.block_size.max(1);
-            let mut touched: HashSet<u64> = HashSet::new();
-            for &b in bad {
-                let start = (b as u64).saturating_mul(obs);
-                let end = start.saturating_add(obs).min(t.length);
-                if start >= end {
-                    continue;
-                }
-                for k in (start / tbs)..=((end - 1) / tbs) {
-                    touched.insert(k);
-                }
-            }
-            if !touched.is_empty() {
-                out.push((si, touched.len()));
+            let touched = twin_blocks_touched(bad, obs, tbs, t.length);
+            if touched > 0 {
+                out.push((si, usize::try_from(touched).unwrap_or(usize::MAX)));
             }
         }
         out
@@ -2047,9 +2051,19 @@ impl LiveVerifier {
         // decoder-fresh span carries one, only a CRC-only claim can use
         // one (MD5 needs the bytes), and only an UNTRIMMED span may - a
         // clamped article's CRC covers bytes the blocks do not.
+        //
+        // B021 (18 Nov 2026 sweep): and only while the article covers a
+        // handful of blocks. The `needed` closure and `piece` below are
+        // linear scans inside a loop over the article's blocks, so the
+        // reuse cost is quadratic in blocks-per-article - which is wire
+        // data (slice size 4 with IFSC present is accepted), and a
+        // 700 KB article at 4-byte blocks cost ~10^10 comparisons of
+        // decode-thread CPU. The saving is at most one block per article,
+        // which past this many blocks is noise anyway.
         let reuse = article_crc
             .filter(|_| !self.no_reuse.load(std::sync::atomic::Ordering::Relaxed))
             .filter(|_| src == Src::Fresh && crc_claims && len == raw_len)
+            .filter(|_| full.len() <= CRC_REUSE_MAX_BLOCKS)
             .and_then(|acrc| {
                 article_piece_crcs(data, &span, bs64, file.length, acrc, |bi| {
                     full.contains(&bi) || crc_jobs.iter().any(|j| j.0 == bi)
@@ -2408,6 +2422,32 @@ impl LiveVerifier {
         // time, so only disk can say what is under that offset now. It
         // restarts from zero as the read-back re-earns the frontier.
         self.prefix.void(slot);
+        // THE §94 B GATE CELL IS NOT RETRACTED, and that is a measured
+        // choice rather than an oversight (sweep 30 Nov 2026, A10). It
+        // stays at whatever the in-stream claims published - `u64::MAX`
+        // for a slot that verified whole - and the read-back's own
+        // publish cannot lower it (`VerifyGate::advance` is monotonic),
+        // so from here it over-reports for this slot. Nothing acts on
+        // that over-report, which is why it is left alone:
+        //  - the chase readers (`SlotGate`, the routed child's gate, and
+        //    the drop-behind trim's `engaged_mark >= cut`) only ever ask
+        //    about a slot with a live chase, and every way a slot reaches
+        //    this function with a chase forfeits that chase IN STREAM
+        //    first - the N-UNP-09 `article_conflict` latch that makes
+        //    `slot_had_rewrite` true for a chased slot is set only beside
+        //    a `chase_forfeit` / fallback (extract/chase.rs, sevenz.rs);
+        //  - the §296 early publish (`verify_mark == Some(u64::MAX)` in
+        //    the daemon's earlyfile.rs) runs only while the job is
+        //    Downloading and skips mapped and chased slots, and the mark
+        //    can only reach `u64::MAX` in stream, so any copy it takes
+        //    of an overwritten file was takeable before this ran; its
+        //    reconcile, not this cell, is what discards that copy once
+        //    settle repairs the file.
+        // A retraction would also be invisible to a reader that already
+        // read the old limit, since the frontier latches it with
+        // `fetch_max`. If a reader of this cell that outlives settle is
+        // ever added, retract here (an engaged cell back to `Some(0)`,
+        // waiters notified) rather than trusting the cell.
     }
 
     /// [`prefix::PrefixTable::void`] reached from the binding module,
@@ -2904,6 +2944,10 @@ impl LiveVerifier {
     }
 }
 
+/// Most blocks one article may cover and still take verified-CRC reuse
+/// (B021, at the reuse site in `on_data_inner`).
+const CRC_REUSE_MAX_BLOCKS: usize = 64;
+
 /// One verified article's CRC32 spent on the PAR2 blocks it covers.
 ///
 /// `span` is the article's bytes in file coordinates, `data` those bytes,
@@ -3275,6 +3319,46 @@ mod slotstate;
 // own file for the reason `live/blockcheck.rs` is: one subject per file.
 #[path = "live/prefix.rs"]
 mod prefix;
+
+/// How many DISTINCT blocks of a twin set's grid (`tbs` bytes each, over
+/// a `length`-byte file) the owner's `bad` blocks (`obs` bytes each)
+/// touch: [`LiveVerifier::slot_twin_damage`]'s count.
+///
+/// Arithmetic over merged intervals, never one entry per twin block:
+/// `tbs` is the twin set's wire-declared slice size (any non-zero
+/// multiple of 4) and `obs` the owner's (up to 256 MiB), so the old
+/// per-block `HashSet` cost `bad * obs / tbs` - a ratio the poster
+/// controls outright, and a ~300-byte extra .par2 naming one member at
+/// slice size 4 turned ordinary damage into an OOM at settle (B017,
+/// 18 Nov 2026 sweep). This is O(bad log bad) whatever that ratio is.
+fn twin_blocks_touched(bad: &[usize], obs: u64, tbs: u64, length: u64) -> u64 {
+    let tbs = tbs.max(1);
+    let mut spans: Vec<(u64, u64)> = bad
+        .iter()
+        .filter_map(|&b| {
+            let start = (b as u64).saturating_mul(obs);
+            let end = start.saturating_add(obs).min(length);
+            (start < end).then(|| (start / tbs, (end - 1) / tbs))
+        })
+        .collect();
+    spans.sort_unstable();
+    let mut total = 0u64;
+    let mut cur: Option<(u64, u64)> = None;
+    for (lo, hi) in spans {
+        cur = match cur {
+            Some((clo, chi)) if lo <= chi.saturating_add(1) => Some((clo, chi.max(hi))),
+            Some((clo, chi)) => {
+                total += chi - clo + 1;
+                Some((lo, hi))
+            }
+            None => Some((lo, hi)),
+        };
+    }
+    if let Some((clo, chi)) = cur {
+        total += chi - clo + 1;
+    }
+    total
+}
 
 #[cfg(test)]
 #[path = "live/prefix_tests.rs"]

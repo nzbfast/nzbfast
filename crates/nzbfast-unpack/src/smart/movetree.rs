@@ -561,7 +561,7 @@ pub(super) fn staged_move(
     // download should not have to wait behind an idle-class unlink queue.
     let bg = BackgroundIo::engage();
     let mut copied = std::collections::HashSet::new();
-    if let Err(e) = copy_tree_into_paced(src, staging, &mut copied, pace).and_then(|()| {
+    if let Err(e) = copy_tree_into_paced(src, staging, &mut copied, pace, true).and_then(|()| {
         drop(bg);
         publish_staged(staging, dst)
     }) {
@@ -691,17 +691,30 @@ pub fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
         &nzbkit::disk::resolve_out_root(dst),
         &mut std::collections::HashSet::new(),
         None,
+        false,
     )
 }
 
 /// [`copy_tree`], recording every SOURCE file it actually reproduced in
 /// `copied`. The record is what lets [`drain_copied`] delete exactly what
 /// was copied and nothing that arrived later.
+///
+/// `fresh` is the staging contract: `dst` is a directory this process
+/// just minted, so a leaf that is ALREADY there can only be another
+/// source file that folds to the same name on the destination volume -
+/// `Movie.mkv` and `movie.mkv` from a case-sensitive download folder
+/// meeting a case-insensitive share. Opening that leaf to truncate it
+/// overwrote the first copy with the second, and the drain then deleted
+/// BOTH sources (EE-12). So a fresh copy reserves its name with
+/// `create_new` and takes the next free one on a collision, the way
+/// [`move_tree`]'s own fallback does. `copy_tree`'s merge into a real
+/// folder keeps its overwrite contract and passes `false`.
 pub(super) fn copy_tree_into_paced(
     src: &Path,
     dst: &Path,
     copied: &mut std::collections::HashSet<PathBuf>,
     pace: Option<&PaceFn<'_>>,
+    fresh: bool,
 ) -> std::io::Result<()> {
     std::fs::create_dir_all(dst).map_err(|e| err_at("create dir", dst, e))?;
     for entry in std::fs::read_dir(src).map_err(|e| err_at("read dir", src, e))? {
@@ -723,8 +736,9 @@ pub(super) fn copy_tree_into_paced(
             // relocate, the spool migration - and not only with a
             // staging directory this process minted.
             bind_dst_dir(&to)?;
-            copy_tree_into_paced(&from, &to, copied, pace)?;
+            copy_tree_into_paced(&from, &to, copied, pace, fresh)?;
         } else if is_real_file(&from) {
+            let to = if fresh { reserve_free_name(&to)? } else { to };
             copy_verified_paced(&from, &to, pace)?;
             sync_written_file(&to)?;
             copied.insert(from);

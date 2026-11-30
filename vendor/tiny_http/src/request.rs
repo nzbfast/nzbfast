@@ -9,9 +9,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
-use crate::util::{DeadlineReader, DeadlineWriter, DesyncGuard, EqualReader, FusedReader};
+use crate::util::{
+    ChunkedDecoder, DeadlineReader, DeadlineWriter, DesyncGuard, EqualReader, FusedReader,
+};
 use crate::{HTTPVersion, Header, Method, Response, ServerLimits, StatusCode};
-use chunked_transfer::Decoder;
 
 /// nzbfast patches 10 and 11 (see VENDORING.md): what a socket-backed request
 /// may cost, and where it reports having desynchronised its connection.
@@ -20,6 +21,8 @@ use chunked_transfer::Decoder;
 pub(crate) struct ConnectionGuards {
     pub limits: Arc<ServerLimits>,
     pub desynced: Arc<AtomicBool>,
+    /// nzbfast patch 15: see `ClientConnection::drain_socket`.
+    pub drain_socket: Option<Arc<crate::connection::Connection>>,
 }
 
 /// Represents an HTTP request made by a client.
@@ -85,6 +88,16 @@ pub struct Request {
 
     // If Some, a message must be sent after responding
     notify_when_responded: Option<Sender<()>>,
+
+    // nzbfast patch 15 (see VENDORING.md): the connection's desync flag, so a
+    // request dropped with its `100 Continue` never sent can close the
+    // connection instead of waiting on a body the client was told to hold.
+    desynced: Option<Arc<AtomicBool>>,
+
+    // nzbfast patch 21 (see VENDORING.md): the whole body is already in memory
+    // (or there is none), read while the request was parsed - so reading it
+    // cannot block the thread that handles the request.
+    body_buffered: bool,
 }
 
 struct NotifyOnDrop<R> {
@@ -167,6 +180,18 @@ where
     R: Read + Send + 'static,
     W: Write + Send + 'static,
 {
+    // nzbfast patch 19 (see VENDORING.md): more than one Transfer-Encoding
+    // header is refused. Upstream read the first, while a front end combines
+    // them into one list (RFC 9110 5.3) - `chunked` then `identity` is
+    // chunked here and "final coding is not chunked" there.
+    if headers
+        .iter()
+        .filter(|h: &&Header| h.field.equiv("Transfer-Encoding"))
+        .count()
+        > 1
+    {
+        return Err(RequestCreationError::BadFraming);
+    }
     // finding the transfer-encoding header
     let transfer_encoding = headers
         .iter()
@@ -268,9 +293,15 @@ where
                 // collapsing them, so only a DISAGREEMENT is refused:
                 // refusing the rest would be over-tightening against
                 // middleboxes that duplicate headers harmlessly.
+                // A repeat is held to the same 1*DIGIT grammar as the
+                // first: `usize::from_str` takes a leading '+', so
+                // `Content-Length: 44` then `Content-Length: +44` agreed
+                // here while a strict front end refuses the second.
                 for other in lengths {
-                    match other.value.as_str().parse::<usize>() {
-                        Ok(n) if n == len => {}
+                    let raw = other.value.as_str();
+                    let digits_only = !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit());
+                    match raw.parse::<usize>() {
+                        Ok(n) if digits_only && n == len => {}
                         _ => return Err(RequestCreationError::BadFraming),
                     }
                 }
@@ -280,16 +311,22 @@ where
     };
 
     // true if the client sent a `Expect: 100-continue` header
+    //
+    // nzbfast patch 19: EVERY Expect header is judged, not the first - an
+    // expectation this server cannot meet is a 417 wherever it sits.
     let expects_continue = {
-        match headers
+        let mut any = false;
+        for v in headers
             .iter()
-            .find(|h: &&Header| h.field.equiv("Expect"))
+            .filter(|h: &&Header| h.field.equiv("Expect"))
             .map(|h| h.value.as_str())
         {
-            None => false,
-            Some(v) if v.eq_ignore_ascii_case("100-continue") => true,
-            _ => return Err(RequestCreationError::ExpectationFailed),
+            if !v.eq_ignore_ascii_case("100-continue") {
+                return Err(RequestCreationError::ExpectationFailed);
+            }
+            any = true;
         }
+        any
     };
 
     // true if the client sent a `Connection: upgrade` header
@@ -339,10 +376,20 @@ where
 
     // we wrap `source_data` around a reading whose nature depends on the transfer-encoding and
     // content-length headers
-    let reader = if connection_upgrade {
-        // if we have a `Connection: upgrade`, always keeping the whole reader
-        Box::new(source_data) as Box<dyn Read + Send + 'static>
-    } else if let Some(content_length) = content_length {
+    // nzbfast patch 19 (see VENDORING.md): a body with a Content-Length or a
+    // Transfer-Encoding is framed by it whatever `Connection` says. Upstream
+    // tested `upgrade` FIRST and handed such a body the whole socket, so a
+    // `curl --http2` POST (`Connection: Upgrade, HTTP2-Settings`) to a server
+    // that never upgrades read until EOF - a 30 s stall - or fed raw chunk
+    // framing to the handler. Only a bodiless upgrade request keeps the raw
+    // socket.
+    // nzbfast patch 21: which of the shapes below leaves nothing on the wire
+    // for the handler to wait on. Kept beside them so it cannot drift.
+    let body_buffered = match content_length {
+        Some(n) => n == 0 || (n <= 1024 && !expects_continue),
+        None => transfer_encoding.is_none() && !connection_upgrade,
+    };
+    let reader = if let Some(content_length) = content_length {
         if content_length == 0 {
             Box::new(io::empty()) as Box<dyn Read + Send + 'static>
         } else if content_length <= 1024 && !expects_continue {
@@ -374,11 +421,24 @@ where
             // as well as time, and have a body that stops short of its declared
             // end close the connection rather than desynchronise it.
             let data_reader = match &guards {
-                Some(g) => data_reader.with_connection_guard(
-                    g.limits.max_drain,
-                    g.limits.max_drain_time,
-                    g.desynced.clone(),
-                ),
+                Some(g) => {
+                    let r = data_reader.with_connection_guard(
+                        g.limits.max_drain,
+                        g.limits.max_drain_time,
+                        g.desynced.clone(),
+                    );
+                    // nzbfast patch 15: the drain's time bound is only real if
+                    // no single read can outlast it, and the socket's own
+                    // timeout is 30 s. `None` puts the shipped timeout back.
+                    match g.drain_socket.clone() {
+                        Some(sock) => r.with_read_timeout(Arc::new(move |t| {
+                            let _ = sock.set_read_timeout(Some(
+                                t.unwrap_or(crate::connection::SOCKET_TIMEOUT),
+                            ));
+                        })),
+                        None => r,
+                    }
+                }
                 None => data_reader,
             };
             Box::new(FusedReader::new(data_reader)) as Box<dyn Read + Send + 'static>
@@ -386,7 +446,10 @@ where
     } else if transfer_encoding.is_some() {
         // if a transfer-encoding was specified, then "chunked" is ALWAYS applied
         // over the message (RFC2616 #3.6)
-        let decoded = FusedReader::new(Decoder::new(source_data));
+        // nzbfast patch 24 (see VENDORING.md): our own decoder, which caps the
+        // chunk-size line and the trailer section; `chunked_transfer`'s grew a
+        // `Vec` without limit while reading one, below every decoded-byte cap.
+        let decoded = FusedReader::new(ChunkedDecoder::new(source_data));
         // nzbfast patch 11: a chunked body nobody decodes to the terminating
         // chunk - a 404 on a chunked POST, say - leaves undecoded bytes on the
         // wire. There is no length to drain against here, so the only safe
@@ -398,6 +461,10 @@ where
             }
             None => Box::new(decoded) as Box<dyn Read + Send + 'static>,
         }
+    } else if connection_upgrade {
+        // if we have a `Connection: upgrade` and no framed body, keeping the
+        // whole reader (patch 19 moved this below the framed shapes)
+        Box::new(source_data) as Box<dyn Read + Send + 'static>
     } else {
         // if we have neither a Content-Length nor a Transfer-Encoding,
         // assuming that we have no data
@@ -417,6 +484,8 @@ where
         body_length: content_length,
         must_send_continue: expects_continue,
         notify_when_responded: None,
+        desynced: guards.as_ref().map(|g| g.desynced.clone()),
+        body_buffered,
     })
 }
 
@@ -457,6 +526,15 @@ impl Request {
     #[inline]
     pub fn body_length(&self) -> Option<usize> {
         self.body_length
+    }
+
+    /// nzbfast patch 21: is the whole body already in memory, so that reading
+    /// it cannot wait on the client? True for no body, an empty one, and a
+    /// `Content-Length` of at most 1024 bytes without `Expect: 100-continue`,
+    /// which `new_request` reads while parsing - on the connection's own
+    /// thread, before the request reaches a handler.
+    pub fn body_is_buffered(&self) -> bool {
+        self.body_buffered
     }
 
     /// Returns the address of the client that sent this request.
@@ -628,15 +706,36 @@ impl Request {
 
         let do_not_send_body = self.method == Method::Head;
 
-        Self::ignore_client_closing_errors(response.raw_print(
+        // nzbfast patch 17 (see VENDORING.md): an HTTP/1.0 body of unknown
+        // length is delimited by closing the connection, so it must not be
+        // reused afterwards.
+        let close_delimited = self.http_version <= (1, 0)
+            && response.data_length().is_none()
+            && !do_not_send_body
+            && !matches!(response.status_code().0, 100..=199 | 204 | 304);
+
+        let printed = response.raw_print(
             writer.by_ref(),
             self.http_version.clone(),
             &self.headers,
             do_not_send_body,
             None,
-        ))?;
-
-        Self::ignore_client_closing_errors(writer.flush())
+        );
+        let result = printed.and_then(|()| writer.flush());
+        // nzbfast patch 18 (see VENDORING.md): ANY failure while writing the
+        // response leaves the connection somewhere other than the start of the
+        // next response - a body cut short of its Content-Length, or a chunked
+        // body with no terminator - so it closes. Decided before the errors
+        // are filtered below: `ConnectionAborted` is also what a server-side
+        // reader raises when a live file is revoked for repair, and mistaking
+        // that for the client leaving kept the socket alive with the rest of
+        // the body owed.
+        if close_delimited || result.is_err() {
+            if let Some(flag) = &self.desynced {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        Self::ignore_client_closing_errors(result)
     }
 
     fn ignore_client_closing_errors(result: io::Result<()>) -> io::Result<()> {
@@ -667,6 +766,17 @@ impl fmt::Debug for Request {
 
 impl Drop for Request {
     fn drop(&mut self) {
+        // nzbfast patch 15 (see VENDORING.md): the client asked
+        // `Expect: 100-continue` and was never told to go on, so it is holding
+        // its body (or will send it after its own timer, which is not something
+        // to wait for). Draining would block the worker on bytes that may never
+        // come; close the connection instead. Set before the fields drop, so the
+        // body reader's drain sees it and skips.
+        if self.must_send_continue && self.body_length != Some(0) {
+            if let Some(flag) = &self.desynced {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
         if self.response_writer.is_some() {
             let response = Response::empty(500);
             let _ = self.respond_impl(response); // ignoring any potential error

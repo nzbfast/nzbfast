@@ -120,8 +120,8 @@ public sealed partial class ProgressSheet : ContentDialog
                 : Visibility.Collapsed;
             PauseButton.IsEnabled = _vm.CanPause;
             ToolTipService.SetToolTip(PauseButton, _vm.PauseUnavailableReason);
-            CancelButton.Visibility = _vm.IsActive ? Visibility.Visible : Visibility.Collapsed;
-            CloseButton.Visibility = _vm.IsActive ? Visibility.Collapsed : Visibility.Visible;
+            CancelButton.Visibility = _vm.CanCancel ? Visibility.Visible : Visibility.Collapsed;
+            CloseButton.Visibility = _vm.CanCancel ? Visibility.Collapsed : Visibility.Visible;
 
             // The log scrolls to the bottom as lines arrive, which is what a
             // transcript is for. UpdateLayout first: without it the extent is
@@ -132,7 +132,7 @@ public sealed partial class ProgressSheet : ContentDialog
             // A job that has settled has nothing left to stop, so the open
             // confirmation goes away by itself rather than sitting there offering
             // to cancel something that already finished.
-            if (!_vm.IsActive)
+            if (!_vm.CanCancel)
             {
                 ConfirmBar.IsOpen = false;
             }

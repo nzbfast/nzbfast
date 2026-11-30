@@ -43,12 +43,21 @@ pub fn os_open(path: &std::path::Path) -> bool {
     // the paragraph above is why it is not `cmd /C start`.
     #[cfg(windows)]
     let mut cmd = std::process::Command::new("explorer");
-    let opened = cmd
+    let child = cmd
         .arg(path)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn()
-        .is_ok();
+        .spawn();
+    let opened = child.is_ok();
+    // Reaped, on a thread of its own: `open` and `xdg-open` exit as soon
+    // as they have handed the path on, and a dropped `Child` is never
+    // waited for on unix, so every click left a zombie for the life of
+    // the daemon (Gemini 4 sweep 10 Nov 2026, DT-18).
+    if let Ok(mut c) = child {
+        std::thread::spawn(move || {
+            let _ = c.wait();
+        });
+    }
     // On Windows that window opens BEHIND the browser the user clicked
     // in, and only a foreground-lock bypass gets it in front (TODO 204,
     // `winfront`). Folders only: the other caller here plays a media

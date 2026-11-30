@@ -470,6 +470,19 @@ impl Server {
                         // squeeze killed HTTP permanently. Drop just this
                         // connection and keep listening; the pressure that
                         // caused it is transient by nature.
+                        // nzbfast patch 15 (see VENDORING.md): a handle on the
+                        // socket for the drop-drain's timeout clamp. Plain
+                        // connections only (a TLS read can need several socket
+                        // reads per call, so a clamp there bounds nothing).
+                        // Patch 22: a SHARE of the accepted handle, which the
+                        // split below keeps as the read half - a dup here was a
+                        // different handle on Windows and the clamp never
+                        // reached the read.
+                        let drain_socket = match ssl {
+                            None => Some(Arc::new(sock.share())),
+                            #[allow(unreachable_patterns)]
+                            _ => None,
+                        };
                         let split = match ssl {
                             None => RefinedTcpStream::new(sock),
                             #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
@@ -498,6 +511,7 @@ impl Server {
                             write_closable,
                             read_closable,
                             inside_limits.clone(),
+                            drain_socket,
                         ))
                     }
                     Err(e) => Err(e),
@@ -533,9 +547,19 @@ impl Server {
                                 // satisfied rather than something later requests
                                 // queue up behind. Players keep their keep-alive
                                 // connection for follow-up range requests.
-                                let (sender, receiver) = mpsc::channel();
                                 for rq in client {
-                                    messages.push(rq.with_notify_sender(sender.clone()).into());
+                                    // nzbfast patch 23 (see VENDORING.md): one
+                                    // channel PER REQUEST, and the request holds
+                                    // its only sender. With one channel for the
+                                    // connection this thread kept the original
+                                    // sender, so `recv` could never see Err: a
+                                    // panic inside `respond` after the writer was
+                                    // taken dropped the request without
+                                    // signalling, and this thread then waited
+                                    // forever, holding its socket and a slot
+                                    // under the connection ceiling.
+                                    let (sender, receiver) = mpsc::channel();
+                                    messages.push(rq.with_notify_sender(sender).into());
                                     // Err means the request was dropped without
                                     // ever signalling, so no notification is
                                     // coming: stop parsing this connection
@@ -704,8 +728,18 @@ impl Drop for Server {
             #[cfg(unix)]
             ListenAddr::Unix(addr) => {
                 // TODO: use connect_addr when its stabilized.
-                let path = addr.as_pathname().unwrap();
-                std::os::unix::net::UnixStream::connect(path).map(Connection::from)
+                // nzbfast patch 16 (see VENDORING.md): an unnamed or abstract
+                // socket has no path, and `unwrap` here panicked inside `Drop`.
+                // There is nothing to connect to, so nothing to unblock with.
+                match addr.as_pathname() {
+                    Some(path) => {
+                        std::os::unix::net::UnixStream::connect(path).map(Connection::from)
+                    }
+                    None => Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "unnamed unix socket",
+                    )),
+                }
             }
         };
         if let Ok(stream) = maybe_stream {

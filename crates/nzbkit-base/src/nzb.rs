@@ -156,7 +156,29 @@ pub mod limits {
     /// 410 MB, so the per-field caps do not bound the document on their
     /// own. 64 MiB is 54x the largest real fixture's whole file.
     pub const MAX_TEXT_BYTES: usize = 64 << 20;
+    /// Most `<group>` elements in one `<file>`, counting the dropped
+    /// ones. B019 (18 Nov 2026 sweep): `MAX_TEXT_BYTES` charges a group
+    /// its payload bytes only, so a one-byte group cost one byte of
+    /// budget and ~30 of residency, and 16.7 million `<group>a</group>`
+    /// in one 256 MiB body built a ~400 MB vector under the text cap.
+    /// NOT measured on the field corpus the ceilings above were: a real
+    /// cross-post names a handful of groups, and this is set three
+    /// orders of magnitude above that rather than sized off a census.
+    pub const MAX_GROUPS_PER_FILE: usize = 1_000;
+    /// Most `<meta>` elements in the document, counting the dropped
+    /// ones: the same channel as [`MAX_GROUPS_PER_FILE`] at two strings
+    /// an entry. Also not a corpus figure - real documents carry a few
+    /// (title, password, category, tags).
+    pub const MAX_META: usize = 1_000;
 }
+
+/// What one retained `<group>` or `<meta>` string costs beyond its
+/// payload bytes, charged into [`limits::MAX_TEXT_BYTES`] (B019, 18 Nov
+/// 2026 sweep): the `String` header. With it the text budget bounds the
+/// residency of those two channels across the WHOLE document, which the
+/// per-file group count and the per-document meta count do not on their
+/// own.
+const ENTRY_OVERHEAD: usize = std::mem::size_of::<String>();
 
 /// XML 1.0 production 3 `S`: space, tab, CR, LF - and nothing else.
 ///
@@ -822,6 +844,10 @@ impl Nzb {
         // since a refusal allocates nothing and must not be the way
         // past the ceiling.
         let mut declared_segments: usize = 0;
+        // B019: the two channels whose entries cost more residency than
+        // the text budget charges them. Per file and per document.
+        let mut declared_groups: usize = 0;
+        let mut declared_meta: usize = 0;
         let mut text_bytes: usize = 0;
         let mut over = Over::default();
         let mut buf = Vec::new();
@@ -874,6 +900,7 @@ impl Nzb {
                             if files.len() >= limits::MAX_FILES {
                                 return Err(NzbError::TooLarge("file count", limits::MAX_FILES));
                             }
+                            declared_groups = 0;
                             let mut f = file_attrs(e)?;
                             text_bytes = text_bytes
                                 .saturating_add(f.subject.len())
@@ -895,13 +922,32 @@ impl Nzb {
                                 cur_file = Some(f);
                             }
                         }
-                        Ctx::Group if !empty => {
-                            cur_group = Some(String::new());
-                            over.group = false;
+                        // B019: counted at the START, in both spellings
+                        // and whether or not the entry is later kept, so
+                        // neither a self-closing nor a refused element is
+                        // the way past the ceiling (the segment rule).
+                        Ctx::Group => {
+                            declared_groups += 1;
+                            if declared_groups > limits::MAX_GROUPS_PER_FILE {
+                                return Err(NzbError::TooLarge(
+                                    "group count",
+                                    limits::MAX_GROUPS_PER_FILE,
+                                ));
+                            }
+                            if !empty {
+                                cur_group = Some(String::new());
+                                over.group = false;
+                            }
                         }
-                        Ctx::Meta if !empty => {
-                            cur_meta = Some((meta_type(e)?, String::new()));
-                            over.meta = false;
+                        Ctx::Meta => {
+                            declared_meta += 1;
+                            if declared_meta > limits::MAX_META {
+                                return Err(NzbError::TooLarge("meta count", limits::MAX_META));
+                            }
+                            if !empty {
+                                cur_meta = Some((meta_type(e)?, String::new()));
+                                over.meta = false;
+                            }
                         }
                         Ctx::Segment => {
                             // N6-09: counted in BOTH spellings, and the
@@ -1103,7 +1149,14 @@ impl Nzb {
                                     && g.len() <= limits::MAX_WIRE_TOKEN
                                     && is_wire_safe(g)
                                 {
-                                    text_bytes = text_bytes.saturating_add(g.len());
+                                    // B019: what the entry RESIDES in, not just
+                                    // its payload - a one-byte group costs a
+                                    // String header too, and the per-file count
+                                    // alone left the document total unbounded
+                                    // (16,700 files of 1,000 groups each).
+                                    text_bytes = text_bytes
+                                        .saturating_add(g.len())
+                                        .saturating_add(ENTRY_OVERHEAD);
                                     if text_bytes > limits::MAX_TEXT_BYTES {
                                         return Err(NzbError::TooLarge(
                                             "total text",
@@ -1137,7 +1190,9 @@ impl Nzb {
                                 // PREFIX. Dropped rather than retained:
                                 // half a password is a wrong password.
                                 if !over && !ty.is_empty() && !val.is_empty() {
-                                    text_bytes = text_bytes.saturating_add(ty.len() + val.len());
+                                    text_bytes = text_bytes
+                                        .saturating_add(ty.len() + val.len())
+                                        .saturating_add(2 * ENTRY_OVERHEAD);
                                     if text_bytes > limits::MAX_TEXT_BYTES {
                                         return Err(NzbError::TooLarge(
                                             "total text",
@@ -1224,6 +1279,20 @@ impl Nzb {
             .iter()
             .find(|(t, v)| t == "password" && !v.is_empty())
             .map(|(_, v)| v.as_str())
+    }
+
+    /// The group a reader session selects when a server answers a BODY
+    /// with `412 no newsgroup selected`: the first group of the first
+    /// file that names one, in document order (TODO 358 item 12). One
+    /// rule for every caller that fetches an NZB's articles - the
+    /// downloader and postfast's `--verify` read-back both take it from
+    /// here, so the two can never select different groups.
+    pub fn first_group(&self) -> Option<&str> {
+        self.files
+            .iter()
+            .flat_map(|f| f.groups.first())
+            .next()
+            .map(String::as_str)
     }
 
     /// Total encoded bytes across all files (what a naive client downloads).

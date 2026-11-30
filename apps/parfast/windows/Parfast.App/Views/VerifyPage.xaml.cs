@@ -19,6 +19,14 @@ public sealed partial class VerifyPage : UserControl
 {
     private ShellViewModel? _shell;
 
+    // Guards the option handlers while SyncOptions writes the controls, as on
+    // every other page. Without it, setting OptPurge.IsChecked raises Checked
+    // synchronously, OnOptionChanged reads the sibling boxes before they are
+    // filled and writes their default false back into the view model - which
+    // turned a saved Keep damaged copies = on into keep_damaged: false on
+    // every repair, deleting the .1 backups (N-APP-07, F05).
+    private bool _syncing;
+
     public VerifyPage() => InitializeComponent();
 
     private VerifyViewModel Vm => _shell!.Verify;
@@ -103,7 +111,7 @@ public sealed partial class VerifyPage : UserControl
 
         Verdict.Text = Vm.StatusText;
         Verdict.Tone = Vm.StatusTone;
-        Verdict.IsBusy = Vm.IsBusy;
+        Verdict.IsBusy = Vm.IsWorking;
 
         Map.Model = Vm.Map;
         Map.RecoveryAvailable = Vm.Survey?.RecoveryAvailable ?? 0;
@@ -164,22 +172,35 @@ public sealed partial class VerifyPage : UserControl
 
     private void SyncOptions()
     {
-        var options = Vm.Options;
-        OptPurge.IsChecked = options.Purge;
-        OptKeepDamaged.IsChecked = options.KeepDamaged;
-        OptRenameOnly.IsChecked = options.RenameOnly;
-        OptDataSkipping.IsChecked = options.DataSkipping;
-        OptSkipLeaway.Value = options.SkipLeaway;
-        OptFastSolver.IsChecked = options.FastSolver;
-        OptThreads.Value = options.Threads ?? 0;
+        if (_syncing)
+        {
+            return;
+        }
 
-        // A control whose capability the core says is false is HIDDEN, not
-        // disabled (plan 4.5). A greyed switch invites the user to wonder what
-        // would enable it; an absent one says the engine does not do that.
-        OptSkipRow.Visibility = options.ShowDataSkipping ? Visibility.Visible : Visibility.Collapsed;
-        OptFastSolver.Visibility = options.ShowFastSolver ? Visibility.Visible : Visibility.Collapsed;
+        _syncing = true;
+        try
+        {
+            var options = Vm.Options;
+            OptPurge.IsChecked = options.Purge;
+            OptKeepDamaged.IsChecked = options.KeepDamaged;
+            OptRenameOnly.IsChecked = options.RenameOnly;
+            OptDataSkipping.IsChecked = options.DataSkipping;
+            OptSkipLeaway.Value = options.SkipLeaway;
+            OptFastSolver.IsChecked = options.FastSolver;
+            OptThreads.Value = options.Threads ?? 0;
 
-        ExtraDirList.ItemsSource = Vm.ExtraDirs;
+            // A control whose capability the core says is false is HIDDEN, not
+            // disabled (plan 4.5). A greyed switch invites the user to wonder what
+            // would enable it; an absent one says the engine does not do that.
+            OptSkipRow.Visibility = options.ShowDataSkipping ? Visibility.Visible : Visibility.Collapsed;
+            OptFastSolver.Visibility = options.ShowFastSolver ? Visibility.Visible : Visibility.Collapsed;
+
+            ExtraDirList.ItemsSource = Vm.ExtraDirs;
+        }
+        finally
+        {
+            _syncing = false;
+        }
     }
 
     private void OnProblemsOnlyToggled(object sender, RoutedEventArgs e) =>
@@ -187,6 +208,11 @@ public sealed partial class VerifyPage : UserControl
 
     private void OnOptionChanged(object sender, RoutedEventArgs e)
     {
+        if (_syncing)
+        {
+            return;
+        }
+
         var options = Vm.Options;
         options.Purge = OptPurge.IsChecked == true;
         options.KeepDamaged = OptKeepDamaged.IsChecked == true;
@@ -198,21 +224,31 @@ public sealed partial class VerifyPage : UserControl
 
     private void OnLeawayChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
     {
-        if (!double.IsNaN(args.NewValue))
+        if (!_syncing && !double.IsNaN(args.NewValue))
         {
             Vm.Options.SkipLeaway = (int)args.NewValue;
         }
     }
 
-    private void OnThreadsChanged(NumberBox sender, NumberBoxValueChangedEventArgs args) =>
-        Vm.Options.Threads = double.IsNaN(args.NewValue) || args.NewValue <= 0 ? null : (int)args.NewValue;
+    private void OnThreadsChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
+    {
+        if (!_syncing)
+        {
+            Vm.Options.Threads = double.IsNaN(args.NewValue) || args.NewValue <= 0 ? null : (int)args.NewValue;
+        }
+    }
 
     private void OnVerifyAgain(object sender, RoutedEventArgs e) => Vm.VerifyAgainCommand.Execute(null);
 
     private void OnRepair(object sender, RoutedEventArgs e)
     {
         Vm.RepairCommand.Execute(null);
-        _shell!.Progress.Open(Vm.JobId);
+
+        // A refused submit answers -1, and a sheet opened on it sat blank (N-APP-24).
+        if (Vm.JobId >= 0)
+        {
+            _shell!.Progress.Open(Vm.JobId);
+        }
     }
 
     private void OnCancel(object sender, RoutedEventArgs e) => Vm.CancelCommand.Execute(null);
@@ -243,7 +279,21 @@ public sealed partial class VerifyPage : UserControl
         // A folder in Verify means "find the set in it". The index file is the one
         // .par2 without a .vol in its name, which is the same rule the drop router
         // uses, so opening a folder and dropping its contents land on the same set.
-        var par2 = Directory.EnumerateFiles(folder, "*.par2").ToList();
+        // GUARDED: this is an `async void` handler, so an exception escaping it is
+        // unhandled and takes down the process running the user's jobs. A folder
+        // that cannot be listed (no access, gone, a network share that dropped) is
+        // said in a dialog, as the pickers' own failures are (Gemini 4 sweep PF-18).
+        List<string> par2;
+        try
+        {
+            par2 = Directory.EnumerateFiles(folder, "*.par2").ToList();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            await Dialogs.ShowAsync(this, Strings.ErrorTitle, ex.Message);
+            return;
+        }
+
         var index = DropRouter.Par2Of(par2);
         if (index is not null)
         {
@@ -260,8 +310,8 @@ public sealed partial class VerifyPage : UserControl
         var folder = await Pickers.PickFolderAsync(this);
         if (folder is not null)
         {
-            Vm.AddExtraDir(folder);
-            Vm.VerifyAgainCommand.Execute(null);
+            // One call, so a verify that cannot start now does not keep the folder (M61).
+            _ = Vm.ScanAnotherFolder(folder);
         }
     }
 }

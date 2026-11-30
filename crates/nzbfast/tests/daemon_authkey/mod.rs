@@ -358,6 +358,40 @@ async fn add_only_key_answers_extension_probes_but_nothing_more() {
             "the keyless version probe lost its 200: {head}"
         );
 
+        // B107 (18 Nov 2026 sweep): the three non-/api doors whose comments
+        // said "either key" take the FULL key only (`/stream` is not here:
+        // its byte-serving is open by design and only its library trigger,
+        // which needs a parked job, is keyed). The add-only key is
+        // refused (401, or 429 once this peer's bad-key count trips); the
+        // full key reaches the handler (whatever a missing job answers,
+        // never an auth refusal) - the control that the door is reachable.
+        let status_of = |path: &str| -> u16 {
+            let req = format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            let out = raw(port, req.as_bytes());
+            let head = String::from_utf8_lossy(&out);
+            head.split_whitespace()
+                .nth(1)
+                .and_then(|c| c.parse().ok())
+                .unwrap_or_else(|| panic!("no status line for {path}: {head}"))
+        };
+        for door in [
+            "/watch?url=http%3A%2F%2F127.0.0.1%3A1%2Fx.nzb",
+            "/m3u/nope",
+            "/preview/probe/nope",
+        ] {
+            let sep = if door.contains('?') { '&' } else { '?' };
+            let add = status_of(&format!("{door}{sep}apikey=addkey"));
+            assert!(
+                add == 401 || add == 429,
+                "{door} answered the add-only key with {add}"
+            );
+            let full = status_of(&format!("{door}{sep}apikey=fullkey"));
+            assert!(
+                full != 401 && full != 429,
+                "{door} refused the FULL key with {full}"
+            );
+        }
+
         // The NZB key cannot rotate itself...
         let r = http(
             port,

@@ -303,3 +303,85 @@ fn a_timeout_past_what_an_instant_holds_runs_without_a_deadline() {
     let (status, _, _) = run_capped_capture(cmd, u64::MAX).expect("the script launches");
     assert!(status.is_some_and(|s| s.success()));
 }
+
+/// B201 (18 Nov 2026 sweep): the refusal judges the path the sandbox will
+/// actually GRANT. A symlink planted under a writable directory, pointing
+/// at a settings folder, passed the lexical check (anything under `own`
+/// passes first) and was then canonicalised into the next link's sandbox.
+#[cfg(unix)]
+#[test]
+fn a_symlink_under_the_job_dir_cannot_grant_a_settings_folder() {
+    let root = std::env::temp_dir().join(format!("nzbfast-b201-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let home = root.join("home");
+    let ssh = home.join(".ssh");
+    let cfg = home.join("cfg");
+    let own = home.join("dl");
+    let job = own.join("job");
+    for d in [&ssh, &cfg, &job] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::os::unix::fs::symlink(&ssh, job.join("x")).unwrap();
+    std::os::unix::fs::symlink(&cfg, job.join("y")).unwrap();
+    std::fs::create_dir_all(job.join("Real")).unwrap();
+    let config = vec![cfg.clone()];
+    let owns = vec![own.clone()];
+    let judge = |p: &std::path::Path| judge_chain_dir(p, Some(&home), &config, &owns);
+    // The lexical half alone accepts both - the hole.
+    assert_eq!(
+        chain_dir_refusal(&job.join("x"), Some(&home), &config, &owns),
+        None
+    );
+    assert!(
+        judge(&job.join("x")).is_err(),
+        "a link to ~/.ssh was granted"
+    );
+    assert!(
+        judge(&job.join("y")).is_err(),
+        "a link to the config dir was granted"
+    );
+    // Control: an ordinary folder under the job dir is still accepted,
+    // and handed on in its resolved spelling.
+    let ok = judge(&job.join("Real")).expect("an ordinary folder");
+    assert_eq!(ok, std::fs::canonicalize(job.join("Real")).unwrap());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// DT-08 (Gemini 4 sweep, 10 Nov 2026): a chain link's FINALDIR is handed
+/// to the next link's sandbox as writable, so the places no payload
+/// belongs in are refused, and an ordinary library folder is not.
+#[cfg(unix)]
+#[test]
+fn a_chain_link_cannot_hand_the_next_one_a_settings_folder() {
+    use std::path::Path;
+    let home = Path::new("/home/runner");
+    let config = vec![PathBuf::from(
+        "/home/runner/Library/Application Support/nzbfast",
+    )];
+    let own = vec![
+        PathBuf::from("/home/runner/Library/Application Support/nzbfast/downloads"),
+        PathBuf::from("/Volumes/nas/complete"),
+    ];
+    let refused = |p: &str| chain_dir_refusal(Path::new(p), Some(home), &config, &own);
+    for bad in [
+        "relative/dir",
+        "/",
+        "/home",
+        "/home/runner",
+        "/home/runner/.config/autostart",
+        "/home/runner/.ssh",
+        "/home/runner/Library/LaunchAgents",
+        "/home/runner/Library/Application Support/nzbfast",
+        "/Volumes/media/../../home/runner",
+    ] {
+        assert!(refused(bad).is_some(), "{bad} was accepted");
+    }
+    for good in [
+        "/Volumes/media/Movies/Some Film (2024)",
+        "/home/runner/Movies/Library",
+        "/home/runner/Library/Application Support/nzbfast/downloads/Job",
+        "/Volumes/nas/complete/tv/Show",
+    ] {
+        assert_eq!(refused(good), None, "{good} was refused");
+    }
+}

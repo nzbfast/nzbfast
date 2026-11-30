@@ -183,7 +183,7 @@ impl Extractor {
         let Some((base, idx)) = self.split_of(inner, slot) else {
             return Ok(());
         };
-        let size = inner.slots[slot].size;
+        let size = inner.slots[slot].trusted_size();
         if size == 0 {
             return Ok(());
         }
@@ -269,7 +269,7 @@ impl Extractor {
             self.split_refuse(inner, &base)?;
             return Ok(false);
         }
-        if inner.slots[slot].size == 0 {
+        if inner.slots[slot].trusted_size() == 0 {
             return Ok(false);
         }
         let set = inner.rar_splits.get_mut(&base).unwrap();
@@ -292,7 +292,7 @@ impl Extractor {
         }
         let set = inner.rar_splits.get_mut(&base).unwrap();
         set.head = Some(slot);
-        set.part_size = inner.slots[slot].size;
+        set.part_size = inner.slots[slot].trusted_size();
         let total = set.total().unwrap_or(0);
         inner.slots[slot].split_head = Some(base.clone());
         // `archive_base` is the SFX stub length the sniff located, 0 for
@@ -553,7 +553,7 @@ impl Extractor {
             return self.fallback_slot_or_group(inner, h, RAR_SPLIT_MISALIGNED);
         }
         inner.slots[h].split_head = None;
-        let size = inner.slots[h].size;
+        let size = inner.slots[h].trusted_size();
         if let Some(m) = inner.slots[h].mapper.as_mut() {
             m.set_volume_size(size);
         }
@@ -578,7 +578,7 @@ impl Extractor {
                     _ => continue,
                 }
             };
-            let size = inner.slots[head].size;
+            let size = inner.slots[head].trusted_size();
             if let Some(m) = inner.slots[head].mapper.as_mut()
                 && m.volume_size() == 0
             {

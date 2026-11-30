@@ -66,6 +66,10 @@ pub(super) const REFEED_MAX_DEPTH: u8 = 1;
 /// and never handed to a parser.
 pub(super) const REFEED_MAX_BYTES: u64 = 32 * 1024 * 1024;
 
+/// The `origin` a refeed child is enqueued under. Named, because the
+/// insurance stamp reads it to keep its consent gate (B097).
+pub const REFEED_ORIGIN: &str = "refeed";
+
 /// How many children one finished download may contribute.
 ///
 /// A container post carries one inner NZB, occasionally a handful. A
@@ -287,7 +291,16 @@ fn refeed_one(
     }
     // -2 is SAB's add-paused priority, and it is the whole point:
     // the child WAITS. The user reads its size and presses start.
-    match d.enqueue(&bytes, &name, category, -2, None, None, "refeed", false) {
+    match d.enqueue(
+        &bytes,
+        &name,
+        category,
+        -2,
+        None,
+        None,
+        REFEED_ORIGIN,
+        false,
+    ) {
         Ok(e) => {
             // The stamp answers WHERE the add landed, and the two
             // announcements below hang on it. `enqueue` returns Ok

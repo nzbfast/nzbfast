@@ -707,6 +707,64 @@ mod tests {
         teardown(&d, ix);
     }
 
+    /// A PAR2 set made over a directory (`par2 create -R`, MultiPar)
+    /// stores its FileDesc names WITH the path. The release is still the
+    /// basename: the directory used to ride into `par_hashes` at the
+    /// strongest tier, where every future repost lookup refused it, and
+    /// the claims layer then rejected the slash and retired a PROVEN set
+    /// as `junkname` (19 Nov 2026 sweep N-IDX-04).
+    #[test]
+    fn a_path_in_the_filedesc_name_names_the_basename() {
+        for (tag, inner) in [
+            (
+                "fwd",
+                "Real.Show.S01E01.1080p.WEB-GRP/Real.Show.S01E01.1080p.WEB-GRP.mkv",
+            ),
+            ("back", "Season 1\\Real.Show.S01E01.1080p.WEB-GRP.mkv"),
+        ] {
+            let d = dir(&format!("path-{tag}"));
+            let mut ix = open(&d);
+            let head: Vec<u8> = (0..20_000u32).map(|i| (i * 7) as u8).collect();
+            let rid = seed_pesto(
+                &mut ix,
+                "alt.binaries.moovee",
+                "a1b2c3d4e5f6a7b8c9",
+                0x100,
+                5,
+                205_000,
+            );
+            let set = crate::par2::Par2Set::parse(&[&par2_bytes(
+                [9u8; 16],
+                &[(inner, 1_000_000, &head)],
+            )])
+            .unwrap();
+            assert!(
+                ix.pesto_set_store("alt.binaries.moovee", 0x105, &set, 50)
+                    .unwrap()
+            );
+            let rows = ix.pesto_pending(1_000_000, 10).unwrap();
+            assert_eq!(
+                ix.pesto_confirm(&rows[0], rid, &head, 60).unwrap(),
+                Some("named"),
+                "{inner}"
+            );
+            let title: String = ix
+                .db
+                .query_row("SELECT pre_title FROM releases WHERE id=?1", [rid], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(title, "Real.Show.S01E01.1080p.WEB-GRP", "{inner}");
+            let h16 = crate::par2::hex16(&Md5::digest(&head[..16384]).into());
+            let hit = ix
+                .par_hash_lookup(&[(h16, String::new())])
+                .unwrap()
+                .expect("fingerprint must be on file");
+            assert_eq!(hit.1, "Real.Show.S01E01.1080p.WEB-GRP", "{inner}");
+            teardown(&d, ix);
+        }
+    }
+
     /// Set-ID dedupe is mandatory: two sidecar objects of one set fold
     /// to ONE row, and base_ctr converges on the smaller counter.
     #[test]

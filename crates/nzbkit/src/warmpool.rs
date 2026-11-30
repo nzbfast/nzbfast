@@ -244,6 +244,15 @@ pub struct WarmPool {
     /// map: never held across an await, and the tick clones it before
     /// taking the map lock, exactly as it does `release`.
     last_activity: std::sync::Mutex<Activity>,
+    /// Sessions the keepalive has taken OUT of `idle` to ping, per key
+    /// (NP-12). They are still parked as far as anyone counting the floor
+    /// is concerned - the reserve reads [`WarmPool::parked_for`] - and a
+    /// ping can take up to `VALIDATE_TIMEOUT`, during which the reserve
+    /// used to read the gap as a shortfall, dial duplicates, and then
+    /// watch the pinged ones come back past its spares. Only ever
+    /// changed and read while `idle` is held (always `idle` first), so
+    /// the two figures agree.
+    in_ping: std::sync::Mutex<HashMap<String, usize>>,
     pub(crate) stats: WarmStats,
 }
 
@@ -344,6 +353,7 @@ impl WarmPool {
                 born: Instant::now(),
                 per_key: HashMap::new(),
             }),
+            in_ping: std::sync::Mutex::new(HashMap::new()),
             stats: WarmStats::default(),
         });
         let weak = Arc::downgrade(&pool);
@@ -736,7 +746,12 @@ impl WarmPool {
     /// how many sit warm, not a private set of its own. That is what
     /// stops it dialling on top of a pool that is already full.
     pub async fn parked_for(&self, server: &ServerConfig) -> usize {
-        self.idle.lock().await.get(&key(server)).map_or(0, Vec::len)
+        let k = key(server);
+        let idle = self.idle.lock().await;
+        // Plus the ones the keepalive is pinging right now (NP-12): out
+        // of the map for a round-trip, not out of the pool.
+        let pinging = self.in_ping.lock_ok().get(&k).copied().unwrap_or(0);
+        idle.get(&k).map_or(0, Vec::len) + pinging
     }
 
     /// How long since a job last used the pool, on ANY account.
@@ -872,6 +887,9 @@ impl WarmPool {
         // would otherwise stall every worker trying to check one out.
         let mut expired: Vec<Parked> = Vec::new();
         let mut to_ping: Vec<(String, Parked)> = Vec::new();
+        // What THIS tick added to `in_ping`, so every count it took is
+        // given back even for a ping task that never reports (a panic).
+        let mut outstanding: HashMap<String, usize> = HashMap::new();
         {
             let mut idle = self.idle.lock().await;
             for (k, v) in idle.iter_mut() {
@@ -880,12 +898,17 @@ impl WarmPool {
                     if now.duration_since(p.parked_at) >= self.max_idle {
                         expired.push(p);
                     } else if now.duration_since(p.fresh_at) >= KEEPALIVE_EVERY {
+                        *outstanding.entry(k.clone()).or_default() += 1;
                         to_ping.push((k.clone(), p));
                     } else {
                         keep.push(p);
                     }
                 }
                 *v = keep;
+            }
+            let mut in_ping = self.in_ping.lock_ok();
+            for (k, n) in &outstanding {
+                *in_ping.entry(k.clone()).or_default() += n;
             }
         }
         self.stats
@@ -909,10 +932,24 @@ impl WarmPool {
             });
         }
         while let Some(joined) = pings.join_next().await {
+            // Every report hands its in-flight count back under the map
+            // lock, in the SAME hold that re-parks it (or not), so
+            // `parked_for` never sees it in neither place.
+            if let Ok((k, _, _)) = &joined
+                && let Some(n) = outstanding.get_mut(k)
+            {
+                *n = n.saturating_sub(1);
+            }
             match joined {
+                Ok((k, _, false)) => {
+                    let _idle = self.idle.lock().await;
+                    self.ping_done(&k, 1);
+                    self.stats.reaped.fetch_add(1, Ordering::Relaxed);
+                }
                 Ok((k, mut p, true)) => {
                     p.fresh_at = Instant::now();
                     let mut idle = self.idle.lock().await;
+                    self.ping_done(&k, 1);
                     // The generation is read UNDER the map lock, because
                     // that is where `clear` and `retain_servers` move it.
                     // Read before the lock, a `clear` taking the lock in
@@ -931,7 +968,13 @@ impl WarmPool {
                     }
                     let v = idle.entry(k).or_default();
                     if v.len() < self.per_server {
-                        v.push(p);
+                        // Back at its PARKED place, not the end (NP-12):
+                        // the release trims from the front as "oldest"
+                        // and `take` pops the back as "warmest", and a
+                        // pinged session is older than the ones that
+                        // stayed in the map while it was out.
+                        let at = v.partition_point(|q| q.parked_at <= p.parked_at);
+                        v.insert(at, p);
                     } else {
                         drop(idle);
                         self.stats.evicted.fetch_add(1, Ordering::Relaxed);
@@ -941,6 +984,26 @@ impl WarmPool {
                 _ => {
                     self.stats.reaped.fetch_add(1, Ordering::Relaxed);
                 }
+            }
+        }
+        // Whatever a task that never reported still holds.
+        let _idle = self.idle.lock().await;
+        for (k, n) in outstanding {
+            self.ping_done(&k, n);
+        }
+    }
+
+    /// Give back `n` of `k`'s in-flight keepalive count. Caller holds
+    /// `idle` (see `in_ping`).
+    fn ping_done(&self, k: &str, n: usize) {
+        if n == 0 {
+            return;
+        }
+        let mut in_ping = self.in_ping.lock_ok();
+        if let Some(c) = in_ping.get_mut(k) {
+            *c = c.saturating_sub(n);
+            if *c == 0 {
+                in_ping.remove(k);
             }
         }
     }
@@ -1799,6 +1862,81 @@ mod tests {
         );
     }
 
+    /// NP-12: a session out of the map for its keepalive ping is still
+    /// parked as far as the reserve's floor is concerned. Counted as zero
+    /// for the whole ping (up to `VALIDATE_TIMEOUT`), the reserve read a
+    /// shortfall and dialled duplicates on top.
+    #[tokio::test]
+    async fn a_session_mid_keepalive_still_counts_as_parked() {
+        let sc = bare_config(mute_provider());
+        let pool = WarmPool::new(DEFAULT_MAX_IDLE, 4);
+        for _ in 0..2 {
+            let (conn, _) = Connection::connect(&sc).await.unwrap();
+            pool.give(&sc, conn).await;
+        }
+        {
+            let mut idle = pool.idle.lock().await;
+            for p in idle.values_mut().flatten() {
+                p.fresh_at = p
+                    .fresh_at
+                    .checked_sub(KEEPALIVE_EVERY + Duration::from_secs(1))
+                    .expect("monotonic clock older than one keepalive interval");
+            }
+        }
+        tokio::time::pause();
+        let p2 = pool.clone();
+        let tick = tokio::spawn(async move { p2.tick().await });
+        // Let the tick take both out of the map and start pinging.
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+            if pool.in_ping.lock_ok().values().sum::<usize>() == 2 {
+                break;
+            }
+        }
+        assert_eq!(pool.idle_count().await, 0, "both are out being pinged");
+        assert_eq!(
+            pool.parked_for(&sc).await,
+            2,
+            "a session mid-ping is still on the floor"
+        );
+        tick.await.unwrap();
+        assert_eq!(pool.parked_for(&sc).await, 0, "both were dead");
+        assert!(pool.in_ping.lock_ok().is_empty(), "every count given back");
+    }
+
+    /// NP-12: a pinged session goes back at its PARKED position, so the
+    /// map stays oldest-first - the order the release trims by and `take`
+    /// pops against.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pinged_session_goes_back_in_parked_order() {
+        let srv = server().await;
+        let sc = srv.server_config();
+        let pool = WarmPool::new(DEFAULT_MAX_IDLE, 4);
+        for _ in 0..2 {
+            let (conn, _) = Connection::connect(&sc).await.unwrap();
+            pool.give(&sc, conn).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Age only the OLDER one into the keepalive's sights.
+        {
+            let mut idle = pool.idle.lock().await;
+            let v = idle.values_mut().next().unwrap();
+            assert!(v[0].parked_at < v[1].parked_at);
+            v[0].fresh_at = v[0]
+                .fresh_at
+                .checked_sub(KEEPALIVE_EVERY + Duration::from_secs(1))
+                .unwrap();
+        }
+        pool.tick().await;
+        let idle = pool.idle.lock().await;
+        let v = idle.values().next().unwrap();
+        assert_eq!(v.len(), 2, "the pinged one answered and came back");
+        assert!(
+            v[0].parked_at <= v[1].parked_at,
+            "oldest first, the pinged one included"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn per_server_cap_evicts_the_surplus() {
         let srv = server().await;
@@ -2508,5 +2646,113 @@ mod tests {
             "a session superseded while it pinged must not go back in the map"
         );
         assert_eq!(live_settles(&quits, 1).await, 1, "and it says goodbye");
+    }
+
+    /// A sharded run must leave nothing in the pool that the next job's
+    /// checkout cannot use.
+    ///
+    /// `pool::fetch_all_sharded` drives each shard's workers on a tokio
+    /// runtime of its own and drops that runtime when the run returns,
+    /// and a tokio socket belongs to the I/O driver of the runtime it was
+    /// dialled on: once that driver is shut down, every read and write on
+    /// the socket fails with "A Tokio 1.x context was found, but it is
+    /// being shutdown", whichever runtime is asking. So a session a shard
+    /// DIALLED and then parked is dead on arrival - the next job's DATE
+    /// fails, it is reaped as a corpse and dialled again, and on a box big
+    /// enough to shard (`get::default_shard_count`) the warm pool did
+    /// nothing at all, silently.
+    ///
+    /// The other half is pinned too: a session the run TOOK out of the
+    /// pool was dialled on the pool owner's long-lived runtime, outlives
+    /// the shards, and must still go back, or a sharded job would spend
+    /// the standing reserve's sessions instead of returning them.
+    ///
+    /// Plain `#[test]`: the sharded fetch is a blocking call that builds
+    /// its own runtimes, so the "daemon" runtime here is built by hand
+    /// and the fetch runs on the test thread, as `spawn_blocking` runs it
+    /// in production.
+    #[test]
+    fn a_sharded_run_parks_only_sessions_that_outlive_its_runtimes() {
+        use crate::pool::{ArticleReq, FetchOutcome, PoolConfig, fetch_all_sharded};
+
+        let home = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("the long-lived runtime");
+        let mut articles = HashMap::new();
+        let data: Vec<u8> = (0..160_000u32).map(|i| i as u8).collect();
+        let segs = crate::mock::make_file_articles("s.bin", &data, 4_000, "shard", &mut articles);
+        // A little latency per response keeps every worker busy long
+        // enough to need a session, so the shards really do dial.
+        let chaos = Chaos {
+            delay_ms: 5,
+            ..Chaos::default()
+        };
+        let (srv, pool) = home.block_on(async {
+            (
+                MockServer::start(articles, chaos).await,
+                WarmPool::new(DEFAULT_MAX_IDLE, 16),
+            )
+        });
+        let sc = srv.server_config();
+        home.block_on(async {
+            for _ in 0..2 {
+                let (c, _) = Connection::connect(&sc)
+                    .await
+                    .expect("dial on the home runtime");
+                pool.give(&sc, c).await;
+            }
+        });
+        let accepted_before = srv.accepted.load(Ordering::Relaxed);
+
+        let reqs: Vec<ArticleReq> = segs
+            .iter()
+            .map(|(id, _, _)| ArticleReq::fresh(format!("<{id}>")))
+            .collect();
+        let n = reqs.len();
+        let cfg = PoolConfig {
+            connections: 6,
+            ramp_delay: Duration::from_millis(0),
+            warm: Some(pool.clone()),
+            ..PoolConfig::default()
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4096);
+        let drain = home.spawn(async move {
+            let mut done = 0usize;
+            while let Some(o) = rx.recv().await {
+                if matches!(o, FetchOutcome::Done { .. }) {
+                    done += 1;
+                }
+            }
+            done
+        });
+        fetch_all_sharded(vec![(sc.clone(), cfg)], reqs, tx, 2, None);
+        let done = home.block_on(drain).expect("drain task");
+        assert_eq!(done, n, "every article fetched");
+        assert!(
+            srv.accepted.load(Ordering::Relaxed) > accepted_before,
+            "premise: the shards dialled sessions of their own"
+        );
+
+        home.block_on(async {
+            let parked = pool.idle_count().await;
+            let reaped_before = pool.stats.reaped.load(Ordering::Relaxed);
+            let mut usable = 0usize;
+            while let Some(mut c) = pool.take(&sc).await {
+                c.date().await.expect("a checked-out session speaks NNTP");
+                usable += 1;
+            }
+            assert_eq!(
+                pool.stats.reaped.load(Ordering::Relaxed),
+                reaped_before,
+                "a sharded run parked {parked} session(s) and only {usable} passed \
+                 checkout: the rest were dialled on a shard runtime that no longer exists"
+            );
+            assert!(
+                usable >= 1,
+                "the sessions the run took from the pool must go back to it"
+            );
+        });
     }
 }

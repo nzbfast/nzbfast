@@ -192,6 +192,12 @@ impl Extractor {
                             .or_insert((out, e.unpacked_size));
                     }
                 }
+                // Passing outputs of THIS group, kept back until every one
+                // of its files has had its verdict (N-UNP-14, 19 Nov 2026
+                // Neon sweep): a group publishes all or nothing, so a
+                // file that passes beside one that fails is deleted by
+                // the demote and must not be reported decrypted.
+                let mut group_done: Vec<String> = Vec::new();
                 for (fname, (out, unp)) in heads {
                     if !inner.inner_writers.contains_key(&out) {
                         continue;
@@ -285,7 +291,7 @@ impl Extractor {
                         None if !cs.pw_verified && unp > 0 => {
                             failed.insert(key.clone());
                         }
-                        _ if unp == 0 || cs.complete() => done.push(out),
+                        _ if unp == 0 || cs.complete() => group_done.push(out),
                         // Posted cipher that never fully arrived: the
                         // same coverage hole the legacy pass condemned a
                         // group for.
@@ -293,6 +299,9 @@ impl Extractor {
                             failed.insert(key.clone());
                         }
                     }
+                }
+                if !failed.contains(key) {
+                    done.extend(group_done);
                 }
             }
         }

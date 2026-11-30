@@ -299,11 +299,27 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate,
         if action.navigationType == .linkActivated,
            let url = action.request.url, !isLocal(url)
         {
-            NSWorkspace.shared.open(url)
+            openInBrowser(url)
             decisionHandler(.cancel)
             return
         }
         decisionHandler(.allow)
+    }
+
+    /// Hand a link the page asked for to the default browser - and ONLY a
+    /// web link. `NSWorkspace.open` launches whatever handles the scheme,
+    /// so a `file:`, `smb:` or any app's custom scheme in a release title,
+    /// a feed or an indexer response the dashboard renders as a link
+    /// would open Finder, mount a share or drive another app from one
+    /// click (Gemini4 sweep AIU-28c). The dashboard and the wall only
+    /// ever link out over http(s).
+    private func openInBrowser(_ url: URL) {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            NSLog("nzbfast: not opening a non-web link from the dashboard (scheme %@)",
+                  url.scheme ?? "none")
+            return
+        }
+        NSWorkspace.shared.open(url)
     }
 
     /// target=_blank (no matter the host) opens in the default browser -
@@ -314,7 +330,7 @@ final class DashboardWindowController: NSWindowController, NSWindowDelegate,
         for action: WKNavigationAction, windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
         if let url = action.request.url {
-            NSWorkspace.shared.open(url)
+            openInBrowser(url)
         }
         return nil
     }

@@ -751,13 +751,15 @@ verified in the background, and the real download starts when you first open it.
 </ul>
 <div class="note"><b>Player note</b>VLC, IINA, mpv and Infuse all open
 <code>/stream</code> URLs. To check from another machine use your machine's LAN address in
-place of <code>localhost</code>.</div>
+place of <code>localhost</code>.
+With a dashboard sign-in set, a bare address typed in by hand does not open: give the player the playlist or pointer file the app hands out, which carries the job's token.</div>
 <div class="note"><b>Auth note</b>With an API key set, opening a parked library
 entry over <code>/stream/&lt;id&gt;</code> requires a per-job token
 (<code>?t=…</code>): players can't send API keys, so the <code>/m3u</code> handoff
 and the <code>.strm</code> pointer embed it for you; minting it (<code>/m3u</code>)
 requires the key. Plain byte-serving of an already-active download stays open, and
-keyless installs behave as before.</div>
+keyless installs behave as before.
+With a dashboard sign-in set it is not open: every <code>/stream</code> request needs the key, the job's token or a signed-in browser. The handoffs above already carry the token, including the playlist for whatever is downloading now, so players keep working.</div>
 
 <p><b>Checking a folder long after it finished.</b> Every download proves a
 checksum for each file it fetches, and the <code>.par2</code> files that carried
@@ -786,7 +788,7 @@ and switch any server in or out of the pool. Each server has:</p>
 <div class="tblwrap"><table>
 <tr><th>Field</th><th>Notes</th></tr>
 <tr><td>Host / port</td><td>Use SSL port <b>563</b>. TLS costs nothing measurable: nzbfast always encrypts.</td></tr>
-<tr><td>Username / password</td><td>Stored locally in <code>config.local.json</code>, never shown back to the browser. Leaving password blank on edit keeps the stored one. Passwords are <a href="#passwords">obfuscated on disk, not encrypted</a>.</td></tr>
+<tr><td>Username / password</td><td>Stored locally in <code>config.local.json</code>, never shown back to the browser. Leaving password blank on edit keeps the stored one, unless you change the host or port: then it is not kept, and you type it again. Passwords are <a href="#passwords">obfuscated on disk, not encrypted</a>.</td></tr>
 <tr><td>Connections</td><td>Per-server simultaneous connections. Use <b>Connection tuning</b> (<a href="#performance">§14</a>) to find each provider's sweet spot rather than guessing high.</td></tr>
 <tr><td>Level (tier)</td><td>0 = primary; higher levels are fill servers, only asked for articles every lower level missed. Put unlimited accounts at 0, block accounts at 1+.</td></tr>
 <tr><td>Block size (GB)</td><td>For block (pay-per-GB) accounts: nzbfast tracks lifetime usage against this and stops using the server when spent (warning at 85%).</td></tr>
@@ -1021,7 +1023,7 @@ too. What the feature does, and how to search with it, is in <a href="#pullsearc
 <tr><th>Field</th><th>What it does</th></tr>
 <tr><td>Name</td><td>A label of your choosing, and the identity the daily counters and limits are kept under. Renaming a row starts a new entry, so re-enter the key.</td></tr>
 <tr><td>API URL</td><td>The site's API address. Its ordinary web address is enough; a Prowlarr or NZBHydra2 entry looks like <code>http://host:9696/1/api</code>.</td></tr>
-<tr><td>API key</td><td>From your account page on that site. Kept on this machine, sent only to the site it belongs to, never shown again and never written to the log. Blank keeps the stored one.</td></tr>
+<tr><td>API key</td><td>From your account page on that site. Kept on this machine, sent only to the site it belongs to, never shown again and never written to the log. Blank keeps the stored one while the URL stays on the same site; move it to another site and type the key again.</td></tr>
 <tr><td>Searches a day</td><td>How many searches this account may spend per day. 0 = unlimited, and the default.</td></tr>
 <tr><td>Downloads a day</td><td>How many grabs it may spend per day. 0 = unlimited. Both counters start fresh at midnight UTC.</td></tr>
 <tr><td>on, Test</td><td><b>on</b> is what makes a row searchable; untick it to keep an account without using it. <b>Test</b> asks the site what it supports and shows the answer, or the error, in place.</td></tr>

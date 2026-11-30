@@ -287,6 +287,27 @@ fn ext_of(p: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// `name` without a trailing `.{ext}`, matched case-insensitively.
+///
+/// [`ext_of`] answers in lowercase while the name on disk keeps the
+/// poster's case, so a plain `strip_suffix(".mkv")` missed `Movie.MKV`
+/// and left the extension inside the stem - breaking the obfuscated-stem
+/// test and every sidecar match keyed on the stem (EE-26). Answers
+/// `name` unchanged when it does not end in that extension.
+fn strip_ext<'a>(name: &'a str, ext: &str) -> &'a str {
+    let Some(cut) = name.len().checked_sub(ext.len() + 1) else {
+        return name;
+    };
+    match (name.get(..cut), name.get(cut..)) {
+        (Some(stem), Some(tail))
+            if tail.starts_with('.') && tail[1..].eq_ignore_ascii_case(ext) =>
+        {
+            stem
+        }
+        _ => name,
+    }
+}
+
 /// A still-packed archive volume or part: RAR (`.rar`/`.rNN`, rollover
 /// and numeric volumes by magic, or extensionless by magic), 7z (`.7z`,
 /// `.7z.NNN`, obfuscated), or any zip shape [`nzbkit::zip`] knows.
@@ -345,6 +366,37 @@ fn is_packed_archive(
         || zip_parts.contains(p)
         || split_parts.contains(p)
         || nzbkit::zip::is_container(p)
+        || is_tar_family_name(p)
+}
+
+/// A tar container by NAME, compressed or not (EE-19). The disk tar arm
+/// only reads a plain `.tar` (and declines some of those), and nothing
+/// here decompresses a `.tar.gz` at all, so either is a packed payload
+/// that is still the only copy of the release - and keep-media-only
+/// deleted it because none of the predicates above knows the name.
+/// Name only, so nothing is opened: an extensionless tar is already
+/// claimed by the sniffing arms above, and keeping is the safe answer.
+fn is_tar_family_name(p: &Path) -> bool {
+    let Some(name) = p.file_name() else {
+        return false;
+    };
+    let name = name.to_string_lossy().to_ascii_lowercase();
+    [
+        ".tar",
+        ".tgz",
+        ".tbz",
+        ".tbz2",
+        ".txz",
+        ".tzst",
+        ".tar.gz",
+        ".tar.bz2",
+        ".tar.xz",
+        ".tar.zst",
+        ".tar.lz",
+        ".tar.lzma",
+    ]
+    .iter()
+    .any(|t| name.ends_with(t))
 }
 
 /// Does an EXTENSIONLESS file begin like a video container?
@@ -692,9 +744,7 @@ fn named_feature(dir: &Path) -> Option<(PathBuf, String)> {
     let stem = if ext.is_empty() {
         name
     } else {
-        name.strip_suffix(&format!(".{ext}"))
-            .unwrap_or(&name)
-            .to_string()
+        strip_ext(&name, &ext).to_string()
     };
     nzbkit::release::stem_is_a_name(&stem).then_some((v, stem))
 }
@@ -842,6 +892,20 @@ fn cleanup_inner(dir: &Path, exts: &[String], spare_archives: bool) -> (usize, u
             }
             if let Some((zip_parts, split_parts)) = &sets
                 && is_packed_archive(&path, zip_parts, split_parts)
+            {
+                continue;
+            }
+            // A `.rev` is the parity the locked set will need to rebuild
+            // a damaged volume once a password opens it, and a RAR 3.x
+            // `.rev` carries no marker for the sniff above to find - so
+            // a list naming `*.r*` or `rev` deleted it here before the
+            // password ever arrived (EE-19). Spared by NAME on this arm
+            // only: keeping is the safe direction, and the unlocked
+            // sweep still takes it.
+            if sets.is_some()
+                && path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("rev"))
             {
                 continue;
             }
@@ -1777,6 +1841,29 @@ pub fn trash_staging_dir(dir: &Path) -> Option<PathBuf> {
     Some(dir.parent()?.join(".nzbfast-trash"))
 }
 
+/// Let the deferred-trash worker attempt every disposal the sweeps
+/// parked before the process exits (sweep 18 Nov 2026 B108). Call it once on the way
+/// out of a CLI `get`/`extract` and on the daemon's graceful shutdown:
+/// the worker is a detached thread, so without this every file still
+/// queued stays in a hidden `.nzbfast-trash` beside the download,
+/// neither deleted nor in the Trash. True means every queued disposal
+/// was ATTEMPTED - one the Trash refused still sits staged, and the
+/// worker has already logged where. Bounded by `deadline`; a timeout or
+/// a dead worker is logged and returns false. Free when nothing was ever
+/// parked.
+pub fn flush_deferred_trash(deadline: std::time::Duration) -> bool {
+    let done = deferred_trash::flush(deadline);
+    if !done {
+        tracing::warn!(
+            target: "cleanup",
+            "the Trash worker did not finish within {} s (or has stopped); cleaned-up files \
+             it had not reached are in the hidden .nzbfast-trash folder beside the download",
+            deadline.as_secs()
+        );
+    }
+    done
+}
+
 /// The sweeps' delete: like `remove_user_file`, but a recoverable delete
 /// is parked in `staging` for the background worker instead of talking to
 /// the Trash inline. The rename is what actually empties the job
@@ -2438,8 +2525,42 @@ pub fn apply_out_umask(root: &std::path::Path, up_to: Option<&std::path::Path>, 
     let dir_mode = 0o777 & !umask;
     let file_mode = 0o666 & !umask;
     let mut failed: Option<String> = None;
-    let mut chmod = |p: &std::path::Path, mode: u32| {
-        if let Err(e) = std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode))
+    // A DIRECTORY keeps its special bits. `set_permissions` is a raw
+    // chmod(2) of exactly the mode given, so `0o775` cleared the setgid
+    // bit a shared media root carries (`drwxrwsr-x`, the standard way to
+    // give everything created under it the share's group) on the job
+    // tree AND on every parent up to the download root - and from then
+    // on every new job directory got nzbfast's primary group, so an *arr
+    // in the share's group could no longer import it: the failure this
+    // setting exists to fix, caused by it (sweep 18 Nov 2026 B109).
+    // Sticky goes the same way. Files keep none: a setuid/setgid bit on a
+    // downloaded file is not something to preserve. A mode that already
+    // matches is not rewritten.
+    // `metadata`, which FOLLOWS a link, because `set_permissions` does
+    // too: the walk below never hands a link in, but `root` and the
+    // parents up to `up_to` arrive uncanonicalised, and a symlinked
+    // download root read through `symlink_metadata` reported the LINK's
+    // mode - no special bits to keep, and on macOS a 0755 that matched a
+    // 022 umask and skipped re-moding the real target.
+    let mut chmod = |p: &std::path::Path, is_dir: bool| {
+        let old = match std::fs::metadata(p) {
+            Ok(m) => m.permissions().mode() & 0o7777,
+            Err(e) => {
+                if failed.is_none() {
+                    failed = Some(format!("{}: {e}", p.display()));
+                }
+                return;
+            }
+        };
+        let want = if is_dir {
+            (old & 0o7000) | dir_mode
+        } else {
+            file_mode
+        };
+        if old == want {
+            return;
+        }
+        if let Err(e) = std::fs::set_permissions(p, std::fs::Permissions::from_mode(want))
             && failed.is_none()
         {
             failed = Some(format!("{}: {e}", p.display()));
@@ -2448,7 +2569,7 @@ pub fn apply_out_umask(root: &std::path::Path, up_to: Option<&std::path::Path>, 
     // The job's own tree.
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        chmod(&dir, dir_mode);
+        chmod(&dir, true);
         let Ok(rd) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -2458,7 +2579,7 @@ pub fn apply_out_umask(root: &std::path::Path, up_to: Option<&std::path::Path>, 
             // re-mode whatever it points at.
             match std::fs::symlink_metadata(&p) {
                 Ok(m) if m.is_dir() => stack.push(p),
-                Ok(m) if m.is_file() => chmod(&p, file_mode),
+                Ok(m) if m.is_file() => chmod(&p, false),
                 _ => {}
             }
         }
@@ -2471,7 +2592,7 @@ pub fn apply_out_umask(root: &std::path::Path, up_to: Option<&std::path::Path>, 
             if !p.starts_with(stop) {
                 break;
             }
-            chmod(p, dir_mode);
+            chmod(p, true);
             if p == stop {
                 break;
             }

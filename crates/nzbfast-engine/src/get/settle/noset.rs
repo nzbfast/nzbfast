@@ -437,8 +437,12 @@ async fn disk_par2_fallback(
             // Issue #23's spare rule again - `slot_is_uncovered_hole`
             // has already established the set does not cover this
             // file, which is exactly when furniture cannot be
-            // healed and must not fail the job.
-            .filter(|(_, s)| !spare_rule.spares(&s.hint))
+            // healed and must not fail the job. Asked of the on-disk
+            // name too, the census's own test (EE-01).
+            .filter(|(i, s)| {
+                let on_disk = crate::get::census::slot_known_name(extractor, *i);
+                !spare_rule.spares_slot(&s.hint, on_disk.as_deref())
+            })
             .map(|(_, s)| s.hint.clone())
             .collect();
         // The census's own out-of-set findings belong
@@ -491,6 +495,141 @@ async fn disk_par2_fallback(
         repair_shortfall,
         healed,
     )
+}
+
+/// 18 Nov 2026 sweep, B081 (the 9 Nov sweep's deferred lead, now
+/// reproduced by the e2e
+/// `corrupt_par2_index_and_a_mid_volume_hole_never_greens_a_holed_payload`):
+/// put [`settle_without_set`]'s holed in-stream volumes on disk before
+/// [`disk_par2_fallback`] runs.
+///
+/// A holed slot that was being extracted IN-STREAM has no volume file on
+/// disk, so the disk pass cannot repair it in place. It rebuilt the
+/// volume FILES instead, by adoption out of the holed output plus parity,
+/// reported Repaired, and its uncovered scan exempts mapped and chased
+/// slots - so the job went green with the zero-filled hole still in the
+/// extracted file, and the rebuilt volumes were then swept as orphans.
+/// Materializing those slots first is the step the with-set ladder takes
+/// before its own repair (repair.rs, the `extractor.materialize(*sidx)`
+/// loop) and the set-less recovery-record rung takes for its set: the
+/// group demotes, its holed volumes land on disk under their names, and
+/// the set repairs them in place. Once demoted the slot is no longer
+/// mapped, so the uncovered scan judges it by name like any file.
+///
+/// Only where a PAR2 set is actually on disk to repair them: with none,
+/// the disk pass is a no-op and the in-stream output is the best thing
+/// there is (the RR rung's note on
+/// `stream_zero_fills_after_the_run_detaches` is why that matters).
+/// `materialize` is a no-op on a plain slot; a dropping chase comes back
+/// with its consumed prefix missing, which the refetch brings back off
+/// the wire, as both of the other two sites do.
+///
+/// The caller then re-extracts ([`reextract_after_disk_repair`]): a
+/// "materialized for repair" demote is the one the tail's demoted-volume
+/// ladder deliberately leaves to the repair that made it
+/// (`fallback_needs_disk_unpack`), so the first cut of this fix, which
+/// only materialized, completed the job with NO `movie.mkv` at all - the
+/// in-stream copy abandoned and nothing unpacking the repaired volumes.
+///
+/// Returns how many slots it materialized and the names of any it could
+/// not: such a slot stays mapped, so the uncovered scan would exempt it
+/// again and the disk pass could raise the job green by adoption - the
+/// original B081 outcome - and the caller fails the job by name instead.
+async fn materialize_holed_in_stream(
+    extractor: &Arc<nzbkit::extract::Extractor>,
+    slots: &[Arc<FileSlot>],
+    slot_file: &[usize],
+    servers: &[(ServerConfig, nzbkit::pool::PoolConfig)],
+    nzb: &Arc<Nzb>,
+    out_dir: &Path,
+    buf_pool: &Arc<nzbkit::pool::BufPool>,
+    cancel: Option<&crate::repair::SideCancel>,
+) -> (usize, Vec<String>) {
+    let mut holed = 0usize;
+    let mut unmaterialized: Vec<String> = Vec::new();
+    if !dir_has_par2(out_dir).unwrap_or(false) {
+        return (holed, unmaterialized);
+    }
+    for (i, slot) in slots.iter().enumerate() {
+        if slot.is_par2() || !rr_slot_has_hole(slot) {
+            continue;
+        }
+        if !(extractor.is_mapped(i) || extractor.is_chased(i) || extractor.is_rar_chased(i)) {
+            continue;
+        }
+        match extractor.materialize(i) {
+            Ok(()) => holed += 1,
+            Err(e) => {
+                warn!(target: "repair", "materialize slot {i} for disk PAR2 repair: {e}");
+                unmaterialized.push(slot.hint.clone());
+            }
+        }
+    }
+    if holed > 0 {
+        info!(
+            target: "repair",
+            "materialized {holed} holed in-stream volume(s) so the disk PAR2 \
+             set can repair them in place"
+        );
+        if let Err(e) = crate::get::dropped::refetch_dropped_volumes(
+            extractor, slot_file, servers, nzb, out_dir, buf_pool, cancel,
+        )
+        .await
+        {
+            warn!(target: "repair", "refetch of dropped volume spans failed: {e}");
+        }
+    }
+    (holed, unmaterialized)
+}
+
+/// B081's second half: unpack the volumes [`materialize_holed_in_stream`]
+/// put on disk, now that the disk set repaired them, the way the with-set
+/// ladder does after its own repair (repair.rs, the
+/// `repaired && (damage_in_mapped || recreated_set)` arm), and judge what
+/// stays packed against the names the disk sets proved. `None` is a
+/// green re-extract; `Some` is the job's failure reason.
+async fn reextract_after_disk_repair(
+    out_dir: &Path,
+    password: Option<&str>,
+    repaired_names: &[String],
+) -> Option<String> {
+    // Spelled as `vouched_by` compares: sanitized and lowercased, exactly
+    // as the with-set arm's `union_set_names` builds its set.
+    // `repaired_names` is the sets' raw FileDesc spelling.
+    let covered: std::collections::HashSet<String> = repaired_names
+        .iter()
+        .map(|n| nzbkit::disk::sanitize_out_name(n).to_lowercase())
+        .collect();
+    // The same heavy-CPU permit the with-set arm holds across its
+    // re-extract; `disk_par2_fallback` released its own on return.
+    let _cpu = crate::lanegate::HeavyCpu::acquire().await;
+    // An I/O failure here is this job's failure, not the settle's: the
+    // other steps this arm gained warn and carry on, and an ENOSPC
+    // mid-unpack must reach the user as a reason.
+    // Off the scheduler core (N-ENG-05 sibling): minutes of synchronous
+    // extraction must not run on a runtime worker.
+    let outcome = match crate::lanegate::off_worker(|| reextract_dir_outcome(out_dir, password)) {
+        Ok(o) => o,
+        Err(e) => Err(Some(format!(
+            "re-extracting the repaired volumes failed: {e}"
+        ))),
+    };
+    use crate::rarfix::vouch::{VouchVerdict, failure_sentence, judge, main_payload_sentence};
+    match outcome {
+        Ok(outcome) => match judge(&outcome.packed, Some(&covered), outcome.largest_produced) {
+            VouchVerdict::Failed { names, reason } => {
+                Some(unpack_failure(reason, &failure_sentence(&names)))
+            }
+            VouchVerdict::MainPayload { names, reason } => {
+                Some(unpack_failure(reason, &main_payload_sentence(&names)))
+            }
+            VouchVerdict::Tolerated(_) | VouchVerdict::Locked(_) => None,
+        },
+        Err(why) => Some(unpack_failure(
+            why,
+            "PAR2 repair succeeded but re-extraction failed",
+        )),
+    }
 }
 
 /// Does the set-less disk PAR2 fallback leave the job green?
@@ -551,17 +690,25 @@ fn disk_fallback_verdict(
 /// and with the same three exemptions, for the same reasons:
 ///
 /// * a recovery slot (`is_par2`) carries no payload to be short of;
-/// * a mapped or chased slot (`in_stream`) has no standalone file, so the
-///   name test cannot speak for it either way. NOT because something else
-///   does: nzbkit's final-output CRC gate skips an entry whose bytes never
-///   fully arrived ("missing articles are the outer repair ladder's
-///   problem", `extract/settle.rs`), so a short in-stream slot is a gap
-///   this arm and `disk_par2_fallback`'s scan share. Left as it was here,
-///   deliberately - the holed slots that declare a record were
-///   materialized above and ARE walked, and which verdict the rest want
-///   is the deferred half of the same sweep's `noset.rs:431` lead;
 /// * issue #23's spare rule: optional furniture the census already
-///   spared is dropped at finish, not failed here.
+///   spared is dropped at finish, not failed here. Asked of the slot's
+///   KNOWN name (`known_name`, the writer's or the latched one) as well
+///   as its subject, so a `02.nfo` subject written as `bonus.rar` is
+///   payload whatever mode its slot is in (N-ENG-02).
+///
+/// A mapped or chased slot (`in_stream`) that is still short is a hole
+/// OUTRIGHT, and is never handed to the name test (19 Nov 2026 sweep
+/// N-ENG-01). It has no standalone file, so `slot_path` is `None` and no
+/// name in `covered` can speak for it: its bytes went straight into an
+/// extracted output with the gap zero-filled, and nzbkit's final-output
+/// CRC gate skips an entry whose bytes never fully arrived ("missing
+/// articles are the outer repair ladder's problem", `extract/settle.rs`).
+/// The holed slots that declare a recovery record were materialized
+/// before the rung and are no longer in-stream, so what reaches here is
+/// a slot nothing walked - a stored RAR without a record, a mapped ZIP,
+/// 7z or tar, a `.001` split, or a materialize that failed. Exempting
+/// them let any companion RAR's record answer `Ok` for them, and the job
+/// completed at rc=0 with a zero-filled payload file.
 ///
 /// What is left is asked through `slot_is_uncovered_hole`, the predicate
 /// that scan uses, so a volume the extraction consumed (its writer's file
@@ -573,6 +720,7 @@ fn rr_unspoken_holes(
     repaired_names: &[String],
     in_stream: impl Fn(usize) -> bool,
     slot_path: impl Fn(usize) -> Option<PathBuf>,
+    known_name: impl Fn(usize) -> Option<String>,
 ) -> Vec<String> {
     let mut covered = rar_volumes.clone();
     covered.extend(
@@ -584,18 +732,47 @@ fn rr_unspoken_holes(
     slots
         .iter()
         .enumerate()
-        .filter(|(i, s)| {
+        .filter(|(_, s)| {
             !s.is_par2()
-                && !in_stream(*i)
                 && (s.missing.load(Ordering::Relaxed) > 0
                     || s.remaining.load(Ordering::Relaxed) > 0
                     || s.errors.load(Ordering::Relaxed) > 0
                     || s.abandoned.load(Ordering::Relaxed) > 0)
         })
-        .filter(|(_, s)| !spare_rule.spares(&s.hint))
-        .filter(|(i, s)| slot_is_uncovered_hole(out_dir, slot_path(*i), &s.hint, &covered))
+        // The on-disk name as well as the subject (EE-01): a `02.nfo`
+        // subject written as `bonus.mkv` is payload, never spared.
+        .filter(|(i, s)| {
+            let on_disk = slot_path(*i)
+                .map(|p| nzbkit::disk::out_name_of(out_dir, &p))
+                .or_else(|| known_name(*i));
+            !spare_rule.spares_slot(&s.hint, on_disk.as_deref())
+        })
+        .filter(|(i, s)| {
+            in_stream(*i) || slot_is_uncovered_hole(out_dir, slot_path(*i), &s.hint, &covered)
+        })
         .map(|(_, s)| s.hint.clone())
         .collect()
+}
+
+/// The set-less RAR recovery-record rung, under the heavy-CPU permit, off
+/// the scheduler core and under the job's cancel (19 Nov 2026 sweep
+/// N-ENG-05), exactly as the with-set twin in `settle::repair` has run
+/// since issue 115. The rung is minutes of synchronous volume reads,
+/// Reed-Solomon recovery and extraction: on a runtime worker it starved
+/// the HTTP and pool tasks, without the permit it ran beside another
+/// job's repair or unpack, and with no cancel a delete could not reach
+/// it. The permit is taken BEFORE `off_worker`, never inside it, and
+/// `off_worker` (not `spawn_blocking`) keeps the work on this OS thread,
+/// which the disk-guard hooks rely on.
+async fn setless_rr_rung(
+    out_dir: &Path,
+    password: Option<&str>,
+    cancel: Option<&crate::repair::SideCancel>,
+) -> std::result::Result<(), Option<String>> {
+    let _cpu = crate::lanegate::HeavyCpu::acquire().await;
+    crate::lanegate::off_worker(|| {
+        crate::rarfix::try_rar_rr_repair_hinted_why(out_dir, password, None, cancel)
+    })
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -685,7 +862,7 @@ pub(super) async fn settle_without_set(
     // Sweep 8, L5: no set means every payload slot is out-of-set, so
     // the spare rule covers all of the optional furniture here. Same
     // contract as the clean and repaired branches.
-    let spared = spared_metadata_errors(slots, &std::collections::HashSet::new());
+    let spared = spared_known_errors(slots, &Default::default(), |_| false, extractor);
     if spared > 0 {
         warn!(
             target: "verify",
@@ -848,6 +1025,12 @@ pub(super) async fn settle_without_set(
                 }
             }
         }
+        // B081: put the holed in-stream volumes on disk for the set below;
+        // see [`materialize_holed_in_stream`].
+        let (holed, unmaterialized) = materialize_holed_in_stream(
+            extractor, slots, slot_file, servers, nzb, out_dir, buf_pool, cancel,
+        )
+        .await;
         (
             all_good,
             repaired,
@@ -868,6 +1051,33 @@ pub(super) async fn settle_without_set(
             cancel,
         )
         .await;
+        // A holed in-stream slot the step above could not put on disk is
+        // one no recovery set can speak for: it fails the job by name.
+        if !unmaterialized.is_empty() {
+            all_good = false;
+            warn!(
+                target: "repair",
+                "✘ {} holed file(s) could not be put on disk for repair, so no \
+                 recovery set can speak for them: {}",
+                unmaterialized.len(),
+                unmaterialized.join(", ")
+            );
+            for hint in unmaterialized {
+                if !uncovered_after_par2.contains(&hint) {
+                    uncovered_after_par2.push(hint);
+                }
+            }
+        }
+        // The materialized volumes are whole on disk now; unpack them (see
+        // [`reextract_after_disk_repair`]). A failed repair leaves
+        // `all_good` false for the ladder below.
+        if holed > 0
+            && all_good
+            && let Some(why) = reextract_after_disk_repair(out_dir, password, &repaired_names).await
+        {
+            reextract_failed = Some(why);
+            all_good = false;
+        }
     }
     if !all_good {
         // The census's findings have to reach THIS arm too, and
@@ -931,9 +1141,7 @@ pub(super) async fn settle_without_set(
         // after its own loop.
         let mut holed = 0usize;
         for (i, slot) in slots.iter().enumerate() {
-            let miss = slot.missing.load(std::sync::atomic::Ordering::Relaxed);
-            let unresolved = slot.remaining.load(std::sync::atomic::Ordering::Relaxed);
-            if miss == 0 && unresolved == 0 {
+            if !rr_slot_has_hole(slot) {
                 continue;
             }
             if !extractor.slot_declares_recovery_record(i) {
@@ -964,7 +1172,7 @@ pub(super) async fn settle_without_set(
         // `settle::repair`: the volume list is taken BEFORE the rung, so
         // it is the population the rung walked - see `rr_volume_names`.
         let rar_volumes = rr_volume_names(out_dir);
-        all_good = match try_rar_rr_repair_why(out_dir, password) {
+        all_good = match setless_rr_rung(out_dir, password, cancel).await {
             // ...and an `Ok` from it never outvotes a refusal already
             // recorded on the way in. The only one that reaches here is
             // `conflicting_unvouched`'s above, which set `all_good = false`
@@ -997,6 +1205,7 @@ pub(super) async fn settle_without_set(
                 &repaired_names,
                 |i| extractor.is_mapped(i) || extractor.is_chased(i) || extractor.is_rar_chased(i),
                 |i| extractor.slot_path(i),
+                |i| crate::get::census::slot_known_name(extractor, i),
             ) {
                 if !uncovered_after_par2.contains(&hint) {
                     uncovered_after_par2.push(hint);
@@ -1050,9 +1259,12 @@ pub(super) async fn settle_without_set(
         sniff_covered: None,
         // No per-file claim from the disk-side fallback. It is reached
         // only where no set activated, and its repair works on volume
-        // FILES - so any group that was direct-extracting has already
-        // materialized and abandoned its output names, leaving the
-        // quarantine nothing to discriminate between. Whole-job stays
+        // FILES - so any HOLED group that was direct-extracting has been
+        // materialized above (B081; until 18 Nov 2026 this comment said
+        // so and it was not true, which is how a holed in-stream output
+        // went green) and abandoned its output names, leaving the
+        // quarantine nothing to discriminate between; a group that
+        // extracted whole in-stream needed no repair. Whole-job stays
         // right here, and it stays honest.
         unhealed_slots: None,
         // The payload-posted-as-a-volume rescue is a SET's last resort
@@ -1270,6 +1482,22 @@ fn feed_slot_from_disk(
     }
 }
 
+/// Does this slot carry a hole the recovery-record rung must see on
+/// disk? Every way an article can end without its bytes in the file
+/// counts, not only the two the rung once asked (Gemini 4 sweep EE-15,
+/// 10 Nov 2026): a body that failed its yEnc CRC on every server is
+/// booked as an ERROR with `missing` and `remaining` both at zero, and an
+/// in-stream RAR5 chase holed that way was never materialized, so the
+/// embedded record that could heal it found no volume on disk. The same
+/// four counters `parity_cannot_cover_nothing` reads.
+fn rr_slot_has_hole(slot: &FileSlot) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    slot.missing.load(Relaxed) > 0
+        || slot.remaining.load(Relaxed) > 0
+        || slot.errors.load(Relaxed) > 0
+        || slot.abandoned.load(Relaxed) > 0
+}
+
 /// Would fetching `deferred_vols` be wasted because there is nothing for
 /// their parity to repair FROM? `Some((payload, parity))` - the declared
 /// payload bytes and the declared bytes of those volumes - when it would.
@@ -1351,6 +1579,24 @@ mod cover_nothing_tests {
             sample_skipped: false,
             capture: std::sync::Mutex::new(None),
         })
+    }
+
+    /// EE-15: a CRC-failed article leaves `missing` and `remaining` at zero
+    /// and still holes the file, so the recovery-record rung must see it.
+    #[test]
+    fn a_crc_failed_article_is_a_hole_for_the_recovery_record_rung() {
+        let clean = slot(false, 2, 0, 0, 1000);
+        assert!(!rr_slot_has_hole(&clean));
+        assert!(rr_slot_has_hole(&slot(false, 2, 1, 0, 1000)));
+        assert!(rr_slot_has_hole(&slot(false, 2, 0, 1, 1000)));
+        let crc = slot(false, 2, 0, 0, 1000);
+        crc.errors.store(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(rr_slot_has_hole(&crc), "a CRC-failed body is a hole");
+        let raced = slot(false, 2, 0, 0, 1000);
+        raced
+            .abandoned
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(rr_slot_has_hole(&raced), "an abandoned article is a hole");
     }
 
     /// A payload of two 1,000-byte files and two recovery volumes of the
@@ -1558,6 +1804,33 @@ mod control_wire_tests {
     /// into the error arm below it, which warns that a set nobody could
     /// read was found - over a job the user simply deleted - and sets
     /// the flag that FAILS an otherwise-finished job.
+    /// 19 Nov 2026 sweep N-ENG-05: the set-less recovery-record rung runs
+    /// under the heavy-CPU permit, off the scheduler core, and under the
+    /// job's cancel - the with-set twin's issue 115 shape. Pinned in
+    /// source because the defect was the rung's CALL, not its body: the
+    /// cancel-free wrapper on a runtime worker with no permit.
+    #[test]
+    fn the_setless_rr_rung_is_permitted_off_worker_and_cancellable() {
+        // Production source only, so this test's own text cannot match.
+        let prod = &NOSET[..NOSET.find("#[cfg(test)]").expect("test modules")];
+        let call = prod
+            .find("try_rar_rr_repair_hinted_why(out_dir, password, None, cancel)")
+            .expect("the set-less rung must hand the job's cancel to the repair");
+        let before = &prod[..call];
+        let permit = before.rfind("HeavyCpu::acquire().await").expect("permit");
+        let off = before.rfind("off_worker(").expect("off_worker");
+        assert!(
+            permit < off,
+            "the permit is taken before off_worker, never inside it"
+        );
+        assert!(
+            call - permit < 400,
+            "the permit is the rung's own, not an unrelated one further up"
+        );
+        let bare = ["try_rar_rr_repair_why", "(out_dir, password)"].concat();
+        assert!(!prod.contains(&bare), "the cancel-free wrapper is back");
+    }
+
     #[test]
     fn a_cancelled_set_is_not_reported_as_a_broken_one() {
         assert!(
@@ -1621,48 +1894,77 @@ mod rr_hole_tests {
             &[],
             |_| false,
             |i| Some(paths[i].clone()),
+            |_| None,
         );
         assert_eq!(got, vec!["extras.mkv".to_string()]);
     }
 
     /// The guards against a false RED: a name a disk-side set verified, a
-    /// slot whose bytes went in-stream, a recovery slot and spared
-    /// furniture are none of them a hole the rung left behind - and a
-    /// volume the rung walked is its own to vouch for, short or not.
+    /// recovery slot and spared furniture are none of them a hole the
+    /// rung left behind - and a volume the rung walked is its own to
+    /// vouch for, short or not.
     #[test]
-    fn proved_in_stream_recovery_and_spared_slots_are_not_holes() {
+    fn proved_recovery_and_spared_slots_are_not_holes() {
         let d = scratch("guards");
-        for n in [
-            "movie.rar",
-            "extras.mkv",
-            "chased.7z",
-            "set.par2",
-            "movie.nfo",
-        ] {
+        for n in ["movie.rar", "extras.mkv", "set.par2", "movie.nfo"] {
             std::fs::write(d.join(n), b"x").unwrap();
         }
         let slots = [
             slot("movie.rar", false, 1),
             slot("extras.mkv", false, 1),
-            slot("chased.7z", false, 1),
             slot("set.par2", true, 1),
             slot("movie.nfo", false, 1),
         ];
-        let names = [
-            "movie.rar",
-            "extras.mkv",
-            "chased.7z",
-            "set.par2",
-            "movie.nfo",
-        ];
+        let names = ["movie.rar", "extras.mkv", "set.par2", "movie.nfo"];
         let got = rr_unspoken_holes(
             &d,
             &slots,
             &vols(&["movie.rar"]),
             &["extras.mkv".to_string()],
-            |i| i == 2,
+            |_| false,
             |i| Some(d.join(names[i])),
+            |_| None,
         );
         assert!(got.is_empty(), "{got:?}");
+    }
+
+    /// 19 Nov 2026 sweep N-ENG-01: a short slot whose bytes went
+    /// in-stream (a stored RAR with no record, a mapped ZIP, a `.001`
+    /// split) has no file for a name to vouch for and was walked by no
+    /// rung, so the companion set's `Ok` cannot speak for it. It used to
+    /// be exempted outright and the job completed with a zero-filled
+    /// payload. Even a stray file at its subject's name, or a covered
+    /// name equal to it, must not excuse it. Spared furniture still is,
+    /// asked of the latched name: a `02.nfo` subject latched as
+    /// `bonus.zip` is payload.
+    #[test]
+    fn a_short_in_stream_slot_is_a_hole_whatever_the_names_say() {
+        let d = scratch("instream");
+        std::fs::write(d.join("extras.rar"), b"Rar!").unwrap();
+        std::fs::write(d.join("movie.part01.rar"), b"Rar!").unwrap();
+        let slots = [
+            slot("extras.rar", false, 0),
+            slot("movie.part01.rar", false, 1),
+            slot("02.nfo", false, 1),
+            slot("03.nfo", false, 1),
+        ];
+        let got = rr_unspoken_holes(
+            &d,
+            &slots,
+            &vols(&["extras.rar", "movie.part01.rar"]),
+            &["movie.part01.rar".to_string()],
+            |i| i >= 1,
+            |_| None,
+            |i| match i {
+                2 => Some("bonus.zip".to_string()),
+                3 => Some("03.nfo".to_string()),
+                _ => None,
+            },
+        );
+        assert_eq!(
+            got,
+            vec!["movie.part01.rar".to_string(), "02.nfo".to_string()],
+            "both payload in-stream holes fail; the genuine .nfo is spared"
+        );
     }
 }

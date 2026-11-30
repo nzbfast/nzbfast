@@ -206,6 +206,42 @@ pub(super) fn norm_msgid(msgid: &str) -> &str {
 /// keys the row holds)" is the honest bar, not a hardcoded 3.
 pub const MSGID_KEYS_PER_FILE: usize = 3;
 
+/// The non-ASCII alphanumerics of a name, lowercased: exactly what
+/// `predb::match_key` throws away. On an ASCII name it is empty.
+fn non_ascii_residue(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric() && !c.is_ascii())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Do `a` and `b` name the same thing? The ONE predicate for
+/// corroboration, for a claim agreeing with the applied name or a
+/// readable stem, and for the pre_corr settle.
+///
+/// `predb::match_key` keeps ASCII alphanumerics only, so on its own it
+/// called `Экипаж.2016.BDRip.1080p` and a pack's
+/// `Экипаж.и.Викинг.2016.BDRip.1080p` the same name (both
+/// `2016bdrip1080p`), and any two fully non-Latin names the same name
+/// (both ""), and let a pack's name onto a readable Cyrillic stem and
+/// two hash16k claims naming different films corroborate (bug sweep
+/// 18 Nov 2026, B063). So the ASCII keys must match AND the non-Latin
+/// residues must - except that a residue present on ONE side only is a
+/// decoration, not a disagreement: `[字幕组]Movie.2020.1080p-GRP` is still
+/// `Movie.2020.1080p-GRP`. With no ASCII key at all there is nothing for
+/// a decoration to decorate, so the residues must be equal and
+/// non-empty. `predb::match_key` itself stays the predb JOIN key; it is
+/// not widened, because the fnkey and stem joins across the index read
+/// it.
+fn same_name(a: &str, b: &str) -> bool {
+    let (ka, kb) = (crate::predb::match_key(a), crate::predb::match_key(b));
+    let (ra, rb) = (non_ascii_residue(a), non_ascii_residue(b));
+    if ka.is_empty() || kb.is_empty() {
+        return ka.is_empty() && kb.is_empty() && !ra.is_empty() && ra == rb;
+    }
+    ka == kb && (ra == rb || ra.is_empty() || rb.is_empty())
+}
+
 /// The canonical `NameClaim.key` for a [`NameEvidence::MsgidSet`]
 /// claim: MD5 hex over the matched message-ids, each normalized the
 /// way `msgid_hash` normalizes (trimmed, one pair of angle brackets
@@ -507,7 +543,7 @@ pub(super) fn proven_label(evidence: NameEvidence, source: &str) -> String {
 /// still disagrees with its pack's claim, so it still stands loudly).
 /// An empty residue ("sample.mkv" alone) counts as agreement: that stem
 /// says nothing the claim could contradict.
-fn agrees_modulo_furniture(stem: &str, wnkey: &str) -> bool {
+fn agrees_modulo_furniture(stem: &str, wname: &str) -> bool {
     // The affix vocabulary of ingest's FURNITURE scoring, as tokens.
     const FURNITURE: [&str; 12] = [
         "sample", "proof", "nfo", "srr", "sfv", "srs", "nzb", "idx", "sub", "subs", "srt", "par2",
@@ -544,8 +580,11 @@ fn agrees_modulo_furniture(stem: &str, wnkey: &str) -> bool {
     if !folded {
         return false;
     }
-    let key = crate::predb::match_key(&toks.join("."));
-    key.is_empty() || key == wnkey
+    // `same_name`, so a non-Latin title cannot agree on its tags alone
+    // here either (B063).
+    let folded = toks.join(".");
+    (crate::predb::match_key(&folded).is_empty() && non_ascii_residue(&folded).is_empty())
+        || same_name(&folded, wname)
 }
 
 impl Index {
@@ -629,7 +668,7 @@ impl Index {
         self.db.execute_batch("SAVEPOINT apply_pn")?;
         let out = self.apply_proven_name_locked(rid, claim, now);
         match &out {
-            Ok(_) => self.db.execute_batch("RELEASE apply_pn")?,
+            Ok(_) => self.release_savepoint("apply_pn")?,
             Err(_) => {
                 let _ = self
                     .db
@@ -678,7 +717,7 @@ impl Index {
             key: &'a str,
             source: &'a str,
             at: i64,
-            /// `match_key(name)` - what "the same name" means here.
+            /// `match_key(name)`, the winner's tiebreak.
             nkey: String,
         }
         let rows: Vec<(String, String, String, String, i64)> = {
@@ -706,18 +745,18 @@ impl Index {
         // An INDEPENDENT agreeing claim: same name key, but not the
         // same (tier, proving key) - re-proving the identical fact is
         // not a second opinion. Association-tier rows never count.
-        // An EMPTY name key never agrees with anything: match_key
-        // keeps ASCII alphanumerics only, so two entirely different
-        // non-Latin names can both collapse to "" - "agreement" that
-        // would let two disagreeing hash16k claims corroborate each
-        // other into an auto-name.
+        // "Agrees" is `same_name`, not ASCII `match_key` equality: the
+        // latter keeps ASCII alphanumerics only, so two entirely
+        // different non-Latin names collapse to "" - or to the same tags,
+        // `2016bdrip1080p` - and "agree", which let two disagreeing
+        // hash16k claims corroborate each other into an auto-name (B063).
+        // An empty name never agrees with anything.
         let corrob_of = |c: &Scored| {
             scored
                 .iter()
                 .filter(|o| {
                     o.e.rank() >= NameEvidence::Hash16kLen.rank()
-                        && !c.nkey.is_empty()
-                        && o.nkey == c.nkey
+                        && same_name(o.name, c.name)
                         && !(o.e.tag() == c.e.tag() && o.key == c.key)
                 })
                 .count()
@@ -729,14 +768,9 @@ impl Index {
                     && (c.e.applies_alone() || corrob_of(c) >= 1)
             })
             .max_by_key(|c| (c.e.rank(), corrob_of(c), c.at, c.nkey.clone()));
-        let Some((we, wname, wsource, wnkey)) = winner.map(|c| {
-            (
-                c.e,
-                c.name.to_string(),
-                c.source.to_string(),
-                c.nkey.clone(),
-            )
-        }) else {
+        let Some((we, wname, wsource)) =
+            winner.map(|c| (c.e, c.name.to_string(), c.source.to_string()))
+        else {
             return Ok(ProvenOutcome::Recorded);
         };
         let win_strength = 10 + we.rank();
@@ -752,15 +786,23 @@ impl Index {
             )?
             .query_row([rid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
             .optional()?;
+        // The status as it stands, UNFILTERED: `prior` above reads only
+        // the statuses the settle below can act on, and a 'rejected' row
+        // is not among them. `revoke_pre_name` flips every status to
+        // 'revoked', so a settled verdict a displacing proof walks past
+        // has to be put back (B062, below).
+        let standing_status: Option<String> = self
+            .db
+            .prepare_cached("SELECT status FROM pre_corr WHERE release_id=?1")?
+            .query_row([rid], |r| r.get(0))
+            .optional()?;
         let corr_applied =
             pre_source.starts_with("predb/corr:") || pre_source.starts_with("predb/manual+corr:");
 
         let cur = applied_strength(&pre_title, &pre_source);
         // Same empty-key rule as corroboration: a name whose key
         // collapses to "" agrees with nothing.
-        let agreed_with_current = !pre_title.is_empty()
-            && !wnkey.is_empty()
-            && crate::predb::match_key(&pre_title) == wnkey;
+        let agreed_with_current = !pre_title.is_empty() && same_name(&pre_title, &wname);
         let label = proven_label(we, &wsource);
         let outcome = if pre_title.is_empty() {
             // "Unnamed" means the stem SAYS nothing - not merely that
@@ -779,8 +821,16 @@ impl Index {
             // eight production names - correct, read out of the
             // archives' own headers - into Conflict rows instead of
             // applies (measured 10 Aug, :6789).
-            if crate::release::stem_is_a_name(&stem) && crate::predb::match_key(&stem) != wnkey {
-                if agrees_modulo_furniture(&stem, &wnkey) {
+            //
+            // "Agrees" is `same_name`, not ASCII `match_key` equality: a
+            // non-Latin title keeps only its tags under `match_key`, so
+            // `Экипаж.2016.BDRip.1080p` and a pack NZB's
+            // `Экипаж.и.Викинг.2016.BDRip.1080p` both read `2016bdrip1080p`
+            // and the pack's name went onto the readable stem, and two
+            // fully non-Latin names both collapsed to "" and "agreed"
+            // (bug sweep 18 Nov 2026, B063).
+            if crate::release::stem_is_a_name(&stem) && !same_name(&stem, &wname) {
+                if agrees_modulo_furniture(&stem, &wname) {
                     // The stem IS the claim's name wearing sibling-file
                     // noise ("sample-<name>", "<name>-sample",
                     // "<name>.mkv.png" screens) - the release's own NZB
@@ -823,8 +873,7 @@ impl Index {
             }
         } else if agreed_with_current {
             ProvenOutcome::Confirmed
-        } else if crate::release::undoubled(&pre_title)
-            .is_some_and(|half| crate::predb::match_key(half) == wnkey)
+        } else if crate::release::undoubled(&pre_title).is_some_and(|half| same_name(half, &wname))
         {
             // The standing name is THIS claim's own name written twice
             // (`crate::release::undoubled`). Without this arm the
@@ -882,6 +931,7 @@ impl Index {
         // suggestion that agrees with the standing name - and those
         // false verdicts feed the precision meters the auto-apply
         // decision reads.
+        let mut settled = false;
         if !matches!(outcome, ProvenOutcome::Conflict)
             && let Some((predb_id, status, cand_title, cand_fn)) = prior
         {
@@ -893,7 +943,8 @@ impl Index {
                 String::new()
             };
             if !claimed.trim().is_empty() {
-                let agree = crate::predb::match_key(&claimed) == wnkey;
+                settled = true;
+                let agree = same_name(&claimed, &wname);
                 self.db.execute(
                     "UPDATE pre_corr SET status=?2, at=?3 WHERE release_id=?1",
                     rusqlite::params![rid, if agree { "confirmed" } else { "rejected" }, now],
@@ -909,6 +960,29 @@ impl Index {
                     self.predb = true;
                 }
             }
+        }
+        // A verdict this call did not settle survives it. The displace
+        // and doubled-name arms run `revoke_pre_name`, whose pre_corr
+        // write exists for correlation-applied names; on a row already
+        // named by proof it flipped a 'confirmed' (correlation proven
+        // right) or a human 'rejected' to 'revoked', and nothing put it
+        // back - the precision meter the auto-apply decision reads lost
+        // the verdict, and the hint lookups lost the row (bug sweep
+        // 18 Nov 2026, B062).
+        //
+        // 'rejected' always comes back: a proof cannot make a name a human
+        // refused any less refused. 'confirmed' comes back only when this
+        // proof AGREES with the standing name; a stronger proof of a
+        // DIFFERENT name has just shown the confirmed pairing wrong, and
+        // restoring it would keep a false confirmation in the meter.
+        if !settled
+            && let Some(st) = standing_status.as_deref()
+            && (st == "rejected" || (st == "confirmed" && outcome == ProvenOutcome::Confirmed))
+        {
+            self.db.execute(
+                "UPDATE pre_corr SET status=?2 WHERE release_id=?1 AND status='revoked'",
+                rusqlite::params![rid, st],
+            )?;
         }
         Ok(outcome)
     }
@@ -1244,6 +1318,32 @@ mod tests {
     }
 
     const NAME: &str = "Real.Show.S01E01.720p.WEB-GRP";
+
+    /// The outermost RELEASE is the COMMIT, and a failed one used to
+    /// leave `apply_pn` live: the daemon's long-lived writer stayed
+    /// inside a transaction nothing would ever commit, and every later
+    /// `transaction()` failed until a restart (19 Nov 2026 sweep
+    /// N-IDX-05, the B055 class `seed.rs` had already fixed).
+    #[test]
+    fn a_failed_apply_commit_restores_autocommit() {
+        let d = dir("apply-release-failure");
+        let mut ix = Index::open(&d.join("index.db")).unwrap();
+        let rid = seed(&mut ix, "aj7dkQ9c2mZpQvB1x", "r1@x");
+        crate::index::testutil::fail_commits_on(&ix, "INSERT", "name_claims");
+        let c = claim(NAME, NameEvidence::Hash16kLen, "h1", "par-hash");
+        assert!(ix.apply_proven_name(rid, &c, 100).is_err());
+        assert!(
+            ix.db.is_autocommit(),
+            "a failed RELEASE left a live transaction"
+        );
+        crate::index::testutil::clear_commit_failure(&ix);
+        assert_eq!(
+            ix.apply_proven_name(rid, &c, 101).unwrap(),
+            ProvenOutcome::Recorded
+        );
+        assert!(ix.db.is_autocommit());
+        teardown(&d, ix);
+    }
 
     /// The ledger can outrun the decision: a second process (the CLI
     /// census) writes a claim row and dies before deciding, or a gate
@@ -1756,6 +1856,179 @@ mod tests {
             )
             .unwrap();
         assert_eq!(out, ProvenOutcome::Rejected);
+        teardown(&d, ix);
+    }
+
+    /// "The same name" is Unicode-aware. `match_key` keeps ASCII
+    /// alphanumerics only, so a non-Latin title reduced to its tags and
+    /// a pack NZB's name "agreed" with a readable Cyrillic stem and was
+    /// applied over it, two fully non-Latin names both reduced to "",
+    /// and two hash16k claims naming different films corroborated each
+    /// other (bug sweep 18 Nov 2026, B063).
+    #[test]
+    fn a_non_latin_name_agrees_only_with_itself() {
+        let d = dir("nonlatin");
+        let mut ix = Index::open(&d.join("index.db")).unwrap();
+        // (a) a readable Cyrillic stem stands against a pack's name.
+        let rid = seed(&mut ix, "Экипаж.2016.BDRip.1080p", "nl1");
+        assert_eq!(
+            ix.apply_proven_name(
+                rid,
+                &claim(
+                    "Экипаж.и.Викинг.2016.BDRip.1080p",
+                    NameEvidence::MsgidSet,
+                    "s1",
+                    "t"
+                ),
+                100,
+            )
+            .unwrap(),
+            ProvenOutcome::Conflict
+        );
+        assert_eq!(named(&ix, rid).0, "");
+        // (c) control: the SAME name, re-spelled, still applies.
+        assert_eq!(
+            ix.apply_proven_name(
+                rid,
+                &claim("экипаж 2016 bdrip 1080p", NameEvidence::MsgidSet, "s2", "t"),
+                110,
+            )
+            .unwrap(),
+            ProvenOutcome::Applied
+        );
+        // (e) control: a non-Latin decoration on ONE side is not a
+        // disagreement - a fansub tag on a readable stem still takes the
+        // clean proven name.
+        let rid4 = seed(&mut ix, "[字幕组]Movie.2020.1080p-GRP", "nl4");
+        assert_eq!(
+            ix.apply_proven_name(
+                rid4,
+                &claim("Movie.2020.1080p-GRP", NameEvidence::MsgidSet, "s4", "t"),
+                100,
+            )
+            .unwrap(),
+            ProvenOutcome::Applied
+        );
+        // (b) fully non-Latin, both keys "" under match_key.
+        let rid2 = seed(&mut ix, "流浪地球 第二部", "nl2");
+        assert_eq!(
+            ix.apply_proven_name(
+                rid2,
+                &claim("合集 全集", NameEvidence::MsgidSet, "s3", "t"),
+                100
+            )
+            .unwrap(),
+            ProvenOutcome::Conflict
+        );
+        // (d) two hash16k claims naming different films do not
+        // corroborate into a name.
+        let rid3 = seed(&mut ix, "b8c9d0e1f2a3456789", "nl3");
+        for (name, key) in [("Экипаж.2016.1080p", "h1"), ("Викинг.2016.1080p", "h2")] {
+            assert_eq!(
+                ix.apply_proven_name(rid3, &claim(name, NameEvidence::Hash16kLen, key, "t"), 100)
+                    .unwrap(),
+                ProvenOutcome::Recorded
+            );
+        }
+        assert_eq!(named(&ix, rid3).0, "");
+        teardown(&d, ix);
+    }
+
+    /// A settled verdict survives a stronger proof of the SAME name.
+    /// The displace arm runs `revoke_pre_name`, which flips pre_corr to
+    /// 'revoked'; the settle block only rewrites a 'suggested' row or a
+    /// corr-applied name, so a 'confirmed' row (correlation proven right
+    /// once already) or a human 'rejected' one stayed 'revoked' - one
+    /// confirmation fewer in the precision meter auto-apply is gated on
+    /// (bug sweep 18 Nov 2026, B062).
+    #[test]
+    fn a_stronger_agreeing_proof_keeps_a_settled_correlation_verdict() {
+        let d = dir("keepverdict");
+        let mut ix = Index::open(&d.join("index.db")).unwrap();
+        let status = |ix: &Index, rid: i64| -> String {
+            ix.db
+                .query_row(
+                    "SELECT status FROM pre_corr WHERE release_id=?1",
+                    [rid],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        // 'confirmed': picked by hand, then proven twice, weaker first.
+        let rid = seed(&mut ix, "f6a7b8c9d0e1234567", "k1");
+        ix.predb_store(
+            &[PreLine {
+                kind: PreKind::New,
+                title: NAME.into(),
+                source: "PRE".into(),
+                ..Default::default()
+            }],
+            50,
+        )
+        .unwrap();
+        let predb_id: i64 = ix
+            .db
+            .query_row("SELECT id FROM predb WHERE title=?1", [NAME], |r| r.get(0))
+            .unwrap();
+        assert!(ix.pre_assign(rid, predb_id, 60).unwrap());
+        let out = ix
+            .apply_proven_name(rid, &claim(NAME, NameEvidence::Crc32Len, "c1", "t"), 100)
+            .unwrap();
+        assert_eq!(out, ProvenOutcome::Confirmed);
+        assert_eq!(status(&ix, rid), "confirmed");
+        let out = ix
+            .apply_proven_name(rid, &claim(NAME, NameEvidence::MsgidSet, "m1", "t"), 110)
+            .unwrap();
+        assert_eq!(out, ProvenOutcome::Confirmed);
+        assert_eq!(status(&ix, rid), "confirmed", "the verdict was revoked");
+
+        // 'rejected': a human said no, the row was proven-named since,
+        // and a stronger proof of that name arrives.
+        let rid2 = seed(&mut ix, "a7b8c9d0e1f2345678", "k2");
+        ix.pre_reject(rid2, 60).unwrap();
+        const NAME3: &str = "Third.Show.S03E03.720p.WEB-GRP";
+        assert_eq!(
+            ix.apply_proven_name(rid2, &claim(NAME3, NameEvidence::Crc32Len, "c2", "t"), 100)
+                .unwrap(),
+            ProvenOutcome::Applied
+        );
+        ix.apply_proven_name(rid2, &claim(NAME3, NameEvidence::MsgidSet, "m2", "t"), 110)
+            .unwrap();
+        assert_eq!(status(&ix, rid2), "rejected", "a human verdict was revoked");
+
+        // Control: a stronger proof of a DIFFERENT name shows the
+        // confirmed pairing wrong, and 'confirmed' must not come back.
+        let rid3 = seed(&mut ix, "c9d0e1f2a3b4567890", "k3");
+        const NAME4: &str = "Fourth.Show.S04E04.720p.WEB-GRP";
+        ix.predb_store(
+            &[PreLine {
+                kind: PreKind::New,
+                title: NAME4.into(),
+                source: "PRE".into(),
+                ..Default::default()
+            }],
+            50,
+        )
+        .unwrap();
+        let predb_id4: i64 = ix
+            .db
+            .query_row("SELECT id FROM predb WHERE title=?1", [NAME4], |r| r.get(0))
+            .unwrap();
+        assert!(ix.pre_assign(rid3, predb_id4, 60).unwrap());
+        ix.apply_proven_name(rid3, &claim(NAME4, NameEvidence::Crc32Len, "c3", "t"), 100)
+            .unwrap();
+        assert_eq!(status(&ix, rid3), "confirmed");
+        const TRUTH: &str = "Actually.Else.S09E09.1080p.WEB-TRU";
+        assert_eq!(
+            ix.apply_proven_name(rid3, &claim(TRUTH, NameEvidence::MsgidSet, "m3", "t"), 110)
+                .unwrap(),
+            ProvenOutcome::Replaced
+        );
+        assert_ne!(
+            status(&ix, rid3),
+            "confirmed",
+            "a disproved pairing was re-confirmed"
+        );
         teardown(&d, ix);
     }
 

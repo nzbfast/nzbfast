@@ -26,6 +26,49 @@
 
 use super::*;
 
+/// Hold a three-volume store set to the geometry a real archiver writes,
+/// so the one-pass map places it under ANY article arrival order.
+///
+/// A set built with equal pieces under the default `Numberless` head is
+/// not one: that head is a byte shorter than every later volume's, so
+/// equal pieces make volume 0's data area END a byte earlier than volume
+/// 1's, where an archiver keeps the VOLUME size constant instead. In
+/// order that is harmless - chain resolution places it - but the rigs
+/// below fetch on two connections, and when volume 2's header parses
+/// before volume 1's, `ArchiveMap::resolve_arithmetic` places volume 2
+/// provisionally off volume 0's geometry alone (one byte low), volume 1
+/// then contradicts it, and the group demotes "non-uniform store set".
+/// That demote is the engine being right about bytes it wrote at a
+/// wrong offset, and it abandons the live output, so `/stream` never
+/// answered 206 and `stream_while_downloading` failed "range length 0"
+/// in roughly a third of runs (3 of 10 with `--retries 0`, 30 Nov 2026;
+/// every failure's log shows `m.part3.rar` completing before
+/// `m.part2.rar` and that demote). The 30 Nov sweep handoff lists it.
+///
+/// Asserted on the WHOLE set: when the closed set places, every partial
+/// arrival's provisional bases agree with it, so no order can demote.
+pub(crate) fn archiver_shaped(vols: &[Vec<u8>]) {
+    use nzbkit::rar::{ArchiveMap, ArithGate, VolumeMapper};
+    let ms: Vec<VolumeMapper> = vols
+        .iter()
+        .map(|v| {
+            let mut m = VolumeMapper::new(v.len() as u64);
+            m.feed(0, v);
+            m
+        })
+        .collect();
+    let refs: Vec<&VolumeMapper> = ms.iter().collect();
+    match ArchiveMap::resolve_arithmetic(&refs) {
+        ArithGate::Place { closed: true, .. } => {}
+        ArithGate::Place { closed: false, .. } => panic!("fixture set is not closed"),
+        ArithGate::Shape => panic!("fixture set is not a uniform single-file store set"),
+        ArithGate::Numbers => panic!(
+            "fixture set contradicts the archiver geometry: an out-of-order \
+             arrival demotes it and abandons the live output"
+        ),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn stream_while_downloading() {
     // M11: a store-mode rar'd mkv streams over /stream with correct bytes
@@ -36,17 +79,23 @@ async fn stream_while_downloading() {
     let _scratch = scratch::ScratchDir::attach(&dir);
 
     let inner = payload(24_000_000, 7); // 24 MB "movie"
-    let vols = fixtures::rar5_volume_set(&[
-        &[("movie.mkv", 24_000_000, &inner[..8_000_000], false, true)],
-        &[(
-            "movie.mkv",
-            24_000_000,
-            &inner[8_000_000..16_000_000],
-            true,
-            true,
-        )],
-        &[("movie.mkv", 24_000_000, &inner[16_000_000..], true, false)],
-    ]);
+    // NumberedZero, not the default head: see `archiver_shaped`, which
+    // is why this rig failed about one run in three.
+    let vols = fixtures::rar5_volume_set_head(
+        &[
+            &[("movie.mkv", 24_000_000, &inner[..8_000_000], false, true)],
+            &[(
+                "movie.mkv",
+                24_000_000,
+                &inner[8_000_000..16_000_000],
+                true,
+                true,
+            )],
+            &[("movie.mkv", 24_000_000, &inner[16_000_000..], true, false)],
+        ],
+        fixtures::Rar5Head::NumberedZero,
+    );
+    archiver_shaped(&vols);
     let mut articles = HashMap::new();
     let mut xml = String::from(
         "<?xml version=\"1.0\"?>\n<nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n",

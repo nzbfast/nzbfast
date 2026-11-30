@@ -277,6 +277,75 @@ fn a_park_the_history_store_refuses_keeps_its_terminal_row_in_the_queue_store() 
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// 30 Nov 2026 sweep: a carried row that is not LAST in the store's order
+/// must not turn every queue publish into a rewrite.
+///
+/// The park above, with the job at the FRONT of the queue and the queue
+/// rewrite refused as well - the directory fault the carry exists for
+/// refuses both rewrites, and leaves only the append to `queue.jsonl`.
+/// `queue_rows` puts the carried row after the live ones, so the publish
+/// used to read [B, C, A] against the store's [A, B, C] as a reorder,
+/// take the rewrite alone, and fail: the park's own save, and every add,
+/// delete and pause after it, never reached disk while the debt was
+/// owed, and the restart brought the parked job back as live.
+#[test]
+fn a_carried_row_ahead_of_live_rows_does_not_force_a_rewrite() {
+    let dir = tmp("carryorder");
+    let d = test_daemon(&dir);
+    let a = job(&d, "nzo_a", "Finishing");
+    d.queue.lock_ok().push_back(a.clone());
+    d.queue.lock_ok().push_back(job(&d, "nzo_b", "Queued"));
+    d.queue.lock_ok().push_back(job(&d, "nzo_c", "Queued"));
+    assert!(d.save_queue(), "the fixture's premise");
+    a.lock_ok().state = JobState::Completed;
+
+    arm_store_cut(&[
+        Store::HistoryAppend,
+        Store::HistoryRewrite,
+        Store::QueueRewrite,
+    ]);
+    d.park_gen(a, None);
+    // The save park schedules (`save_queue_soon`), run here.
+    let parked_landed = d.save_queue();
+    // ...and ordinary edits while the debt is still owed: an add and a
+    // delete.
+    d.queue.lock_ok().push_back(job(&d, "nzo_d", "Queued"));
+    let add_landed = d.save_queue();
+    d.queue.lock_ok().retain(|j| j.lock_ok().nzo_id != "nzo_b");
+    let delete_landed = d.save_queue();
+    disarm();
+
+    assert!(!d.hist_owed.lock_ok().is_empty(), "the fixture's premise");
+    assert!(parked_landed, "the park's queue save was refused");
+    assert!(
+        add_landed,
+        "an add was refused while a carried row was owed"
+    );
+    assert!(
+        delete_landed,
+        "a delete was refused while a carried row was owed"
+    );
+    assert_eq!(
+        stored_state(&d, "nzo_a").as_deref(),
+        Some("Completed"),
+        "the store must hold the parked job's terminal row"
+    );
+
+    let d2 = test_daemon(&dir);
+    d2.load_queue();
+    assert_eq!(
+        queue_ids(&d2),
+        ["nzo_c", "nzo_d"],
+        "the edits made while the debt was owed did not survive the restart"
+    );
+    assert_eq!(
+        history_ids(&d2),
+        ["nzo_a"],
+        "the parked job came back as live instead of finished"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A retry of a carried record must not be shadowed by its own stale
 /// terminal line: once the record is back in the live queue, the queue
 /// row wins and the carried copy is dropped.

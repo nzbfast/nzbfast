@@ -197,19 +197,35 @@ pub struct Opts {
 impl Cli {
     /// Resolve the size strings into [`Opts`].
     ///
-    /// `parse` is the crate's own size parser, passed in rather than
-    /// called directly: this file is compiled straight into the
-    /// integration test crate by `tests/integration/main.rs`'s
+    /// `bytes` and `rate` are the crate's own size parsers, passed in
+    /// rather than called directly: this file is compiled straight into
+    /// the integration test crate by `tests/integration/main.rs`'s
     /// `#[path]`, and that crate has no `crate::serve` to reach. Passing
-    /// it keeps one parser in the tree and keeps the include compiling.
-    pub fn opts(self, parse: impl Fn(&str) -> Option<u64>) -> Result<Opts> {
+    /// them keeps one parser in the tree and keeps the include compiling.
+    ///
+    /// Two, because the flags mean two different things. `--size`,
+    /// `--article-size` and `--rar-volume-size` are quantities of bytes,
+    /// so `bytes` reads a lowercase `b` as BYTES (`100mb` is 100 MB, not
+    /// 12.5). `--per-conn`, `--line` and `--collapse-to` are line rates,
+    /// so `rate` keeps the line-speed convention that `900Mb` is megabits.
+    pub fn opts(
+        self,
+        bytes: impl Fn(&str) -> Option<u64>,
+        rate: impl Fn(&str) -> Option<u64>,
+    ) -> Result<Opts> {
         let cli = self;
-        let size = |v: &str, what: &str| parse(v).ok_or_else(|| anyhow!("bad {what} {v:?}"));
+        let size = |v: &str, what: &str| bytes(v).ok_or_else(|| anyhow!("bad {what} {v:?}"));
+        let bps = |v: &str, what: &str| rate(v).ok_or_else(|| anyhow!("bad {what} {v:?}"));
         Ok(Opts {
             size: size(&cli.size, "--size")?,
-            article_size: size(&cli.article_size, "--article-size")? as usize,
-            per_conn_bps: size(&cli.per_conn, "--per-conn")?,
-            line_bps: size(&cli.line, "--line")?,
+            // DT-30: zero divides by zero in the article cutter, and a
+            // 64-bit figure must not truncate on a 32-bit build.
+            article_size: usize::try_from(size(&cli.article_size, "--article-size")?)
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| anyhow!("bad --article-size {:?}", cli.article_size))?,
+            per_conn_bps: bps(&cli.per_conn, "--per-conn")?,
+            line_bps: bps(&cli.line, "--line")?,
             profile: cli.profile,
             bind: cli.bind,
             port: cli.port,
@@ -222,7 +238,7 @@ impl Cli {
             miss_delay_ms: cli.miss_delay_ms,
             accept_cap: cli.accept_cap,
             collapse_above: cli.collapse_above,
-            collapse_to_bps: size(&cli.collapse_to, "--collapse-to")?,
+            collapse_to_bps: bps(&cli.collapse_to, "--collapse-to")?,
             media: cli.media,
             rar_volume_size: match &cli.rar_volume_size {
                 Some(v) => Some(size(v, "--rar-volume-size")?),

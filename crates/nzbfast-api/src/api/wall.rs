@@ -1057,9 +1057,13 @@ fn m_wall_hidden(
     _api_body: &mut Option<Vec<u8>>,
 ) -> Option<Value> {
     Some({
-        let rows = d
-            .with_index_read(|ix| ix.hidden_titles().ok())
-            .unwrap_or_default();
+        // index_read_checked (AIU-25): a busy read pool is not "nothing
+        // hidden". The flattened read painted an empty panel and a
+        // "Filters" chip with no count while the titles were still hidden.
+        let rows = match d.index_read_checked(|ix| ix.hidden_titles().ok()) {
+            Ok(rows) => rows.unwrap_or_default(),
+            Err(why) => return Some(why.refusal()),
+        };
         let art_dir = d.spool.join("art");
         json!({"hidden": rows.iter().map(|h| {
                         // Same thumb resolution as wall2 cards.
@@ -1081,9 +1085,12 @@ fn m_wall_rules(
     _api_body: &mut Option<Vec<u8>>,
 ) -> Option<Value> {
     Some({
-        let rules = d
-            .with_index_read(|ix| ix.rules_list().ok())
-            .unwrap_or_default();
+        // index_read_checked, for `m_wall_hidden`'s reason (AIU-25): a
+        // busy pool is not "No filters yet".
+        let rules = match d.index_read_checked(|ix| ix.rules_list().ok()) {
+            Ok(rules) => rules.unwrap_or_default(),
+            Err(why) => return Some(why.refusal()),
+        };
         json!({"rules": rules.iter().map(|r| json!({
                         "id": r.id, "field": r.field, "value": r.value,
                         "added": r.added, "auto": r.auto,

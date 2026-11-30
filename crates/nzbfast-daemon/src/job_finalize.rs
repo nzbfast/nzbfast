@@ -453,7 +453,13 @@ pub(super) fn finalize_payload(
     let unusable = still_locked;
     if let Some(p) = published.take() {
         if unusable {
-            let from = out2.clone();
+            // The directory the replacement goes BACK to - never `out2`,
+            // which is the canonical path the hand-over published to and,
+            // once the rollback below lands, the previous result's folder
+            // again. Taking `out2` here pointed every later step at the
+            // previous download: keep-media-only swept its files and the
+            // refused replacement was named over it (18 Nov 2026 sweep F01).
+            let from = p.from().to_path_buf();
             let back = p.dir().to_path_buf();
             if p.roll_back() {
                 warn!(
@@ -463,7 +469,7 @@ pub(super) fn finalize_payload(
                     back.display(),
                     from.display()
                 );
-                // `finalize_names` is skipped for a locked job anyway
+                // `finalize_names` is skipped for a still-locked job
                 // (see below), so nothing downstream has committed to
                 // the published path yet.
                 out2 = from;
@@ -480,7 +486,15 @@ pub(super) fn finalize_payload(
     // left the payload in two directories. Nothing else in the
     // record can say so - `moved` follows the bytes that made
     // it, which is exactly what makes the other half invisible.
-    if !needs_pw {
+    //
+    // Gated on the WHOLE unlock outcome, not `needs_pw` alone: a named
+    // refusal (`unlock_refused`) leaves `needs_pw` false, and its payload
+    // is just as undelivered - an archive the walk could not take, or a
+    // set it would not open for want of disk. Renaming and the
+    // keep-media-only sweep over that folder delete by exclusion, and
+    // the packed archive is exactly what they exclude (18 Nov 2026
+    // sweep F01).
+    if !still_locked {
         // Rename off the canonical name when an oracle supplied
         // one: `name2` is what the submitter called this and
         // stays on the record, but it is not necessarily what

@@ -5,7 +5,12 @@ use std::os::unix::net as unix_net;
 use std::{
     net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     path::PathBuf,
+    sync::Arc,
 };
+
+/// nzbfast patch 4: the read/write inactivity timeout every accepted socket
+/// gets. Named so patch 15's drain clamp can put it back.
+pub(crate) const SOCKET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Unified listener. Either a [`TcpListener`] or [`std::os::unix::net::UnixListener`]
 pub enum Listener {
@@ -63,7 +68,7 @@ impl Listener {
     /// a worker forever. Best-effort: a platform that refuses is no worse off
     /// than upstream, so the result is deliberately ignored.
     fn set_timeouts(conn: &TcpStream) {
-        let t = Some(std::time::Duration::from_secs(30));
+        let t = Some(SOCKET_TIMEOUT);
         let _ = conn.set_read_timeout(t);
         let _ = conn.set_write_timeout(t);
     }
@@ -81,35 +86,39 @@ impl From<unix_net::UnixListener> for Listener {
 }
 
 /// Unified connection. Either a [`TcpStream`] or [`std::os::unix::net::UnixStream`].
+///
+/// nzbfast patch 22 (see VENDORING.md): the stream sits behind an `Arc` so
+/// [`Connection::share`] can hand out a second owner of the SAME handle. Reads
+/// and writes go through `&TcpStream` / `&UnixStream`, which std implements.
 #[derive(Debug)]
 pub(crate) enum Connection {
-    Tcp(TcpStream),
+    Tcp(Arc<TcpStream>),
     #[cfg(unix)]
-    Unix(unix_net::UnixStream),
+    Unix(Arc<unix_net::UnixStream>),
 }
 impl std::io::Read for Connection {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
-            Self::Tcp(s) => s.read(buf),
+            Self::Tcp(s) => (&**s).read(buf),
             #[cfg(unix)]
-            Self::Unix(s) => s.read(buf),
+            Self::Unix(s) => (&**s).read(buf),
         }
     }
 }
 impl std::io::Write for Connection {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
-            Self::Tcp(s) => s.write(buf),
+            Self::Tcp(s) => (&**s).write(buf),
             #[cfg(unix)]
-            Self::Unix(s) => s.write(buf),
+            Self::Unix(s) => (&**s).write(buf),
         }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
-            Self::Tcp(s) => s.flush(),
+            Self::Tcp(s) => (&**s).flush(),
             #[cfg(unix)]
-            Self::Unix(s) => s.flush(),
+            Self::Unix(s) => (&**s).flush(),
         }
     }
 }
@@ -131,6 +140,21 @@ impl Connection {
         }
     }
 
+    /// nzbfast patch 15: `SO_RCVTIMEO` on this socket handle. Only a handle
+    /// from [`Connection::share`] moves the timeout another holder's read
+    /// blocks on: on Windows a `try_clone` is a separate handle whose receive
+    /// timeout is its own (patch 22).
+    pub(crate) fn set_read_timeout(
+        &self,
+        t: Option<std::time::Duration>,
+    ) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_read_timeout(t),
+            #[cfg(unix)]
+            Self::Unix(s) => s.set_read_timeout(t),
+        }
+    }
+
     pub(crate) fn try_clone(&self) -> std::io::Result<Self> {
         match self {
             Self::Tcp(s) => s.try_clone().map(Self::from),
@@ -138,16 +162,43 @@ impl Connection {
             Self::Unix(s) => s.try_clone().map(Self::from),
         }
     }
+
+    /// nzbfast patch 22: a second owner of this very handle, not a dup. The
+    /// drop-drain's timeout clamp must act on the handle the read half blocks
+    /// in, and on Windows `try_clone` (`WSADuplicateSocketW`) yields a handle
+    /// whose `SO_RCVTIMEO` does not reach the original's reads - patch 15's
+    /// 2 s bound held for 30 s there. Cannot fail, so the clamp no longer
+    /// depends on a free descriptor either.
+    pub(crate) fn share(&self) -> Self {
+        match self {
+            Self::Tcp(s) => Self::Tcp(Arc::clone(s)),
+            #[cfg(unix)]
+            Self::Unix(s) => Self::Unix(Arc::clone(s)),
+        }
+    }
+
+    /// Test hook: the OS handle, to pin which halves share one.
+    #[cfg(test)]
+    pub(crate) fn raw_handle(&self) -> u64 {
+        match self {
+            #[cfg(unix)]
+            Self::Tcp(s) => std::os::unix::io::AsRawFd::as_raw_fd(&**s) as u64,
+            #[cfg(windows)]
+            Self::Tcp(s) => std::os::windows::io::AsRawSocket::as_raw_socket(&**s),
+            #[cfg(unix)]
+            Self::Unix(s) => std::os::unix::io::AsRawFd::as_raw_fd(&**s) as u64,
+        }
+    }
 }
 impl From<TcpStream> for Connection {
     fn from(s: TcpStream) -> Self {
-        Self::Tcp(s)
+        Self::Tcp(Arc::new(s))
     }
 }
 #[cfg(unix)]
 impl From<unix_net::UnixStream> for Connection {
     fn from(s: unix_net::UnixStream) -> Self {
-        Self::Unix(s)
+        Self::Unix(Arc::new(s))
     }
 }
 

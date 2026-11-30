@@ -1629,16 +1629,10 @@ pub async fn diversity(
             if !probes[i].connect_ok || !probes[j].connect_ok {
                 continue;
             }
-            let Some(jac) = missing_jaccard(&present[i], &present[j], answered[i].min(answered[j]))
+            let Some((jac, verdict)) =
+                pair_verdict(&present[i], &present[j], answered[i].min(answered[j]))
             else {
                 continue;
-            };
-            let verdict = if jac >= 0.8 {
-                "SAME infra - redundant for recovery (share takedowns/gaps)"
-            } else if jac >= 0.4 {
-                "partial overlap - some shared backbone"
-            } else {
-                "diverse - independent gaps, good recovery pairing"
             };
             pairs.push(OverlapPair {
                 a: servers[i].host.clone(),
@@ -1649,13 +1643,59 @@ pub async fn diversity(
         }
     }
 
-    // Recommendation: flag redundant clusters, praise diversity.
+    let recommendation = diversity_recommendation(&pairs);
+
+    DiversityReport {
+        servers: probes,
+        pairs,
+        recommendation,
+    }
+}
+
+/// The verdict on a pair that neither server missed anything in (B073).
+const INCONCLUSIVE: &str =
+    "inconclusive - neither server missed a sampled article (try an older or busier group)";
+
+/// One pair's missing-set overlap and the verdict it supports, or `None`
+/// when the two are not comparable at all ([`missing_jaccard`]).
+///
+/// B073 (18 Nov 2026 sweep): two servers that BOTH had every sampled
+/// article score a Jaccard of 0.0, and that read as "diverse -
+/// independent gaps". Zero gaps is zero evidence either way - two
+/// resellers of one spool and two independent backbones look identical
+/// on a sample both hold in full, which on the CLI path is close to the
+/// default (the sample is drawn from server 0's own overview) - so such a
+/// pair is inconclusive, never diverse.
+fn pair_verdict(a: &[bool], b: &[bool], common: usize) -> Option<(f64, &'static str)> {
+    let jac = missing_jaccard(a, b, common)?;
+    let common = common.min(a.len()).min(b.len());
+    let gaps = (0..common).filter(|&k| !a[k] || !b[k]).count();
+    let verdict = if gaps == 0 {
+        INCONCLUSIVE
+    } else if jac >= 0.8 {
+        "SAME infra - redundant for recovery (share takedowns/gaps)"
+    } else if jac >= 0.4 {
+        "partial overlap - some shared backbone"
+    } else {
+        "diverse - independent gaps, good recovery pairing"
+    };
+    Some((jac, verdict))
+}
+
+/// The report's one-line recommendation over its pairs. An
+/// all-inconclusive report says so rather than "keep them all" (B073).
+fn diversity_recommendation(pairs: &[OverlapPair]) -> String {
     let redundant: Vec<String> = pairs
         .iter()
         .filter(|p| p.missing_jaccard >= 0.8)
         .map(|p| format!("{} ≈ {}", p.a, p.b))
         .collect();
-    let recommendation = if redundant.is_empty() {
+    if redundant.is_empty() && !pairs.is_empty() && pairs.iter().all(|p| p.verdict == INCONCLUSIVE)
+    {
+        "Not enough gaps in the sample to tell whether these providers \
+         share infrastructure: none of them missed a sampled article."
+            .to_string()
+    } else if redundant.is_empty() {
         "Your providers have diverse infrastructure - good article recovery \
          coverage. Keep them all."
             .to_string()
@@ -1666,12 +1706,6 @@ pub async fn diversity(
              cluster and add a provider on a different backbone.",
             redundant.join(", ")
         )
-    };
-
-    DiversityReport {
-        servers: probes,
-        pairs,
-        recommendation,
     }
 }
 
@@ -2273,6 +2307,40 @@ mod tests {
         let jac = |x: &[bool], y: &[bool]| missing_jaccard(x, y, n).unwrap();
         assert!((jac(&present[0], &present[1]) - 1.0).abs() < 1e-9); // identical
         assert!(jac(&present[0], &present[2]) < 0.4); // diverse
+    }
+
+    /// B073 (18 Nov 2026 sweep): two servers that both had the whole
+    /// sample are INCONCLUSIVE, never "diverse", and a report of nothing
+    /// but such pairs does not tell the user their fleet has good
+    /// recovery coverage. Controls: disjoint gaps still read diverse with
+    /// "Keep them all", identical gaps still read SAME infra.
+    #[test]
+    fn a_gap_free_pair_is_inconclusive_not_diverse() {
+        let pair = |a: &[bool], b: &[bool]| {
+            let (jac, verdict) = pair_verdict(a, b, a.len()).expect("comparable");
+            OverlapPair {
+                a: "a".into(),
+                b: "b".into(),
+                missing_jaccard: jac,
+                verdict: verdict.into(),
+            }
+        };
+        let full = vec![true; 100];
+        let p = pair(&full, &full);
+        assert!(!p.verdict.contains("diverse"), "{}", p.verdict);
+        let rec = diversity_recommendation(std::slice::from_ref(&p));
+        assert!(!rec.contains("Keep them all"), "{rec}");
+
+        let gaps = |at: std::ops::Range<usize>| {
+            let mut v = vec![true; 100];
+            v[at].iter_mut().for_each(|x| *x = false);
+            v
+        };
+        let p = pair(&gaps(0..10), &gaps(50..60));
+        assert!(p.verdict.starts_with("diverse"), "{}", p.verdict);
+        assert!(diversity_recommendation(&[p]).contains("Keep them all"));
+        let p = pair(&gaps(0..10), &gaps(0..10));
+        assert!(p.verdict.starts_with("SAME infra"), "{}", p.verdict);
     }
 
     /// An interrupted sweep must not fabricate shared gaps. Two unrelated

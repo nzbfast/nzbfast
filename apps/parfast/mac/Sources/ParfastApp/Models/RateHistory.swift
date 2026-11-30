@@ -220,7 +220,9 @@ final class RateHistory: ObservableObject {
         let sorted = (0..<count).map { self[$0] }.sorted()
         let median = sorted.count % 2 == 1
             ? Double(sorted[sorted.count / 2])
-            : Double(sorted[sorted.count / 2 - 1] + sorted[sorted.count / 2]) / 2
+            // Each to Double BEFORE the sum: two saturated samples (Int64.max)
+            // overflowed the Int64 addition and trapped (sweep F35).
+            : (Double(sorted[sorted.count / 2 - 1]) + Double(sorted[sorted.count / 2])) / 2
         guard median > 0 else { return nil }
         return (Double(current) - median) / median
     }

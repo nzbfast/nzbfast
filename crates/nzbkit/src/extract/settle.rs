@@ -410,6 +410,28 @@ impl Extractor {
         if into == from || !inner.groups.contains_key(into) {
             return Ok(());
         }
+        // Two healthy groups that each extracted a DIFFERENT file under
+        // one raw member name (the second disambiguated, `000-readme.txt`)
+        // cannot become one group: `out_names` keeps one writer per name,
+        // and the other was dropped from the map while its file stayed in
+        // `inner_writers` - on disk and reported extracted after any later
+        // demote, which deletes only what the map names (N-UNP-11, 19 Nov
+        // 2026 Neon sweep). Simply unlinking it is worse: `from`'s slots
+        // hold their bytes for that name ONLY in it, so a read-back would
+        // then copy `into`'s file into `from`'s volumes. So `from` demotes
+        // FIRST, while its own writers still back its slots, and the
+        // merge below takes the fallen-back arm and demotes `into` too.
+        // Only a member that already has a base gets a writer, so this is
+        // never a continuation piece of one file - it is two files.
+        if let (Some(a), Some(b)) = (inner.groups.get(into), inner.groups.get(from))
+            && !a.fallback
+            && !b.fallback
+            && b.out_names
+                .iter()
+                .any(|(k, v)| a.out_names.get(k).is_some_and(|w| w != v))
+        {
+            self.fallback_group(inner, from, "two members share one name across the set")?;
+        }
         let Some(old) = inner.groups.remove(from) else {
             return Ok(());
         };
@@ -436,8 +458,24 @@ impl Extractor {
             // confirming - or demoting - in the merged group.
             g.arith_provisional.extend(old.arith_provisional);
             g.arith_ever |= old.arith_ever;
+            // A direct-installed part stays one through a merge; the
+            // all-members rule in `fallback_group` decides what a mixed
+            // group is marked as.
+            g.direct_slots.extend(old.direct_slots.iter().copied());
+            if g.direct_fmt.is_none() {
+                g.direct_fmt = old.direct_fmt;
+            }
             for (k, v) in old.out_names {
                 g.out_names.entry(k).or_insert(v);
+            }
+            // A nested split zip the moved volumes opened is still open in
+            // the merged group: dropping it left the set unclosed even at
+            // `close_zip_splits_at_finish`, and the child demoted it
+            // (N-UNP-11).
+            for b in old.zip_splits_open {
+                if !g.zip_splits_open.contains(&b) {
+                    g.zip_splits_open.push(b);
+                }
             }
             // Same for routed child slots; when both groups had already
             // routed the same inner name (they were one archive all
@@ -696,6 +734,27 @@ impl Extractor {
         for ((vi, ei), b) in resolved.bases {
             bases.insert((placed[vi], ei), b);
         }
+        // The file-STARTING pieces of a slot with no index, at base 0 -
+        // what `base_for` already answers for them. Routing never needed
+        // the entry, but every reader that WALKS `bases` did:
+        // `map_output_range` (M11 seek, the nested tail prefetch through
+        // `promote_file`) and `ChildGate::routed_pieces` found no piece,
+        // so a dotless or obfuscated-extension RAR4 volume could not be
+        // seeked into and its nested chase sat on the verify gate until
+        // finish (N-UNP-12, 19 Nov 2026 Neon sweep).
+        for (idx, _, si) in &keyed {
+            if idx.is_some() {
+                continue;
+            }
+            let Some(m) = inner.slots[*si].mapper.as_ref() else {
+                continue;
+            };
+            for (ei, e) in m.entries.iter().enumerate() {
+                if !e.is_dir && !e.split_before {
+                    bases.entry((*si, ei)).or_insert(0);
+                }
+            }
+        }
         let group = inner.groups.get_mut(key).unwrap();
         // Arithmetic afterlife: earlier arithmetic placements the chain
         // has now independently derived are confirmed; a differing chain
@@ -838,6 +897,25 @@ impl Extractor {
         }
     }
 
+    /// Mark a top-level demote of a 7z, zip or tar container, which
+    /// leaves the container materialized as its own disk pass's input -
+    /// see [`SEVENZ_DISK_FALLBACK_PREFIX`] for what goes wrong unmarked.
+    /// Idempotent, like [`Self::mark_sfx_demote`]. The ONE spelling of the
+    /// rule: the group-less chase arm and a direct-mapped group's
+    /// `fallback_group` both come here.
+    fn mark_container_demote(fmt: ChaseFormat, reason: &str) -> String {
+        let prefix = match fmt {
+            ChaseFormat::SevenZ => SEVENZ_DISK_FALLBACK_PREFIX,
+            ChaseFormat::Zip => ZIP_DISK_FALLBACK_PREFIX,
+            ChaseFormat::Tar => TAR_DISK_FALLBACK_PREFIX,
+        };
+        if reason.starts_with(prefix) {
+            reason.to_string()
+        } else {
+            format!("{prefix}{reason}")
+        }
+    }
+
     pub(super) fn fallback_slot_or_group(
         &self,
         inner: &mut Inner,
@@ -875,13 +953,7 @@ impl Extractor {
                     // already prefixes them "nested fallback:".
                     let why =
                         if self.depth == 0 && matches!(inner.slots[slot].mode, SlotMode::SevenZ) {
-                            match inner.slots[slot].container_fmt {
-                                ChaseFormat::SevenZ => {
-                                    format!("{SEVENZ_DISK_FALLBACK_PREFIX}{reason}")
-                                }
-                                ChaseFormat::Zip => format!("{ZIP_DISK_FALLBACK_PREFIX}{reason}"),
-                                ChaseFormat::Tar => format!("{TAR_DISK_FALLBACK_PREFIX}{reason}"),
-                            }
+                            Self::mark_container_demote(inner.slots[slot].container_fmt, reason)
                         } else {
                             // ...and the RAR twin: a volume the offset-0
                             // sniff started inside a launcher stub
@@ -920,8 +992,29 @@ impl Extractor {
         // incomplete mapping at end of download, a stored CRC that did
         // not hold), and every one of them leaves the same `.exe` on
         // disk. The re-entry guard above means a group is marked once.
-        let why =
-            Self::mark_sfx_demote(members.iter().any(|&s| Self::slot_is_sfx(inner, s)), reason);
+        //
+        // A group the one-pass DIRECT map installed is not a RAR set at
+        // all: its parts are a stored 7z, zip or tar flipped to `Rar` mode
+        // so the mapped route could serve them, and a demote leaves the
+        // CONTAINER materialized for its own disk pass. Unmarked, the
+        // caller's RAR ladder took it and ran unrar over a directory with
+        // no RAR in it, failing a job the 7z or zip pass would have
+        // finished (18 Nov 2026 sweep B050). Top level only - a nested
+        // demote is folded under "nested fallback:" by the parent.
+        // Only when EVERY member was direct-installed: a group that also
+        // holds real RAR volumes keeps the RAR marking, or the marker
+        // would take those volumes out of the unrar ladder.
+        let direct_fmt = inner
+            .groups
+            .get(key)
+            .filter(|g| members.iter().all(|s| g.direct_slots.contains(s)))
+            .and_then(|g| g.direct_fmt);
+        let why = match direct_fmt {
+            Some(fmt) if self.depth == 0 => Self::mark_container_demote(fmt, reason),
+            _ => {
+                Self::mark_sfx_demote(members.iter().any(|&s| Self::slot_is_sfx(inner, s)), reason)
+            }
+        };
         inner.groups.get_mut(key).unwrap().fallback_reason = Some(why);
         // A chased group tears its chase down FIRST: the worker stops
         // producing and its partial outputs are abandoned, then each
@@ -1200,13 +1293,17 @@ impl Extractor {
             // The file that actually exists, not the one the slot was
             // first recorded under: `Extractor::rename` retargets a
             // writerless slot from a PAR2 report, and the writer this
-            // demote just created carries the renamed path.
+            // demote just created carries the renamed path. Named
+            // out_dir-RELATIVE, as every other record of a slot's file is
+            // (`slot_file_info`, the rename re-fire): a bare basename
+            // retargeted a tree-named volume (`disc1/x.part01.rar`) to
+            // `x.part01.rar`, so a crash-resume found nothing there and
+            // refetched the whole volume (Mythos B044).
             let s = &inner.slots[slot];
             let name = s
                 .writer
                 .as_ref()
-                .map(|w| w.current_path())
-                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .map(|w| out_name_of(&inner.out_dir, &w.current_path()))
                 .unwrap_or_else(|| s.name.clone());
             let size = s.writer.as_ref().map(|w| w.size).unwrap_or(s.size);
             h(slot, &name, size);
@@ -1391,12 +1488,18 @@ impl Extractor {
                 // successful extraction: `run` was Some, `hdr` was None
                 // (split_after set), and every demote below was gated on
                 // `tiled`, so the file fell out of the gate entirely.
-                let mut at = 0u64;
+                //
+                // The running end is CHECKED (EE-05): a header pair with a
+                // near-`u64::MAX` piece wrapped `at` back round to `total`
+                // and read as tiled, which is a truncated file passing the
+                // one structural check standing in for its CRC. A wrap is
+                // a set of headers that do not describe a file.
+                let mut at = Some(0u64);
                 let tiled = pieces.iter().all(|p| {
-                    let ok = p.base == Some(at) && p.total == total;
-                    at += p.len;
+                    let ok = at.is_some() && p.base == at && p.total == total;
+                    at = at.and_then(|a| a.checked_add(p.len));
                     ok
-                }) && at == total;
+                }) && at == Some(total);
                 if !tiled {
                     self.fallback_group(
                         inner,
@@ -1682,6 +1785,98 @@ mod tests {
 
     use crate::extract::testutil::*;
 
+    /// N-UNP-11 (19 Nov 2026 Neon sweep), the displaced-writer half: a
+    /// set carrying two DIFFERENT members under one name, one in volume
+    /// 1 and one in volume 3, fed 1, 3, 2. Before volume 2 links them the
+    /// two volumes are two groups, each extracting its own `readme.txt`
+    /// (the second disambiguated to `000-readme.txt`); the merge kept
+    /// one writer per name and dropped the other from the map, so when
+    /// the group demoted the dropped file stayed on disk and was
+    /// reported extracted. Now the merge demotes both groups, and every
+    /// volume materializes byte-exact.
+    /// NEGATIVE CONTROL, run: without the demote `000-readme.txt`
+    /// survives on disk.
+    #[test]
+    fn a_merge_of_two_same_named_members_leaves_no_orphan_output() {
+        let r1 = payload(30_000, 91);
+        let r3 = payload(30_000, 93);
+        let a = payload(120_000, 92);
+        let c = payload(120_000, 94);
+        let vols: Vec<Vec<u8>> = fixtures::rar5_volume_set(&[
+            &[
+                ("readme.txt", 30_000, &r1[..], false, false),
+                ("a.bin", 120_000, &a[..60_000], false, true),
+            ],
+            &[
+                ("a.bin", 120_000, &a[60_000..], true, false),
+                ("c.bin", 120_000, &c[..60_000], false, true),
+            ],
+            &[
+                ("c.bin", 120_000, &c[60_000..], true, false),
+                ("readme.txt", 30_000, &r3[..], false, false),
+            ],
+        ]);
+        let dir = tmpdir("nunp11-same-name-merge");
+        let ex = Extractor::new(&dir, 3, true);
+        ex.set_nested_one_pass(false);
+        for vi in [0usize, 2, 1] {
+            let name = format!("set.part{}.rar", vi + 1);
+            let v = &vols[vi];
+            for s in (0..v.len()).step_by(7000) {
+                let e = (s + 7000).min(v.len());
+                ex.write(vi, &name, v.len() as u64, s as u64, &v[s..e])
+                    .unwrap();
+            }
+        }
+        let rep = ex.finish().unwrap();
+        assert!(
+            !rep.fallbacks.is_empty(),
+            "a set it cannot describe must demote"
+        );
+        let files = dir_files(&dir);
+        assert!(
+            !files.iter().any(|f| f.contains("readme")),
+            "an output of the demoted set survived: {files:?}"
+        );
+        assert!(
+            !rep.extracted.iter().any(|(n, _)| n.contains("readme")),
+            "an output of the demoted set was reported: {:?}",
+            rep.extracted
+        );
+        for (vi, v) in vols.iter().enumerate() {
+            let name = format!("set.part{}.rar", vi + 1);
+            assert!(
+                std::fs::read(dir.join(&name)).ok().as_deref() == Some(&v[..]),
+                "{name} did not materialize byte-exact"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// N-UNP-11, the split-zip half: a nested split zip a moved group had
+    /// opened stays open in the merged group, or nothing closes it and
+    /// the child demotes the set at finish.
+    /// NEGATIVE CONTROL, run: without the carry the list is empty.
+    #[test]
+    fn a_merge_carries_the_open_split_zips_across() {
+        let dir = tmpdir("nunp11-zip-splits-merge");
+        let ex = Extractor::new(&dir, 1, true);
+        {
+            let mut g = ex.inner.lock_ok();
+            let inner = &mut *g;
+            inner.groups.insert("a.bin".to_string(), Group::new());
+            let mut from = Group::new();
+            from.zip_splits_open.push("sub.zip".to_string());
+            inner.groups.insert("c.bin".to_string(), from);
+            ex.merge_groups(inner, "a.bin", "c.bin").unwrap();
+            assert_eq!(
+                inner.groups["a.bin"].zip_splits_open,
+                vec!["sub.zip".to_string()]
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Sweep 8 M4, defect 3: the demote that materializes a volume set
     /// for repair must ABANDON the extracted output it is throwing away,
     /// because nothing else ever speaks for that file again.
@@ -1857,6 +2052,35 @@ mod tests {
             vec![(0, "verified.part01.rar".to_string(), vol.len() as u64)]
         );
         assert!(dir.join("verified.part01.rar").exists());
+        ex.finish().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Mythos B044: a TREE-named volume is named to the hook by its
+    /// out_dir-relative path, not its basename, or the journal's `S`+`M`
+    /// pair retargets the slot to a file that is not there.
+    /// NEGATIVE CONTROL, run: with the basename back the hook sees
+    /// `verified.part01.rar`.
+    #[test]
+    fn the_materialized_hook_names_a_tree_named_volume_by_its_relative_path() {
+        let dir = tmpdir("fbtreename");
+        let data = payload(200_000, 26);
+        let vol = fixtures::rar5_volume(&[("g.bin", 200_000, &data, false, false)]);
+        let ex = Extractor::new(&dir, 1, true);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<(usize, String, u64)>::new()));
+        let s2 = seen.clone();
+        ex.set_materialized_hook(Arc::new(move |slot, name: &str, size| {
+            s2.lock().unwrap().push((slot, name.to_string(), size))
+        }));
+        ex.write(0, "0Bf3qZ.bin", vol.len() as u64, 0, &vol)
+            .unwrap();
+        ex.rename(0, "disc1/verified.part01.rar");
+        ex.materialize(0).unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(0, "disc1/verified.part01.rar".to_string(), vol.len() as u64)]
+        );
+        assert!(dir.join("disc1/verified.part01.rar").exists());
         ex.finish().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }

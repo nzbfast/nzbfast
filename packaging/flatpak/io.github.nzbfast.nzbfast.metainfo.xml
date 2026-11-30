@@ -91,6 +91,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1.10.0" date="2026-11-10">
+      <description>
+        <p>A job that cannot be repaired no longer blocks the queue, fast lines reach full speed sooner and remember it between downloads, NZBGet-style apps such as NZBClient on iOS connect, and fixes from two review passes.</p>
+      </description>
+    </release>
     <release version="1.9.0" date="2026-10-25">
       <description>
         <p>Every download except the Android app now built and attested on GitHub, a faster first download on providers with slow connections, a Sonarr and Radarr setup that leaves finished downloads alone, security updates, and fixes from three review passes.</p>

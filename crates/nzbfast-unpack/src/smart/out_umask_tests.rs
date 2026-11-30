@@ -160,3 +160,60 @@ fn a_symlink_is_neither_followed_nor_re_moded() {
         "a file two levels outside the tree was re-moded"
     );
 }
+
+/// Sweep 18 Nov 2026 B109: a directory's setgid and sticky bits survive.
+/// A raw chmod to `0o775` cleared the setgid a shared media root carries
+/// on the root, the category directory and the job tree, so every later
+/// job directory lost the share's group. Files still get exactly the
+/// configured mode, special bits and all dropped.
+#[test]
+fn directories_keep_setgid_and_sticky() {
+    let full = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+    let root = scratch("setgid");
+    let out = root.join("downloads");
+    let tv = out.join("tv");
+    let job = tv.join("Show.S01E01");
+    std::fs::create_dir_all(&job).unwrap();
+    std::fs::write(job.join("ep.mkv"), b"x").unwrap();
+    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o2775)).unwrap();
+    std::fs::set_permissions(&tv, std::fs::Permissions::from_mode(0o3770)).unwrap();
+    std::fs::set_permissions(&job, std::fs::Permissions::from_mode(0o2700)).unwrap();
+    std::fs::set_permissions(job.join("ep.mkv"), std::fs::Permissions::from_mode(0o2755)).unwrap();
+    // The fixture really carries the bits. A filesystem that silently
+    // drops setgid (macOS does for a directory whose group the user is not
+    // in, e.g. under `/tmp`'s `wheel`) would make every assertion below
+    // vacuous, so that box skips rather than passing over nothing.
+    if full(&out) != 0o2775 || full(&tv) != 0o3770 {
+        eprintln!("skipped: this filesystem does not keep setgid on the fixture");
+        return;
+    }
+
+    super::apply_out_umask(&job, Some(&out), 0o002);
+
+    assert_eq!(full(&out), 0o2775, "download root keeps setgid");
+    assert_eq!(full(&tv), 0o3775, "category keeps setgid and sticky");
+    assert_eq!(full(&job), 0o2775, "job dir keeps setgid");
+    assert_eq!(
+        full(&job.join("ep.mkv")),
+        0o664,
+        "a file gets the mode exactly"
+    );
+}
+
+/// B109 review: `root` and the parents up to `up_to` arrive
+/// uncanonicalised, so a symlinked download root must be judged by its
+/// TARGET's mode - the link's own mode has no special bits, and on macOS
+/// its 0755 matched a 022 umask and skipped re-moding the target.
+#[test]
+fn a_symlinked_download_root_is_judged_by_its_target() {
+    let full = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+    let root = scratch("symroot");
+    let real = root.join("share");
+    let job = real.join("Show.S01E01");
+    std::fs::create_dir_all(&job).unwrap();
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let link = root.join("complete");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    super::apply_out_umask(&link.join("Show.S01E01"), Some(&link), 0o022);
+    assert_eq!(full(&real), 0o755, "the target behind the link is opened");
+}

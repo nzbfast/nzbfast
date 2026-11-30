@@ -104,7 +104,7 @@ fn v4_large_piece_advances_cursor_past_full_data_len() {
     fixtures::stamp_v4_head_crc(&mut blk);
     let base = 20u64;
     match parse_block_v4(&blk, base) {
-        BlockResult::File { entry, next } => {
+        BlockResult::File { entry, next, .. } => {
             assert_eq!(entry.data_len, data_len);
             assert_eq!(entry.unpacked_size, data_len);
             assert_eq!(
@@ -115,6 +115,57 @@ fn v4_large_piece_advances_cursor_past_full_data_len() {
         }
         _ => panic!("expected a file block"),
     }
+}
+
+/// The service-block twin of the test above (30 Nov 2026 sweep, item
+/// 30): a RAR 3.x `NEWSUB_HEAD` (0x7a, here an "RR" recovery record)
+/// uses the file header's layout, `LHD_LARGE` high halves included, so a
+/// >4 GiB one is skipped by its FULL pack size. The default arm used the
+/// low 32 bits only and parked the cursor inside the data area.
+///
+/// NEGATIVE CONTROL, run: remove the `0x7a if flags & 0x0100` arm and
+/// `next` comes back as `base + hsize + (data_len & 0xFFFF_FFFF)`.
+#[test]
+fn a_v4_large_service_block_is_skipped_by_its_full_pack_size() {
+    let name = b"RR";
+    let data_len: u64 = (6 << 30) + 12_345; // 6 GiB and change
+    let hsize = (7 + 4 + 4 + 1 + 4 + 4 + 1 + 1 + 2 + 4 + 8 + name.len()) as u16;
+    let mut blk = Vec::new();
+    blk.extend_from_slice(&0u16.to_le_bytes()); // head crc, stamped below
+    blk.push(0x7a);
+    blk.extend_from_slice(&(0x8000u16 | 0x0100).to_le_bytes()); // add size + high fields
+    blk.extend_from_slice(&hsize.to_le_bytes());
+    blk.extend_from_slice(&((data_len & 0xFFFF_FFFF) as u32).to_le_bytes()); // add size lo
+    blk.extend_from_slice(&((data_len & 0xFFFF_FFFF) as u32).to_le_bytes()); // unp lo
+    blk.push(2); // host
+    blk.extend_from_slice(&0u32.to_le_bytes()); // crc
+    blk.extend_from_slice(&0u32.to_le_bytes()); // time
+    blk.push(29); // unp_ver
+    blk.push(0x30); // store
+    blk.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    blk.extend_from_slice(&0u32.to_le_bytes()); // attr
+    blk.extend_from_slice(&((data_len >> 32) as u32).to_le_bytes()); // high_pack
+    blk.extend_from_slice(&((data_len >> 32) as u32).to_le_bytes()); // high_unp
+    blk.extend_from_slice(name);
+    fixtures::stamp_v4_head_crc(&mut blk);
+    let base = 20u64;
+    match parse_block_v4(&blk, base) {
+        BlockResult::Skip { next, .. } => assert_eq!(
+            next,
+            base + hsize as u64 + data_len,
+            "cursor must skip the FULL service block"
+        ),
+        _ => panic!("expected a skipped block"),
+    }
+    // The same block declaring high fields its header has no room for
+    // is refused, never read past.
+    let mut short = blk[..32].to_vec();
+    short[5..7].copy_from_slice(&32u16.to_le_bytes());
+    fixtures::stamp_v4_head_crc(&mut short);
+    assert!(matches!(
+        parse_block_v4(&short, base),
+        BlockResult::Corrupt(_)
+    ));
 }
 
 /// Found by the RAR4 plaintext fuzz half that landed with the M5 CRC

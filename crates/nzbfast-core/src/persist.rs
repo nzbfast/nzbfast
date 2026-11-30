@@ -138,9 +138,34 @@ pub fn json_store_unreadable(path: &Path) -> bool {
     existed && !readable(path) && !readable(&bak)
 }
 
-/// Read `path` as JSON. `None` means "no data on disk" - a missing file
-/// (fresh start, or a deliberate delete-to-reset, which must stay
-/// effective). A file that EXISTS but won't parse is never reported as
+/// The files a person has to look at when [`json_store_unreadable`] says
+/// yes, as one display string: whichever of `path`, its `.bak` and its
+/// `.corrupt` are on disk (NP-22). The refusal messages used to name
+/// `path` alone and say it "exists", which after a quarantine is false -
+/// the primary has been RENAMED to `.corrupt`, and that is the file
+/// worth fixing or removing.
+pub fn unreadable_store_files(path: &Path) -> String {
+    let names: Vec<String> = [
+        path.to_path_buf(),
+        sibling(path, ".bak"),
+        sibling(path, ".corrupt"),
+    ]
+    .into_iter()
+    .filter(|p| p.exists())
+    .map(|p| p.display().to_string())
+    .collect();
+    match names.is_empty() {
+        true => path.display().to_string(),
+        false => names.join(", "),
+    }
+}
+
+/// Read `path` as JSON. `None` means "no data on disk": no primary AND
+/// no parseable `<path>.bak` (a fresh start). A deliberate
+/// delete-to-reset must therefore remove BOTH files - an absent primary
+/// beside a good `.bak` is recovered from it and the primary rewritten,
+/// because that is also what an interrupted self-heal leaves (below). A
+/// file that EXISTS but won't parse is never reported as
 /// that: its bytes are preserved at `<path>.corrupt`, and the `.bak` of
 /// the last good parse is loaded - and written back to `path` so the
 /// daemon self-heals rather than logging forever. With no good `.bak`
@@ -159,11 +184,19 @@ pub fn load_json_with_backup(path: &Path) -> Option<Value> {
         // A genuinely-absent file with NO backup means "no data" (fresh
         // start, or a deliberate reset).
         //
-        // An absent primary WITH a good backup is a different story: that is
-        // what a crash between the temp write and the rename leaves behind,
-        // and returning None there makes the caller rebuild from defaults and
-        // then save those defaults over the last good state - turning a
-        // recoverable interruption into permanent loss. Recover, and say so.
+        // An absent primary WITH a good backup is a different story. It
+        // is NOT what a crash inside `write_atomic` leaves - that renames
+        // a finished temp file over the target, so the old primary stays
+        // until the new one replaces it. It is what the corrupt arm below
+        // leaves when the process dies between renaming the primary to
+        // `.corrupt` and writing the `.bak` back, and what a store whose
+        // primary was renamed away leaves (a queue migration's
+        // `.premigrate`, read by an older binary). Returning None there
+        // makes the caller rebuild from defaults and then save those
+        // defaults over the last good state - turning a recoverable
+        // interruption into permanent loss. Recover, and say so (18 Nov
+        // 2026 sweep B130 corrected the stated rationale; the behaviour
+        // is unchanged).
         //
         // Resetting therefore means removing the .bak too; the message says
         // which file to remove.
@@ -364,17 +397,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A crash between the temp write and the rename leaves no primary but an
-    /// intact `.bak`. Returning None there made the caller rebuild from
-    /// defaults and then save them over the last good state, so a survivable
-    /// interruption became permanent loss.
+    /// A crash between the corrupt arm's rename to `.corrupt` and its
+    /// restore write leaves no primary but an intact `.bak`. Returning
+    /// None there made the caller rebuild from defaults and then save
+    /// them over the last good state, so a survivable interruption became
+    /// permanent loss.
     #[test]
     fn missing_primary_recovers_from_an_intact_backup() {
         let dir = scratch("missing-primary");
         let p = dir.join("state.json");
         write_atomic(&p, br#"{"queue": [7, 8, 9]}"#).unwrap();
         load_json_with_backup(&p).unwrap(); // seeds the .bak
-        std::fs::remove_file(&p).unwrap(); // the rename never landed
+        std::fs::remove_file(&p).unwrap(); // the restore never landed
 
         let got = load_json_with_backup(&p).expect("must recover from .bak");
         assert_eq!(got["queue"][0], 7);

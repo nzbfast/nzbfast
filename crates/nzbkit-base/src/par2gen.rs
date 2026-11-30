@@ -87,6 +87,10 @@ mod scan;
 /// everything before the admission gate - split out on 17 Sep 2026 for
 /// the 500-line ceiling on `create_body`.
 mod shape;
+/// What a re-create does about the previous generation of its own set
+/// (stale volumes, a changed extension) - 18 Nov 2026, finding M03.
+mod stale;
+pub use stale::StaleVolume;
 /// A one-member create fed its bytes as they are produced - the one-pass
 /// PAR2 half of a posting set. See its module doc for why one member.
 pub mod stream;
@@ -129,6 +133,11 @@ const TYPE_CREATOR: &[u8; 16] = b"PAR 2.0\0Creator\0";
 /// ceiling for the read side.
 pub const MAX_INPUT_SLICES: usize = 32768;
 
+/// The largest block (slice) size a create writes and a reader accepts,
+/// published for the same reason as [`MAX_INPUT_SLICES`]: a preview pane
+/// has to be able to say a create will be refused (Gemini 4 sweep PF-06).
+pub const MAX_CREATE_BLOCK_SIZE: u64 = MAX_BLOCK_SIZE;
+
 /// Recovery-set members hold at most this many files. par2cmdline has
 /// no such limit; ours exists because the Main packet lists every file
 /// id and every volume repeats every critical packet, so a set of a
@@ -164,11 +173,13 @@ pub enum Par2GenError {
     /// THE PROMISE, which is why this is its own variant rather than
     /// an `Other`: a cancelled create leaves NOTHING. The index and
     /// every volume this run wrote have been removed before this error
-    /// reaches the caller, because the volumes are written to their
-    /// final names with the critical packets patched in last, so a
-    /// half-written set is a set that names no member and verifies
-    /// against nothing. A set this run was EXTENDING (`-f` onto an
-    /// existing one) keeps every file it already had - the trail a cancel
+    /// reaches the caller, because a fresh create writes its volumes to
+    /// their final names with the critical packets patched in last, so a
+    /// half-written set is not yet a set and must not be left looking like
+    /// one. (A run KILLED rather than cancelled removes nothing; what that
+    /// leaves, and the two things that keep it inert, are in
+    /// `control::CreateTrail`'s doc.) A set this run was EXTENDING (`-f`
+    /// onto an existing one) keeps every file it already had - the trail a cancel
     /// unlinks is a record of what this run CREATED, not a glob over
     /// the directory (`control::CreateTrail`) - and since 9 Nov 2026 that
     /// includes its INDEX, which a run writes under a staging name and
@@ -267,12 +278,15 @@ const ACCUM_MAX_BYTES: u64 = 8 << 30;
 ///
 /// The fold takes a batch of sources at a time (see [`recovery_slices`])
 /// so the payload is read a batch at a time rather than a block at a
-/// time. 16 MB is enough that the per-call thread scope and coefficient
-/// tables are amortized over ~125 sources at the default block size and
-/// over thousands at the 4,096-byte floor, while adding a quarter to the
-/// accumulator budget rather than doubling it. It is a CEILING, not a
-/// target: a batch is also capped at the set's whole slice count, so a
-/// small post holds only what it has.
+/// time. 64 MiB is enough that the per-call thread scope and coefficient
+/// tables are amortized over ~500 sources at a 128 KiB block and over
+/// thousands at the 4,096-byte floor, while adding a quarter of the
+/// smallest accumulator budget (`ACCUM_MIN_BYTES`, 256 MiB) rather than
+/// doubling it. It is a FLOOR for [`create_read_budget_for`], which widens
+/// the window with the accumulators, and a CEILING on what one window
+/// holds: a batch is also capped at the set's whole slice count, so a
+/// small post holds only what it has. (This said 16 MB until 18 Nov 2026,
+/// a figure the constant had long since left.)
 const READ_BUDGET: u64 = 64 << 20;
 
 /// The direct fold's read window in bytes: [`READ_BUDGET`] unless
@@ -469,19 +483,24 @@ pub fn accum_bytes_for_next_create() -> u64 {
 /// BLAKE3 instead and is short, so a second create admitted beside it costs
 /// the queue little.
 pub fn single_file_create_paces(length: u64, block_size: u64, n_recovery: u64) -> bool {
-    if block_size == 0 || n_recovery == 0 {
+    // A block over the ceiling is a create the engine refuses, so it
+    // paces nothing; and `try_from` rather than `as` for a count that a
+    // 32-bit host cannot hold (Gemini 4 sweep PF-06).
+    if block_size == 0 || n_recovery == 0 || block_size > MAX_BLOCK_SIZE {
         return false;
     }
     let Ok(n_recovery) = usize::try_from(n_recovery) else {
         return false;
     };
-    let n_slices = length.div_ceil(block_size) as usize;
+    let Ok(n_slices) = usize::try_from(length.div_ceil(block_size)) else {
+        return false;
+    };
     let per_batch = (accum_bytes_for_next_create() / block_size).max(1) as usize;
     let fused =
         fusion_arms(1, length, block_size, n_slices, n_recovery, per_batch, true).fuse_admitted;
     // `recovery_slices`' window for the one batch the fused route folds, and
     // the read-ahead loop's own condition for entering the paced arm.
-    let read_budget = create_read_budget_for(n_recovery as u64 * block_size);
+    let read_budget = create_read_budget_for((n_recovery as u64).saturating_mul(block_size));
     let per_read = ((read_budget / block_size).max(1) as usize).min(n_slices);
     fused && create_fold_pacing_enabled() && create_overlap_enabled() && n_slices > per_read
 }
@@ -689,6 +708,19 @@ pub enum VolumePlan {
     /// which is the order par2cmdline uses: 20 blocks over 3 volumes is
     /// 7, 7, 6 and never 6, 7, 7.
     Even(usize),
+    /// par2cmdline's `-l` ("limit the size of the recovery files"): no
+    /// volume carries more than this many slices, and the layout is the
+    /// reference's own, which is NOT the exponential split capped. With
+    /// `whole = n / per - 1` (none when `n < 2 * per`), `whole` volumes of
+    /// exactly `per` slices sit at the TOP of the exponent range and the
+    /// rest, `n - whole * per`, is split exponentially (1, 2, 4, ...)
+    /// below them; the first name field is as wide as the last volume's
+    /// first exponent rather than one past the set. Read out of
+    /// `InitialiseOutputFiles` and `ComputeRecoveryFileCount`
+    /// (par2cmdline 1.3.0 and Turbo 1.5.0 share them) and measured by
+    /// name against both (Mythos sweep M40). The CLI's `-l` is the only
+    /// caller; the memory cap still splits a volume that would not fit.
+    Limited(usize),
 }
 
 /// How many copies of the critical block a volume file carries, and
@@ -757,19 +789,27 @@ pub struct CreatePlan {
     /// The largest number of recovery slices ONE volume may carry, or
     /// `None` for no limit beyond the memory cap.
     ///
-    /// par2cmdline's `-l` ("limit the size of the recovery files"),
-    /// which is a bound on a volume's SIZE expressed in slices: no
-    /// recovery file larger than the largest input file. It is a
-    /// ceiling and never a target, so it cannot make a volume bigger
-    /// and it does not change the plan when the plan already fits.
+    /// Set by par2cmdline's `-l` ("limit the size of the recovery
+    /// files"), which is a bound on a volume's SIZE expressed in slices:
+    /// no recovery file larger than the largest input file, and by the
+    /// CLI's `--volume-blocks`. It is a ceiling and never a target, so it
+    /// cannot make a volume bigger and it does not change the plan when
+    /// the plan already fits. It is not `-l`'s LAYOUT: the exponential
+    /// split capped here is not the reference's limited scheme, which is
+    /// [`VolumePlan::Limited`] and which the CLI selects beside this
+    /// ceiling (Mythos sweep M40).
     pub max_blocks_per_volume: Option<usize>,
     /// Refuse to write over a file that is already under one of this
     /// set's names, instead of truncating it.
     ///
-    /// `false` - truncate, as `File::create` always has - is what every
-    /// engine caller wants and what par2cmdline itself does, so it is
-    /// the default and a create that says nothing keeps the behaviour
-    /// it has always had. `true` opens every member with `O_EXCL`, so
+    /// `false` - replace what is there (by staging since 9 Nov 2026, by a
+    /// truncating `File::create` before) - is what every engine caller
+    /// wants, so it is the default and a create that says nothing keeps
+    /// the behaviour it has always had. It is NOT par2cmdline's, though
+    /// this said so until 18 Nov 2026 (finding M03): 1.3.0 refuses every
+    /// create over an existing set ("Par2 file already exists", exit 3;
+    /// "File exists", exit 6 with only volumes there). `true` opens every
+    /// member with `O_EXCL`, so
     /// an existing file unwinds the create with
     /// [`std::io::ErrorKind::AlreadyExists`] and is neither written nor
     /// removed by a later cancel (`control::CreateTrail`).
@@ -882,16 +922,38 @@ pub fn volume_names(
 }
 
 /// [`volume_names`] over the creator's own `usize` layout - the form every
-/// write path holds.
+/// write path holds - for a layout planned under `volumes`.
+///
+/// `volumes` matters to the NAMES in one case: par2cmdline sizes the first
+/// field to the largest exponent its allocation table holds, the trailing
+/// zero-slice entry included, and that entry sits one past the set for
+/// every scheme but `-l`'s, where it sits below the whole-size volumes at
+/// the top. So under [`VolumePlan::Limited`] with any whole-size volumes
+/// the field is as wide as the LAST volume's first exponent
+/// (`first + n - per`), which is narrower whenever `first + n` crosses a
+/// power of ten that `first + n - per` does not (Mythos sweep M40). That
+/// is passed to [`volume_names`] as the recovery count its width reads, so
+/// the one copy of the naming rule stays one copy.
 fn layout_names(
     base: &str,
     layout: &[(usize, usize)],
     first_exponent: usize,
     recovery: usize,
     naming: VolumeNaming,
+    volumes: VolumePlan,
 ) -> Vec<String> {
+    let width_span = match volumes {
+        VolumePlan::Limited(per) if per > 0 && recovery / per >= 2 => recovery - per,
+        _ => recovery,
+    };
     let pairs: Vec<(u64, u64)> = layout.iter().map(|&(f, c)| (f as u64, c as u64)).collect();
-    volume_names(base, &pairs, first_exponent as u64, recovery as u64, naming)
+    volume_names(
+        base,
+        &pairs,
+        first_exponent as u64,
+        width_span as u64,
+        naming,
+    )
 }
 
 impl CreatePlan {
@@ -1029,6 +1091,40 @@ pub fn plan_files_with_comment(
     plan: CreatePlan,
     comment: Option<&str>,
 ) -> Vec<PlannedFile> {
+    plan_files_with_comment_under(
+        members,
+        base,
+        block_size,
+        n_recovery,
+        plan,
+        comment,
+        crate::mem::process_budget().total,
+    )
+}
+
+/// [`plan_files_with_comment`] under an EXPLICIT process memory budget,
+/// `budget_total` bytes, instead of whatever this process has published.
+///
+/// The volume layout depends on memory: a volume whose accumulators would
+/// not fit `accum_budget_from(budget_total)` is split (THE CAP OUTRANKS THE
+/// PLAN, in the private `volume_layout`), so the same plan names different files under
+/// different budgets. A long-lived host that previews a create the
+/// RUNNER will execute under another budget - the desktop session, whose
+/// process budget is whatever the last job published - must price the
+/// preview under the budget the create will get, or the pane lists files
+/// the run does not write (Mythos sweep M42, G-F6). Same pin and
+/// `NZBFAST_PAR2GEN_ACCUM` override as the create itself. Passing
+/// `crate::mem::process_budget().total` is exactly
+/// [`plan_files_with_comment`].
+pub fn plan_files_with_comment_under(
+    members: &[(String, u64)],
+    base: &str,
+    block_size: u64,
+    n_recovery: usize,
+    plan: CreatePlan,
+    comment: Option<&str>,
+    budget_total: u64,
+) -> Vec<PlannedFile> {
     // A comment the create would REFUSE is priced as no comment at all.
     // This function answers a preview pane and has no error channel; the
     // create keeps the refusal, which is where a user can be told about
@@ -1036,16 +1132,30 @@ pub fn plan_files_with_comment(
     // writable.
     let comment = comment.filter(|c| !c.is_empty() && check_comment(c).is_ok());
     let block_size = block_size.max(4);
+    // The placeholder slices are only sized into IFSC packet bytes, and a
+    // set past `MAX_INPUT_SLICES` is one the create refuses, so no more
+    // than that are ever allocated across the whole set: a public caller
+    // with a tiny block size over a large member allocated one entry per
+    // slice before anything checked (Gemini 4 sweep PF-06). The bytes the
+    // preview then reports for such a set are a floor, and the preview
+    // already says the set is refused.
+    let mut slice_room = MAX_INPUT_SLICES + 1;
     let placeholder: Vec<Scanned> = members
         .iter()
-        .map(|(name, length)| Scanned {
-            name_padded: pad4(name.as_bytes().to_vec()),
-            file_id: [0u8; 16],
-            md5_whole: [0u8; 16],
-            md5_16k: [0u8; 16],
-            length: *length,
-            blocks: vec![([0u8; 16], 0u32); length.div_ceil(block_size) as usize],
-            digest: None,
+        .map(|(name, length)| {
+            let n = usize::try_from(length.div_ceil(block_size))
+                .unwrap_or(usize::MAX)
+                .min(slice_room);
+            slice_room -= n;
+            Scanned {
+                name_padded: pad4(name.as_bytes().to_vec()),
+                file_id: [0u8; 16],
+                md5_whole: [0u8; 16],
+                md5_16k: [0u8; 16],
+                length: *length,
+                blocks: vec![([0u8; 16], 0u32); n],
+                digest: None,
+            }
         })
         .collect();
     let (_set_id, critical) = critical_packets(&placeholder, block_size, comment);
@@ -1065,14 +1175,21 @@ pub fn plan_files_with_comment(
     let creator_bytes = cidx.creator.1 as u64;
     let cycle_bytes = critical.len() as u64 - creator_bytes;
 
-    let per_batch = (accum_budget() / block_size).max(1) as usize;
+    let per_batch = (accum_budget_from(budget_total) / block_size).max(1) as usize;
     let per_vol = plan
         .max_blocks_per_volume
         .map_or(per_batch, |l| per_batch.min(l.max(1)));
     let layout = volume_layout(n_recovery, per_vol, plan.volumes, plan.first_exponent);
-    let names = layout_names(base, &layout, plan.first_exponent, n_recovery, plan.naming);
+    let names = layout_names(
+        base,
+        &layout,
+        plan.first_exponent,
+        n_recovery,
+        plan.naming,
+        plan.volumes,
+    );
     for ((first, count), name) in layout.into_iter().zip(names) {
-        let recovery_bytes = count as u64 * (68 + block_size);
+        let recovery_bytes = (count as u64).saturating_mul(block_size.saturating_add(68));
         let critical_bytes = match plan.critical {
             CriticalLayout::Head => critical.len() as u64,
             // `interleave_schedule`'s own copy count: the BIT LENGTH of
@@ -1087,7 +1204,7 @@ pub fn plan_files_with_comment(
             name,
             first_exponent: first,
             blocks: count,
-            bytes: recovery_bytes + critical_bytes,
+            bytes: recovery_bytes.saturating_add(critical_bytes),
         });
     }
     out
@@ -1117,6 +1234,33 @@ fn volume_layout(
                 want = want.saturating_mul(2);
             }
         }
+        VolumePlan::Limited(per) => {
+            // The reference's `-l` table: the exponential remainder at the
+            // bottom, then `whole` volumes of `per` at the top (see the
+            // variant's doc). It never exceeds `per`, so only a TIGHTER
+            // cap - the memory budget or `--volume-blocks` - splits a
+            // volume, greedily, in place.
+            let per = per.max(1);
+            let whole = (n_recovery / per).saturating_sub(1);
+            let extra = n_recovery - whole * per;
+            let (mut first, mut want) = (0usize, 1usize);
+            let mut push = |first: &mut usize, mut count: usize| {
+                while count > 0 {
+                    let c = count.min(max_per_vol.max(1));
+                    out.push((*first, c));
+                    *first += c;
+                    count -= c;
+                }
+            };
+            while first < extra {
+                let count = want.min(extra - first);
+                push(&mut first, count);
+                want = want.saturating_mul(2);
+            }
+            for _ in 0..whole {
+                push(&mut first, per);
+            }
+        }
         VolumePlan::Even(k) => {
             let k = k.clamp(1, n_recovery.max(1));
             let (base, rem) = (n_recovery / k, n_recovery % k);
@@ -1135,9 +1279,16 @@ fn volume_layout(
     // The split above is over the SHAPE - how many slices per volume -
     // and is independent of where the exponents start, so the offset is
     // applied once, here, rather than threaded through both arms.
+    //
+    // SATURATING, because this runs for a PREVIEW before anything has
+    // checked the exponent range: `plan_files` is asked for the volume
+    // list before a create refuses a set past exponent 65535
+    // (`spec_exponent_end`), and an unchecked `+=` panicked a debug build
+    // on `parfast c -f<u64 max> -c2` (Mythos sweep M38). A saturated
+    // exponent only ever names a set the create then refuses.
     if first_exponent > 0 {
         for (first, _) in &mut out {
-            *first += first_exponent;
+            *first = first.saturating_add(first_exponent);
         }
     }
     out
@@ -1448,6 +1599,23 @@ fn check_create_inputs(
                 m.path.display()
             )));
         }
+        // A FileDesc name is a path RELATIVE to the set, `/`-separated.
+        // A leading `/` (an empty first segment), an empty segment from
+        // `//`, or a `.`/`..` segment is a name every reader refuses or
+        // places outside its folder (`safe_rel_path`), so a create that
+        // wrote one exited 0 over a set nobody can repair from (Gemini 4
+        // sweep PF-04). A backslash is NOT checked: on unix it is an
+        // ordinary filename character.
+        if m.name
+            .split('/')
+            .any(|s| s.is_empty() || s == "." || s == "..")
+        {
+            return Err(Par2GenError::Other(format!(
+                "{} would be described as {:?}, which is not a relative path inside the set",
+                m.path.display(),
+                m.name
+            )));
+        }
         if !seen.insert(m.name.as_str()) {
             return Err(Par2GenError::Other(format!(
                 "two members would be described as {:?} - a PAR2 set cannot name one \
@@ -1592,7 +1760,9 @@ fn create_into_inner(
     // The plan's no-clobber decision reaches every file of the set
     // through the trail, which is the one door they are all created by,
     // and the index is staged so the previous one outlives a failure.
-    let trail = CreateTrail::new(plan.no_clobber).staging(&format!("{base}.par2"));
+    let trail = CreateTrail::new(plan.no_clobber)
+        .staging(&format!("{base}.par2"))
+        .recreating(dir, base);
     // A panic re-raised out of the body (a stripe-first worker, a volume
     // writer) never reaches `settle`; this takes the run's files with it.
     let _unwind = trail.unlink_on_unwind();
@@ -1607,7 +1777,9 @@ fn create_into_inner(
         &control,
         &trail,
     );
-    trail.settle(dir, r)
+    let r = trail.settle(dir, r);
+    control.set_stale_volumes(trail.swept());
+    r
 }
 
 /// [`create_into_inner`]'s body: everything between the input refusals
@@ -1658,6 +1830,11 @@ fn create_body(
     // resulting file ids, and write the finished index once.
     if n_recovery == 0 {
         control.begin(CreatePhase::Verify, total);
+        // The recovery route's change check (below), here too: the scan's
+        // block lanes and its whole-file chain read each member separately,
+        // so a write between them gave a FileDesc and an IFSC over two
+        // different contents (finding M19, F-F4).
+        let stamps = scan::member_stamps(members);
         // No recovery packets, so no fold beside this scan and no cores
         // for a narrowed lane to hand back: the geometry's own width.
         let mut scanned = scan_all(
@@ -1669,9 +1846,11 @@ fn create_body(
             control,
         )?;
         control.finish(CreatePhase::Verify);
+        scan::refuse_changed(members, &stamps)?;
         scanned.sort_by_key(|s| id_order(&s.file_id));
-        let (_, critical) = critical_packets(&scanned, block_size, comment);
+        let (sid, critical) = critical_packets(&scanned, block_size, comment);
         let index = format!("{base}.par2");
+        trail.settle_generation(dir, &index, plan.first_exponent, sid, &critical)?;
         // The same last poll the recovery path takes below: a cancel
         // raised while the scan's last member was hashing must not be
         // answered with a finished index.
@@ -1723,7 +1902,9 @@ fn create_body(
             digest: None,
         })
         .collect();
-    let (set_id, critical_shape) = critical_packets(&placeholder, block_size, comment);
+    let (set_id, mut critical_shape) = critical_packets(&placeholder, block_size, comment);
+    // Inert until the backfill: see `packets::unseal_placeholder` (M18).
+    packets::unseal_placeholder(&mut critical_shape);
     let index = format!("{base}.par2");
     let mut out: Vec<(String, CriticalPatch)> = vec![(index.clone(), CriticalPatch::Head)];
 
@@ -1738,13 +1919,21 @@ fn create_body(
     let layout = volume_layout(n_recovery, per_vol, plan.volumes, plan.first_exponent);
     // Every volume's FINAL name, decided once for the whole set, so each
     // write path opens the name the file keeps (`VolumeNaming`).
-    let names = layout_names(base, &layout, plan.first_exponent, n_recovery, plan.naming);
+    let names = layout_names(
+        base,
+        &layout,
+        plan.first_exponent,
+        n_recovery,
+        plan.naming,
+        plan.volumes,
+    );
     // BEFORE A BYTE IS WRITTEN: every file this run would replace must be
     // one it can replace. An overwriting re-create stages each file that
     // already exists and renames it into place at the commit, so without
     // this a read-only old volume, or one held open on Windows, would be
     // found only at the commit - after the whole set was written.
     trail.probe_replaceable(dir, std::iter::once(&index).chain(&names))?;
+    trail.refuse_foreign_extension(dir, &index, plan.first_exponent, set_id)?;
     // As above, and this is the site the no-clobber door most often
     // answers on: the index is the FIRST file of the set to be created,
     // so two creates started together on one base meet here and exactly
@@ -1778,9 +1967,12 @@ fn create_body(
     // head between those two reads gave a set whose hashes describe the new
     // bytes and whose recovery slices describe the old: it verifies, and it
     // cannot repair (parfast sweep, 9 Nov 2026). Each member's length and
-    // mtime, taken here before either read and compared after both, close
-    // it for one stat per member at each end - and only those two, for the
-    // reasons `scan::member_stamps` gives.
+    // mtime, taken here before either read and compared after both, catch
+    // an ordinary write for one stat per member at each end - and only
+    // those two, for the reasons `scan::member_stamps` gives. They do NOT
+    // close the class: a writer that restores the mtime, or one storing
+    // through a shared mapping, is invisible to them, and that
+    // function's doc says what closing it would take (finding M19).
     let stamps = if fused_scan.is_none() {
         scan::member_stamps(members)
     } else {
@@ -2040,12 +2232,8 @@ fn create_body(
                 .into(),
         ));
     }
-    if let Some(m) = scan::first_changed(members, &stamps) {
-        return Err(Par2GenError::Other(format!(
-            "{} changed while the PAR2 set was being built",
-            m.path.display()
-        )));
-    }
+    scan::refuse_changed(members, &stamps)?;
+    trail.settle_generation(dir, &index, plan.first_exponent, set_id, &critical)?;
     // THE LAST POLL, and the one that makes the promise uniform. Every
     // volume of a one-batch create is spawned before the first of them
     // finishes, so a cancel raised while they are being written can
@@ -2280,45 +2468,6 @@ fn row_coeff(log: u32, e: usize) -> u16 {
     crate::gf16::pow2(log as u64 * e as u64 % crate::gf16::ORDER as u64)
 }
 
-/// Compute recovery slices for exponents `[first, first + count)`.
-///
-/// One pass over the payload, folding each input slice into every
-/// accumulator in the batch: the alternative - one pass per recovery
-/// slice - re-reads the whole post `count` times. Peak memory is
-/// `count * block_size` for the accumulators, plus `read_budget` of
-/// input blocks - [`READ_BUDGET`] from the one production caller, and a
-/// tunable for the tests, which drive the SAME set at several budgets
-/// and demand byte-identical slices out of every one of them.
-///
-/// The arithmetic is [`crate::par2repair::linalg::fold_parallel`], the
-/// repair side's own fold. Reaching for it rather than writing a loop
-/// here is what fixed two separate things at once, which is also why
-/// they were fixed together: both lived in this one loop nest, and two
-/// lanes editing one loop nest a day apart is the collision this repo
-/// keeps paying for.
-///
-/// * IT IS PARALLEL. This was a plain nested loop on ONE core, and that
-///   was the whole of the wall-clock gap against par2cmdline - measured
-///   31 Aug 2026 over a 256 MB set at 10%, we were 1.7x SLOWER in wall
-///   clock while being 3.3x FASTER in CPU-seconds, which is what a
-///   single-threaded implementation of a parallel job looks like. Pool
-///   width comes from `nzbkit::mem::cpu_workers()`, the house door, so
-///   a phone sizes it off its big cores rather than its core count.
-/// * It builds the right TABLE. The loop called `MulTable::new(c)` per
-///   (block, exponent) - 512 field multiplies at the time, a subset walk
-///   over a 1 KB working set since 11 Sep 2026 - when the only thing it
-///   ever asked of that table was `xor_mul_into`, the fold.
-///   [`crate::gf16::FoldTable`] is the same fold at a 128 B basis XOR, and
-///   on a target with a fused multi-source kernel
-///   ([`crate::gf16::multi_fold_width`] - NEON, or GFNI+AVX2) the steady
-///   state builds no table at all. That build cost is 2.3% of the fold
-///   at a 700 KB block and 759% of it at the 4,096-byte floor, so a
-///   small post spent most of its time building tables.
-///
-/// Feeding it means holding a BATCH of input blocks rather than reusing
-/// one buffer: a fold call amortizes its thread scope and its
-/// coefficient tables over every source in the batch, and one source per
-/// call would spawn a pool per block.
 /// A read-only mapping of one member: the page cache is the resident
 /// copy and the kernel's to reclaim, so no retention budget applies,
 /// the whole payload is ONE transform window, and - since 5 Sep 2026 -
@@ -2329,11 +2478,17 @@ fn row_coeff(log: u32, e: usize) -> u16 {
 /// `CreateFileMapping`/`MapViewOfFile`; `NZBFAST_PAR2GEN_MAP=0` keeps
 /// the copied paths everywhere.
 ///
-/// A member truncated underneath a live mapping faults the reader
-/// (SIGBUS / EXCEPTION_IN_PAGE_ERROR) rather than returning short, on
-/// both platforms; the transform has carried that since 2 Sep 2026 and
-/// the scan and fold now share it. Growth is harmless (the mapping is
-/// `len` bytes, taken at open).
+/// A member truncated underneath a live mapping does NOT behave the same
+/// everywhere, and this said it did ("faults the reader ... on both
+/// platforms") until 18 Nov 2026. The mapping is `PROT_READ` /
+/// `MAP_PRIVATE`. On macOS (APFS) a read past the new end of a
+/// `MAP_PRIVATE` mapping returned stale bytes without faulting in four
+/// runs of the Mythos sweep (finding F-F8), so there the guard is the
+/// scan's length and stamp check, which refuses the set ("shrank while the
+/// recovery set was being built"). Linux raises SIGBUS for a read past
+/// EOF, and Windows EXCEPTION_IN_PAGE_ERROR; neither unwinds, so the
+/// process dies - inferred, not reproduced on either. Growth is harmless
+/// (the mapping is `len` bytes, taken at open).
 pub(crate) struct MappedMember {
     ptr: *const u8,
     len: usize,
@@ -2423,25 +2578,32 @@ impl MappedMember {
         }
         let len =
             usize::try_from(len).map_err(|_| std::io::Error::other("member too large to map"))?;
-        // SAFETY: a read-only section over the whole file (0/0 = current
-        // size) on a handle we own; null names, no security attributes;
-        // checked for null below and closed in Drop.
+        // The section and the view are sized to `len` EXPLICITLY, never
+        // 0/0 ("whatever the file is now"): the stat above and the mapping
+        // are two moments, and a member truncated between them gave a
+        // smaller section while `bytes()` still built a slice of `len` -
+        // reads past the view (F49, 19 Nov 2026 parfast sweep). Sized, a
+        // read-only section larger than the file fails here instead.
+        let (hi, lo) = ((len as u64 >> 32) as u32, len as u64 as u32);
+        // SAFETY: a read-only section of exactly `len` bytes on a handle
+        // we own; null names, no security attributes; checked for null
+        // below and closed in Drop.
         let mapping = unsafe {
             CreateFileMappingW(
                 f.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE,
                 std::ptr::null(),
                 PAGE_READONLY,
-                0,
-                0,
+                hi,
+                lo,
                 std::ptr::null(),
             )
         };
         if mapping.is_null() {
             return Err(std::io::Error::last_os_error());
         }
-        // SAFETY: a read-only view of the whole section just created;
-        // checked for null; unmapped in Drop.
-        let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0) };
+        // SAFETY: a read-only view of exactly `len` bytes of the section
+        // just created; checked for null; unmapped in Drop.
+        let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, len) };
         if view.Value.is_null() {
             let e = std::io::Error::last_os_error();
             // SAFETY: the section handle is ours and unused past here.
@@ -2781,6 +2943,46 @@ fn fold_batches(layout: &[(usize, usize)], per_batch: usize) -> Vec<(usize, usiz
     out
 }
 
+/// Compute recovery slices for exponents `[first, first + count)`.
+///
+/// One pass over the payload, folding each input slice into every
+/// accumulator in the batch: the alternative - one pass per recovery
+/// slice - re-reads the whole post `count` times. Peak memory is
+/// `count * block_size` for the accumulators, plus `read_budget` of
+/// input blocks - [`create_read_budget_for`] (never below [`READ_BUDGET`])
+/// from the one production caller, and a
+/// tunable for the tests, which drive the SAME set at several budgets
+/// and demand byte-identical slices out of every one of them.
+///
+/// The arithmetic is [`crate::par2repair::linalg::fold_parallel`], the
+/// repair side's own fold. Reaching for it rather than writing a loop
+/// here is what fixed two separate things at once, which is also why
+/// they were fixed together: both lived in this one loop nest, and two
+/// lanes editing one loop nest a day apart is the collision this repo
+/// keeps paying for.
+///
+/// * IT IS PARALLEL. This was a plain nested loop on ONE core, and that
+///   was the whole of the wall-clock gap against par2cmdline - measured
+///   31 Aug 2026 over a 256 MB set at 10%, we were 1.7x SLOWER in wall
+///   clock while being 3.3x FASTER in CPU-seconds, which is what a
+///   single-threaded implementation of a parallel job looks like. Pool
+///   width comes from `nzbkit::mem::cpu_workers()`, the house door, so
+///   a phone sizes it off its big cores rather than its core count.
+/// * It builds the right TABLE. The loop called `MulTable::new(c)` per
+///   (block, exponent) - 512 field multiplies at the time, a subset walk
+///   over a 1 KB working set since 11 Sep 2026 - when the only thing it
+///   ever asked of that table was `xor_mul_into`, the fold.
+///   [`crate::gf16::FoldTable`] is the same fold at a 128 B basis XOR, and
+///   on a target with a fused multi-source kernel
+///   ([`crate::gf16::multi_fold_width`] - NEON, or GFNI+AVX2) the steady
+///   state builds no table at all. That build cost is 2.3% of the fold
+///   at a 700 KB block and 759% of it at the 4,096-byte floor, so a
+///   small post spent most of its time building tables.
+///
+/// Feeding it means holding a BATCH of input blocks rather than reusing
+/// one buffer: a fold call amortizes its thread scope and its
+/// coefficient tables over every source in the batch, and one source per
+/// call would spawn a pool per block.
 #[expect(clippy::too_many_arguments)]
 fn recovery_slices(
     scanned: &[(PathBuf, u64)],
@@ -2942,6 +3144,10 @@ fn recovery_slices(
     // the resident corpus (a 1-row fold, milliseconds) and compared word
     // for word; any difference throws the whole transform away and the
     // fold below recomputes every row. `NZBFAST_NTT=0` forces the fold.
+    // The row is the batch's LAST (`ntt::probe_index`): until 18 Nov 2026
+    // it was row `first`, which on every default create is exponent 0,
+    // the all-ones row that exercises no GF multiply, so the check could
+    // not fail for any transform fault (Mythos sweep B037).
 
     // The transform is linear in its inputs, so it runs over resident
     // WINDOWS of the payload with the outputs XORed together: a window

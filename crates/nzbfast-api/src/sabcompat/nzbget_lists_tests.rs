@@ -560,3 +560,46 @@ fn servervolumes_day_series_is_bounded() {
         Some(cells)
     );
 }
+
+/// Bug sweep 18 Nov 2026, F14: `listgroups`' per-job file half walks
+/// every queued job on every poll, and at 513 jobs (one past the rows
+/// cache's 512) the cache cleared itself on each walk, so every poll
+/// re-read every spool. The walk here is the production function, over
+/// well past that cap, and its SECOND pass must read no spool at all.
+/// Control arms: the counts are still right on the cached pass, and a
+/// spool that is rewritten between passes is read again - once.
+#[test]
+fn listgroups_second_walk_past_the_cache_cap_reads_no_spool() {
+    use crate::api::queue::files::spool_reads;
+    let dir = tmp("lgcap");
+    let d = crate::testutil::test_daemon(&dir);
+    let n = 700usize;
+    let jobs: Vec<(String, std::path::PathBuf)> = (0..n)
+        .map(|i| {
+            let p = dir.join(format!("cap.{i}.nzb"));
+            std::fs::write(&p, NZB).expect("write nzb");
+            (format!("SABnzbd_nzo_{}", 90_000 + i), p)
+        })
+        .collect();
+    let walk = || -> Vec<(i64, i64, i64, i64)> {
+        jobs.iter()
+            .map(|(id, p)| group_file_ids(&d, id, p.clone()))
+            .collect()
+    };
+    let first = walk();
+    let before = spool_reads();
+    let second = walk();
+    let second_reads = spool_reads() - before;
+    // Rewritten to a different LENGTH, so the stamp moves whatever the
+    // filesystem's mtime granularity is.
+    std::fs::write(&jobs[3].1, format!("{NZB}\n")).expect("rewrite");
+    let before = spool_reads();
+    let third = walk();
+    let third_reads = spool_reads() - before;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(first[0], (900_000_001, 900_000_002, 2, 2), "{:?}", first[0]);
+    assert_eq!(first, second, "a cached walk answers what a read walk did");
+    assert_eq!(second_reads, 0, "the second walk over {n} jobs read spools");
+    assert_eq!(third_reads, 1, "only the rewritten spool is read again");
+    assert_eq!(first, third);
+}

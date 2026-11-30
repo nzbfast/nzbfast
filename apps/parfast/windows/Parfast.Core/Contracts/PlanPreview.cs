@@ -33,6 +33,17 @@ public sealed record PlanPreview
     [JsonPropertyName("command")] public string Command { get; init; } = string.Empty;
     [JsonPropertyName("warnings")] public IReadOnlyList<string> Warnings { get; init; } = [];
 
+    /// <summary>
+    /// Why the core REFUSED to plan this spec, when it did; never on the wire.
+    /// </summary>
+    /// <remarks>
+    /// pf_plan_preview answers NULL with the reason in pf_last_error (a missing source,
+    /// and since 18 Nov 2026 <c>bad_block_size</c> and <c>block_count_below_files</c>,
+    /// which the create would refuse). Both clients read it into here, so the pane can
+    /// show the message instead of an empty preview that says nothing.
+    /// </remarks>
+    [JsonIgnore] public JobError? Refused { get; init; }
+
     public static PlanPreview Empty { get; } = new();
 }
 

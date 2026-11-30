@@ -733,13 +733,15 @@ varmistetaan taustalla ja varsinainen lataus alkaa, kun avaat sen ensimmäistä 
 </ul>
 <div class="note"><b>Soitinhuomautus</b>VLC, IINA, mpv ja Infuse avaavat kaikki
 <code>/stream</code>-URL:t. Tarkistaaksesi toiselta koneelta käytä koneesi LAN-osoitetta
-<code>localhost</code>in sijaan.</div>
+<code>localhost</code>in sijaan.
+Kun hallintapaneelin kirjautuminen on asetettu, käsin kirjoitettu pelkkä osoite ei aukea: anna soittimelle sovelluksen antama soittolista tai osoitintiedosto, joka sisältää työn tunnisteen.</div>
 <div class="note"><b>Todennushuomautus</b>API-avaimen ollessa asetettu, pysäköidyn kirjasto-
 merkinnän avaaminen <code>/stream/&lt;id&gt;</code>:n yli vaatii työkohtaisen tunnisteen
 (<code>?t=…</code>) - soittimet eivät voi lähettää API-avaimia, joten <code>/m3u</code>-luovutus
 ja <code>.strm</code>-osoitin upottavat sen puolestasi; sen luonti (<code>/m3u</code>)
 vaatii avaimen. Jo aktiivisen latauksen pelkkä tavutarjoilu pysyy avoinna, ja
-avaimettomat asennukset käyttäytyvät kuten ennenkin.</div>
+avaimettomat asennukset käyttäytyvät kuten ennenkin.
+Kun hallintapaneelin kirjautuminen on asetettu, se ei ole avoinna: jokainen <code>/stream</code>-pyyntö vaatii avaimen, työn tunnisteen tai kirjautuneen selaimen. Yllä olevat luovutukset sisältävät jo tunnisteen, myös juuri nyt latautuvan kohteen soittolista, joten soittimet toimivat edelleen.</div>
 
 <p><b>Kansion tarkistaminen pitkän ajan päästä.</b> Jokainen lataus todistaa
 tarkistussumman jokaiselle noutamalleen tiedostolle, ja ne kantaneet
@@ -769,7 +771,7 @@ tahansa palvelin mukaan pooliin tai pois siitä. Jokaisella palvelimella on:</p>
 <div class="tblwrap"><table>
 <tr><th>Kenttä</th><th>Huomiot</th></tr>
 <tr><td>Osoite / portti</td><td>Käytä SSL-porttia <b>563</b>. TLS ei maksa mitattavasti mitään - nzbfast salaa aina.</td></tr>
-<tr><td>Käyttäjänimi / salasana</td><td>Tallennetaan paikallisesti tiedostoon <code>config.local.json</code>, ei koskaan näytetä takaisin selaimelle. Salasanan jättäminen tyhjäksi muokatessa säilyttää tallennetun. Salasanat ovat <a href="#passwords">levyllä hämärrettyjä, ei salattuja</a>.</td></tr>
+<tr><td>Käyttäjänimi / salasana</td><td>Tallennetaan paikallisesti tiedostoon <code>config.local.json</code>, ei koskaan näytetä takaisin selaimelle. Salasanan jättäminen tyhjäksi muokatessa säilyttää tallennetun, ellet muuta palvelinta tai porttia: silloin sitä ei säilytetä, ja kirjoitat sen uudelleen. Salasanat ovat <a href="#passwords">levyllä hämärrettyjä, ei salattuja</a>.</td></tr>
 <tr><td>Yhteydet</td><td>Palvelinkohtaiset samanaikaiset yhteydet. Käytä <b>Yhteyksien viritystä</b> (<a href="#performance">§14</a>) löytääksesi kunkin palveluntarjoajan makeimman kohdan sen sijaan, että arvaisit korkealta.</td></tr>
 <tr><td>Taso / porras</td><td>0 = ensisijainen; korkeammat tasot ovat täyttöpalvelimia, joilta kysytään vain artikkeleita, jotka jokainen alempi taso jätti väliin. Aseta rajoittamattomat tilit tasolle 0, lohkotilit tasolle 1+.</td></tr>
 <tr><td>Lohkon koko (GB)</td><td>Lohko- (maksa-per-GB) tileille: nzbfast seuraa elinaikaista käyttöä tätä vasten ja lakkaa käyttämästä palvelinta, kun se on käytetty loppuun (varoitus 85%:ssa).</td></tr>
@@ -1015,7 +1017,7 @@ kysyä myös niiltä. Mitä toiminto tekee ja miten sillä haetaan, on kohdassa
 <tr><th>Kenttä</th><th>Mitä se tekee</th></tr>
 <tr><td>Nimi</td><td>Valitsemasi nimilappu, ja se tunnus jonka alla päivän laskurit ja rajat pidetään. Rivin uudelleennimeäminen aloittaa uuden rivin, joten syötä avain uudelleen.</td></tr>
 <tr><td>Rajapinnan osoite</td><td>Sivuston rajapinnan osoite. Sen tavallinen verkko-osoite riittää; Prowlarr- tai NZBHydra2-rivi näyttää tältä: <code>http://host:9696/1/api</code>.</td></tr>
-<tr><td>API-avain</td><td>Sivuston tilisivultasi. Pysyy tällä koneella, lähetetään vain sille sivustolle jolle se kuuluu, ei näytetä enää eikä kirjoiteta koskaan lokiin. Tyhjä säilyttää tallennetun.</td></tr>
+<tr><td>API-avain</td><td>Sivuston tilisivultasi. Pysyy tällä koneella, lähetetään vain sille sivustolle jolle se kuuluu, ei näytetä enää eikä kirjoiteta koskaan lokiin. Tyhjä säilyttää tallennetun niin kauan kuin osoite pysyy samalla sivustolla; siirrä se toiselle sivustolle, ja kirjoita avain uudelleen.</td></tr>
 <tr><td>Hakuja päivässä</td><td>Montako hakua tämä tili saa kuluttaa päivässä. 0 = rajaton, ja oletus.</td></tr>
 <tr><td>Latauksia päivässä</td><td>Montako noutoa se saa kuluttaa päivässä. 0 = rajaton. Molemmat laskurit alkavat alusta keskiyöllä UTC.</td></tr>
 <tr><td>päällä, Testaa</td><td><b>päällä</b> on se mikä tekee rivistä haettavan; ota rasti pois jos haluat säilyttää tilin käyttämättä sitä. <b>Testaa</b> kysyy sivustolta mitä se tukee ja näyttää vastauksen, tai virheen, paikan päällä.</td></tr>

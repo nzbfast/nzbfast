@@ -102,9 +102,15 @@ public interface ICoreClient : IDisposable
     /// lets the core add fields and enum values, and the decoder is deliberately
     /// forgiving so a 10 Hz poll cannot be turned into an exception per tick. The
     /// cost of that forgiveness is that a shape this build genuinely cannot read
-    /// degrades to a STALE SCREEN - the last good snapshot, redrawn for ever, with
-    /// nothing on it saying so. That is the worst failure this app can have,
-    /// because it looks exactly like a job that stopped making progress.
+    /// degrades quietly, and a quiet degradation is the worst failure this app
+    /// can have, because it looks exactly like a job that stopped making
+    /// progress. What it degrades TO, in FfiCore: a queue snapshot is decoded per
+    /// job, so a job with an unreadable field shows with that field left out and
+    /// the rest of the queue is untouched (M17, 18 Nov 2026 Mythos sweep); a
+    /// reply that is not JSON at all reads as an EMPTY queue, where the Verify and
+    /// progress panes, which look their job up by id, keep their last picture and
+    /// the Queue page shows no rows. A single job snapshot that cannot be read is
+    /// null.
     /// <para>
     /// So the decoder records it and the log drawer shows it. Reading it clears
     /// it, so a transient garble does not stick to the screen after the next good

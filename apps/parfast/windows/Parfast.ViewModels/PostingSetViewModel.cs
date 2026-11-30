@@ -59,6 +59,8 @@ public sealed class PostingSetViewModel : Observable
 
     private string _outputDir = string.Empty;
     private string _name = string.Empty;
+    private bool _outputDirEdited;
+    private bool _nameEdited;
     private RarSplit _split = RarSplit.None;
     private long _volumeSize = DefaultVolumeSize;
     private int _volumeCount = 20;
@@ -152,17 +154,36 @@ public sealed class PostingSetViewModel : Observable
 
     // ---- output ----
 
+    /// <remarks>
+    /// The page's door: a change through here is the user's and stops the
+    /// autofill for this field, as on Create (<see cref="AutoOutputAndName"/>).
+    /// </remarks>
     public string OutputDir
     {
         get => _outputDir;
-        set { if (Set(ref _outputDir, value ?? string.Empty)) { Changed(); } }
+        set
+        {
+            if (Set(ref _outputDir, value ?? string.Empty))
+            {
+                _outputDirEdited = true;
+                Changed();
+            }
+        }
     }
 
     /// <summary>The archive name: one path component, the stem of every file in the set.</summary>
+    /// <remarks>As <see cref="OutputDir"/>: a change through here is the user's.</remarks>
     public string Name
     {
         get => _name;
-        set { if (Set(ref _name, (value ?? string.Empty).Trim())) { Changed(); } }
+        set
+        {
+            if (Set(ref _name, (value ?? string.Empty).Trim()))
+            {
+                _nameEdited = true;
+                Changed();
+            }
+        }
     }
 
     /// <summary>Where the set will be written, spelled with this name, for the field's hint.</summary>
@@ -229,7 +250,7 @@ public sealed class PostingSetViewModel : Observable
         get => Fmt.Bytes(_volumeSize);
         set
         {
-            if (Fmt.ParseSize(value) is { } parsed)
+            if (Fmt.ParseSizeEdit(value, _volumeSize) is { } parsed)
             {
                 VolumeSize = parsed;
             }
@@ -238,10 +259,15 @@ public sealed class PostingSetViewModel : Observable
         }
     }
 
+    /// <summary>
+    /// At least two: the engine refuses <c>RarVolumes.Count</c> under 2 as bad_spec
+    /// (posting.rs check_spec), so a 1 here submitted a set that failed at once
+    /// (N-APP-23, F39). The box's Minimum says the same.
+    /// </summary>
     public int VolumeCount
     {
         get => _volumeCount;
-        set { if (Set(ref _volumeCount, Math.Clamp(value, 1, 9999))) { Changed(); } }
+        set { if (Set(ref _volumeCount, Math.Clamp(value, 2, 9999))) { Changed(); } }
     }
 
     // ---- archive ----
@@ -336,10 +362,14 @@ public sealed class PostingSetViewModel : Observable
         set => Set(ref _recoveryPercent, Math.Clamp(value, 0, 1000));
     }
 
+    /// <summary>PAR2 can address 32768 recovery blocks and the engine refuses more
+    /// (posting.rs), so the count stops there rather than at 65535 (F39).</summary>
+    public const int MaxRecoveryCount = 32768;
+
     public int RecoveryCount
     {
         get => _recoveryCount;
-        set => Set(ref _recoveryCount, Math.Clamp(value, 0, 65535));
+        set => Set(ref _recoveryCount, Math.Clamp(value, 0, MaxRecoveryCount));
     }
 
     public long RecoverySize
@@ -353,7 +383,7 @@ public sealed class PostingSetViewModel : Observable
         get => Fmt.Bytes(_recoverySize);
         set
         {
-            if (Fmt.ParseSize(value) is { } parsed)
+            if (Fmt.ParseSizeEdit(value, _recoverySize) is { } parsed)
             {
                 RecoverySize = parsed;
             }
@@ -605,10 +635,17 @@ public sealed class PostingSetViewModel : Observable
     }
 
     /// <summary>
-    /// Fills the output folder and the archive name from the sources, the first
-    /// time only, exactly as Create fills its output: a starting point the user
-    /// can change, never a value that overwrites what they typed.
+    /// Derives the output folder and the archive name from the sources on every
+    /// change to the list, until the user sets that field, exactly as Create
+    /// fills its output: a starting point the user can change, never a value
+    /// that overwrites what they typed.
     /// </summary>
+    /// <remarks>
+    /// It filled "the first time only" until the 18 Nov 2026 Mythos sweep
+    /// (M14), which with one CollectionChanged per added row meant "from the
+    /// FIRST row only": see CreateViewModel.AutoBaseAndOutput for the whole
+    /// story. An emptied list leaves both as they were for the next add.
+    /// </remarks>
     private void AutoOutputAndName()
     {
         if (Sources.Count == 0)
@@ -617,13 +654,13 @@ public sealed class PostingSetViewModel : Observable
         }
 
         var parent = CreateViewModel.CommonParent(Sources.Select(s => s.Path).ToList());
-        if (string.IsNullOrEmpty(_outputDir) && parent is not null)
+        if (!_outputDirEdited && parent is not null && !string.Equals(_outputDir, parent, StringComparison.Ordinal))
         {
             _outputDir = parent;
             Raise(nameof(OutputDir));
         }
 
-        if (!string.IsNullOrEmpty(_name))
+        if (_nameEdited)
         {
             return;
         }
@@ -637,31 +674,21 @@ public sealed class PostingSetViewModel : Observable
             stem = PathUtil.FileName(parent);
         }
 
-        if (!string.IsNullOrEmpty(stem))
+        if (string.IsNullOrEmpty(stem) && parent is not null)
+        {
+            // A drive root has no name either, which left Name empty and Create
+            // disabled with nothing suggested (N-APP-24).
+            stem = "archive";
+        }
+
+        if (!string.IsNullOrEmpty(stem) && !string.Equals(_name, stem, StringComparison.Ordinal))
         {
             _name = stem;
             Raise(nameof(Name));
         }
     }
 
-    private static (long Size, DateTimeOffset Modified, bool IsFolder)? DefaultStat(string path)
-    {
-        try
-        {
-            if (Directory.Exists(path))
-            {
-                var dir = new DirectoryInfo(path);
-                var size = dir.EnumerateFiles("*", SearchOption.AllDirectories).Sum(f => f.Length);
-                return (size, dir.LastWriteTimeUtc, true);
-            }
-
-            var file = new FileInfo(path);
-            return file.Exists ? (file.Length, file.LastWriteTimeUtc, false) : null;
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            // Skipped rather than thrown into a drop handler, as on Create.
-            return null;
-        }
-    }
+    /// <summary>The real filesystem, through the one copy Create uses too.</summary>
+    private static (long Size, DateTimeOffset Modified, bool IsFolder)? DefaultStat(string path) =>
+        SourceStat.Stat(path);
 }

@@ -375,3 +375,51 @@ fn a_whole_file_md5_outranks_an_ifsc_that_contradicts_it() {
         v.blocks
     );
 }
+
+/// Sweep 20 Nov 2026 `par2-1`: [`Par2Set::declared_nonrecovery`] must
+/// separate the Main packet's own verify-only members from the ORPHAN
+/// descriptors (M4-64) that share `nonrecovery` with them, because a
+/// verdict over an orphan fails a set that repairs. Three arms: a
+/// BOUND set (set id = MD5 of the Main body, as the spec writes it)
+/// with an undescribed recovery member put back at its position, the
+/// same set with no declared verify-only member at all, and the
+/// conservative fallback for an UNBOUND set id, which keeps the whole
+/// list exactly as every caller read it before.
+#[test]
+fn declared_nonrecovery_leaves_the_orphans_out() {
+    let (a, lost, b, orph) = ([1u8; 16], [2u8; 16], [3u8; 16], [0xEEu8; 16]);
+    let body = main_ids_nonrec(4, &[a, lost], &[b]);
+    let sid: [u8; 16] = Md5::digest(&body).into();
+    let mut input = pkt(sid, TYPE_MAIN, &body);
+    input.extend(pkt(sid, TYPE_FILEDESC, &desc_body(a, 0x11, 4, "a.bin")));
+    input.extend(pkt(sid, TYPE_FILEDESC, &desc_body(b, 0x22, 5, "b.nfo")));
+    input.extend(pkt(sid, TYPE_FILEDESC, &desc_body(orph, 0x33, 6, "o.nfo")));
+    let set = Par2Set::parse(&[&input]).expect("parse");
+    assert_eq!(set.undescribed, vec![(1, lost)]);
+    let names = |fs: &[Par2File]| fs.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&set.nonrecovery), ["b.nfo", "o.nfo"]);
+    assert_eq!(
+        names(set.declared_nonrecovery()),
+        ["b.nfo"],
+        "an orphan descriptor is not a declared verify-only member"
+    );
+
+    // Only orphans: nothing is declared.
+    let body = main_ids(4, &[a]);
+    let sid: [u8; 16] = Md5::digest(&body).into();
+    let mut input = pkt(sid, TYPE_MAIN, &body);
+    input.extend(pkt(sid, TYPE_FILEDESC, &desc_body(a, 0x11, 4, "a.bin")));
+    input.extend(pkt(sid, TYPE_FILEDESC, &desc_body(orph, 0x33, 6, "o.nfo")));
+    let set = Par2Set::parse(&[&input]).expect("parse");
+    assert_eq!(names(&set.nonrecovery), ["o.nfo"]);
+    assert!(set.declared_nonrecovery().is_empty());
+
+    // Unbound set id: no prefix binds, so the whole list stands.
+    let sid = [9u8; 16];
+    let mut input = pkt(sid, TYPE_MAIN, &main_ids_nonrec(4, &[a], &[b]));
+    input.extend(pkt(sid, TYPE_FILEDESC, &desc_body(a, 0x11, 4, "a.bin")));
+    input.extend(pkt(sid, TYPE_FILEDESC, &desc_body(b, 0x22, 5, "b.nfo")));
+    input.extend(pkt(sid, TYPE_FILEDESC, &desc_body(orph, 0x33, 6, "o.nfo")));
+    let set = Par2Set::parse(&[&input]).expect("parse");
+    assert_eq!(names(set.declared_nonrecovery()), ["b.nfo", "o.nfo"]);
+}

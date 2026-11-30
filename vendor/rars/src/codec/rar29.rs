@@ -95,6 +95,29 @@ const MAX_VM_PROGRAMS: usize = 8192;
 // headroom, not a limit a real archive meets. (9 Nov 2026 sweep, section C;
 // nzbfast-local change, see vendor/rars/VENDORING.md.)
 const MAX_VM_GENERIC_CODE_TOTAL: usize = 16 * MAX_VM_CODE_SIZE;
+
+// Cumulative generic-program work one decoder may run: every execution
+// charges the instructions it ran plus `VM_EXEC_SETUP_COST` for the VM
+// memory it rebuilds. 2^28 is ten maximal executions, or 4,096 trivial
+// ones - far past any archive a real archiver wrote, which run no generic
+// program at all. (Sweep 18 Nov 2026 B165; nzbfast-local change, see
+// vendor/rars/VENDORING.md.)
+const MAX_GENERIC_VM_WORK: u64 = 1 << 28;
+const VM_EXEC_SETUP_COST: u64 = 1 << 16;
+
+// Per-member budget on STANDARD filter work (E8, E8E9, Itanium, Delta,
+// Rgb, Audio): every pass charges its block length, at least
+// `STANDARD_FILTER_MIN_COST`, against four times the member's output plus
+// `STANDARD_FILTER_WORK_SLACK` - the same shape RAR 5's
+// `filter_work_budget` uses. A real archiver's filters are disjoint, so
+// their total is at most the output; the budget admits four full
+// overlapping layers plus 64 tiny filters. Without it the B169 restack
+// chain ran one standard pass per record declared over the same block,
+// 8,192 passes over 8 MiB from ~20 KiB of input. (Neon sweep 19 Nov 2026
+// N-UNP-17; nzbfast-local change, see vendor/rars/VENDORING.md.)
+const STANDARD_FILTER_WORK_PER_OUTPUT_BYTE: usize = 4;
+const STANDARD_FILTER_WORK_SLACK: usize = 256 * 1024;
+const STANDARD_FILTER_MIN_COST: usize = 4096;
 const MAX_VM_FILTERS: usize = 8192;
 
 const LENGTH_BASES: [usize; LENGTH_SLOTS] = [
@@ -1989,6 +2012,21 @@ fn canonical_codes(lengths: &[u8]) -> Result<Vec<Option<HuffmanCode>>> {
     Ok(codes)
 }
 
+/// nzbfast-local change, 10 Nov 2026 (Gemini4 sweep VC-06): `base_offset`
+/// is the absolute output position of the retained window's first byte,
+/// and it only grew, so a solid stream whose cumulative output crossed
+/// `usize::MAX` - 4 GiB on a 32-bit target - refused a valid archive with
+/// "output size overflows". Each member entry point now REBASES first
+/// (`rebase_origin`): positions are only ever compared with one another
+/// and filter origins are member-relative, so subtracting one constant from
+/// all of them is invisible. Production rebases past half the address
+/// space; the test build rebases at every member so the suite covers it.
+/// See VENDORING.md.
+#[cfg(not(test))]
+const ORIGIN_REBASE_AT: usize = usize::MAX / 2;
+#[cfg(test)]
+const ORIGIN_REBASE_AT: usize = 0;
+
 #[derive(Debug, Clone)]
 pub struct Rar29Decoder {
     bits: BitReader,
@@ -2012,6 +2050,16 @@ pub struct Rar29Decoder {
     /// nzbfast: code bytes of the `Generic` programs in `programs`, held to
     /// `MAX_VM_GENERIC_CODE_TOTAL`; zeroed with the table.
     generic_code_bytes: usize,
+    /// nzbfast: generic-program work run over this decoder's life, held
+    /// to `MAX_GENERIC_VM_WORK` (sweep 18 Nov 2026 B165). Never reset -
+    /// not by emptying the filter table and not by `reset_non_solid`,
+    /// which carries it across the rebuild.
+    generic_vm_work: u64,
+    /// nzbfast: standard-filter work charged in the current member, and
+    /// its ceiling; set by `begin_member_filter_budget` at every member
+    /// entry point (Neon sweep 19 Nov 2026 N-UNP-17).
+    standard_filter_work: usize,
+    standard_filter_budget: usize,
     last_filter: usize,
     base_offset: usize,
     output: Vec<u8>,
@@ -2124,6 +2172,9 @@ impl Rar29Decoder {
             filters: Vec::new(),
             programs: Vec::new(),
             generic_code_bytes: 0,
+            generic_vm_work: 0,
+            standard_filter_work: 0,
+            standard_filter_budget: STANDARD_FILTER_WORK_SLACK,
             last_filter: 0,
             base_offset: 0,
             output: Vec::new(),
@@ -2197,8 +2248,27 @@ impl Rar29Decoder {
         }
     }
 
+    /// Generic-RARVM work spent so far (see `generic_vm_work`). With
+    /// `set_generic_vm_work`, what lets `rar15_40`'s `DecoderSession` carry
+    /// the budget across the fresh decoder it builds for a non-solid member
+    /// or a codec switch. (nzbfast-local change, 19 Nov 2026, Neon sweep
+    /// N-UNP-16; see VENDORING.md.)
+    pub(crate) fn generic_vm_work(&self) -> u64 {
+        self.generic_vm_work
+    }
+
+    pub(crate) fn set_generic_vm_work(&mut self, work: u64) {
+        self.generic_vm_work = work;
+    }
+
     pub fn reset_non_solid(&mut self) {
+        // The generic-VM work budget survives the reset: one decoder
+        // serves every member of an archive, and a fresh budget per
+        // non-solid member made N tiny members buy N budgets (review of
+        // sweep 18 Nov 2026 B165).
+        let generic_vm_work = self.generic_vm_work;
         *self = Self::new();
+        self.generic_vm_work = generic_vm_work;
     }
 
     pub fn decode_non_solid_member(&mut self, input: &[u8], output_size: usize) -> Result<Vec<u8>> {
@@ -2226,8 +2296,40 @@ impl Rar29Decoder {
         self.decode_member_from_reader(input, output_size, out)
     }
 
+    /// See `ORIGIN_REBASE_AT`. Called first by every member entry point.
+    /// A pending filter keeps its start at or above zero: the shift is
+    /// capped at the lowest one, which `trim_history` already keeps at or
+    /// above the window in practice.
+    fn rebase_origin(&mut self) {
+        if !(self.base_offset > ORIGIN_REBASE_AT) {
+            return;
+        }
+        let shift = self
+            .filters
+            .iter()
+            .map(|filter| filter.start)
+            .fold(self.base_offset, usize::min);
+        self.base_offset -= shift;
+        for filter in &mut self.filters {
+            filter.start -= shift;
+        }
+    }
+
+    /// Refill the standard-filter work budget for a member of
+    /// `output_size` bytes. Called by every member entry point, solid or
+    /// not, so each member is held to its own output. (nzbfast-local
+    /// change, 19 Nov 2026, Neon sweep N-UNP-17; see VENDORING.md.)
+    fn begin_member_filter_budget(&mut self, output_size: usize) {
+        self.standard_filter_work = 0;
+        self.standard_filter_budget = output_size
+            .saturating_mul(STANDARD_FILTER_WORK_PER_OUTPUT_BYTE)
+            .saturating_add(STANDARD_FILTER_WORK_SLACK);
+    }
+
     pub fn decode_member(&mut self, input: &[u8], output_size: usize) -> Result<Vec<u8>> {
         self.stream_refill = false;
+        self.begin_member_filter_budget(output_size);
+        self.rebase_origin();
         let start = self.current_pos();
         let target = start
             .checked_add(output_size)
@@ -2256,6 +2358,8 @@ impl Rar29Decoder {
         out: &mut impl Write,
     ) -> Result<()> {
         self.stream_refill = false;
+        self.begin_member_filter_budget(output_size);
+        self.rebase_origin();
         let start = self.current_pos();
         let final_target = start
             .checked_add(output_size)
@@ -2314,6 +2418,8 @@ impl Rar29Decoder {
         self.stream_refill = true;
         self.stream_eof = false;
         self.stream_needs_full = false;
+        self.begin_member_filter_budget(output_size);
+        self.rebase_origin();
         let start = self.current_pos();
         let final_target = start
             .checked_add(output_size)
@@ -3037,75 +3143,138 @@ impl Rar29Decoder {
                     .then_some(index)
             })
             .collect();
+        // The last filter applied: its block start, the length of what it
+        // produced, and where that output begins in `out`. A filter
+        // declared over the SAME block and covering exactly that output
+        // runs over it - several filters stacked on one block chain, which
+        // is what the format defines - rather than being dropped as an
+        // overlap, which emitted the block half-decoded (nzbfast-local,
+        // sweep 18 Nov 2026 B169).
+        let mut last: Option<(usize, usize, usize)> = None;
         for filter_index in filters {
-            let (program_index, filter_start, filter_size, regs, global_data) = {
+            let (filter_start, filter_size) = {
                 let filter = self
                     .filters
                     .get(filter_index)
                     .ok_or(Error::InvalidData("RAR 2.9 VM filter is missing"))?;
-                (
-                    filter.program,
-                    filter.start,
-                    filter.size,
-                    filter.regs,
-                    filter.global_data.clone(),
-                )
+                (filter.start, filter.size)
             };
-            if filter_start < pos {
-                continue;
-            }
-            out.extend_from_slice(self.raw_range(pos, filter_start)?);
-            let mut block = self
-                .raw_range(filter_start, filter_start.saturating_add(filter_size))?
-                .to_vec();
             let file_offset = filter_start
                 .checked_sub(member_start)
                 .ok_or(Error::InvalidData("RAR 2.9 VM filter starts before file"))?
                 as u32;
-            let program = self
-                .programs
-                .get_mut(program_index)
-                .ok_or(Error::InvalidData("RAR 2.9 VM program is missing"))?;
-            match &program.kind {
-                VmProgramKind::Standard(standard) => {
-                    apply_standard_filter(*standard, &mut block, file_offset, &regs)?
+            if filter_start < pos {
+                // A partial overlap stays skipped, as it always was; only
+                // an exact restack of the previous block chains.
+                let restack = last.filter(|&(last_start, last_len, _)| {
+                    last_start == filter_start && last_len == filter_size
+                });
+                if let Some((_, _, at)) = restack {
+                    let block = out.split_off(at);
+                    let block = self.run_filter(filter_index, block, file_offset, filter_size)?;
+                    last = Some((filter_start, block.len(), at));
+                    out.extend_from_slice(&block);
                 }
-                VmProgramKind::Generic(generic) => {
-                    let globals = if global_data.is_empty() {
-                        program.globals.as_slice()
-                    } else {
-                        global_data.as_slice()
-                    };
-                    let result = generic.execute(rarvm::Invocation {
-                        input: &block,
-                        regs,
-                        global_data: globals,
-                        file_offset: file_offset as u64,
-                        exec_count: program.exec_count,
-                    })?;
-                    program.globals = result.globals;
-                    // nzbfast: a generic program sets its own output length
-                    // (anywhere up to RARVM's 256 KiB memory) and that
-                    // output REPLACES the block, so a 1-byte block declared
-                    // a few bytes of packed input apart could emit 256 KiB
-                    // each, and the 8192 filters a span may carry built one
-                    // 2 GiB `out` here. Growth is refused; a standard filter
-                    // never changes the length, and unrar 5 and later run
-                    // no generic program at all. (9 Nov 2026 sweep, section
-                    // C; see vendor/rars/VENDORING.md.)
-                    if result.output.len() > filter_size {
-                        return Err(Error::InvalidData(
-                            "RAR 2.9 VM filter output is longer than its block",
-                        ));
-                    }
-                    block = result.output;
-                }
+                continue;
             }
+            out.extend_from_slice(self.raw_range(pos, filter_start)?);
+            let block = self
+                .raw_range(filter_start, filter_start.saturating_add(filter_size))?
+                .to_vec();
+            let block = self.run_filter(filter_index, block, file_offset, filter_size)?;
+            last = Some((filter_start, block.len(), out.len()));
             out.extend_from_slice(&block);
             pos = filter_start.saturating_add(filter_size);
         }
         out.extend_from_slice(self.raw_range(pos, end)?);
         Ok(out)
+    }
+
+    /// Run filter `filter_index`'s program over `block`, returning what
+    /// replaces it.
+    fn run_filter(
+        &mut self,
+        filter_index: usize,
+        mut block: Vec<u8>,
+        file_offset: u32,
+        filter_size: usize,
+    ) -> Result<Vec<u8>> {
+        let (program_index, regs, global_data) = {
+            let filter = self
+                .filters
+                .get(filter_index)
+                .ok_or(Error::InvalidData("RAR 2.9 VM filter is missing"))?;
+            (filter.program, filter.regs, filter.global_data.clone())
+        };
+        let program = self
+            .programs
+            .get_mut(program_index)
+            .ok_or(Error::InvalidData("RAR 2.9 VM program is missing"))?;
+        match &program.kind {
+            VmProgramKind::Standard(standard) => {
+                // nzbfast: charged per pass; see `STANDARD_FILTER_WORK_SLACK`
+                // (Neon sweep 19 Nov 2026 N-UNP-17).
+                let charged = self
+                    .standard_filter_work
+                    .saturating_add(block.len().max(STANDARD_FILTER_MIN_COST));
+                if charged > self.standard_filter_budget {
+                    return Err(Error::InvalidData(
+                        "RAR 2.9 standard filter work exceeds its budget",
+                    ));
+                }
+                self.standard_filter_work = charged;
+                apply_standard_filter(*standard, &mut block, file_offset, &regs)?
+            }
+            VmProgramKind::Generic(generic) => {
+                // nzbfast: a cumulative budget on GENERIC program work.
+                // Each execution was capped (rarvm's per-run instruction
+                // limit) but nothing bounded how many a member requests:
+                // zero-size re-use records over one program bought an
+                // execution apiece, and a few KB of packed input bought
+                // hours of CPU. Every execution charges its instructions
+                // plus a fixed setup cost (the VM's memory is rebuilt per
+                // run). No real archiver emits generic programs - unrar 5
+                // and later run none - so the ceiling is generous for a
+                // legitimate one and bounded for a hostile one (sweep
+                // 18 Nov 2026 B165; see vendor/rars/VENDORING.md).
+                let charged = self.generic_vm_work.saturating_add(VM_EXEC_SETUP_COST);
+                if charged > MAX_GENERIC_VM_WORK {
+                    return Err(Error::InvalidData(
+                        "RAR 2.9 VM filter work exceeds its budget",
+                    ));
+                }
+                let globals = if global_data.is_empty() {
+                    program.globals.as_slice()
+                } else {
+                    global_data.as_slice()
+                };
+                let result = generic.execute(rarvm::Invocation {
+                    input: &block,
+                    regs,
+                    global_data: globals,
+                    file_offset: file_offset as u64,
+                    exec_count: program.exec_count,
+                })?;
+                self.generic_vm_work = charged.saturating_add(result.steps);
+                program.globals = result.globals;
+                // nzbfast: a generic program sets its own output length
+                // (anywhere up to RARVM's 256 KiB memory) and that
+                // output REPLACES the block, so a 1-byte block declared
+                // a few bytes of packed input apart could emit 256 KiB
+                // each, and the 8192 filters a span may carry built one
+                // 2 GiB `out` here. Growth is refused; a standard filter
+                // never changes the length, and unrar 5 and later run
+                // no generic program at all. (9 Nov 2026 sweep, section
+                // C; see vendor/rars/VENDORING.md.)
+                if result.output.len() > filter_size {
+                    return Err(Error::InvalidData(
+                        "RAR 2.9 VM filter output is longer than its block",
+                    ));
+                }
+                block = result.output;
+            }
+        }
+        Ok(block)
     }
 
     fn safe_flush_end(&self, start: usize, end: usize, final_target: usize) -> Result<usize> {
@@ -6031,6 +6200,25 @@ exercise LZSS block table selection.</P></BODY></HTML>\n"
     }
 
     #[test]
+    fn solid_stream_survives_a_window_origin_near_the_address_limit() {
+        // VC-06: a solid stream whose cumulative output nears `usize::MAX`
+        // (4 GiB on 32-bit) used to refuse the next member with "output
+        // size overflows". Stand the origin there and decode on.
+        let first = b"solid rar29 shared phrase alpha beta gamma ".repeat(4);
+        let second = b"solid rar29 shared phrase alpha beta gamma ".repeat(2);
+        let mut encoder = Rar29Encoder::new();
+        let first_packed = encoder.encode_member(&first).unwrap();
+        let second_packed = encoder.encode_member(&second).unwrap();
+        let mut decoder = Rar29Decoder::new();
+        assert_eq!(decoder.decode_member(&first_packed, first.len()).unwrap(), first);
+        decoder.base_offset = usize::MAX - first.len();
+        assert_eq!(
+            decoder.decode_member(&second_packed, second.len()).unwrap(),
+            second
+        );
+    }
+
+    #[test]
     fn solid_encoder_emits_rar29_matches_against_previous_member_history() {
         let first = b"solid rar29 shared phrase alpha beta gamma ".repeat(4);
         let second = b"solid rar29 shared phrase alpha beta gamma ".repeat(2);
@@ -6495,6 +6683,154 @@ exercise LZSS block table selection.</P></BODY></HTML>\n"
             u32::from_le_bytes([filtered[101], filtered[102], filtered[103], filtered[104]]);
 
         assert_eq!(operand, decoded_addr);
+    }
+
+    /// nzbfast-local, sweep 18 Nov 2026 B169: two filters declared over
+    /// the SAME block chain - the second runs over the first's output -
+    /// instead of the second being dropped as an overlap, which emitted
+    /// the block half-decoded. A partial overlap is still skipped.
+    #[test]
+    fn filters_declared_over_one_block_chain() {
+        let raw = vec![1u8; 16];
+        let mut regs = [0u32; 7];
+        regs[0] = 1; // DELTA, one channel: a running sum, so twice != once
+        let mut once = raw.clone();
+        apply_standard_filter(StandardFilter::Delta, &mut once, 0, &regs).unwrap();
+        let mut twice = once.clone();
+        apply_standard_filter(StandardFilter::Delta, &mut twice, 0, &regs).unwrap();
+        assert_ne!(once, twice, "the fixture must tell one pass from two");
+        let decoder_with = |filters: &[(usize, usize)]| {
+            let mut decoder = Rar29Decoder::new();
+            decoder.output.extend_from_slice(&raw);
+            decoder.programs.push(VmProgram {
+                kind: VmProgramKind::Standard(StandardFilter::Delta),
+                block_size: 16,
+                exec_count: 0,
+                globals: Vec::new(),
+            });
+            for &(start, size) in filters {
+                decoder.filters.push(VmFilter {
+                    program: 0,
+                    start,
+                    size,
+                    regs,
+                    global_data: Vec::new(),
+                });
+            }
+            decoder
+        };
+        let mut stacked = decoder_with(&[(0, 16), (0, 16)]);
+        assert_eq!(stacked.filtered_range(0, 16, 0).unwrap(), twice);
+        let mut single = decoder_with(&[(0, 16)]);
+        assert_eq!(single.filtered_range(0, 16, 0).unwrap(), once);
+        // A partial overlap keeps today's answer: the second is skipped.
+        let mut partial = decoder_with(&[(0, 16), (4, 8)]);
+        assert_eq!(partial.filtered_range(0, 16, 0).unwrap(), once);
+    }
+
+    /// Neon sweep 19 Nov 2026 N-UNP-17: the B169 restack chain runs a
+    /// STANDARD filter once per record declared over the same block, and
+    /// only generic programs were budgeted, so 8,191 four-byte reuse
+    /// records over one 8 MiB block bought 64 GiB of filter passes. Every
+    /// standard pass now charges its block (at least 4 KiB) against four
+    /// times the member's output plus 256 KiB, refilled per member.
+    #[test]
+    fn stacked_standard_filter_work_is_budgeted_per_member() {
+        let size = 64 << 10;
+        let mut regs = [0u32; 7];
+        regs[0] = 1;
+        let decoder_with = |stack: usize| {
+            let mut decoder = Rar29Decoder::new();
+            decoder.output.extend(std::iter::repeat_n(1u8, size));
+            decoder.programs.push(VmProgram {
+                kind: VmProgramKind::Standard(StandardFilter::Delta),
+                block_size: size,
+                exec_count: 0,
+                globals: Vec::new(),
+            });
+            for _ in 0..stack {
+                decoder.filters.push(VmFilter {
+                    program: 0,
+                    start: 0,
+                    size,
+                    regs,
+                    global_data: Vec::new(),
+                });
+            }
+            decoder.begin_member_filter_budget(size);
+            decoder
+        };
+        // Four full layers are inside the budget...
+        let mut four = decoder_with(4);
+        assert_eq!(four.filtered_range(0, size, 0).unwrap().len(), size);
+        // ...a deep restack is refused, not run.
+        let mut deep = decoder_with(64);
+        assert!(matches!(
+            deep.filtered_range(0, size, 0),
+            Err(Error::InvalidData(message)) if message.contains("budget")
+        ));
+        // The next member starts with a fresh budget.
+        four.begin_member_filter_budget(size);
+        assert_eq!(four.standard_filter_work, 0);
+    }
+
+    /// nzbfast-local, sweep 18 Nov 2026 B165: generic RARVM work is
+    /// budgeted cumulatively. Each execution charges its steps plus the
+    /// setup cost, and the run past `MAX_GENERIC_VM_WORK` is refused.
+    #[test]
+    fn generic_vm_work_is_budgeted_across_executions() {
+        let program = || VmProgram {
+            kind: VmProgramKind::Generic(Program {
+                static_data: Vec::new(),
+                instructions: vec![
+                    Instruction {
+                        opcode: Opcode::Mov,
+                        byte_mode: true,
+                        operands: vec![Operand::Absolute(0), Operand::Immediate(0x44)],
+                    },
+                    Instruction {
+                        opcode: Opcode::Ret,
+                        byte_mode: false,
+                        operands: Vec::new(),
+                    },
+                ],
+            }),
+            block_size: 1,
+            exec_count: 0,
+            globals: Vec::new(),
+        };
+        let decoder_with = |n: usize| {
+            let mut decoder = Rar29Decoder::new();
+            decoder.output.extend(std::iter::repeat_n(0x11u8, n));
+            decoder.programs.push(program());
+            for start in 0..n {
+                decoder.filters.push(VmFilter {
+                    program: 0,
+                    start,
+                    size: 1,
+                    regs: [0; 7],
+                    global_data: Vec::new(),
+                });
+            }
+            decoder
+        };
+        let mut three = decoder_with(3);
+        assert_eq!(three.filtered_range(0, 3, 0).unwrap(), [0x44; 3]);
+        let per_run = three.generic_vm_work / 3;
+        assert!(per_run > super::VM_EXEC_SETUP_COST, "each run charges setup and steps");
+        // One run's worth short of the ceiling: the first runs, the
+        // second is refused.
+        let mut near = decoder_with(2);
+        near.generic_vm_work = super::MAX_GENERIC_VM_WORK - per_run;
+        assert_eq!(
+            near.filtered_range(0, 2, 0),
+            Err(Error::InvalidData("RAR 2.9 VM filter work exceeds its budget"))
+        );
+        assert_eq!(near.generic_vm_work, super::MAX_GENERIC_VM_WORK, "the first run was charged");
+        // A non-solid member's reset does not refill it: one decoder
+        // serves the whole archive.
+        near.reset_non_solid();
+        assert_eq!(near.generic_vm_work, super::MAX_GENERIC_VM_WORK);
     }
 
     #[test]

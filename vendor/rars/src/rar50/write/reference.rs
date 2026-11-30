@@ -1515,12 +1515,28 @@ pub fn write_reference_stored_volumes(
                 (quick_open_pos - RAR5_SIGNATURE.len()) as u64,
                 reserve,
             );
+            // nzbfast-local change, 10 Nov 2026 (Gemini4 sweep VC-07): the
+            // tail reserve is a fixed estimate, and a quick-open block
+            // past it could need a wider offset than the locator holds -
+            // a length-mismatch PANIC here - or overrun the volume, which
+            // the `resize` below then silently truncated through the end
+            // header. Both are refused instead. See VENDORING.md.
+            if patched.len() != reserve {
+                return Err(Error::InvalidHeader(
+                    "RAR 5 volume quick-open offset outgrew its locator field",
+                ));
+            }
             out[at..at + reserve].copy_from_slice(&patched);
             let crc = crc32(&out[main_start + 4..main_start + main_len]).to_le_bytes();
             out[main_start..main_start + 4].copy_from_slice(&crc);
         }
         let last = member >= members.len();
         out.extend_from_slice(&end_header(!last));
+        if out.len() as u64 > volume_size && !last {
+            return Err(Error::InvalidHeader(
+                "RAR 5 volume size leaves no room for the quick-open and end headers",
+            ));
+        }
         if !last {
             out.resize(volume_size as usize, 0);
         }

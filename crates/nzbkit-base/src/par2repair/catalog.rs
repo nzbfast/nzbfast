@@ -190,9 +190,15 @@ pub(super) enum Kind {
 
 /// A parsed critical packet body, stored once per packet MD5.
 pub(super) enum Crit {
-    Main(u64, Vec<[u8; 16]>),
+    /// Block size, recovery ids, and whether the body BINDS the set id it
+    /// carries (`MD5(body) == set id`, M24) - see `SetReplay`'s Main arm.
+    Main(u64, Vec<[u8; 16]>, bool),
     FileDesc([u8; 16], par2::Desc),
     Ifsc([u8; 16], Vec<BlockCheck>),
+    /// The optional Unicode Filename packet. Read only by the CLI's
+    /// declared-name doors (`par2repair::names`, M06), which settle it
+    /// the way `Par2Set::parse` does; every other door ignores it.
+    UniName([u8; 16], String),
 }
 
 /// One file's scan, before it is folded into the catalog.
@@ -337,23 +343,40 @@ impl WindowPool {
 /// of [`PacketCatalog::scan_one`], shared by its windowed and whole-read
 /// arms so the two cannot classify a packet differently.
 fn note_packet(pkt: &par2::RawPacket<'_>, occ: &mut Vec<Occ>, crits: &mut Vec<([u8; 16], Crit)>) {
-    let kind = if pkt.ptype == *par2::TYPE_RECVSLIC && pkt.body.len() >= 4 {
+    // A recovery body past 4 GiB cannot be a slice (the block size is
+    // capped at 256 MiB) and its length does not fit the catalog's u32:
+    // the cast truncated it, so a padded packet in a large mapped volume
+    // was cataloged at a wrong length (F14, 19 Nov 2026 parfast sweep).
+    // It is classified as an unusable packet instead.
+    let recv_len = (pkt.ptype == *par2::TYPE_RECVSLIC && pkt.body.len() >= 4)
+        .then(|| u32::try_from(pkt.body.len() - 4).ok())
+        .flatten();
+    let kind = if let Some(len) = recv_len {
         Kind::RecvSlic {
             exp: u32::from_le_bytes(pkt.body[0..4].try_into().unwrap()),
             off: (pkt.body_offset + 4) as u64,
-            len: (pkt.body.len() - 4) as u32,
+            len,
         }
+    } else if pkt.ptype == *par2::TYPE_RECVSLIC {
+        // A recovery packet whose body is under 4 bytes or past a u32
+        // length: see `recv_len` above.
+        Kind::Plain
     } else {
         let crit = if pkt.ptype == *par2::TYPE_MAIN {
             // The non-recovery ids are deliberately dropped here: repair lays
             // files onto the global slice index space from the
             // RECOVERY list and nothing else, so a verify-only
             // member must never reach it (see `Par2Set::nonrecovery`).
-            par2::parse_main(pkt.body).map(|(bsz, ids, _)| Crit::Main(bsz, ids))
+            par2::parse_main(pkt.body).map(|(bsz, ids, _)| {
+                let binds = <[u8; 16]>::from(Md5::digest(pkt.body)) == pkt.set_id;
+                Crit::Main(bsz, ids, binds)
+            })
         } else if pkt.ptype == *par2::TYPE_FILEDESC {
             par2::parse_filedesc(pkt.body).map(|(fid, d)| Crit::FileDesc(fid, d))
         } else if pkt.ptype == *par2::TYPE_IFSC {
             par2::parse_ifsc(pkt.body).map(|(fid, b)| Crit::Ifsc(fid, b))
+        } else if pkt.ptype == *par2::TYPE_UNIFILEN {
+            par2::parse_unifilen(pkt.body).map(|(fid, n)| Crit::UniName(fid, n))
         } else {
             None
         };
@@ -523,6 +546,17 @@ impl PacketCatalog {
         let mut claims: HashMap<String, Who> = HashMap::new();
         let mut declared: HashSet<String> = HashSet::new();
         for (_, occ) in self.walk() {
+            // A Unicode Filename packet names the file a set LANDS under
+            // the default policy, so it is a declared destination too:
+            // with only the FileDesc's ASCII spelling here, a neighbour's
+            // `Björk.bin` (FileDesc `Bjork.bin`) read as nobody's payload,
+            // and this set's repair renamed it away or spent it (F10, 19
+            // Nov 2026 parfast sweep). Protection only - it widens what
+            // no repair may consume and decides no contest.
+            if let Some(Crit::UniName(_, name)) = self.crit(&occ.md5) {
+                declared.insert(super::name_identity_key(fold, name));
+                continue;
+            }
             if let Some(Crit::FileDesc(fid, d)) = self.crit(&occ.md5) {
                 let key = super::name_identity_key(fold, &d.name);
                 declared.insert(key.clone());
@@ -1100,10 +1134,36 @@ impl PacketCatalog {
         let owned;
         let bytes: &[u8] = match &mapped {
             Some(m) => m.bytes(),
-            None => {
-                owned = std::fs::read(path)?;
-                &owned
-            }
+            None => match std::fs::read(path) {
+                Ok(b) => {
+                    owned = b;
+                    &owned
+                }
+                // A PACKET FILE THAT CANNOT BE READ CONTRIBUTES NOTHING,
+                // rather than failing the catalog (M21, 18 Nov 2026). It
+                // was a `?`, so one chmod-000 or vanished volume aborted
+                // `r` on a set the rest repaired - and on an intact set -
+                // while `v`, which skips it, said "possible" and the
+                // reference repaired. A set whose criticals were ONLY in
+                // that file still has no Main and fails as NoMainPacket.
+                // The stamp is one no relist can match, so a later
+                // refresh reads it again instead of remembering "no
+                // packets" for a file it never saw.
+                Err(e) => {
+                    warn!(file = %path.display(), error = %e,
+                        "packet file unreadable - scanned as contributing nothing");
+                    return Ok(ScanOut {
+                        occ,
+                        crits,
+                        scanned: 0,
+                        stamp: Some(Stamp {
+                            len: u64::MAX,
+                            mtime: None,
+                            ident: None,
+                        }),
+                    });
+                }
+            },
         };
         let scanned = bytes.len() as u64;
         // Memory-floor gauge (instrument-first): the whole-file READ is
@@ -1525,12 +1585,20 @@ pub(super) fn load_selected_recovery_span(
         }
         let groups: Vec<Vec<u32>> = groups.into_values().collect();
         type Slot = Result<Option<(u32, Vec<u8>)>, RepairError>;
+        // AT MOST `cpu_workers()` READERS, each taking whole files in
+        // turn (F14, 19 Nov 2026 parfast sweep): one thread per file was
+        // up to 32,768 threads on a many-volume set, ignoring `-t`, and
+        // with each holding a full slice buffer at once the selection
+        // alone blew past `-m`.
+        let readers = reader_threads(groups.len());
+        let per = groups.len().div_ceil(readers.max(1)).max(1);
         let results: Vec<Vec<Slot>> = std::thread::scope(|sc| {
             let handles: Vec<_> = groups
-                .iter()
-                .map(|group| {
+                .chunks(per)
+                .map(|mine| {
                     let by_exp = &*by_exp;
-                    sc.spawn(move || -> Vec<Slot> {
+                    sc.spawn(move || -> Vec<Vec<Slot>> {
+                        mine.iter().map(|group| {
                         let mut out: Vec<Slot> = Vec::with_capacity(group.len());
                         let mut file: Option<File> = None;
                         // A slab's span is read through ONE full-slice
@@ -1551,13 +1619,48 @@ pub(super) fn load_selected_recovery_span(
                                 Some(f) => f,
                                 None => match pool.open(&loc) {
                                     Ok(f) => file.insert(f),
+                                    // A DONOR volume that vanished since the
+                                    // harvest is a lost donation, not a failed
+                                    // repair (sweep 20 Nov 2026, `par2-2`): the
+                                    // directory is not ours and may be cleaned
+                                    // under us (`RecLoc::must_revalidate`,
+                                    // `harvest_donor_recovery`). Dropped and
+                                    // reselected exactly as a short read is;
+                                    // the repair directory's own volumes stay
+                                    // fatal, as ever. This holds for the FIRST
+                                    // load only: a donor lost after slab 0
+                                    // changes the per-slab reload, which the
+                                    // caller still fails as Malformed (the
+                                    // solve cannot be restarted mid-slab). A
+                                    // vanished file holding N selected
+                                    // exponents is dropped one per reselect.
+                                    Err(err) if loc.src == SliceSrc::Donor => {
+                                        warn!(
+                                            file = %pool.path_of(&loc).display(),
+                                            exponent = e,
+                                            error = %err,
+                                            "donor recovery volume could not be opened - dropping it"
+                                        );
+                                        out.push(Ok(None));
+                                        break;
+                                    }
                                     Err(err) => {
                                         out.push(Err(err.into()));
                                         break;
                                     }
                                 },
                             };
-                            let full = (loc.len as usize).max(bs);
+                            // The whole packet body only when it is to
+                            // be re-hashed; otherwise the slice's own `bs`
+                            // bytes, so a padded `RecvSlic` (any length
+                            // >= bs is admitted) costs a block, not its
+                            // padding (F14).
+                            let validate = loc.must_revalidate(revalidate);
+                            let full = if validate {
+                                (loc.len as usize).max(bs)
+                            } else {
+                                bs
+                            };
                             let mut owned = if partial {
                                 Vec::new()
                             } else {
@@ -1569,7 +1672,7 @@ pub(super) fn load_selected_recovery_span(
                             } else {
                                 &mut owned
                             };
-                            let read = if loc.must_revalidate(revalidate) {
+                            let read = if validate {
                                 pool.read_validated_slice(f, &loc, data)
                             } else {
                                 crate::disk::read_exact_at(f, data, loc.off)
@@ -1600,6 +1703,19 @@ pub(super) fn load_selected_recovery_span(
                                     out.push(Ok(None));
                                     break;
                                 }
+                                // The same rule for a donor read that fails
+                                // past the open (the file replaced by a
+                                // directory, a vanished mount): no donation.
+                                Err(err) if loc.src == SliceSrc::Donor => {
+                                    warn!(
+                                        file = %pool.path_of(&loc).display(),
+                                        exponent = e,
+                                        error = %err,
+                                        "donor recovery volume could not be read - dropping it"
+                                    );
+                                    out.push(Ok(None));
+                                    break;
+                                }
                                 Err(err) => {
                                     out.push(Err(err));
                                     break;
@@ -1607,12 +1723,13 @@ pub(super) fn load_selected_recovery_span(
                             }
                         }
                         out
+                        }).collect()
                     })
                 })
                 .collect();
             handles
                 .into_iter()
-                .map(|h| h.join().expect("recovery slice reader panicked"))
+                .flat_map(|h| h.join().expect("recovery slice reader panicked"))
                 .collect()
         });
         let mut loaded: Vec<(u32, Vec<u8>)> = Vec::with_capacity(needed);
@@ -1642,6 +1759,13 @@ pub(super) fn load_selected_recovery_span(
         loaded.sort_unstable_by_key(|(e, _)| *e);
         return Ok(Some(loaded));
     }
+}
+
+/// How many reader threads [`load_selected_recovery_span`] runs for
+/// `files` packet files: the machine's (or `-t`'s) worker count, never
+/// more threads than files, and at least one.
+pub(super) fn reader_threads(files: usize) -> usize {
+    crate::mem::cpu_workers().min(files).max(1)
 }
 
 /// The recovery slices a DONOR directory already holds for THIS set,
@@ -1807,6 +1931,24 @@ pub(super) fn load_mapped_recovery(
 /// facts out of one malformed set - live verify taking the reading that
 /// reached the wire first and repair taking the one whose packet file
 /// sorts first on disk. Both now take neither (W4-10).
+///
+/// "NEITHER" HOLDS FOR WHAT IS FED BEFORE THE CRITICAL SCAN STOPS, and no
+/// further. `repair_dir_set_inner` stops feeding at
+/// [`criticals_complete`](Self::criticals_complete), takes the Main and
+/// removes each FileDesc and IFSC, and only then feeds the rest for the
+/// recovery locators - so a second binding FileDesc for an id (one that
+/// differs only in its whole-file MD5, which `filedesc_id` does not
+/// hash) or a rival IFSC that sits in a LATER file lands in a slot
+/// already emptied and contradicts nothing. The disk repair then answers
+/// from the reading in the file that completed the criticals, where the
+/// daemon's order-free `Par2Set::parse` drops both (18 Nov 2026 Mythos
+/// sweep B032). The Main half of that is closed: only a BINDING Main
+/// stops the scan (M24), and two binding Mains for one set id are one
+/// byte-identical body. The CLI's own verify reads the same way this
+/// does since `Par2Set::parse_for` (it stops on this same predicate,
+/// named file first), so `parfast v` and `parfast r` agree. What remains
+/// is daemon live-versus-disk on a deliberately contradictory set, and
+/// the repair still proves every byte against the reading it took.
 pub(super) struct SetReplay {
     pub(super) set_id: Option<[u8; 16]>,
     seen: HashSet<[u8; 16]>,
@@ -1840,9 +1982,151 @@ pub(super) struct SetReplay {
     /// it" - the distinction `descs_contradicted` alone cannot make,
     /// and the one `criticals_complete` has to make to stop scanning.
     descs_bound: HashSet<[u8; 16]>,
+    /// Whether some Main packet BOUND the set id (M24). The Main twin of
+    /// `descs_bound`: a binding Main out-ranks every unbound one, so an
+    /// unbound contradiction is still open to a binder, and only a binder
+    /// decides the Main early (`criticals_complete`).
+    main_bound: bool,
+    /// [`SetReplay::for_door`]'s state: `None` while the rule is
+    /// off (every caller but the CLI's doors), else the settled criticals
+    /// once decided and the files found to conflict with them.
+    settled: Option<Settled>,
+    /// The catalog index of the NAMED `.par2` file, fed before every
+    /// other file (see [`SetReplay::for_door`]).
+    seed: Option<usize>,
+}
+
+/// The Main geometry and the FileDescs as they were DECIDED.
+type Decided = ((u64, Vec<[u8; 16]>), HashMap<[u8; 16], par2::Desc>);
+
+/// What [`SetReplay::for_door`]'s named-set replay holds: the criticals
+/// as they were decided (the consumers in `par2repair.rs` take them out of
+/// the replay before the volume scan finishes, so the comparison needs
+/// its own copy), and the catalog files whose own Main or FileDesc
+/// disagrees with them.
+#[derive(Default)]
+pub(super) struct Settled {
+    decided: Option<Decided>,
+    conflicting: HashSet<usize>,
 }
 
 impl SetReplay {
+    /// The replay a repair door gets. `cli` is `None` for every door but
+    /// `parfast`'s (`DirContext::cli`), which get [`SetReplay::new`]
+    /// unchanged - the downloader's included.
+    ///
+    /// A CLI door names ONE set, and gets the reader
+    /// `par2::Par2Set::parse_for` describes (M03's reader half, decision
+    /// D2), in the same ORDER:
+    ///
+    /// * the `.par2` file the user NAMED (`cli`'s inner value) is scanned
+    ///   and fed FIRST, so when it carries the whole critical set it alone
+    ///   decides it, exactly as it does for `v`. Until this, the critical
+    ///   scan took whichever `.par2` sorted first in the directory: with
+    ///   two generations of one set id under different base names
+    ///   (`a.par2` old, `b.par2` named, a member edited past its first
+    ///   16 KiB in between), `v b.par2` read b's descriptors and `r
+    ///   b.par2` read a's, called the user's edited member damaged and
+    ///   "repaired" it back to the OLD bytes, exit 0 (18 Nov 2026 review;
+    ///   par2cmdline repairs only the damaged member);
+    /// * once the criticals are decided, a `.par2` file whose own Main or
+    ///   FileDesc disagrees with them is from another generation of the
+    ///   set id, and its recovery slices are dropped rather than fed to
+    ///   the solve, where they could only make it fail its self-prove.
+    ///
+    /// The rest of the walk is the ordinary one: `criticals_complete`
+    /// stops the critical scan at the first prefix that decides them,
+    /// and the seed's packets are deduped when the walk reaches its file
+    /// again in sorted order.
+    pub(super) fn for_door(
+        cat: &mut PacketCatalog,
+        want: Option<[u8; 16]>,
+        cli: Option<Option<&Path>>,
+    ) -> Result<Self, RepairError> {
+        let Some(named) = cli else {
+            return Ok(SetReplay::new(want));
+        };
+        let mut replay = SetReplay {
+            settled: Some(Settled::default()),
+            ..SetReplay::new(want)
+        };
+        // Matched by the destination volume's identity rule, not by
+        // bytes: on APFS/NTFS `B.PAR2` IS `b.par2`, `v` opens it either
+        // way, and an exact match left the replay unseeded and deciding
+        // from whichever generation sorted first (N-PAR-08 / F09, 19 Nov
+        // 2026 sweeps). `path_identity_key` and NOT `name_identity_key`:
+        // the latter sanitizes, which rewrites a leading `.` to `_` and
+        // so would match `.b.par2` to `_b.par2`.
+        let fold = crate::disk::case_insensitive_dir(&cat.dir);
+        let key = |leaf: &std::ffi::OsStr| super::path_identity_key(fold, Path::new(leaf));
+        let leaf = named.and_then(Path::file_name);
+        if let Some(at) = leaf.and_then(|leaf| {
+            let want = key(leaf);
+            cat.files
+                .iter()
+                .position(|f| f.path.file_name().is_some_and(|n| key(n) == want))
+        }) {
+            if cat.files[at].packets.is_none() {
+                cat.scan_file(at)?;
+            }
+            replay.seed = Some(at);
+            if let Some(packets) = cat.files[at].packets.as_ref() {
+                for o in packets {
+                    replay.feed(cat, at, o);
+                }
+            }
+            if replay.criticals_complete() {
+                replay.settle_now(cat, 0);
+            }
+        }
+        Ok(replay)
+    }
+
+    /// Whether `crit` (one occurrence's parsed critical body) disagrees
+    /// with the `decided` criticals.
+    fn conflicts(decided: &Option<Decided>, crit: Option<&Crit>) -> bool {
+        let Some((main, descs)) = decided else {
+            return false;
+        };
+        // Main and FileDesc only, as `par2::Par2Set::parse_for`'s
+        // `contradicts`: an IFSC alone does not mark a generation.
+        match crit {
+            Some(Crit::Main(bsz, ids, _)) => main.0 != *bsz || main.1 != *ids,
+            Some(Crit::FileDesc(fid, d)) => descs.get(fid).is_some_and(|held| held != d),
+            _ => false,
+        }
+    }
+
+    /// Snapshot the criticals the moment they are decided, and mark every
+    /// file already fed whose criticals disagree: the first `fed` files
+    /// and the seed.
+    fn settle_now(&mut self, cat: &PacketCatalog, fed: usize) {
+        let Some(st) = self.settled.as_mut() else {
+            return;
+        };
+        if st.decided.is_some() {
+            return;
+        }
+        let Some(main) = self.main.clone() else {
+            return;
+        };
+        st.decided = Some((main, self.descs.clone()));
+        for i in (0..fed).chain(self.seed) {
+            let Some(packets) = cat.files[i].packets.as_ref() else {
+                continue;
+            };
+            if packets.iter().any(|o| {
+                Some(o.set_id) == self.set_id && Self::conflicts(&st.decided, cat.crit(&o.md5))
+            }) {
+                st.conflicting.insert(i);
+            }
+        }
+        let conflicting = &st.conflicting;
+        drop_file_slices(&mut self.rec_locs, &mut self.seen, |f| {
+            conflicting.contains(&f)
+        });
+    }
+
     pub(super) fn new(want: Option<[u8; 16]>) -> Self {
         SetReplay {
             set_id: want,
@@ -1855,10 +2139,39 @@ impl SetReplay {
             descs_contradicted: HashSet::new(),
             ifscs_contradicted: HashSet::new(),
             descs_bound: HashSet::new(),
+            main_bound: false,
+            settled: None,
+            seed: None,
         }
     }
 
     pub(super) fn feed(&mut self, cat: &PacketCatalog, file: usize, occ: &Occ) {
+        // BEFORE the dedupe: every volume of a generation repeats the same
+        // critical packets byte for byte, so after the first copy the
+        // rest are duplicates - and each of those volumes still has to be
+        // marked, or its parity is fed to the solve (the 18 Nov 2026
+        // review's repro: `r b.par2` failed its self-prove on `a.vol*`).
+        if let Some(st) = self.settled.as_mut()
+            && st.decided.is_some()
+            && self.set_id == Some(occ.set_id)
+            && !st.conflicting.contains(&file)
+            && Self::conflicts(&st.decided, cat.crit(&occ.md5))
+        {
+            st.conflicting.insert(file);
+            drop_file_slices(&mut self.rec_locs, &mut self.seen, |f| f == file);
+        }
+        // A file of another generation contributes NOTHING once marked:
+        // not its criticals, which fell through to the claims below and
+        // contradicted the decided descriptor away (F06, 19 Nov 2026
+        // parfast sweep), and not its packets' MD5s to `seen`, which would
+        // dedupe an identical packet a later, honest file carries (F50).
+        if self
+            .settled
+            .as_ref()
+            .is_some_and(|st| st.conflicting.contains(&file))
+        {
+            return;
+        }
         if !self.seen.insert(occ.md5) {
             return;
         }
@@ -1868,6 +2181,11 @@ impl SetReplay {
             _ => {}
         }
         match occ.kind {
+            Kind::RecvSlic { .. }
+                if self
+                    .settled
+                    .as_ref()
+                    .is_some_and(|st| st.conflicting.contains(&file)) => {}
             Kind::RecvSlic { exp, off, len } => self.rec_locs.push(RecLoc {
                 file,
                 exp,
@@ -1877,9 +2195,20 @@ impl SetReplay {
                 src: SliceSrc::Own,
             }),
             Kind::Plain => match cat.crit(&occ.md5) {
-                Some(Crit::Main(bsz, ids)) => {
+                Some(Crit::Main(bsz, ids, binds)) => {
+                    // M24: `DescClaim`'s binding tiebreak for the set id,
+                    // the same rule `par2::Par2Set::parse`'s `MainClaim`
+                    // applies, so one planted Main sorting first no longer
+                    // annihilates the real one ("no valid PAR2 Main packet
+                    // found", C-F8).
                     let claim = (*bsz, ids.clone());
-                    if self.main_contradicted {
+                    if *binds && !self.main_bound {
+                        self.main_bound = true;
+                        self.main = Some(claim);
+                        self.main_contradicted = false;
+                    } else if !*binds && self.main_bound {
+                        // Out-ranked, whatever the binders settled to.
+                    } else if self.main_contradicted {
                     } else if let Some(cur) = &self.main {
                         if *cur != claim {
                             self.main = None;
@@ -1901,7 +2230,8 @@ impl SetReplay {
                 Some(Crit::Ifsc(fid, b)) => {
                     claim_or_contradict(&mut self.ifscs, &mut self.ifscs_contradicted, *fid, b);
                 }
-                None => {}
+                // Settled per door, not here: `par2repair/names.rs`.
+                Some(Crit::UniName(..)) | None => {}
             },
         }
     }
@@ -1917,6 +2247,13 @@ impl SetReplay {
     ) -> usize {
         let mut fed = from;
         for i in from..cat.files.len() {
+            // Checked BEFORE a file is fed as well as after: a replay the
+            // named file already decided (`for_door`) needs nothing from
+            // the first file, and feeding it anyway is how a conflicting
+            // generation reached the claims (F06).
+            if stop(self) {
+                break;
+            }
             let Some(packets) = cat.files[i].packets.as_ref() else {
                 break;
             };
@@ -1924,6 +2261,9 @@ impl SetReplay {
                 self.feed(cat, i, o);
             }
             fed = i + 1;
+            if self.settled.is_some() && self.criticals_complete() {
+                self.settle_now(cat, fed);
+            }
             if stop(self) {
                 break;
             }
@@ -1966,16 +2306,47 @@ impl SetReplay {
     /// critical packets from every `.par2` file before the verify pass
     /// starts, instead of overlapping the volume scan with it.
     pub(super) fn criticals_complete(&self) -> bool {
+        // Only a BINDING Main decides early (M24), for the reason a single
+        // unbound FileDesc does not: a binder in a later file out-ranks
+        // it. A contradiction between binders (an MD5 collision) is
+        // decided like any other.
+        if !self.main_bound {
+            return false;
+        }
         if self.main_contradicted {
             return true;
         }
         self.main.as_ref().is_some_and(|(_, ids)| {
             ids.iter().all(|fid| {
+                // A 0-byte member carries no IFSC (no slices): see
+                // `par2::Par2Set`'s `criticals_decided`, same rule (F07).
                 self.descs_bound.contains(fid)
-                    && (self.ifscs.contains_key(fid) || self.ifscs_contradicted.contains(fid))
+                    && (self.descs.get(fid).is_some_and(|d| d.length == 0)
+                        || self.ifscs.contains_key(fid)
+                        || self.ifscs_contradicted.contains(fid))
             })
         })
     }
+}
+
+/// Drop every recovery slice held from a file `gone` names, and forget
+/// those slices' MD5s so the same slice in another file is not deduped
+/// away (F50, 19 Nov 2026 parfast sweep: at exponent 0 two generations'
+/// slices can be byte-identical, and the conflicting one sorting first
+/// absorbed the honest one's MD5 before it was dropped).
+fn drop_file_slices(
+    rec_locs: &mut Vec<RecLoc>,
+    seen: &mut HashSet<[u8; 16]>,
+    gone: impl Fn(usize) -> bool,
+) {
+    rec_locs.retain(|l| {
+        if gone(l.file) {
+            seen.remove(&l.md5);
+            false
+        } else {
+            true
+        }
+    });
 }
 
 /// Admit one packet's reading of `fid`, or annihilate the claim if it
@@ -2164,6 +2535,8 @@ mod desc_claim_tests {
             // contradiction between binders.
             let mut replay = SetReplay::new(None);
             replay.main = Some((4096, vec![fid]));
+            // A binding Main: only one decides early (M24).
+            replay.main_bound = true;
             replay.descs_bound = bound;
             replay.ifscs.insert(fid, Vec::new());
             assert!(replay.criticals_complete(), "permutation {i}");
@@ -2182,6 +2555,8 @@ mod desc_claim_tests {
         let fid = par2::filedesc_id(&honest);
         let mut replay = SetReplay::new(None);
         replay.main = Some((4096, vec![fid]));
+        // A binding Main: only one decides early (M24).
+        replay.main_bound = true;
         replay.ifscs.insert(fid, Vec::new());
 
         let offer = |replay: &mut SetReplay, d: &par2::Desc| {
@@ -2321,7 +2696,9 @@ mod recovery_selection_tests {
                 for ((m1, c1), (m2, c2)) in whole.crits.iter().zip(&win.crits) {
                     assert_eq!(m1, m2, "critical order, {at}");
                     match (c1, c2) {
-                        (Crit::Main(b1, i1), Crit::Main(b2, i2)) => assert_eq!((b1, i1), (b2, i2)),
+                        (Crit::Main(b1, i1, k1), Crit::Main(b2, i2, k2)) => {
+                            assert_eq!((b1, i1, k1), (b2, i2, k2))
+                        }
                         (Crit::FileDesc(f1, d1), Crit::FileDesc(f2, d2)) => {
                             assert_eq!(f1, f2);
                             assert_eq!(
@@ -2354,7 +2731,9 @@ mod recovery_selection_tests {
         for ((m1, c1), (m2, c2)) in want.crits.iter().zip(&got.crits) {
             assert_eq!(m1, m2, "critical order, {at}");
             match (c1, c2) {
-                (Crit::Main(b1, i1), Crit::Main(b2, i2)) => assert_eq!((b1, i1), (b2, i2)),
+                (Crit::Main(b1, i1, k1), Crit::Main(b2, i2, k2)) => {
+                    assert_eq!((b1, i1, k1), (b2, i2, k2))
+                }
                 (Crit::FileDesc(f1, d1), Crit::FileDesc(f2, d2)) => {
                     assert_eq!(f1, f2);
                     assert_eq!((&d1.name, d1.length, d1.md5), (&d2.name, d2.length, d2.md5));
@@ -2585,8 +2964,8 @@ mod recovery_selection_tests {
         for (md5, c) in &seq.parsed {
             let other = par.parsed.get(md5).expect("same parsed keys");
             match (c, other) {
-                (Crit::Main(b1, i1), Crit::Main(b2, i2)) => {
-                    assert_eq!((b1, i1), (b2, i2), "Main body")
+                (Crit::Main(b1, i1, k1), Crit::Main(b2, i2, k2)) => {
+                    assert_eq!((b1, i1, k1), (b2, i2, k2), "Main body")
                 }
                 (Crit::FileDesc(f1, d1), Crit::FileDesc(f2, d2)) => {
                     assert_eq!(f1, f2, "FileDesc id");
@@ -2600,5 +2979,461 @@ mod recovery_selection_tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The 18 Nov 2026 Mythos sweep on the disk-repair half: M24's binding
+/// Main and the named-set replay (`SetReplay::for_door`, M03's reader
+/// half), over a real catalog of hand-sealed packet files.
+#[cfg(test)]
+mod named_set_replay_tests {
+    use super::{PacketCatalog, SetReplay, par2};
+    use crate::md5fast::{Digest, Md5};
+    use std::path::Path;
+
+    const BS: u64 = 64;
+
+    fn pkt(set_id: [u8; 16], ptype: &[u8; 16], body: &[u8]) -> Vec<u8> {
+        let mut p = b"PAR2\0PKT".to_vec();
+        p.extend_from_slice(&(64 + body.len() as u64).to_le_bytes());
+        p.extend_from_slice(&[0u8; 16]);
+        p.extend_from_slice(&set_id);
+        p.extend_from_slice(ptype);
+        p.extend_from_slice(body);
+        let md5: [u8; 16] = Md5::digest(&p[32..]).into();
+        p[16..32].copy_from_slice(&md5);
+        p
+    }
+
+    fn main_body(bs: u64, ids: &[[u8; 16]]) -> Vec<u8> {
+        let mut b = bs.to_le_bytes().to_vec();
+        b.extend_from_slice(&(ids.len() as u32).to_le_bytes());
+        for id in ids {
+            b.extend_from_slice(id);
+        }
+        b
+    }
+
+    /// A binding FileDesc for one 128-byte member, generation `whole`.
+    fn desc(whole: u8) -> ([u8; 16], Vec<u8>) {
+        let (h16, len, name) = ([0x16u8; 16], 2 * BS, "member.bin");
+        let mut h = Md5::new();
+        h.update(h16);
+        h.update(len.to_le_bytes());
+        h.update(name.as_bytes());
+        let fid: [u8; 16] = h.finalize().into();
+        let mut b = fid.to_vec();
+        b.extend_from_slice(&[whole; 16]);
+        b.extend_from_slice(&h16);
+        b.extend_from_slice(&len.to_le_bytes());
+        b.extend_from_slice(name.as_bytes());
+        while !b.len().is_multiple_of(4) {
+            b.push(0);
+        }
+        (fid, b)
+    }
+
+    fn ifsc(fid: [u8; 16], fill: u8) -> Vec<u8> {
+        let mut b = fid.to_vec();
+        for _ in 0..2 {
+            b.extend_from_slice(&[fill; 16]);
+            b.extend_from_slice(&u32::from(fill).to_le_bytes());
+        }
+        b
+    }
+
+    fn slice(exp: u32) -> Vec<u8> {
+        let mut b = exp.to_le_bytes().to_vec();
+        b.extend_from_slice(&[exp as u8; BS as usize]);
+        b
+    }
+
+    /// `0.par2` (a forged Main: right set id, doubled block size, valid
+    /// packet MD5, body not hashing to the id - it sorts FIRST), `a.par2`
+    /// (the honest index), `b.par2` (an OLDER generation's descriptor and
+    /// IFSC under the same set id, plus a slice at exponent 0), `c.par2`
+    /// (a slice at exponent 1, nothing critical).
+    fn fixture(tag: &str) -> (std::path::PathBuf, [u8; 16], [u8; 16]) {
+        let dir = std::env::temp_dir().join(format!(
+            "nzbfast-named-replay-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (fid, new_desc) = desc(0xA1);
+        let main = main_body(BS, &[fid]);
+        let set_id: [u8; 16] = Md5::digest(&main).into();
+        let forged = pkt(set_id, par2::TYPE_MAIN, &main_body(2 * BS, &[fid]));
+        std::fs::write(dir.join("0.par2"), forged).unwrap();
+        let mut index = pkt(set_id, par2::TYPE_MAIN, &main);
+        index.extend(pkt(set_id, par2::TYPE_FILEDESC, &new_desc));
+        index.extend(pkt(set_id, par2::TYPE_IFSC, &ifsc(fid, 0xA1)));
+        std::fs::write(dir.join("a.par2"), index).unwrap();
+        let (_, old_desc) = desc(0x01);
+        let mut old = pkt(set_id, par2::TYPE_FILEDESC, &old_desc);
+        old.extend(pkt(set_id, par2::TYPE_IFSC, &ifsc(fid, 0x01)));
+        old.extend(pkt(set_id, par2::TYPE_RECVSLIC, &slice(0)));
+        std::fs::write(dir.join("b.par2"), old).unwrap();
+        std::fs::write(
+            dir.join("c.par2"),
+            pkt(set_id, par2::TYPE_RECVSLIC, &slice(1)),
+        )
+        .unwrap();
+        (dir, set_id, fid)
+    }
+
+    /// M24 (`C-F8`): the forgery sorting first no longer annihilates the
+    /// real Main, and the critical scan stops at the honest index - not at
+    /// the forgery (an unbound Main decides nothing early), and not after
+    /// reading every volume.
+    #[test]
+    fn a_forged_main_sorting_first_is_outranked_by_the_binder() {
+        let (dir, set_id, fid) = fixture("m24");
+        let cat = PacketCatalog::build(&dir).unwrap();
+        let mut replay = SetReplay::new(Some(set_id));
+        let fed = replay.feed_files(&cat, 0, SetReplay::criticals_complete);
+        assert_eq!(fed, 2, "decided after `a.par2`, the second file");
+        assert_eq!(replay.main, Some((BS, vec![fid])), "the binder's geometry");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every recovery exponent the replay would hand the solve, for the
+    /// door `cli` (see [`SetReplay::for_door`]).
+    fn exps(dir: &Path, set_id: [u8; 16], cli: Option<Option<&Path>>) -> Vec<u32> {
+        let mut cat = PacketCatalog::build_lazy(dir).unwrap();
+        let mut replay = SetReplay::for_door(&mut cat, Some(set_id), cli).unwrap();
+        let mut fed = replay.feed_files(&cat, 0, SetReplay::criticals_complete);
+        while !replay.criticals_complete() && cat.scan_next().unwrap() {
+            fed = replay.feed_files(&cat, fed, SetReplay::criticals_complete);
+        }
+        cat.scan_rest().unwrap();
+        replay.feed_files(&cat, fed, |_| false);
+        let mut e: Vec<u32> = replay.rec_locs.iter().map(|l| l.exp).collect();
+        e.sort_unstable();
+        e
+    }
+
+    /// M03's reader half on `r`: the named-set replay (`parfast r`'s two
+    /// doors) drops the slices of a volume whose own critical packets
+    /// disagree with the decided ones, wherever they sit in the file;
+    /// every other door - the downloader's - keeps them, as before.
+    #[test]
+    fn the_named_set_replay_drops_a_conflicting_volumes_parity() {
+        let (dir, set_id, _) = fixture("m03");
+        assert_eq!(exps(&dir, set_id, Some(Some(Path::new("a.par2")))), vec![1]);
+        assert_eq!(
+            exps(&dir, set_id, Some(None)),
+            vec![1],
+            "a door that named nothing"
+        );
+        assert_eq!(
+            exps(&dir, set_id, None),
+            vec![0, 1],
+            "the daemon is unchanged"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The 18 Nov 2026 review's P1: two complete generations of one set id
+    /// under different base names, the OLD one sorting first. The replay
+    /// must decide from the file the user NAMED, as `v` does
+    /// (`par2::Par2Set::parse_for`), and so drop the OTHER generation's
+    /// parity. Its negative control is the door that names nothing, which
+    /// decides from the first file in sorted order - the defect.
+    #[test]
+    fn the_named_file_seeds_the_replay_whatever_sorts_first() {
+        let dir = std::env::temp_dir().join(format!(
+            "nzbfast-named-replay-seed-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (fid, new_desc) = desc(0xA1);
+        let (_, old_desc) = desc(0x01);
+        let main = main_body(BS, &[fid]);
+        let set_id: [u8; 16] = Md5::digest(&main).into();
+        for (name, d, whole, exp) in [
+            ("a.par2", &old_desc, 0x01, 0u32),
+            ("b.par2", &new_desc, 0xA1, 1),
+        ] {
+            let mut f = pkt(set_id, par2::TYPE_MAIN, &main);
+            f.extend(pkt(set_id, par2::TYPE_FILEDESC, d));
+            f.extend(pkt(set_id, par2::TYPE_IFSC, &ifsc(fid, whole)));
+            f.extend(pkt(set_id, par2::TYPE_RECVSLIC, &slice(exp)));
+            std::fs::write(dir.join(name), f).unwrap();
+        }
+        let decided = |cli: Option<Option<&Path>>| {
+            let mut cat = PacketCatalog::build_lazy(&dir).unwrap();
+            let mut replay = SetReplay::for_door(&mut cat, Some(set_id), cli).unwrap();
+            while !replay.criticals_complete() && cat.scan_next().unwrap() {
+                replay.feed_files(&cat, 0, SetReplay::criticals_complete);
+            }
+            replay.feed_files(&cat, 0, SetReplay::criticals_complete);
+            replay.descs.get(&fid).map(|d| d.md5)
+        };
+        assert_eq!(
+            decided(Some(Some(Path::new("b.par2")))),
+            Some([0xA1; 16]),
+            "b's descriptor"
+        );
+        assert_eq!(
+            exps(&dir, set_id, Some(Some(Path::new("b.par2")))),
+            vec![1],
+            "b's parity only"
+        );
+        assert_eq!(
+            exps(&dir, set_id, Some(Some(Path::new("a.par2")))),
+            vec![0],
+            "a's parity only"
+        );
+        // Negative control: unseeded, the first file in sorted order wins.
+        assert_eq!(
+            decided(Some(None)),
+            Some([0x01; 16]),
+            "unseeded reads a.par2"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// Two complete generations under one set id, `a.par2` (old, sorts
+    /// first) and `b.par2` (new) - the fixture of the test above.
+    fn two_generations(tag: &str) -> (std::path::PathBuf, [u8; 16], [u8; 16]) {
+        let dir = std::env::temp_dir().join(format!(
+            "nzbfast-named-replay-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (fid, new_desc) = desc(0xA1);
+        let (_, old_desc) = desc(0x01);
+        let main = main_body(BS, &[fid]);
+        let set_id: [u8; 16] = Md5::digest(&main).into();
+        for (name, d, whole, exp) in [
+            ("a.par2", &old_desc, 0x01, 0u32),
+            ("b.par2", &new_desc, 0xA1, 1),
+        ] {
+            let mut f = pkt(set_id, par2::TYPE_MAIN, &main);
+            f.extend(pkt(set_id, par2::TYPE_FILEDESC, d));
+            f.extend(pkt(set_id, par2::TYPE_IFSC, &ifsc(fid, whole)));
+            f.extend(pkt(set_id, par2::TYPE_RECVSLIC, &slice(exp)));
+            std::fs::write(dir.join(name), f).unwrap();
+        }
+        (dir, set_id, fid)
+    }
+
+    /// N-PAR-08 / F09. On a case-insensitive volume `B.PAR2` and `b.par2`
+    /// name one file, and `v` opens it either way; the replay matched the
+    /// named leaf by exact bytes, so `r B.PAR2` seeded nothing and decided
+    /// from whichever generation sorted first - the stale one. Skips on a
+    /// case-SENSITIVE temp volume, where there is no alias to match.
+    #[test]
+    fn the_named_file_seeds_the_replay_whatever_its_case() {
+        let (dir, set_id, _) = two_generations("case");
+        if !crate::disk::case_insensitive_dir(&dir) {
+            eprintln!("skipping: the temp volume is case-sensitive");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        assert_eq!(
+            exps(&dir, set_id, Some(Some(Path::new("B.PAR2")))),
+            vec![1],
+            "`B.PAR2` names b.par2: b's parity only"
+        );
+        // A leading-dot leaf is matched as itself, never as the sanitized
+        // `_`-prefixed name (the N-PAR-08 fix trap): `.b.par2` names no
+        // file here, so the replay is unseeded and a.par2 decides.
+        assert_eq!(
+            exps(&dir, set_id, Some(Some(Path::new("_b.par2")))),
+            vec![0],
+            "an unrelated name seeds nothing"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F06. With the criticals already decided by the named file, the
+    /// first walk must not feed a file whose criticals CONFLICT into the
+    /// claims: `feed_files` checked its stop only after feeding a file,
+    /// and `feed` marked the conflicting file and then ingested its
+    /// descriptor anyway, contradicting the decided one away ("No
+    /// details available for recoverable file number 1").
+    #[test]
+    fn a_conflicting_file_fed_after_the_seed_decides_nothing() {
+        let (dir, set_id, fid) = two_generations("f06");
+        let cat = PacketCatalog::build(&dir).unwrap();
+        let mut cat = cat;
+        let mut replay =
+            SetReplay::for_door(&mut cat, Some(set_id), Some(Some(Path::new("b.par2")))).unwrap();
+        assert!(replay.criticals_complete(), "decided by the seed alone");
+        let fed = replay.feed_files(&cat, 0, SetReplay::criticals_complete);
+        assert_eq!(fed, 0, "nothing more is needed for the criticals");
+        // Even fed in full, the stale generation contributes nothing.
+        replay.feed_files(&cat, fed, |_| false);
+        assert_eq!(
+            replay.descs.get(&fid).map(|d| d.md5),
+            Some([0xA1; 16]),
+            "b's descriptor survives a.par2"
+        );
+        let mut e: Vec<u32> = replay.rec_locs.iter().map(|l| l.exp).collect();
+        e.sort_unstable();
+        assert_eq!(e, vec![1], "a's parity is dropped");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// F50. A stale generation's volume whose slice (at exponent 0, where
+    /// two generations' slices can be byte-identical) is read BEFORE the
+    /// packet that marks the volume conflicting: dropping the slice must
+    /// also forget its MD5, or the honest volume's identical slice is
+    /// deduped away and the repair is one block short.
+    #[test]
+    fn a_dropped_volumes_slice_does_not_dedupe_the_honest_copy() {
+        let (dir, set_id, fid) = two_generations("f50");
+        // Index-only generations: the parity moves to volumes below.
+        let (_, new_desc) = desc(0xA1);
+        let (_, old_desc) = desc(0x01);
+        let main = main_body(BS, &[fid]);
+        let mut b = pkt(set_id, par2::TYPE_MAIN, &main);
+        b.extend(pkt(set_id, par2::TYPE_FILEDESC, &new_desc));
+        b.extend(pkt(set_id, par2::TYPE_IFSC, &ifsc(fid, 0xA1)));
+        std::fs::write(dir.join("b.par2"), &b).unwrap();
+        let mut a = pkt(set_id, par2::TYPE_MAIN, &main);
+        a.extend(pkt(set_id, par2::TYPE_FILEDESC, &old_desc));
+        a.extend(pkt(set_id, par2::TYPE_IFSC, &ifsc(fid, 0x01)));
+        std::fs::write(dir.join("a.par2"), &a).unwrap();
+        // Slice FIRST, then the stale descriptor that marks the volume.
+        let mut av = pkt(set_id, par2::TYPE_RECVSLIC, &slice(0));
+        av.extend(pkt(set_id, par2::TYPE_FILEDESC, &old_desc));
+        std::fs::write(dir.join("a.vol0+1.par2"), &av).unwrap();
+        let mut bv = pkt(set_id, par2::TYPE_RECVSLIC, &slice(0));
+        bv.extend(pkt(set_id, par2::TYPE_FILEDESC, &new_desc));
+        std::fs::write(dir.join("b.vol0+1.par2"), &bv).unwrap();
+        assert_eq!(
+            exps(&dir, set_id, Some(Some(Path::new("b.par2")))),
+            vec![0],
+            "b.vol's slice is kept"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// F07, the repair half: an index whose set has a 0-byte member (no
+    /// slices, so no IFSC) decides the criticals on its own.
+    #[test]
+    fn an_empty_member_does_not_keep_the_criticals_open() {
+        let dir = std::env::temp_dir().join(format!(
+            "nzbfast-named-replay-f07-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (fid, d) = desc(0xA1);
+        let empty_id = {
+            let mut h = Md5::new();
+            h.update([0xE0u8; 16]);
+            h.update(0u64.to_le_bytes());
+            h.update(b"empty.bin");
+            let id: [u8; 16] = h.finalize().into();
+            id
+        };
+        let mut empty = empty_id.to_vec();
+        empty.extend_from_slice(&[0xE0; 16]);
+        empty.extend_from_slice(&[0xE0; 16]);
+        empty.extend_from_slice(&0u64.to_le_bytes());
+        empty.extend_from_slice(b"empty.bin\0\0\0");
+        let mut ids = [empty_id, fid];
+        ids.sort_unstable();
+        let main = main_body(BS, &ids);
+        let set_id: [u8; 16] = Md5::digest(&main).into();
+        let mut index = pkt(set_id, par2::TYPE_MAIN, &main);
+        index.extend(pkt(set_id, par2::TYPE_FILEDESC, &empty));
+        index.extend(pkt(set_id, par2::TYPE_FILEDESC, &d));
+        index.extend(pkt(set_id, par2::TYPE_IFSC, &ifsc(fid, 0xA1)));
+        std::fs::write(dir.join("a.par2"), index).unwrap();
+        let cat = PacketCatalog::build(&dir).unwrap();
+        let mut replay = SetReplay::new(Some(set_id));
+        replay.feed_files(&cat, 0, SetReplay::criticals_complete);
+        assert!(replay.criticals_complete(), "decided by the index");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// F10. A neighbour set's Unicode Filename spelling is a DECLARED
+    /// destination: it is the name that set lands under, so no other
+    /// set's repair may rename it away or spend it as spare bytes.
+    #[test]
+    fn a_neighbours_unicode_name_is_declared() {
+        let dir = std::env::temp_dir().join(format!(
+            "nzbfast-named-replay-f10-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (fid, d) = desc(0xB1);
+        let set_id = [0xB1u8; 16];
+        let mut uni = fid.to_vec();
+        for u in "Bj\u{f6}rk.bin".encode_utf16() {
+            uni.extend_from_slice(&u.to_le_bytes());
+        }
+        while !uni.len().is_multiple_of(4) {
+            uni.push(0);
+        }
+        let mut b = pkt(set_id, par2::TYPE_FILEDESC, &d);
+        b.extend(pkt(set_id, par2::TYPE_UNIFILEN, &uni));
+        std::fs::write(dir.join("b.par2"), b).unwrap();
+        let cat = PacketCatalog::build(&dir).unwrap();
+        let (declared, _) = cat.declared_and_contested(false, None);
+        assert!(declared.contains("member.bin"), "the FileDesc spelling");
+        assert!(
+            declared.contains(&super::super::name_identity_key(false, "Bj\u{f6}rk.bin")),
+            "the Unicode spelling: {declared:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Sweep 20 Nov 2026 `par2-2`: a donor recovery volume that vanishes
+/// between `harvest_donor_recovery` and the load is a lost donation,
+/// never a failed repair.
+#[cfg(test)]
+mod donor_vanish_tests {
+    use super::{PacketCatalog, RecLoc, SlicePool, SliceSrc, load_selected_recovery_span};
+    use std::collections::HashMap;
+
+    #[test]
+    fn a_vanished_donor_volume_is_a_shortfall_not_an_io_error() {
+        let root = std::env::temp_dir().join(format!(
+            "nzbfast-donor-vanish-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let own = root.join("job");
+        std::fs::create_dir_all(&own).unwrap();
+        let cat = PacketCatalog::build_lazy(&own).unwrap();
+        // The donor directory's volume was harvested, then deleted.
+        let donor = vec![root.join("donor").join("x.vol00+01.par2")];
+        let pool = SlicePool {
+            cat: &cat,
+            donor: &donor,
+        };
+        let bs = 64usize;
+        let mut by_exp: HashMap<u32, RecLoc> = HashMap::new();
+        by_exp.insert(
+            3,
+            RecLoc {
+                file: 0,
+                exp: 3,
+                off: 68 + 64,
+                len: bs as u32,
+                md5: [0; 16],
+                src: SliceSrc::Donor,
+            },
+        );
+        let got = load_selected_recovery_span(&pool, &mut by_exp, 1, bs, 0..bs, false);
+        assert!(
+            matches!(got, Ok(None)),
+            "a vanished donor must degrade to a shortfall, got {:?}",
+            got.as_ref().map(|o| o.as_ref().map(|v| v.len()))
+        );
+        assert!(by_exp.is_empty(), "the lost donor's exponent is dropped");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

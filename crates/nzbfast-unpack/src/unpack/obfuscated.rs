@@ -203,7 +203,16 @@ pub(crate) fn extract_obfuscated_rar(
     dir: &std::path::Path,
     candidates: &[PathBuf],
     password: Option<&str>,
-    depth: usize,
+    // May this pass spend the volumes it extracted (eat them as it
+    // writes, sweep them after)? Never for the user's own set: depth 0 of
+    // an offline `extract`, or a pre-existing subfolder seeded from it.
+    spend: bool,
+    // Where a recoverable delete of a spent volume parks: beside the JOB
+    // directory the ladder was entered at, never beside a nested level
+    // (`job/.nzbfast-nest`, `job/Sub`), whose parent is inside the job
+    // and rides along when finalize renames or moves it (sweep 18 Nov
+    // 2026 B116). `None` falls back to beside `dir`.
+    staging: Option<&std::path::Path>,
 ) -> ObfReport {
     let options = nzbkit::mem::rar_read_options(password.map(str::as_bytes));
     // One parse session for the whole candidate set: an encrypted set
@@ -488,8 +497,9 @@ pub(crate) fn extract_obfuscated_rar(
         //    `obfuscated_sweep_never_touches_a_memberless_rar_file`
         //    pins it as the property that must not bend - it passed only
         //    because eating is disarmed under test.
-        //  - `depth >= 1`: depth 0 is the user's own set from the offline
-        //    `extract` CLI, whose retention is finalize/policy's call.
+        //  - `spend`: false for the user's own set from the offline
+        //    `extract` CLI (depth 0, or a subfolder seeded from it),
+        //    whose retention is finalize/policy's call.
         //    Unreachable today (the CLI never calls `eatvol::set_mode`,
         //    so its mode is always Off), but the two paths must not
         //    disagree about which volumes are spendable.
@@ -500,7 +510,7 @@ pub(crate) fn extract_obfuscated_rar(
         //    anything we are extracting - which is why its failure is
         //    forgiven below. Forgiving it AND eating it is the one
         //    combination that loses a file nobody can get back.
-        let eat_sources: &[PathBuf] = if has_member && depth >= 1 && !is_fragment {
+        let eat_sources: &[PathBuf] = if has_member && spend && !is_fragment {
             &sources
         } else {
             &[]
@@ -515,8 +525,8 @@ pub(crate) fn extract_obfuscated_rar(
                 // obfuscated set would be deleted where an identical named
                 // set is kept, which is a difference the user never asked
                 // for and cannot see coming.
-                if depth >= 1 {
-                    sweep_spent_obfuscated(dir, &sources, has_member, before.as_ref());
+                if spend {
+                    sweep_spent_obfuscated(dir, &sources, has_member, before.as_ref(), staging);
                 }
                 if has_member {
                     report.produced = true;
@@ -575,6 +585,13 @@ pub(crate) fn extract_obfuscated_rar(
     report
 }
 
+// TEST ONLY: the staging root the last `sweep_spent_obfuscated` on this
+// thread resolved, so B116's test can ask WHERE a nested sweep parks
+// without racing the trash worker's prune of that folder.
+#[cfg(test)]
+thread_local!(pub(crate) static LAST_SWEEP_STAGING: std::cell::RefCell<Option<PathBuf>> =
+    const { std::cell::RefCell::new(None) });
+
 /// Remove the obfuscated volumes one set consumed, once that set has
 /// extracted and published successfully.
 ///
@@ -601,6 +618,7 @@ pub(crate) fn sweep_spent_obfuscated(
     sources: &[PathBuf],
     has_member: bool,
     before: Option<&std::collections::HashSet<PathBuf>>,
+    staging: Option<&std::path::Path>,
 ) {
     if !has_member {
         return;
@@ -631,7 +649,11 @@ pub(crate) fn sweep_spent_obfuscated(
     // contract), and parked for the deferred worker like the finalize
     // sweeps (§64) so a slow Finder never sits inside the job's tail.
     let recoverable = crate::smart::cleanup_recoverable();
-    let staging = crate::smart::trash_staging_dir(dir);
+    let staging = staging
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| crate::smart::trash_staging_dir(dir));
+    #[cfg(test)]
+    LAST_SWEEP_STAGING.with(|l| *l.borrow_mut() = staging.clone());
     for path in sources {
         if published.contains(path) {
             info!(
@@ -727,7 +749,7 @@ mod resumed_sweep_tests {
             "the fixture must arm what the sweep is meant to read"
         );
 
-        sweep_spent_obfuscated(&dir, &vols, true, Some(&before));
+        sweep_spent_obfuscated(&dir, &vols, true, Some(&before), None);
         for v in &vols {
             assert!(
                 !v.exists(),
@@ -765,7 +787,7 @@ mod resumed_sweep_tests {
         let _arm = crate::resumeout::ResumeArm::new(&outputs);
         assert!(!crate::resumeout::finished_any());
 
-        sweep_spent_obfuscated(&dir, &vols, true, Some(&before));
+        sweep_spent_obfuscated(&dir, &vols, true, Some(&before), None);
         for v in &vols {
             assert!(v.exists(), "no proof, no delete: {}", v.display());
         }

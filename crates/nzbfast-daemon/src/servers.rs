@@ -58,8 +58,21 @@ pub fn nzbget_conf_paths() -> Vec<PathBuf> {
 
 /// Merge an incoming UI server object over an existing one (if any):
 /// a blank password keeps the stored secret (secrets never round-trip
-/// through the UI), cleared optional fields are removed (matching the
-/// setup wizard's output), numbers are clamped sane.
+/// through the UI) while the server still points where it did, cleared
+/// optional fields are removed (matching the setup wizard's output),
+/// numbers are clamped sane.
+///
+/// 30 Nov 2026 ruling on sweep item 54 (Q5): a blank password box keeps
+/// the stored password only for an UNCHANGED destination, host (trimmed,
+/// case-blind) and port. Edit either with the box blank and the saved
+/// row carries NO password, so the old provider's password is never
+/// sent, in AUTHINFO, to a host it was not given for; the save answer
+/// says so (`secrets_not_kept`) and the dashboard asks for it again. The
+/// edit itself is still accepted - the rename case N-API-03 (assets.rs)
+/// protects is a host change the user then completes by typing the
+/// password. TLS is NOT part of the Save rule (it is part of the Test
+/// rule in `server_for_a_test_dial`): the ruling names host and port,
+/// and a TLS flip on one host is the same provider's own account.
 ///
 /// This doc sat on `nzbget_conf_paths` above - which lists config file
 /// locations and has nothing to do with any of it - while the function
@@ -90,6 +103,13 @@ pub fn normalized_server(
         .filter(|p| (1..=65535).contains(p))
         .unwrap_or(563);
     ob.insert("port".into(), json!(port));
+    // Q5: did the destination move? Read off the row as it was stored,
+    // with `ServerConfig`'s own port default for a row that leaves it out.
+    let moved = existing.is_some_and(|e| {
+        let was_host = e.get("host").and_then(Value::as_str).unwrap_or("").trim();
+        let was_port = e.get("port").and_then(Value::as_u64).unwrap_or(563);
+        !was_host.eq_ignore_ascii_case(&host) || was_port != port
+    });
     ob.insert(
         "tls".into(),
         json!(incoming.get("tls").and_then(Value::as_bool).unwrap_or(true)),
@@ -140,6 +160,10 @@ pub fn normalized_server(
         if stored != Some(p) {
             ob.insert("password".into(), json!(nzbkit::config::obfuscate_input(p)));
         }
+    } else if moved {
+        // Q5 (see the doc above): a blank box over a moved destination
+        // stores no password rather than the old provider's.
+        ob.remove("password");
     }
     for key in ["level", "retention_days", "block_bytes"] {
         match incoming.get(key).and_then(Value::as_u64) {
@@ -348,6 +372,13 @@ fn merge_proxy(
         // would put the proxy password in the echoed field.
         return Err("proxy address: put the user and password in their own boxes".into());
     }
+    // `http://127.0.0.1:8080` parsed as host `http` and port
+    // `//127.0.0.1:8080` would fail below with a misleading message, and
+    // one with a path parsed as a host the dialer then cannot resolve.
+    // Say what is wrong instead (Gemini 4 sweep 10 Nov 2026, DT-15).
+    if addr.contains('/') {
+        return Err("proxy address: host:port only, without a scheme or a path".into());
+    }
     // Port 0 parses as a `u16` and is not a port anybody can
     // connect to: accepted here it saved silently and then
     // failed every connection through this provider with an OS
@@ -361,17 +392,31 @@ fn merge_proxy(
         return Err("proxy address: expected host:port".into());
     }
     // Blank password keeps the stored one, exactly like the
-    // server password above: it never round-trips through the UI.
+    // server password above: it never round-trips through the UI -
+    // and, like it, only while the proxy is the one the credential was
+    // saved for (Q5, 30 Nov 2026). The carried spec's `host:port`
+    // against the address box, host case-blind; a kind switch on the
+    // same address is the same proxy and keeps it.
     let (stored_user, stored_pass) = socks5_creds(carried);
+    let moved = carried.is_some_and(|c| !same_proxy_addr(&socks5_addr(Some(c)), addr));
     let user = incoming
         .get(keys.name_box)
         .and_then(Value::as_str)
         .map_or(stored_user.clone(), |v| v.trim().to_string());
+    // The stored spec is `user:pass@host:port`, split at the FIRST colon
+    // here and in the dialer - a colon in the user would hand half of it
+    // to the password (DT-15).
+    if user.contains(':') {
+        return Err("proxy user: a user name cannot contain ':'".into());
+    }
     let pass = match incoming.get(keys.word_box).and_then(Value::as_str) {
         Some(p) if !p.is_empty() => p.to_string(),
         // A cleared user means the credential is gone entirely,
         // so the stored password must not survive it.
         _ if user.is_empty() => String::new(),
+        // A moved proxy keeps the user name (not a secret) and stores
+        // no password: the save answer says so and the form asks.
+        _ if moved => String::new(),
         _ => stored_pass,
     };
     ob.insert(
@@ -383,6 +428,53 @@ fn merge_proxy(
         }),
     );
     Ok(())
+}
+
+/// One proxy `host:port` against another, the host half case-blind
+/// (DNS is) and both trimmed.
+fn same_proxy_addr(a: &str, b: &str) -> bool {
+    let split = |s: &str| {
+        let s = s.trim();
+        s.rsplit_once(':')
+            .map_or((s.to_ascii_lowercase(), String::new()), |(h, p)| {
+                (h.to_ascii_lowercase(), p.to_string())
+            })
+    };
+    split(a) == split(b)
+}
+
+/// The secrets a save stored `existing` with and `merged` (what
+/// `normalized_server` made of the form) no longer carries: `"password"`
+/// for the NNTP password, `"proxy_password"` for the proxy's. Both are
+/// only ever dropped by the Q5 rule (a blank box over a moved
+/// destination) - a blank box otherwise keeps the secret, and clearing a
+/// proxy user removes the whole credential, user included - so this is
+/// exactly what the user now has to type again, and `server_save` hands
+/// it to the dashboard to say so.
+pub fn secrets_not_kept(existing: Option<&Value>, merged: &Value) -> Vec<&'static str> {
+    let Some(e) = existing else {
+        return Vec::new();
+    };
+    let has = |v: &Value, k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+    };
+    let proxies = |v: &Value| {
+        ["socks5", "http_proxy"].map(|k| socks5_creds(v.get(k).and_then(Value::as_str)))
+    };
+    let mut out = Vec::new();
+    if has(e, "password") && !has(merged, "password") {
+        out.push("password");
+    }
+    if proxies(e).iter().any(|(_, p)| !p.is_empty())
+        && proxies(merged)
+            .iter()
+            .any(|(u, p)| !u.is_empty() && p.is_empty())
+    {
+        out.push("proxy_password");
+    }
+    out
 }
 
 /// The `user`, `pass` halves of a stored SOCKS or HTTP proxy spec (""
@@ -490,5 +582,38 @@ impl Drop for MintDisclosure {
                 keyfile.display()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    use super::*;
+
+    fn merged(addr: &str, user: &str) -> std::result::Result<Option<String>, String> {
+        let mut ob = serde_json::Map::new();
+        let incoming = json!({"socks5": addr, "socks5_user": user, "socks5_pass": "pw"});
+        merge_proxy(&mut ob, &incoming, ProxyKeys::SOCKS5, None)?;
+        Ok(ob.get("socks5").and_then(Value::as_str).map(str::to_string))
+    }
+
+    /// DT-15 (Gemini 4 sweep, 10 Nov 2026): a scheme or a path in the
+    /// address box, and a colon in the user box, are refused with a form
+    /// message rather than stored as a spec the dialer splits wrongly.
+    #[test]
+    fn a_proxy_spec_the_dialer_would_misread_is_refused() {
+        assert_eq!(
+            merged("127.0.0.1:1080", "me").unwrap().as_deref(),
+            Some("me:pw@127.0.0.1:1080")
+        );
+        assert_eq!(
+            merged("[::1]:1080", "").unwrap().as_deref(),
+            Some("[::1]:1080")
+        );
+        assert!(merged("http://127.0.0.1:8080", "").is_err(), "a scheme");
+        assert!(merged("proxy.example:8080/x", "").is_err(), "a path");
+        assert!(
+            merged("127.0.0.1:1080", "me:you").is_err(),
+            "a colon in the user"
+        );
     }
 }

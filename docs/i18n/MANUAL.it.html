@@ -765,14 +765,16 @@ apri per la prima volta.</li>
 </ul>
 <div class="note"><b>Nota sui player</b>VLC, IINA, mpv e Infuse aprono tutti gli
 URL <code>/stream</code>. Per controllare da un'altra macchina usa l'indirizzo LAN della
-macchina al posto di <code>localhost</code>.</div>
+macchina al posto di <code>localhost</code>.
+Con un accesso alla dashboard impostato, un indirizzo nudo digitato a mano non si apre: dai al player la playlist o il file puntatore che fornisce l'app, che porta il token del job.</div>
 <div class="note"><b>Nota sull'autenticazione</b>Con una chiave API impostata,
 aprire una voce di libreria parcheggiata via <code>/stream/&lt;id&gt;</code>
 richiede un token per job (<code>?t=…</code>) - i player non possono inviare chiavi
 API, quindi il passaggio <code>/m3u</code> e il puntatore <code>.strm</code> lo
 incorporano per te; per coniarlo (<code>/m3u</code>) serve la chiave. Il semplice
 servizio dei byte di un download già attivo resta aperto, e le installazioni senza
-chiave si comportano come prima.</div>
+chiave si comportano come prima.
+Con un accesso alla dashboard impostato non resta aperto: ogni richiesta a <code>/stream</code> richiede la chiave, il token del job o un browser con accesso effettuato. I passaggi qui sopra portano già il token, compresa la playlist di ciò che si sta scaricando ora, quindi i player continuano a funzionare.</div>
 
 <p><b>Controllare una cartella molto dopo.</b> Ogni download dimostra un checksum
 per ciascun file che scarica, e i file <code>.par2</code> che portavano quei
@@ -803,7 +805,7 @@ entrare o uscire dal pool qualsiasi server. Ogni server ha:</p>
 <div class="tblwrap"><table>
 <tr><th>Campo</th><th>Note</th></tr>
 <tr><td>Host / porta</td><td>Usa la porta SSL <b>563</b>. Il TLS non costa nulla di misurabile - nzbfast cifra sempre.</td></tr>
-<tr><td>Nome utente / password</td><td>Memorizzati in locale in <code>config.local.json</code>, mai rimandati al browser. Lasciare vuota la password in modifica mantiene quella memorizzata. Le password sono <a href="#passwords">offuscate su disco, non cifrate</a>.</td></tr>
+<tr><td>Nome utente / password</td><td>Memorizzati in locale in <code>config.local.json</code>, mai rimandati al browser. Lasciare vuota la password in modifica mantiene quella memorizzata, a meno che non cambi host o porta: allora non viene mantenuta, e la digiti di nuovo. Le password sono <a href="#passwords">offuscate su disco, non cifrate</a>.</td></tr>
 <tr><td>Connessioni</td><td>Connessioni simultanee per server. Usa <b>Ottimizzazione connessioni</b> (<a href="#performance">§14</a>) per trovare il punto ideale di ciascun provider invece di sparare alto.</td></tr>
 <tr><td>Livello (tier)</td><td>0 = primario; i livelli superiori sono server di riempimento, interpellati solo per gli articoli mancati da tutti i livelli inferiori. Metti gli account illimitati a 0, quelli a blocchi a 1+.</td></tr>
 <tr><td>Dimensione blocco (GB)</td><td>Per gli account a blocchi (a pagamento per GB): nzbfast traccia l'uso complessivo rispetto a questo valore e smette di usare il server a blocco esaurito (avviso all'85%).</td></tr>
@@ -1058,7 +1060,7 @@ bacheca può chiedere anche a loro. Che cosa fa la funzione, e come cercarci, st
 <tr><th>Campo</th><th>Che cosa fa</th></tr>
 <tr><td>Nome</td><td>Un'etichetta a tua scelta, e l'identità sotto cui sono tenuti i contatori e i limiti del giorno. Rinominare una riga apre una voce nuova, quindi reinserisci la chiave.</td></tr>
 <tr><td>Indirizzo API</td><td>L'indirizzo API del sito. Il suo normale indirizzo web basta; una voce Prowlarr o NZBHydra2 somiglia a <code>http://host:9696/1/api</code>.</td></tr>
-<tr><td>Chiave API</td><td>Dalla tua pagina account su quel sito. Resta su questa macchina, va solo al sito a cui appartiene, non viene più mostrata e non viene mai scritta nel log. Vuoto conserva quella salvata.</td></tr>
+<tr><td>Chiave API</td><td>Dalla tua pagina account su quel sito. Resta su questa macchina, va solo al sito a cui appartiene, non viene più mostrata e non viene mai scritta nel log. Vuoto conserva quella salvata finché l'indirizzo resta sullo stesso sito; spostalo su un altro sito e digita di nuovo la chiave.</td></tr>
 <tr><td>Ricerche al giorno</td><td>Quante ricerche questo account può spendere al giorno. 0 = illimitato, ed è il valore predefinito.</td></tr>
 <tr><td>Download al giorno</td><td>Quanti prelievi può spendere al giorno. 0 = illimitato. Entrambi i contatori ripartono a mezzanotte UTC.</td></tr>
 <tr><td>attivo, Prova</td><td><b>attivo</b> è ciò che rende una riga interrogabile; togli la spunta per tenere un account senza usarlo. <b>Prova</b> chiede al sito che cosa supporta e mostra la risposta, o l'errore, sul posto.</td></tr>

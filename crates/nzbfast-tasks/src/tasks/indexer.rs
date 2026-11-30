@@ -729,6 +729,11 @@ pub fn spawn_tip_watcher(
                             continue;
                         }
                     };
+                    // `high < mark` is a renumbered spool, and the tick
+                    // only skips it: the full pass resets the mark
+                    // (`reset_stale_mark`, B135) and this watcher resumes
+                    // from the new one, rather than walking a reset of
+                    // its own.
                     if high <= mark || high - mark > TIP_HANDOFF {
                         continue;
                     }
@@ -1429,8 +1434,10 @@ pub fn spawn_nzb_import(daemon: &Arc<Daemon>, config: &std::path::Path) {
             }
             for cand in cands {
                 // A download that started mid-tick takes the wire; the
-                // unwalked remainder waits for the next tick.
-                if d.started_at.lock_ok().is_some() {
+                // unwalked remainder waits for the next tick. So does
+                // Offline, which promises no provider traffic (Gemini 4
+                // sweep 10 Nov 2026, DT-26).
+                if d.started_at.lock_ok().is_some() || d.offline.load(Ordering::Relaxed) {
                     break;
                 }
                 // The bucket must cover this candidate's worst case
@@ -2079,7 +2086,26 @@ pub fn corr_confirm_once(d: &Arc<Daemon>) -> bool {
     // a reversible or credential-derived identifier.
     let parsed = match nzbkit::nzb::Nzb::parse(&xml) {
         Ok(parsed) => parsed,
+        // An indexer REFUSAL rides HTTP 200 too - a grab over the site's
+        // own download limit answers `<error code="501" .../>`, a
+        // maintenance page answers HTML - and fails this parse exactly
+        // like a broken NZB. It is about the account, not the release, so
+        // the pick goes back like any transient failure instead of being
+        // retired: a seeded or expected pick has no second shot (bug
+        // sweep 18 Nov 2026, B136).
         Err(error) => {
+            if let Some(refusal) = crate::newznab::grab_refusal(&xml) {
+                warn!(target: "confirm", "{}: grab refused: {refusal}", cfg.name);
+                retry_confirm_pick(
+                    d,
+                    selection_era,
+                    &catalog_id,
+                    seeded,
+                    expected.as_ref(),
+                    &title,
+                );
+                return true;
+            }
             warn!(target: "confirm", "\"{title}\": fetched NZB did not parse: {error:?}");
             retire_confirm_pick(
                 d,
@@ -2361,6 +2387,12 @@ pub fn spawn_pesto(daemon: &Arc<Daemon>, config: &std::path::Path) {
             let link_floor = pesto_link_floor(tokens);
             // Phase A: fetch and parse tiny sidecar objects.
             while tokens - link_floor >= 1.0 {
+                // The tick's gate is asked once, and a burst can run on
+                // past a download starting or Offline being pressed; ask
+                // it again per fetch (Gemini 4 sweep 10 Nov 2026, DT-26).
+                if d.offline.load(Ordering::Relaxed) || d.started_at.lock_ok().is_some() {
+                    break;
+                }
                 let Some(cand) = d.with_index(|ix| ix.pesto_pick(now, 1).ok()?.into_iter().next())
                 else {
                     break;
@@ -2439,6 +2471,9 @@ pub fn spawn_pesto(daemon: &Arc<Daemon>, config: &std::path::Path) {
             }
             // Phase B: link pending sets backward and hash-confirm.
             while tokens >= 1.0 {
+                if d.offline.load(Ordering::Relaxed) || d.started_at.lock_ok().is_some() {
+                    break;
+                }
                 let Some(set) =
                     d.with_index(|ix| ix.pesto_pending(now, 1).ok()?.into_iter().next())
                 else {

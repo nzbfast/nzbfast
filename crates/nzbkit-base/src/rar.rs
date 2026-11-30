@@ -408,6 +408,31 @@ pub enum MapBlocker {
     BadPassword,
     /// Malformed header (CRC/structure): abort mapping, materialize.
     Corrupt(&'static str),
+    /// A RAR5 file-copy or hard-link entry (`rar -oi`, `rar -oh`): no
+    /// data area, its bytes are another member's. Mapping it as a stored
+    /// file would publish a run of zeros, so the volume materializes and
+    /// the disk pass (`nzbfast-unpack`'s `rarfix::redirect`) writes it as
+    /// a copy or link of the member it names, or fails the job when that
+    /// member is missing. Symlinks and junctions do NOT raise this: they
+    /// keep the handling they had before the 30 Nov 2026 ruling.
+    LinkEntry,
+}
+
+/// RAR5 redirection type 4 (`FSREDIR_HARDLINK`): a hard link to an
+/// earlier member.
+pub const RAR5_REDIR_HARD_LINK: u64 = 4;
+/// RAR5 redirection type 5 (`FSREDIR_FILECOPY`): a copy of an earlier
+/// member, what `rar -oi` stores for a duplicate file.
+pub const RAR5_REDIR_FILE_COPY: u64 = 5;
+
+/// Is this RAR5 redirection type one whose entry is MATERIALIZED from
+/// another member's bytes (a file copy or a hard link), as opposed to a
+/// symlink or junction, which nzbfast does not create?
+pub fn rar5_redirect_copies_a_member(redirection_type: u64) -> bool {
+    matches!(
+        redirection_type,
+        RAR5_REDIR_HARD_LINK | RAR5_REDIR_FILE_COPY
+    )
 }
 
 enum ParseState {
@@ -419,6 +444,12 @@ enum ParseState {
     /// Reached end of archive (or unrecoverable blocker).
     Done,
 }
+
+/// How many DISTINCT RAR5 `(salt, lg2_count)` pairs one volume's mapper
+/// will derive a key for while it parses (`entry_blocker`). Two, not one,
+/// so an honest volume carrying entries from two archive sessions still
+/// has both vetted; past it an entry's password verdict moves to finish.
+const MAPPER_KDF_BUDGET: usize = 2;
 
 /// Incremental single-volume header parser. Feed it decoded spans in any
 /// order; it consumes bytes at the parse cursor and skips data areas.
@@ -490,6 +521,10 @@ pub struct VolumeMapper {
     /// Archive password, when the job has one - unlocks RAR5 encrypted
     /// headers (type-4 block) and encrypted store-mode entries.
     password: Option<std::sync::Arc<str>>,
+    /// The distinct RAR5 `(salt, lg2_count)` pairs `entry_blocker` has
+    /// derived a key for in this volume, at most [`MAPPER_KDF_BUDGET`].
+    /// See there.
+    kdf_tuples: Vec<([u8; 16], u8)>,
     /// Header-decryption keys, derived once the type-4 block parses with
     /// a check-passing password. Every subsequent block is then stored as
     /// a 16-byte IV + AES-256-CBC ciphertext.
@@ -995,6 +1030,7 @@ impl VolumeMapper {
             win_off: 0,
             filled: Vec::new(),
             password,
+            kdf_tuples: Vec::new(),
             hdr_keys: None,
             v4_hdr_enc: false,
             crypt_seen: None,
@@ -1050,6 +1086,7 @@ impl VolumeMapper {
             win_off: 0,
             filled: Vec::new(),
             password: None,
+            kdf_tuples: Vec::new(),
             hdr_keys: None,
             v4_hdr_enc: false,
             crypt_seen: None,
@@ -1431,7 +1468,7 @@ impl VolumeMapper {
                                 return;
                             }
                         }
-                        BlockResult::File { entry, next } => {
+                        BlockResult::File { entry, next, link } => {
                             // Past the cap the volume stops being mapped.
                             // NotStore (not Corrupt) so it still routes
                             // through materialize + unrar, keeping the
@@ -1440,7 +1477,17 @@ impl VolumeMapper {
                                 self.fail(MapBlocker::NotStore);
                                 return;
                             }
-                            if let Some(b) = self.entry_blocker(&entry) {
+                            // A file copy or hard link reads as an empty
+                            // stored entry with a non-zero size; its bytes
+                            // are another member's, which only the disk
+                            // pass can hand it. One flag test per header,
+                            // and nothing at all on a set without one.
+                            let blocker = if link {
+                                Some(MapBlocker::LinkEntry)
+                            } else {
+                                self.entry_blocker(&entry)
+                            };
+                            if let Some(b) = blocker {
                                 // Remember the entry (for diagnostics) but
                                 // flag the volume unfit for direct extract.
                                 self.entries.push(entry);
@@ -1468,7 +1515,7 @@ impl VolumeMapper {
     /// repeats one salt in every volume, so it is one derivation per
     /// archive rather than per volume. RAR4 has no check to test, so it
     /// derives nothing at all.
-    fn entry_blocker(&self, e: &FileEntry) -> Option<MapBlocker> {
+    fn entry_blocker(&mut self, e: &FileEntry) -> Option<MapBlocker> {
         if e.method == Method::Compressed {
             return Some(MapBlocker::NotStore);
         }
@@ -1505,6 +1552,26 @@ impl VolumeMapper {
             // derives once per inner FILE, off the lock.
             return None;
         };
+        // Budgeted per volume by DISTINCT (salt, count), because this runs
+        // inside the parse loop under the routing lock and the salt is
+        // the poster's to choose. An honest set repeats one salt, so its
+        // first entry pays the one KDF (cached per password, salt and
+        // count) and every later entry hits it; a volume of back-to-back
+        // entries each carrying a FRESH salt at lg2 24 cost ~10 s apiece,
+        // up to `MAX_ENTRIES` of them (18 Nov 2026 sweep B048). Past the
+        // budget the entry takes the RAR4 route above: mappable, its
+        // verdict moved to the finish pass - which is where a check-less
+        // or malformed-check entry already goes, and which publishes
+        // nothing without the whole-file checksum. The veto is KEPT for
+        // the budgeted salts, so an honest single-salt set under a wrong
+        // password still answers `BadPassword` on its first entry.
+        let tuple = (c.salt, c.lg2_count);
+        if !self.kdf_tuples.contains(&tuple) {
+            if self.kdf_tuples.len() >= MAPPER_KDF_BUDGET {
+                return None;
+            }
+            self.kdf_tuples.push(tuple);
+        }
         let Some(keys) = crypt.derive(pw) else {
             return Some(MapBlocker::Corrupt("hostile KDF count"));
         };
@@ -1669,6 +1736,8 @@ enum BlockResult {
     File {
         entry: FileEntry,
         next: u64,
+        /// A RAR5 file-copy or hard-link entry ([`MapBlocker::LinkEntry`]).
+        link: bool,
     },
 }
 
@@ -1950,10 +2019,13 @@ fn parse_v5_body(hdr: &[u8], base: u64, envelope: u64) -> BlockResult {
 
             // Extra area: scan records for file-encryption (type 0x01)
             // and the file-hash record (type 0x02), lifting decryption
-            // parameters and any stored integrity digest.
+            // parameters and any stored integrity digest, and for the
+            // redirection record (type 0x05) whose type says the entry
+            // is a file copy or hard link of another member.
             let mut encrypted = false;
             let mut crypt = None;
             let mut hash = None;
+            let mut link = false;
             if extra_size > 0 {
                 // Both sizes are attacker-declared u64 vints, so they are
                 // widened rather than cast: `as usize` TRUNCATES on a
@@ -1995,6 +2067,12 @@ fn parse_v5_body(hdr: &[u8], base: u64, envelope: u64) -> BlockResult {
                         if let Some((htype, hn)) = vint(body) {
                             hash = Some((htype, body[hn..].to_vec()));
                         }
+                    } else if rec_type == 0x05 && body_ok {
+                        // FHEXTRA_REDIR: redirection type vint first.
+                        let body = &hdr[rec_start + tn..rec_start + rec_size];
+                        if let Some((rtype, _)) = vint(body) {
+                            link |= rar5_redirect_copies_a_member(rtype);
+                        }
                     }
                     // A hostile rec_size near 2^64 wrapped this addition
                     // (release profile: no overflow checks) and mapped q
@@ -2030,6 +2108,7 @@ fn parse_v5_body(hdr: &[u8], base: u64, envelope: u64) -> BlockResult {
                     data_len: data_size,
                 },
                 next,
+                link,
             }
         }
         _ => BlockResult::Skip {
@@ -2417,9 +2496,38 @@ fn parse_block_v4_at(h: &[u8], base: u64, hdr_span: Option<u64>) -> BlockResult 
                 },
                 // Full 64-bit data length, not the low-32 `add_size`.
                 next: data_end,
+                // RAR4 has no file-copy or hard-link entry (`-oi` and
+                // `-oh` are RAR5 features).
+                link: false,
             }
         }
         0x7b => BlockResult::End,
+        // A RAR 3.x service block (`NEWSUB_HEAD`: the "RR" recovery
+        // record, "CMT", "ACL", "STM" streams) shares the file header's
+        // layout, `LHD_LARGE` high halves included, and unrar advances
+        // past it by the full 64-bit pack size exactly as for a file. A
+        // >4 GiB recovery record skipped by the low 32 bits alone left
+        // the cursor inside its data area, and the walk then desynced
+        // on the next "header" (30 Nov 2026 sweep, item 30).
+        0x7a if flags & 0x0100 != 0 => {
+            // high_pack sits where the file arm reads it: after the
+            // 7+4 intro, unp 4, host 1, crc 4, time 4, unp_ver 1,
+            // method 1, name_size 2, attr 4.
+            const HIGH_PACK_AT: usize = 32;
+            if hsize < HIGH_PACK_AT + 8 {
+                return BlockResult::Corrupt("v4 service header too short for its high fields");
+            }
+            let data_len = add_size | (rd_u32(&a[HIGH_PACK_AT..]) as u64) << 32;
+            let Some(next) = end_of(data_len) else {
+                return BlockResult::Corrupt("v4 data area runs past the end of addressable space");
+            };
+            BlockResult::Skip {
+                next,
+                volume_number: None,
+                volume_number_len: 0,
+                recovery_record: false,
+            }
+        }
         _ => BlockResult::Skip {
             next,
             volume_number: None,
@@ -2814,8 +2922,25 @@ impl ArchiveMap {
         //    a volume naming the same file twice is malformed, so that
         //    name simply does not link (never a guess).
         let mut links: Vec<(usize, usize, usize, usize, u64)> = Vec::new();
+        // Name multiplicity per volume, built ONCE per resolve: (count,
+        // first entry index) over the non-dir entries. The link test
+        // below asked each split_after entry to re-count its name over
+        // both volumes, which is O(n^2) per adjacent pair in a flag the
+        // poster sets freely - 100,000 crafted split_after headers made
+        // one resolve ~10^10 name comparisons under the routing lock
+        // (18 Nov 2026 sweep B051). Same answer, one pass per volume.
+        let index: Vec<HashMap<&str, (u32, usize)>> = vols
+            .iter()
+            .map(|(_, m)| name_multiplicity(&m.entries))
+            .collect();
         for i in 0..vols.len().saturating_sub(1) {
-            if vols[i + 1].0 != vols[i].0 + 1 {
+            // Checked: the index is the RAR5 header's volume-number vint
+            // when every slot is numbered, so it can be u64::MAX, and two
+            // volumes both declaring it sort adjacent. Nothing follows
+            // u64::MAX, so that pair is not adjacent (20 Nov 2026 sweep
+            // wire-parsers-3: a plain `+ 1` panicked under the routing
+            // lock wherever overflow checks are on).
+            if vols[i].0.checked_add(1) != Some(vols[i + 1].0) {
                 continue; // not adjacent volumes - no chain across a gap
             }
             let (ma, mb) = (vols[i].1, vols[i + 1].1);
@@ -2823,31 +2948,13 @@ impl ArchiveMap {
                 if ea.is_dir || !ea.split_after {
                     continue;
                 }
-                let once_a = ma
-                    .entries
-                    .iter()
-                    .filter(|x| !x.is_dir && x.name == ea.name)
-                    .count();
-                if once_a != 1 {
+                if index[i].get(ea.name.as_str()).map(|&(n, _)| n) != Some(1) {
                     continue;
                 }
-                let Some((eb_i, eb)) = mb
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .find(|(_, x)| !x.is_dir && x.name == ea.name)
-                else {
+                let Some(&(once_b, eb_i)) = index[i + 1].get(ea.name.as_str()) else {
                     continue;
                 };
-                if !eb.split_before {
-                    continue;
-                }
-                let once_b = mb
-                    .entries
-                    .iter()
-                    .filter(|x| !x.is_dir && x.name == ea.name)
-                    .count();
-                if once_b != 1 {
+                if !mb.entries[eb_i].split_before || once_b != 1 {
                     continue;
                 }
                 links.push((i, ea_i, i + 1, eb_i, ea.data_len));
@@ -2896,6 +3003,29 @@ impl ArchiveMap {
             }
             if !changed {
                 break;
+            }
+        }
+
+        // 4. Every derived base must leave room for its own piece (EE-05).
+        //    The forward step checks the ADD that produced a base but not
+        //    the piece that then sits on it, so a header claiming a
+        //    near-`u64::MAX` piece put the next piece's base where
+        //    `base + piece_off` wrapped in the router (overwriting the
+        //    file's head in release) and `at += len` wrapped in the
+        //    settle tiling check, back onto `total`, so a truncated file
+        //    read as tiled. A plaintext store piece is plain bytes of the
+        //    file, so it must also end inside it; a compressed or
+        //    encrypted one is measured in packed bytes and has only the
+        //    overflow to answer for. Either failure is a header set that
+        //    cannot all be true - the same verdict a disagreement gets.
+        for (&(pos, ei), &b) in &bases {
+            let e = &vols[pos].1.entries[ei];
+            let fits = match b.checked_add(e.data_len) {
+                None => false,
+                Some(end) => !plain_store_piece(e) || end <= e.unpacked_size,
+            };
+            if !fits {
+                contradiction = true;
             }
         }
         ArchiveMap {
@@ -3347,6 +3477,18 @@ fn arith_base(n: u64, d: u64, head_len: u64) -> Option<u64> {
     n.checked_mul(d)?.checked_sub(s)
 }
 
+/// A piece whose stored bytes ARE the file's bytes one for one: store,
+/// no cipher, a declared size to measure against. Its extent in the
+/// file is `[base, base + data_len)`, so that range must lie inside
+/// `unpacked_size`.
+fn plain_store_piece(e: &FileEntry) -> bool {
+    matches!(e.method, Method::Store)
+        && !e.encrypted
+        && e.crypt.is_none()
+        && !e.size_unknown
+        && !e.is_dir
+}
+
 /// May this piece's base be derived from `unpacked_size - data_len`?
 ///
 /// Only for a plain stored, unencrypted member. For a COMPRESSED entry
@@ -3363,6 +3505,23 @@ fn tail_anchorable(e: &FileEntry) -> bool {
         && !e.size_unknown
         && !e.is_dir
         && e.data_len <= e.unpacked_size
+}
+
+/// How many non-dir entries carry each name, and the first one's index.
+/// [`ArchiveMap::resolve_indexed`]'s link pass links a name only when it
+/// appears exactly once on each side of a volume pair.
+fn name_multiplicity(entries: &[FileEntry]) -> HashMap<&str, (u32, usize)> {
+    let mut index: HashMap<&str, (u32, usize)> = HashMap::with_capacity(entries.len());
+    for (ei, e) in entries.iter().enumerate() {
+        if e.is_dir {
+            continue;
+        }
+        index
+            .entry(e.name.as_str())
+            .and_modify(|(n, _)| *n = n.saturating_add(1))
+            .or_insert((1, ei));
+    }
+    index
 }
 
 /// Outcome of [`ArchiveMap::resolve_arithmetic`].

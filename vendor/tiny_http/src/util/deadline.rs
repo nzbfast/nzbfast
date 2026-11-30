@@ -44,7 +44,17 @@ fn too_slow(moved: u64, spent: Duration, grace: Duration, min_rate: u64) -> bool
 /// unauthenticated one - `EqualReader`'s drop-drain, all from one place.
 pub struct DeadlineReader<R> {
     inner: R,
-    started: Instant,
+    /// When the handler first asked for a byte - not when the request was
+    /// parsed. Only the `hard` cap reads it.
+    first_read: Option<Instant>,
+    /// Time spent blocked inside the inner read, which is what the rate floor
+    /// is measured over (as [`DeadlineWriter`] does). A request waiting in the
+    /// worker queue, a client held behind `Expect: 100-continue` until the
+    /// handler asks, or a handler parked between reads did nothing slow, and
+    /// wall time from parse used to charge all of it to the client (18 Nov 2026
+    /// sweep B104). A drip still accrues: each dribbled byte is one blocking
+    /// read of up to `SO_RCVTIMEO`.
+    blocked: Duration,
     read: u64,
     grace: Duration,
     min_rate: u64,
@@ -55,7 +65,8 @@ impl<R: Read> DeadlineReader<R> {
     pub fn new(inner: R, grace: Duration, min_rate: u64, hard: Duration) -> Self {
         DeadlineReader {
             inner,
-            started: Instant::now(),
+            first_read: None,
+            blocked: Duration::from_secs(0),
             read: 0,
             grace,
             min_rate,
@@ -68,14 +79,17 @@ impl<R: Read> Read for DeadlineReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
         // Checked BEFORE the read, so the bound is the deadline plus at most
         // one socket read timeout rather than being open-ended.
-        let elapsed = self.started.elapsed();
-        if elapsed > self.hard {
+        let first = *self.first_read.get_or_insert_with(Instant::now);
+        if first.elapsed() > self.hard {
             return Err(timed_out("request body exceeded the total time allowed"));
         }
-        if too_slow(self.read, elapsed, self.grace, self.min_rate) {
+        if too_slow(self.read, self.blocked, self.grace, self.min_rate) {
             return Err(timed_out("request body below the minimum sustained rate"));
         }
-        let n = self.inner.read(buf)?;
+        let at = Instant::now();
+        let result = self.inner.read(buf);
+        self.blocked += at.elapsed();
+        let n = result?;
         self.read += n as u64;
         Ok(n)
     }
@@ -221,6 +235,49 @@ mod tests {
         let mut got = Vec::new();
         r.read_to_end(&mut got).unwrap();
         assert_eq!(got, b"hello");
+    }
+
+    /// B104: time the server spends before it reads (the worker queue, a
+    /// body-budget park, a client held behind 100-continue) is not the
+    /// client's slowness. Wall time past grace with nothing read yet used to
+    /// fail the very first read.
+    #[test]
+    fn server_side_waiting_before_the_read_is_not_charged_to_the_client() {
+        let mut r = DeadlineReader::new(
+            Cursor::new(vec![7u8; 64 * 1024]),
+            Duration::from_millis(50),
+            8 * 1024,
+            Duration::from_secs(3600),
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        let mut got = Vec::new();
+        r.read_to_end(&mut got).expect("a prompt body after a server wait");
+        assert_eq!(got.len(), 64 * 1024);
+    }
+
+    /// B104 control: a peer that genuinely drips is still refused, because
+    /// the time it keeps a read blocked is what the floor is measured over.
+    #[test]
+    fn a_drip_inside_the_read_is_still_too_slow() {
+        struct Drip;
+        impl Read for Drip {
+            fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
+                std::thread::sleep(Duration::from_millis(30));
+                buf[0] = 1;
+                Ok(1)
+            }
+        }
+        let mut r = DeadlineReader::new(
+            Drip,
+            Duration::from_millis(50),
+            8 * 1024,
+            Duration::from_secs(3600),
+        );
+        let mut buf = [0u8; 16];
+        let err = (0..20)
+            .find_map(|_| r.read(&mut buf).err())
+            .expect("the drip must be refused within a few reads");
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
     }
 
     #[test]

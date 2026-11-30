@@ -518,9 +518,9 @@ impl Shared {
     /// window holding at least [`RACE_BURST`] dups+hedges - the endgame
     /// of a healthy job issues a handful and must not mark the graph.
     pub(super) fn note_race_burst(&self) {
-        let Some(live) = &self.live else {
+        if self.live.is_none() {
             return;
-        };
+        }
         let total = self.dups_issued.load(Ordering::Relaxed)
             + self.hedges_issued.load(Ordering::Relaxed)
             + self.ttfb_hedges_issued.load(Ordering::Relaxed);
@@ -540,6 +540,17 @@ impl Shared {
         if now.saturating_sub(opened) < BURST_WINDOW_MS {
             return;
         }
+        self.close_race_window(opened, now);
+    }
+
+    /// [`super::livestats::LiveStats::close_missing_window`]'s racing
+    /// twin, B016's reasoning and all. Dups concentrate at the END of a
+    /// job, so the trailing window nothing follows was the common case
+    /// here, not an edge.
+    fn close_race_window(&self, opened: u64, now: u64) {
+        let Some(live) = &self.live else {
+            return;
+        };
         if self
             .race_note_at
             .compare_exchange(opened, now, Ordering::Relaxed, Ordering::Relaxed)
@@ -547,16 +558,31 @@ impl Shared {
         {
             return;
         }
+        let total = self.dups_issued.load(Ordering::Relaxed)
+            + self.hedges_issued.load(Ordering::Relaxed)
+            + self.ttfb_hedges_issued.load(Ordering::Relaxed);
         let since = total.saturating_sub(self.races_at_note.swap(total, Ordering::Relaxed));
         if since >= RACE_BURST {
-            live.note_run(
+            let secs = super::livestats::burst_span_secs(opened, now);
+            live.note_run_at(
                 "racing",
                 format!(
-                    "{since} duplicate fetches issued in the last {} seconds - \
-                     racing slow articles so the job can finish",
-                    BURST_WINDOW_MS / 1000
+                    "{since} duplicate fetches issued in the {secs} seconds from here - \
+                     racing slow articles so the job can finish"
                 ),
+                opened,
             );
+        }
+    }
+
+    /// Judge both open burst windows now: the run has drained (B016).
+    pub(super) fn flush_bursts(&self) {
+        let opened = self.race_note_at.load(Ordering::Relaxed);
+        if opened != 0 {
+            self.close_race_window(opened, now_ms());
+        }
+        if let Some(l) = &self.live {
+            l.flush_bursts();
         }
     }
 

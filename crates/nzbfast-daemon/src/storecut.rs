@@ -94,6 +94,16 @@ thread_local! {
     static EARLY_RENAME_GAP: RefCell<Option<Box<dyn FnOnce(&Daemon)>>> = const {
         RefCell::new(None)
     };
+    /// One-shot callback for the failed-payload removal window; see
+    /// [`on_drop_failed_gap`].
+    static DROP_FAILED_GAP: RefCell<Option<Box<dyn FnOnce(&Daemon)>>> = const {
+        RefCell::new(None)
+    };
+    /// One-shot callback for the history Undo's republish window; see
+    /// [`on_hist_undo_gap`].
+    static HIST_UNDO_GAP: RefCell<Option<Box<dyn FnOnce(&Daemon)>>> = const {
+        RefCell::new(None)
+    };
 }
 
 /// Let `writes` further durable store writes land on this thread, then
@@ -122,6 +132,8 @@ pub fn disarm() {
     RETRY_GAP.with(|g| *g.borrow_mut() = None);
     PROMOTE_GAP.with(|g| *g.borrow_mut() = None);
     EARLY_RENAME_GAP.with(|g| *g.borrow_mut() = None);
+    DROP_FAILED_GAP.with(|g| *g.borrow_mut() = None);
+    HIST_UNDO_GAP.with(|g| *g.borrow_mut() = None);
 }
 
 /// Called by the durable-write seams themselves. `true` means this write
@@ -253,6 +265,46 @@ pub fn on_early_rename_gap(f: impl FnOnce(&Daemon) + 'static) {
 /// The `early_publish_one` side of [`on_early_rename_gap`].
 pub fn early_rename_gap(d: &Daemon) {
     let f = EARLY_RENAME_GAP.with(|g| g.borrow_mut().take());
+    if let Some(f) = f {
+        f(d);
+    }
+}
+
+/// Run `f` the next time `drop_failed_payload_now` has decided the
+/// failed job's folder is its to remove and not yet removed it. One
+/// shot, like [`on_park_gap`].
+///
+/// A race and not a kill, for the reason [`on_park_gap`] gives: a
+/// `job.failed` subscriber (a webhook's retry, a same-name re-add) can
+/// claim the folder in exactly that window, and the test runs that
+/// claim itself rather than hoping a background thread lands there
+/// (Gemini 4 sweep 10 Nov 2026, DT-01).
+pub fn on_drop_failed_gap(f: impl FnOnce(&Daemon) + 'static) {
+    DROP_FAILED_GAP.with(|g| *g.borrow_mut() = Some(Box::new(f)));
+}
+
+/// The `drop_failed_payload_now` side of [`on_drop_failed_gap`].
+pub fn drop_failed_gap(d: &Daemon) {
+    let f = DROP_FAILED_GAP.with(|g| g.borrow_mut().take());
+    if let Some(f) = f {
+        f(d);
+    }
+}
+
+/// Run `f` the next time `spend_hist_undo` has put its rows back into
+/// history and not yet written them to the store. One shot, like
+/// [`on_park_gap`].
+///
+/// A race and not a kill: a delete of a just-restored row (a second
+/// click, an *arr cleanup) can finish in exactly that window, and the
+/// republish must then leave its tombstone last (30 Nov 2026 sweep).
+pub fn on_hist_undo_gap(f: impl FnOnce(&Daemon) + 'static) {
+    HIST_UNDO_GAP.with(|g| *g.borrow_mut() = Some(Box::new(f)));
+}
+
+/// The `spend_hist_undo` side of [`on_hist_undo_gap`].
+pub fn hist_undo_gap(d: &Daemon) {
+    let f = HIST_UNDO_GAP.with(|g| g.borrow_mut().take());
     if let Some(f) = f {
         f(d);
     }

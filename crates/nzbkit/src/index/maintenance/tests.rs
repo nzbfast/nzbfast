@@ -66,9 +66,11 @@ fn prune_size_sweeps_orphans_once_then_only_when_it_deleted() {
     assert_eq!(ix.prune_size(1, 5_000).unwrap(), 0);
     assert_eq!(orphans(), 2, "a no-op prune no longer walks `files`");
 
-    // A prune that deletes re-arms the sweep, and it clears the
-    // rows it just orphaned along with the ones it skipped: nothing
-    // a recycled id could adopt survives the commit.
+    // A prune that deletes takes the rows it would have orphaned with
+    // it, in the same chunk transaction: nothing a recycled id could
+    // adopt survives the commit. It no longer re-walks all of `files`
+    // to do so (B054, bug sweep 18 Nov 2026), so the planted orphan it
+    // did not create is still the stamped sweep's business, and stays.
     ix.db
         .execute(
             "INSERT INTO releases(id, stem, poster, grp, total_bytes)
@@ -78,7 +80,11 @@ fn prune_size_sweeps_orphans_once_then_only_when_it_deleted() {
         .unwrap();
     orphan(903);
     assert_eq!(ix.prune_size(1, 5_000).unwrap(), 1, "oversize pruned");
-    assert_eq!(orphans(), 0, "the deleting prune swept");
+    assert_eq!(
+        orphans(),
+        2,
+        "903's children left with it; 902 is not its own"
+    );
 
     // Crash recovery: an index whose sweep never got to stamp (the
     // stamp is written in the sweep's own transaction, so this is
@@ -90,6 +96,71 @@ fn prune_size_sweeps_orphans_once_then_only_when_it_deleted() {
     orphan(904);
     assert_eq!(ix.prune_size(1, 5_000).unwrap(), 0);
     assert_eq!(orphans(), 0, "an unstamped index sweeps unconditionally");
+    teardown(&dir, ix);
+}
+
+/// `prune_size` is bounded in time, like the reapers it now shares a
+/// delete with. It used to remove every out-of-bounds release in ONE
+/// statement in one transaction: setting a size gate on a large index
+/// held the write lock for minutes (bug sweep 18 Nov 2026, B054). A
+/// spent budget still buys one chunk, the remainder waits for the next
+/// call, and no files or pre_corr orphan is left at any point.
+#[test]
+fn prune_size_is_chunked_and_resumes_where_its_budget_ran_out() {
+    let dir = std::env::temp_dir().join(format!("nzbfast-index-prunesz-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ix = Index::open(&dir.join("index.db")).unwrap();
+    const N: i64 = 500;
+    {
+        let tx = ix.db.unchecked_transaction().unwrap();
+        for id in 1..=N {
+            tx.execute(
+                "INSERT INTO releases(id, stem, poster, grp, total_bytes)
+                 VALUES(?1, ?2, 'p', 'g', 9000)",
+                rusqlite::params![id, format!("Huge.{id}")],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO files(release_id, filename, total_parts) VALUES(?1, 'a.rar', 1)",
+                [id],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let left = |ix: &Index| -> i64 {
+        ix.db
+            .query_row("SELECT COUNT(*) FROM releases", [], |r| r.get(0))
+            .unwrap()
+    };
+    let orphaned = |ix: &Index| -> i64 {
+        ix.db
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE release_id NOT IN (SELECT id FROM releases)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let spent = std::time::Instant::now();
+    let first = ix.prune_size_until(0, 5_000, spent).unwrap();
+    assert!(
+        first > 0 && (first as i64) < N,
+        "a spent budget buys exactly the first chunk, got {first}"
+    );
+    assert_eq!(left(&ix), N - first as i64);
+    assert_eq!(orphaned(&ix), 0);
+    let mut total = first;
+    for _ in 0..N {
+        if left(&ix) == 0 {
+            break;
+        }
+        total += ix.prune_size_until(0, 5_000, spent).unwrap();
+        assert_eq!(orphaned(&ix), 0);
+    }
+    assert_eq!(total as i64, N, "every row pruned, a chunk per call");
+    assert_eq!(left(&ix), 0);
     teardown(&dir, ix);
 }
 
@@ -245,6 +316,23 @@ fn par_hashes_remember_first_and_recognise_reposts() {
         0
     );
     assert_eq!(ix.par_hash_lookup(&pairs(&["dd"])).unwrap(), None);
+
+    // Nor a name the claims layer could never apply: a path, or a
+    // hidden-file name. Filed, it would answer every future repost with
+    // a name `decide_name` refuses (19 Nov 2026 sweep N-IDX-04).
+    for bad in [
+        "Dir/Example.Movie.2019.1080p-GRP",
+        "Dir\\Example.Movie.2019.1080p-GRP",
+        ".Example.Movie.2019.1080p-GRP",
+    ] {
+        assert_eq!(
+            ix.par_hash_remember(&pairs(&["ee"]), bad, "", 400, weak)
+                .unwrap(),
+            0,
+            "{bad}"
+        );
+    }
+    assert_eq!(ix.par_hash_lookup(&pairs(&["ee"])).unwrap(), None);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

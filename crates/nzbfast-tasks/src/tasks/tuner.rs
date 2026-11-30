@@ -1155,6 +1155,13 @@ pub fn spawn_auto_connections(daemon: &Arc<Daemon>, config: &std::path::Path) {
             let Some(_permit) = crate::daemon::LadderPermit::try_take(&d) else {
                 continue;
             };
+            // The cancel flag is per LADDER, and the permit is what makes
+            // this the only one: a Cancel that stopped an earlier manual
+            // test (or was pressed with nothing running) left it raised,
+            // and every background probe after it stopped at rung 0 and
+            // backed off six hours, until a restart (Gemini 4 sweep
+            // 10 Nov 2026, DT-22). The manual path clears it the same way.
+            d.ladder_cancel.store(false, Ordering::Release);
             // Last look before up to four minutes of real provider
             // traffic on a runtime this run may be about to lose. A
             // ladder that outlives its own daemon is billed to the
@@ -1189,6 +1196,10 @@ pub fn spawn_auto_connections(daemon: &Arc<Daemon>, config: &std::path::Path) {
                 srv.connections,
             );
             info!(target: "tune", "probing {} connection ladder (queue idle)", srv.host);
+            // The settled rungs' bytes, OUTSIDE the timeout: a timed-out
+            // or failed ladder drops its own step list with its future,
+            // and the bytes those rungs moved went unbilled (DT-23).
+            let billed = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let res = rt.block_on(async {
                 tokio::time::timeout(
                     std::time::Duration::from_secs(240),
@@ -1198,7 +1209,9 @@ pub fn spawn_auto_connections(daemon: &Arc<Daemon>, config: &std::path::Path) {
                     nzbkit::sysbench::conn_ladder(&srv, ids.clone(), cap, ceiling, 5, {
                         let dd = d.clone();
                         let host = srv.host.clone();
+                        let billed = billed.clone();
                         move |phase, at, steps| {
+                            billed.store(steps.iter().map(|s| s.bytes).sum(), Ordering::Relaxed);
                             *dd.ladder_live.lock_ok() = Some(crate::daemon::LadderLive {
                                 host: host.clone(),
                                 phase: phase.into(),
@@ -1246,8 +1259,14 @@ pub fn spawn_auto_connections(daemon: &Arc<Daemon>, config: &std::path::Path) {
                     steps,
                 ),
                 Ok(Ok(_)) => {}
-                Ok(Err(e)) => info!(target: "tune", "{} ladder failed: {e}", srv.host),
-                Err(_) => info!(target: "tune", "{} ladder timed out", srv.host),
+                Ok(Err(e)) => {
+                    d.add_usage(&[(srv.account_key(), billed.load(Ordering::Relaxed))]);
+                    info!(target: "tune", "{} ladder failed: {e}", srv.host);
+                }
+                Err(_) => {
+                    d.add_usage(&[(srv.account_key(), billed.load(Ordering::Relaxed))]);
+                    info!(target: "tune", "{} ladder timed out", srv.host);
+                }
             }
         }
     });

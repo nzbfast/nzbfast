@@ -726,13 +726,15 @@ arka planda doğrulanır ve gerçek indirme onu ilk açtığında başlar.</li>
 </ul>
 <div class="note"><b>Oynatıcı notu</b>VLC, IINA, mpv ve Infuse'un hepsi
 <code>/stream</code> URL'lerini açar. Başka bir makineden kontrol etmek için <code>localhost</code> yerine
-makinenin LAN adresini kullan.</div>
+makinenin LAN adresini kullan.
+Bir pano oturum açma ayarlıyken elle yazılan çıplak bir adres açılmaz: oynatıcıya uygulamanın verdiği çalma listesini ya da işaretçi dosyasını ver; işin belirtecini o taşır.</div>
 <div class="note"><b>Kimlik doğrulama notu</b>Bir API anahtarı ayarlıyken,
 <code>/stream/&lt;id&gt;</code> üzerinden park edilmiş bir kitaplık girişini açmak iş
 başına bir belirteç (<code>?t=…</code>) gerektirir - oynatıcılar API anahtarı gönderemez,
 bu yüzden <code>/m3u</code> devri ve <code>.strm</code> işaretçisi onu senin için gömer;
 onu üretmek (<code>/m3u</code>) anahtarı gerektirir. Zaten etkin bir indirmenin düz bayt
-sunumu açık kalır ve anahtarsız kurulumlar eskisi gibi davranır.</div>
+sunumu açık kalır ve anahtarsız kurulumlar eskisi gibi davranır.
+Bir pano oturum açma ayarlıyken açık değildir: her <code>/stream</code> isteği anahtarı, işin belirtecini ya da oturum açmış bir tarayıcıyı gerektirir. Yukarıdaki devirler, şu anda inen işin çalma listesi de dahil, belirteci zaten taşır, bu yüzden oynatıcılar çalışmaya devam eder.</div>
 
 <p><b>Bir klasörü çok sonra denetlemek.</b> Her indirme, aldığı her dosya için bir
 sağlama toplamı kanıtlar ve bu toplamları taşıyan <code>.par2</code> dosyaları iş
@@ -761,7 +763,7 @@ bir sunucuyu havuza alıp havuzdan çıkarma. Her sunucuda şunlar bulunur:</p>
 <div class="tblwrap"><table>
 <tr><th>Alan</th><th>Notlar</th></tr>
 <tr><td>Adres / port</td><td>SSL portu <b>563</b>'ü kullan. TLS ölçülebilir hiçbir maliyet getirmez - nzbfast her zaman şifreler.</td></tr>
-<tr><td>Kullanıcı adı / parola</td><td><code>config.local.json</code> içinde yerel olarak saklanır, tarayıcıya asla geri gösterilmez. Düzenlemede parolayı boş bırakmak saklananı korur. Parolalar diskte <a href="#passwords">şifrelenmez, gizlenir</a>.</td></tr>
+<tr><td>Kullanıcı adı / parola</td><td><code>config.local.json</code> içinde yerel olarak saklanır, tarayıcıya asla geri gösterilmez. Düzenlemede parolayı boş bırakmak saklananı korur, sunucu adresini veya portu değiştirmedikçe: değiştirirsen korunmaz ve yeniden yazarsın. Parolalar diskte <a href="#passwords">şifrelenmez, gizlenir</a>.</td></tr>
 <tr><td>Bağlantılar</td><td>Sunucu başına eşzamanlı bağlantı. Yükseği tahmin etmek yerine her sağlayıcının en uygun noktasını bulmak için <b>Bağlantı ayarı</b>'nı (<a href="#performance">§14</a>) kullan.</td></tr>
 <tr><td>Düzey (katman)</td><td>0 = birincil; daha yüksek düzeyler yalnızca her alt düzeyin kaçırdığı makaleler için istenen dolum sunucularıdır. Sınırsız hesapları 0'a, blok hesaplarını 1+'a koy.</td></tr>
 <tr><td>Blok boyutu (GB)</td><td>Blok (GB başına ücret) hesaplar için: nzbfast ömür boyu kullanımı buna karşı izler ve bittiğinde sunucuyu kullanmayı bırakır (%85'te uyarı).</td></tr>
@@ -1007,7 +1009,7 @@ onlara da sorabilir. Özelliğin ne yaptığı ve onunla nasıl arandığı
 <tr><th>Alan</th><th>Ne yapar</th></tr>
 <tr><td>Ad</td><td>Kendi seçtiğin bir etiket ve günün sayaçlarıyla sınırlarının altında tutulduğu kimlik. Bir satırı yeniden adlandırmak yeni bir satır başlatır, o yüzden anahtarı yeniden gir.</td></tr>
 <tr><td>API adresi</td><td>Sitenin API adresi. Sıradan web adresi yeter; bir Prowlarr ya da NZBHydra2 satırı şuna benzer: <code>http://host:9696/1/api</code>.</td></tr>
-<tr><td>API anahtarı</td><td>O sitedeki hesap sayfandan. Bu makinede kalır, yalnızca ait olduğu siteye gönderilir, bir daha gösterilmez ve günlüğe hiç yazılmaz. Boş bırakmak kayıtlı olanı korur.</td></tr>
+<tr><td>API anahtarı</td><td>O sitedeki hesap sayfandan. Bu makinede kalır, yalnızca ait olduğu siteye gönderilir, bir daha gösterilmez ve günlüğe hiç yazılmaz. Boş bırakmak, adres aynı sitede kaldığı sürece kayıtlı olanı korur; başka bir siteye taşırsan anahtarı yeniden yaz.</td></tr>
 <tr><td>Günlük arama</td><td>Bu hesabın günde kaç arama harcayabileceği. 0 = sınırsız, ve varsayılan.</td></tr>
 <tr><td>Günlük indirme</td><td>Günde kaç alma harcayabileceği. 0 = sınırsız. İki sayaç da UTC gece yarısında yeniden başlar.</td></tr>
 <tr><td>açık, Sına</td><td><b>açık</b>, bir satırı aranabilir yapan şeydir; bir hesabı kullanmadan tutmak için işareti kaldır. <b>Sına</b> siteye neyi desteklediğini sorar ve yanıtı, ya da hatayı, yerinde gösterir.</td></tr>

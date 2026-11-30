@@ -378,18 +378,35 @@ public sealed class SettingsViewModel : Observable
     /// </summary>
     public void Reload()
     {
+        var before = _settings;
         _loading = true;
         _settings = _core.GetSettings();
         _loading = false;
         Raise(string.Empty);
+        if (before != _settings)
+        {
+            Changed?.Invoke(before, _settings);
+        }
     }
+
+    /// <summary>
+    /// The settings moved: (before, after), raised for every write the core
+    /// kept and for a reload that read something different. A screen that copied
+    /// a default at startup follows the fields that CHANGED and leaves the rest -
+    /// which is what keeps a per-job choice made on that screen through an
+    /// unrelated settings edit.
+    /// </summary>
+    public event Action<ParfastSettings, ParfastSettings>? Changed;
 
     private void Reset()
     {
-        // A fresh session's settings ARE the defaults, by contract, so resetting
-        // is writing an untouched record and reading back what the core makes of
-        // it. No default is written here, which is the whole point of the core
-        // owning them. The queue's own fields are carried, as on every write:
+        // Resetting writes an untouched record and reads back what the core makes
+        // of it. That record is NOT empty: `new ParfastSettings()` serialises
+        // every initialiser in Contracts/Settings.cs (WhenWritingNull drops only
+        // nulls), so this writes the C# copy of the defaults, and is right only
+        // while that copy equals the core's `Default` (settings.rs). It did when
+        // the 18 Nov 2026 Mythos sweep compared them group by group (M62); the
+        // mac app's copy did not (M58). The queue's own fields are carried, as on every write:
         // resetting the Settings page must not disarm a "shut down when finished"
         // the user set on the Queue page.
         _core.SetSettings(WithQueueFieldsFromCore(new ParfastSettings()));
@@ -481,6 +498,7 @@ public sealed class SettingsViewModel : Observable
         // What the CORE holds, not what was asked for: a write it refused used
         // to stay in `_settings`, so every later edit re-sent the bad value and
         // failed with it (Gemini sweep H12).
+        var before = _settings;
         _settings = _core.SetSettings(next) ? next : _core.GetSettings();
 
         // One empty-name notification rather than a name per property: a
@@ -488,6 +506,11 @@ public sealed class SettingsViewModel : Observable
         // hand-maintained list of thirty names that goes stale the first time
         // somebody adds a setting.
         Raise(string.Empty);
+        if (before != _settings)
+        {
+            Changed?.Invoke(before, _settings);
+        }
+
         return true;
     }
 }

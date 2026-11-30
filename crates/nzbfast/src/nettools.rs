@@ -9,11 +9,21 @@ use std::path::Path;
 // bench-cpu - per-stage compute ceilings (network/compute/disk balance)
 // ---------------------------------------------------------------------------
 
-pub(crate) fn bench_cpu(mb: usize) {
+/// The payload size `bench-cpu --mb` asks for, or why it cannot be had
+/// (DT-30): the decode stage slices one 700 KiB article out of the
+/// payload, so `--mb 0` panicked there, and on a 32-bit build a large
+/// `--mb` wrapped the multiply into a small buffer.
+fn bench_cpu_bytes(mb: usize) -> anyhow::Result<usize> {
+    mb.checked_mul(1024 * 1024)
+        .filter(|&b| b >= 700 * 1024)
+        .ok_or_else(|| anyhow::anyhow!("--mb must be at least 1 and fit in memory (got {mb})"))
+}
+
+pub(crate) fn bench_cpu(mb: usize) -> anyhow::Result<()> {
     // cpu-workers-gate: bench-cpu measures this box's per-stage compute
     // ceiling, the same reason sysbench asks directly.
     let cores = std::thread::available_parallelism().map_or(8, |n| n.get());
-    let bytes = mb * 1024 * 1024;
+    let bytes = bench_cpu_bytes(mb)?;
     let payload: Vec<u8> = (0..bytes)
         .map(|i| (i as u8).wrapping_mul(31).wrapping_add((i >> 11) as u8))
         .collect();
@@ -135,6 +145,7 @@ pub(crate) fn bench_cpu(mb: usize) {
         recv_passes / one_memcpy
     );
     println!("compare: the network ceiling (soak) and disk ceiling (dd bs=16m)");
+    Ok(())
 }
 
 pub(crate) async fn sysbench_cmd(config: &Path, group: &str) -> Result<()> {
@@ -156,7 +167,6 @@ pub(crate) async fn sysbench_cmd(config: &Path, group: &str) -> Result<()> {
         disk,
         disk * 8.0
     );
-    let srv = &cfg.servers[0];
     // The probe group is the --group argument, never `ServerConfig.group`:
     // that field is a MIRROR LABEL (servers sharing it are backbone twins,
     // and the pool dedups 430s by it), freeform text from the dashboard and
@@ -313,11 +323,33 @@ pub(crate) async fn sysbench_cmd(config: &Path, group: &str) -> Result<()> {
     }
     println!("{}", v.advice);
 
-    if cfg.servers.len() >= 2 {
+    // ENABLED servers only, the daemon's own diversity rule
+    // (`diversity_pool` in nzbfast-api): a switched-off server is one the
+    // user said not to touch - a shared account in use elsewhere - and
+    // this leg opens sessions on it, OVER-samples it, STAT-sweeps it and
+    // times a body fetch from it. It used to take `servers[0]` and the
+    // whole list (18 Nov 2026 sweep B143).
+    let pool: Vec<_> = cfg.servers.iter().filter(|s| s.enabled).cloned().collect();
+    if pool.len() >= 2 {
         println!("\n== server diversity ==");
-        // Age-spanning sample from server 0.
+        // Unlike the network leg this one does not skip a metered server
+        // - comparing gaps is the point, and a block account is usually
+        // the fill - but it does fetch real bodies from it, so it says
+        // so rather than contradicting the skip line printed above.
+        let metered: Vec<&str> = pool
+            .iter()
+            .filter(|s| !s.may_spend_on_measurement())
+            .map(|s| s.host.as_str())
+            .collect();
+        if !metered.is_empty() {
+            println!(
+                "  includes {} (billed per byte; a few article bodies are fetched from each)",
+                metered.join(", ")
+            );
+        }
+        // Age-spanning sample from the first enabled server.
         use nzbkit::nntp::Connection;
-        let (mut conn, _) = Connection::connect(srv).await?;
+        let (mut conn, _) = Connection::connect(&pool[0]).await?;
         let g = conn.group(&grp).await?;
         let span = g.high.saturating_sub(g.low).max(1);
         let mut ids = Vec::new();
@@ -331,7 +363,7 @@ pub(crate) async fn sysbench_cmd(config: &Path, group: &str) -> Result<()> {
             }
         }
         conn.quit().await;
-        let rep = nzbkit::sysbench::diversity(&cfg.servers, &ids, &grp).await;
+        let rep = nzbkit::sysbench::diversity(&pool, &ids, &grp).await;
         for s in &rep.servers {
             println!(
                 "  {:<28} {:>5.0}% avail · {:>5.2} Gbps · {:.0} ms",
@@ -952,14 +984,73 @@ pub(crate) async fn run_fetch(
 // inspect (Phase 1a)
 // ---------------------------------------------------------------------------
 
-/// `nzbfast stream`: submit an NZB (file or URL) to the running daemon
-/// with stream=1 - Force priority + player-handoff links - then hand the
-/// .m3u to the OS default player. The download side is the daemon's; this
-/// is just the one-command front door for "watch it now".
-/// The multipart boundary the `addfile` submit uses. Named once: the
-/// body builder and the `Content-Type` header have to agree, and they
-/// are no longer in the same function.
-const STREAM_BOUNDARY: &str = "----nzbfaststream";
+/// The prefix of the multipart boundary the `addfile` submit uses.
+///
+/// It is only a PREFIX now. The whole boundary used to be this literal,
+/// so any .nzb could carry `--<boundary>` and the daemon's splitter -
+/// a plain substring search that merges every non-file part into the
+/// request's params - would take what followed as form fields: an NZB
+/// passed to `nzbfast stream` could set `script=`, `cat=`, `password=`
+/// on a request sent with the user's full key (bug sweep 20 Nov 2026,
+/// front-misc-1). [`mint_stream_boundary`] adds a random suffix per call
+/// and [`stream_multipart`] re-mints until the delimiter does not occur
+/// in the payload, the same rule nzbtray's `post_nzb` follows.
+const STREAM_BOUNDARY_PREFIX: &str = "----nzbfaststream";
+
+/// A fresh boundary: the prefix plus 24 hex digits from the OS CSPRNG.
+/// Unpredictability is not what makes it safe (the caller checks the
+/// payload and re-mints on a hit); it just makes a hit vanishingly rare.
+/// Hex keeps it free of CR/LF and inside the 70-character limit the
+/// daemon's `valid_boundary` enforces. Should the CSPRNG fail, the clock
+/// and a per-process counter still differ per call, and the payload
+/// check still holds.
+fn mint_stream_boundary() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut buf = [0u8; 12];
+    if getrandom::fill(&mut buf).is_err() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        buf[..8].copy_from_slice(&(nanos as u64 ^ seq.rotate_left(32)).to_le_bytes());
+        buf[8..].copy_from_slice(&std::process::id().to_le_bytes());
+    }
+    let mut out = String::from(STREAM_BOUNDARY_PREFIX);
+    for b in buf {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// The `addfile` body and the boundary it was built with. `mint` is
+/// asked again for as long as `--<boundary>` occurs in `payload`, so the
+/// file part can never be cut short or followed by a part of the
+/// payload's own choosing. The mint is a parameter so a test can hand
+/// it a colliding boundary first.
+fn stream_multipart(
+    fname: &str,
+    payload: &[u8],
+    mut mint: impl FnMut() -> String,
+) -> (Vec<u8>, String) {
+    let boundary = loop {
+        let candidate = mint();
+        let delim = format!("--{candidate}");
+        if !payload.windows(delim.len()).any(|w| w == delim.as_bytes()) {
+            break candidate;
+        }
+    };
+    let mut b = Vec::new();
+    b.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"name\"; filename=\"{fname}\"\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    b.extend_from_slice(payload);
+    b.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    (b, boundary)
+}
 
 /// Percent-encode everything that is not an unreserved character.
 fn urlenc(s: &str) -> String {
@@ -1207,7 +1298,7 @@ fn mime_filename(name: &str) -> String {
 /// Split out from the send - the shape [`player_argv`] already uses for
 /// the player spawn - so a test can read the exact target and assert the
 /// thing that is invisible at the call site.
-fn stream_request(base: &str, nzb: &str) -> Result<(String, Vec<u8>)> {
+fn stream_request(base: &str, nzb: &str) -> Result<(String, Vec<u8>, String)> {
     let lower = nzb.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
         return Ok((
@@ -1216,6 +1307,7 @@ fn stream_request(base: &str, nzb: &str) -> Result<(String, Vec<u8>)> {
                 urlenc(nzb)
             ),
             Vec::new(),
+            String::new(),
         ));
     }
     let bytes = std::fs::read(nzb).with_context(|| format!("reading {nzb}"))?;
@@ -1225,16 +1317,12 @@ fn stream_request(base: &str, nzb: &str) -> Result<(String, Vec<u8>)> {
             .unwrap_or_default()
             .to_string_lossy(),
     );
-    let mut b = Vec::new();
-    b.extend_from_slice(
-        format!(
-            "--{STREAM_BOUNDARY}\r\nContent-Disposition: form-data; name=\"name\"; filename=\"{fname}\"\r\n\r\n"
-        )
-        .as_bytes(),
-    );
-    b.extend_from_slice(&bytes);
-    b.extend_from_slice(format!("\r\n--{STREAM_BOUNDARY}--\r\n").as_bytes());
-    Ok((format!("{base}/api?mode=addfile&output=json&stream=1"), b))
+    let (b, boundary) = stream_multipart(&fname, &bytes, mint_stream_boundary);
+    Ok((
+        format!("{base}/api?mode=addfile&output=json&stream=1"),
+        b,
+        format!("multipart/form-data; boundary={boundary}"),
+    ))
 }
 
 /// The warning a plaintext submit to a NON-loopback daemon earns, if it
@@ -1287,7 +1375,7 @@ pub(crate) fn stream_cmd(
     no_open: bool,
 ) -> Result<()> {
     let base = daemon_base(host, port)?;
-    let (url, body) = stream_request(&base, nzb)?;
+    let (url, body, content_type) = stream_request(&base, nzb)?;
     if let Some(w) = plaintext_remote_warning(&base) {
         eprintln!("{w}");
     }
@@ -1307,10 +1395,7 @@ pub(crate) fn stream_cmd(
         }
         crate::netfetch::call_keeping_refusal(req)
     } else {
-        let mut req = agent.post(&url).header(
-            "Content-Type",
-            &format!("multipart/form-data; boundary={STREAM_BOUNDARY}"),
-        );
+        let mut req = agent.post(&url).header("Content-Type", &content_type);
         if let Some(k) = apikey {
             req = req.header("X-Api-Key", k);
         }
@@ -1373,7 +1458,8 @@ pub(crate) fn stream_cmd(
             // sandbox-seam-gate: `prog` is a &'static str picked by
             // #[cfg(target_os)] inside `player_argv` - open, explorer or
             // xdg-open - and the only varying part is the m3u URL, which
-            // `player_argv` already refuses when it carries a credential.
+            // `player_argv` already refuses when it carries a credential
+            // or is anything but a plain http(s) link (DT-27).
             // The child is the user's own media player: confining its reads
             // or its network would break the playback this command exists to
             // start.
@@ -1381,10 +1467,15 @@ pub(crate) fn stream_cmd(
                 Ok(st) if st.success() => println!("  handed to the default player"),
                 _ => println!("  (couldn't launch a player - open the link above manually)"),
             },
-            Err(param) => println!(
+            Err(PlayerRefusal::Credential(param)) => println!(
                 "  (not launching a player: that daemon's player link carries `{param}=`, and a \
                  child process's command line is readable by every other account on this \
                  machine. Open the link above yourself, or update the daemon.)"
+            ),
+            Err(PlayerRefusal::NotAWebLink) => println!(
+                "  (not launching a player: that daemon's player link is not a plain http(s) \
+                 address, and the system opener would run or open whatever it names. Open \
+                 the link above yourself if you trust it.)"
             ),
         }
     }
@@ -1421,6 +1512,35 @@ fn credential_param(url: &str) -> Option<&'static str> {
     })
 }
 
+/// Why [`player_argv`] would not spawn the player.
+#[derive(Debug, PartialEq, Eq)]
+enum PlayerRefusal {
+    /// The link carries this credential parameter.
+    Credential(&'static str),
+    /// The link is not a plain `http://` or `https://` address (DT-27).
+    NotAWebLink,
+}
+
+/// Is `u` a plain web address: `http://` or `https://` (any case), a
+/// non-empty host, and no whitespace, control character or backslash
+/// anywhere? The last two are what an opener would split on or read as
+/// a Windows path.
+fn is_plain_web_link(u: &str) -> bool {
+    let lower = u.get(..8).map(str::to_ascii_lowercase).unwrap_or_default();
+    let rest = if lower.starts_with("http://") {
+        &u[7..]
+    } else if lower.starts_with("https://") {
+        &u[8..]
+    } else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !host.is_empty()
+        && !u
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+}
+
 /// The exact command line [`stream_cmd`] hands the player, and the one
 /// rule about it: no credential is in it.
 ///
@@ -1445,9 +1565,18 @@ fn credential_param(url: &str) -> Option<&'static str> {
 /// already on the user's own command line before any child exists, and
 /// the day somebody adds one this path must not quietly become the leak
 /// that was just closed.
-fn player_argv(m3u: &str) -> std::result::Result<(&'static str, Vec<String>), &'static str> {
+fn player_argv(m3u: &str) -> std::result::Result<(&'static str, Vec<String>), PlayerRefusal> {
     if let Some(p) = credential_param(m3u) {
-        return Err(p);
+        return Err(PlayerRefusal::Credential(p));
+    }
+    // DT-27: the link is the daemon's answer, read from any `--host` and
+    // possibly over plaintext, and `open` / `explorer` / `xdg-open` act
+    // on whatever they are handed - a local path or app bundle, a UNC
+    // share (`\\host\share\x.exe`), a `file:` URL, or an argument that
+    // starts with `-` and is taken as an option. Only a plain web link is
+    // a player link.
+    if !is_plain_web_link(m3u) {
+        return Err(PlayerRefusal::NotAWebLink);
     }
     #[cfg(target_os = "macos")]
     let argv = ("open", vec![m3u.to_string()]);
@@ -1617,7 +1746,54 @@ mod player_handoff {
             (format!("http://h:6789/m3u/nzo_1?API_KEY={KEY}"), "api_key"),
             (format!("http://h:6789/m3u/nzo_1?nzbkey={KEY}"), "nzbkey"),
         ] {
-            assert_eq!(player_argv(&url), Err(want), "spawned a keyed link: {url}");
+            assert_eq!(
+                player_argv(&url),
+                Err(PlayerRefusal::Credential(want)),
+                "spawned a keyed link: {url}"
+            );
+        }
+    }
+
+    /// DT-30: `bench-cpu --mb 0` is an error, not a slice panic, and a
+    /// multiply that would wrap is refused.
+    #[test]
+    fn bench_cpu_refuses_a_size_it_cannot_slice() {
+        assert!(bench_cpu_bytes(0).is_err());
+        assert!(bench_cpu_bytes(usize::MAX).is_err());
+        assert_eq!(bench_cpu_bytes(1).unwrap(), 1024 * 1024);
+    }
+
+    /// DT-27: only a plain http(s) link reaches the system opener. The
+    /// link is a remote daemon's answer, and the opener acts on whatever
+    /// it is handed - an app, a local file, a UNC share, an option.
+    #[test]
+    fn the_player_argv_refuses_anything_but_a_web_link() {
+        for ok in [
+            "http://nas.local:6789/m3u/nzo_1?t=ab",
+            "HTTPS://nas.local/m3u/nzo_1",
+            "http://[::1]:6789/m3u/n",
+        ] {
+            assert!(player_argv(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "/Applications/Calculator.app",
+            "-a Terminal",
+            "file:///etc/passwd",
+            "\\\\attacker\\share\\payload.exe",
+            "smb://attacker/share",
+            "javascript:alert(1)",
+            "http://",
+            "http:///path",
+            "http://h/a b",
+            "http://h/a\nb",
+            "http://h\\share",
+            "",
+        ] {
+            assert_eq!(
+                player_argv(bad),
+                Err(PlayerRefusal::NotAWebLink),
+                "spawned a non-web link: {bad:?}"
+            );
         }
     }
 
@@ -1668,11 +1844,11 @@ mod stream_submit {
     #[test]
     fn no_submit_target_ever_carries_a_credential() {
         let base = "http://nas.local:6789";
-        let (url, body) = stream_request(base, "https://idx.example/get/abc.nzb").unwrap();
+        let (url, body, _) = stream_request(base, "https://idx.example/get/abc.nzb").unwrap();
         assert!(body.is_empty(), "an http(s) nzb is the GET shape");
         assert_eq!(credential_param(&url), None, "{url}");
         let (_scratch, f) = tmp_nzb("nocred", b"<nzb/>");
-        let (url, body) = stream_request(base, f.to_str().unwrap()).unwrap();
+        let (url, body, _) = stream_request(base, f.to_str().unwrap()).unwrap();
         assert!(!body.is_empty(), "a file nzb is the POST shape");
         assert_eq!(credential_param(&url), None, "{url}");
         // …and not merely absent from the query: nothing that looks like
@@ -1694,7 +1870,7 @@ mod stream_submit {
     /// `&` inside it cannot start a parameter of our own.
     #[test]
     fn the_submit_targets_are_the_two_api_shapes() {
-        let (url, _) = stream_request(
+        let (url, _, _) = stream_request(
             "https://nas.local:6789",
             "https://idx.example/g?id=1&apikey=SEKRIT",
         )
@@ -1709,7 +1885,7 @@ mod stream_submit {
         // whole to fetch it.
         assert_eq!(credential_param(&url), None);
         let (_scratch, f) = tmp_nzb("shape", b"<nzb/>");
-        let (url, _) = stream_request("http://127.0.0.1:6789", f.to_str().unwrap()).unwrap();
+        let (url, _, _) = stream_request("http://127.0.0.1:6789", f.to_str().unwrap()).unwrap();
         assert_eq!(
             url,
             "http://127.0.0.1:6789/api?mode=addfile&output=json&stream=1"
@@ -1745,7 +1921,11 @@ mod stream_submit {
         // And the header the real body builds from such a name is one
         // line carrying exactly its two quoted values.
         let (_scratch, f) = tmp_nzb("shape-guard.nzb", b"PAYLOAD");
-        let (_, body) = stream_request("http://h:6789", f.to_str().unwrap()).unwrap();
+        let (_, body, ctype) = stream_request("http://h:6789", f.to_str().unwrap()).unwrap();
+        let boundary = ctype
+            .strip_prefix("multipart/form-data; boundary=")
+            .unwrap()
+            .to_string();
         let whole = String::from_utf8_lossy(&body).to_string();
         let head = whole.split("\r\n\r\n").next().unwrap().to_string();
         assert_eq!(head.lines().count(), 2, "one header line only: {head:?}");
@@ -1754,9 +1934,9 @@ mod stream_submit {
             4,
             "two quoted values only: {head}"
         );
-        assert!(head.starts_with(&format!("--{STREAM_BOUNDARY}\r\nContent-Disposition:")));
+        assert!(head.starts_with(&format!("--{boundary}\r\nContent-Disposition:")));
         assert!(
-            body.ends_with(format!("\r\n--{STREAM_BOUNDARY}--\r\n").as_bytes()),
+            body.ends_with(format!("\r\n--{boundary}--\r\n").as_bytes()),
             "the body must still close the multipart"
         );
     }
@@ -1974,6 +2154,48 @@ mod stream_submit {
             daemon_base("https://[2001:db8::5]", 6789).is_ok(),
             "and that spelling round-trips through daemon_base"
         );
+    }
+
+    /// Bug sweep 20 Nov 2026, front-misc-1. The boundary used to be the
+    /// literal `----nzbfaststream`, so an NZB carrying `--<boundary>`
+    /// ended the file part early and appended a part of its own, which
+    /// the daemon merges into the params of a full-key request. Parsed
+    /// here with the daemon's own splitter, not a model of it.
+    #[test]
+    fn an_nzb_cannot_inject_form_fields_through_the_boundary() {
+        let mut hostile = b"<nzb></nzb>".to_vec();
+        hostile.extend_from_slice(
+            b"\r\n------nzbfaststream\r\nContent-Disposition: form-data; \
+              name=\"script\"\r\n\r\n/usr/bin/evil",
+        );
+        let (_scratch, f) = tmp_nzb("inject.nzb", &hostile);
+        let (_, body, ctype) = stream_request("http://h:6789", f.to_str().unwrap()).unwrap();
+        let boundary = nzbfast_daemon::httputil::multipart_boundary(&ctype).unwrap();
+        assert!(nzbfast_daemon::httputil::valid_boundary(&boundary));
+        let fields = nzbfast_daemon::httputil::multipart_fields(&body, &boundary);
+        assert!(fields.is_empty(), "payload injected fields: {fields:?}");
+        let (name, content) = nzbfast_daemon::httputil::multipart_file(&body, &boundary).unwrap();
+        assert_eq!(name, "inject.nzb");
+        assert_eq!(content, hostile, "the file part must arrive whole");
+        // Two calls do not share a boundary.
+        let (_, _, again) = stream_request("http://h:6789", f.to_str().unwrap()).unwrap();
+        assert_ne!(ctype, again);
+    }
+
+    /// A minted boundary that occurs in the payload is thrown away and
+    /// minted again, so even a payload that guessed it cannot split.
+    #[test]
+    fn a_boundary_found_in_the_payload_is_reminted() {
+        let payload =
+            b"<nzb/>\r\n--guessed\r\nContent-Disposition: form-data; name=\"cat\"\r\n\r\nx";
+        let mut offered = vec!["fresh".to_string(), "guessed".to_string()];
+        let (body, boundary) = stream_multipart("a.nzb", payload, || offered.pop().unwrap());
+        assert_eq!(boundary, "fresh");
+        assert!(
+            offered.is_empty(),
+            "the colliding boundary was asked for and refused"
+        );
+        assert!(nzbfast_daemon::httputil::multipart_fields(&body, &boundary).is_empty());
     }
 
     /// The guard comes back with the path because the file lives inside

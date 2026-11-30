@@ -24,6 +24,21 @@ fn minimal() -> Value {
     })
 }
 
+/// 18 Nov 2026 sweep F06: the cause a wrong manual password's note went
+/// over survives a restart, an ordinary record carries no key for it,
+/// and an older record without one reads as "never overwritten".
+#[test]
+fn the_unlock_cause_round_trips_and_is_absent_when_unset() {
+    let mut j = job_from_json(&minimal()).expect("parses");
+    assert!(j.unlock_cause.is_empty());
+    assert!(job_json(&j).get("unlock_cause").is_none());
+    j.unlock_cause = "stopped by user".into();
+    let back = job_from_json(&job_json(&j)).expect("round trip");
+    assert_eq!(back.unlock_cause, "stopped by user");
+    j.clear_failure();
+    assert!(j.unlock_cause.is_empty(), "cleared with the failure");
+}
+
 // ---- the schema stamp ----
 
 #[test]

@@ -215,6 +215,67 @@ fn a_duplicate_or_empty_member_name_is_refused() {
     assert!(format!("{err}").contains("empty name"), "{err}");
 }
 
+/// Gemini 4 sweep PF-06: the public planner answers a 1 TiB member at a
+/// 4-byte block (2^38 slices, a set the create refuses) without one
+/// placeholder per slice, and a block over the ceiling never "paces".
+#[test]
+fn the_planner_never_allocates_per_slice_past_the_limit() {
+    let shapes = vec![("huge.bin".to_string(), 1u64 << 40)];
+    let started = std::time::Instant::now();
+    let planned = plan_files_with_comment(&shapes, "big", 4, 1, CreatePlan::ENGINE, None);
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert_eq!(planned[0].name, "big.par2");
+    assert!(!single_file_create_paces(
+        1 << 40,
+        MAX_CREATE_BLOCK_SIZE + 4,
+        1
+    ));
+    // A block of u64::MAX - 3 (what `-s` past the ceiling resolves to)
+    // saturates the volume sizes rather than overflowing them.
+    let planned =
+        plan_files_with_comment(&shapes, "big", u64::MAX - 3, 2, CreatePlan::ENGINE, None);
+    assert!(
+        planned
+            .iter()
+            .skip(1)
+            .all(|f| f.bytes == u64::MAX || f.bytes > 0)
+    );
+}
+
+/// Gemini 4 sweep PF-04: a FileDesc name that is absolute, has an empty
+/// segment or climbs with `..` is one no reader places inside the set,
+/// so the create refuses it rather than writing it at success. A nested
+/// relative name is still a name.
+#[test]
+fn a_member_name_that_is_not_a_relative_path_is_refused() {
+    let t = Tmp::new("relname");
+    let m = t.write("x.bin", &payload(100, 1));
+    for bad in [
+        "//private/tmp/job/x.bin",
+        "/x.bin",
+        "sub/../../escape.bin",
+        "../x.bin",
+        "a//x.bin",
+        "./x.bin",
+        "sub/",
+    ] {
+        let named = vec![Member {
+            name: bad.into(),
+            path: m.path.clone(),
+        }];
+        let err = create_into(&t.0, &named, "s", &Par2Spec::default()).unwrap_err();
+        assert!(
+            format!("{err}").contains("not a relative path inside the set"),
+            "{bad}: {err}"
+        );
+    }
+    let nested = vec![Member {
+        name: "sub/x.bin".into(),
+        path: m.path.clone(),
+    }];
+    create_into(&t.0, &nested, "s", &Par2Spec::default()).expect("a nested name");
+}
+
 #[test]
 fn a_bad_block_size_or_base_name_is_refused_before_anything_is_written() {
     let t = Tmp::new("badspec");
@@ -264,6 +325,9 @@ fn the_volume_layout_covers_every_exponent_exactly_once() {
                 VolumePlan::Even(3),
                 VolumePlan::Even(7),
                 VolumePlan::Even(64),
+                VolumePlan::Limited(1),
+                VolumePlan::Limited(3),
+                VolumePlan::Limited(40),
             ] {
                 let layout = volume_layout(n, cap, plan, 0);
                 let mut next = 0usize;
@@ -276,6 +340,84 @@ fn the_volume_layout_covers_every_exponent_exactly_once() {
             }
         }
     }
+}
+
+/// `-l`, par2cmdline's limited scheme (Mythos sweep M40): whole volumes of
+/// the largest member's block count at the TOP of the exponent range, the
+/// exponential remainder below, and the first name field only as wide as
+/// the last volume's first exponent. Each case is a file list measured
+/// against par2cmdline-turbo 1.5.0 and 1.3.0 (identical) on 18 Nov 2026.
+/// Before, `-l` was the exponential split capped at the bound, remainder
+/// last: `-c20` with a 10-block member wrote `vol07+8 vol15+5`.
+#[test]
+fn the_limited_plan_is_the_references_layout_and_naming() {
+    let names = |n: usize, per: usize, first: usize| -> Vec<String> {
+        let plan = VolumePlan::Limited(per);
+        let layout = volume_layout(n, usize::MAX, plan, first);
+        let naming = VolumeNaming::Reference { std_naming: false };
+        layout_names("out", &layout, first, n, naming, plan)
+    };
+    let v = |s: &[&str]| -> Vec<String> { s.iter().map(|n| format!("out.vol{n}.par2")).collect() };
+    // `-s4000 -c20 -l` over 40,000 + 17,000 bytes: per = 10.
+    assert_eq!(
+        names(20, 10, 0),
+        v(&["00+01", "01+02", "03+04", "07+03", "10+10"])
+    );
+    // `-c40`: three whole volumes at the top.
+    assert_eq!(
+        names(40, 10, 0),
+        v(&[
+            "00+01", "01+02", "03+04", "07+03", "10+10", "20+10", "30+10"
+        ])
+    );
+    // `-c13`: under two whole volumes, so the plain exponential split and
+    // the plain width (13 is two digits).
+    assert_eq!(names(13, 10, 0), v(&["00+1", "01+2", "03+4", "07+6"]));
+    // `-b5 -c13` over 100,001 + 12 bytes: per = 4, and the width is the
+    // last volume's first exponent, 9, ONE digit where `first + n` is two.
+    assert_eq!(names(13, 4, 0), v(&["0+1", "1+2", "3+2", "5+4", "9+4"]));
+    // `-f880 -c120`: per = 40, from 880.
+    assert_eq!(
+        names(120, 40, 880),
+        v(&[
+            "880+01", "881+02", "883+04", "887+08", "895+16", "911+09", "920+40", "960+40"
+        ])
+    );
+    // A tighter cap (memory, `--volume-blocks`) splits a volume in place
+    // and moves no exponent.
+    assert_eq!(
+        volume_layout(20, 5, VolumePlan::Limited(10), 0),
+        vec![(0, 1), (1, 2), (3, 4), (7, 3), (10, 5), (15, 5)]
+    );
+}
+
+/// M42's desktop door: `plan_files_with_comment_under` prices the layout
+/// under an EXPLICIT process budget, so a preview can name the files a
+/// create run under another budget will write; and `plan_files_with_comment`
+/// is exactly that door at this process's published budget, so no existing
+/// caller moves.
+#[test]
+fn the_budgeted_plan_door_moves_only_with_the_budget() {
+    const MIB: u64 = 1 << 20;
+    let members = vec![("big.bin".to_string(), 512 * MIB)];
+    let plan = CreatePlan::ENGINE.with_volumes(VolumePlan::Even(1));
+    let names =
+        |files: &[PlannedFile]| -> Vec<String> { files.iter().map(|f| f.name.clone()).collect() };
+    // The process's own budget: identical answer through either door.
+    let ambient = crate::mem::process_budget().total;
+    assert_eq!(
+        plan_files_with_comment(&members, "set", 64 * MIB, 8, plan, None),
+        plan_files_with_comment_under(&members, "set", 64 * MIB, 8, plan, None, ambient)
+    );
+    // A small budget (accumulators floor at 256 MiB, four 64 MiB slices)
+    // splits `-n1`'s one volume in two; a large one keeps it whole.
+    let small = plan_files_with_comment_under(&members, "set", 64 * MIB, 8, plan, None, 256 * MIB);
+    assert_eq!(
+        names(&small),
+        ["set.par2", "set.vol000+04.par2", "set.vol004+04.par2"]
+    );
+    let large = plan_files_with_comment_under(&members, "set", 64 * MIB, 8, plan, None, 16 << 30);
+    assert_eq!(names(&large), ["set.par2", "set.vol000+08.par2"]);
 }
 
 /// `-f`, the First Recovery-Block-Number: the split is unchanged and
@@ -1465,7 +1607,12 @@ fn a_no_clobber_create_refuses_an_existing_volume() {
 
 /// THE CONTROL ARM, and the one that would catch this landing as a
 /// behaviour change: the default is still to overwrite, because
-/// par2cmdline overwrites and re-running a create is ordinary use.
+/// re-running a create is ordinary use for every engine caller. That is
+/// NOT par2cmdline's answer, though this said so until the Mythos sweep
+/// of 18 Nov 2026 (M03): 1.3.0 and Turbo 1.5.0 both refuse a create over
+/// an existing set ("Par2 file already exists", exit 3). The CLI's
+/// stated reason for keeping the default is at `parfast::cli::Options::
+/// no_clobber`.
 #[test]
 fn the_default_create_still_writes_over_an_existing_set() {
     let t = Tmp::new("clobber-default");

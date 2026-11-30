@@ -1624,8 +1624,28 @@ where
 /// directory cache expires, sshfs without `use_ino`), and ctime moves on a
 /// Finder tag, a last-used-date xattr or a backup tool clearing the Windows
 /// archive bit. A false refusal here is not cheap either - it removes the
-/// whole set. Length and mtime are what an edit moves; a writer that puts
-/// the mtime back is the one case left to the fused arm's stamps.
+/// whole set. Length and mtime are what an edit moves.
+///
+/// # What this does NOT catch (corrected 18 Nov 2026, finding M19)
+///
+/// This used to end "a writer that puts the mtime back is the one case
+/// left to the fused arm's stamps", which read as if the class were
+/// closed. It is not, and the fused arm does not cover it: the routes that
+/// take THIS check never take the fused arm (`create_body` stamps only
+/// when `fused_scan.is_none()`), so whatever these two fields cannot see
+/// is simply undetected there. Two writers are invisible to them:
+///
+/// * one that puts the mtime back (`touch -r`, a restore tool);
+/// * a store through a SHARED MAPPING of the member, whose mtime does not
+///   move until the pages are written back - on macOS it did not move even
+///   after `munmap` in the sweep's runs. Measured there on the mapped
+///   transform route: the create exits 0, the FileDesc and IFSC describe
+///   the new bytes, recovery slice 0 the old, the set verifies and a repair
+///   fails its MD5 check.
+///
+/// Closing them needs a CONTENT cross-check - each block's CRC32 taken by
+/// the read that feeds the fold, compared with the scan's IFSC - which is
+/// a cost on the create's hottest loop and has not been built.
 pub(super) fn member_stamps(members: &[Member]) -> Vec<Option<(u64, std::time::SystemTime)>> {
     members.iter().map(|m| member_stamp(&m.path)).collect()
 }
@@ -1652,6 +1672,22 @@ pub(super) fn first_changed<'a>(
         .zip(stamps)
         .find(|(m, s)| s.is_some_and(|s| member_stamp(&m.path).is_some_and(|now| now != s)))
         .map(|(m, _)| m)
+}
+
+/// [`first_changed`] as the create's refusal - the one wording both routes
+/// that stamp (`create_body`'s recovery route and its index-only branch)
+/// refuse a changed member with.
+pub(super) fn refuse_changed(
+    members: &[Member],
+    stamps: &[Option<(u64, std::time::SystemTime)>],
+) -> Result<(), Par2GenError> {
+    match first_changed(members, stamps) {
+        Some(m) => Err(Par2GenError::Other(format!(
+            "{} changed while the PAR2 set was being built",
+            m.path.display()
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// The recovery fold starts from the head scan's file-id order while the full
@@ -2153,3 +2189,7 @@ mod apriori_scan_lane_width_tests {
         }
     }
 }
+
+/// The index-only create's change check (finding M19), through a real create.
+#[cfg(test)]
+mod change_tests;

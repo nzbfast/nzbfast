@@ -377,7 +377,11 @@ pub fn spawn_sidecar(
     borrow: bool,
 ) {
     let (nzo_id, nzb_path, out_dir, password) = {
-        let g = job.lock_ok();
+        let mut g = job.lock_ok();
+        // B125: a prefetch writes this job's files too, so it starts the
+        // job's run for the settle manifest - and a job the sidecar
+        // finishes outright never passes the runner's pick at all.
+        g.stamp_run_began();
         (
             g.nzo_id.clone(),
             g.nzb_path.clone(),

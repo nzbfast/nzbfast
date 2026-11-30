@@ -133,6 +133,19 @@ pub(crate) static SETTLE_CUSTODY_BARRIER: Mutex<
     Option<(String, Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>,
 > = Mutex::new(None);
 
+#[cfg(test)]
+thread_local! {
+    /// Test seam: run once, on this thread, right after settlement has
+    /// read the QUEUE for a pending entry's replacement and before it
+    /// reads history. A record that moves history -> queue in there (a
+    /// retry, which moves AGAINST the scan direction) is absent from
+    /// both samples, which is the torn read daemon-edge-2 (bug sweep
+    /// 20 Nov 2026) is about. Thread-local, so no other test's pass can
+    /// trip it.
+    static SETTLE_AFTER_QUEUE_READ: std::cell::RefCell<Option<Box<dyn FnOnce(&Daemon)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// The mover's fence, held for the length of one settlement rather than
 /// read once at the top of it.
 ///
@@ -496,6 +509,13 @@ fn settle_pending_upgrades(
             state.pending.push(p);
             continue;
         }
+        #[cfg(test)]
+        {
+            let f = SETTLE_AFTER_QUEUE_READ.with(|g| g.borrow_mut().take());
+            if let Some(f) = f {
+                f(d);
+            }
+        }
         // A record mid-move between the two stores is in NEITHER, and
         // that window holds real work for exactly this job class -
         // `park` drops the queue row, then runs `giveup_note_outcome`
@@ -509,6 +529,11 @@ fn settle_pending_upgrades(
         // activate_parked and deregistered by their guards on every
         // exit, so it names precisely the neither-store windows; a
         // genuinely deleted job has no guard and still takes `None`.
+        // This point-in-time read is NOT sufficient on its own: a whole
+        // retry can register, move and deregister between the queue
+        // read above and the history read below, so a `None` verdict is
+        // re-taken under one combined hold in the revert arm before
+        // anything is reverted (bug sweep 20 Nov 2026, daemon-edge-2).
         if d.hist_inflight.lock_ok().contains(&p.new_nzo) {
             state.pending.push(p);
             continue;
@@ -519,7 +544,18 @@ fn settle_pending_upgrades(
             .iter()
             .find(|j| j.lock_ok().nzo_id == p.new_nzo)
             .cloned();
-        match hist.map(|j| j.lock_ok().state) {
+        let verdict = hist.as_ref().map(|j| {
+            let g = j.lock_ok();
+            (g.state, failed_but_coming_back(&g))
+        });
+        match verdict.map(|(st, _)| st) {
+            // B095: a Failed replacement with its automatic retry armed
+            // is not a lost upgrade - it is coming back. Reverting here
+            // barred the stem for good and freed the slot for another
+            // release while the first one was about to re-run.
+            Some(JobState::Failed) if verdict.is_some_and(|(_, back)| back) => {
+                state.pending.push(p);
+            }
             Some(JobState::Completed) => {
                 // The superseded copy is usually a COMPLETED history
                 // entry, but can still be sitting in the queue (paused,
@@ -633,9 +669,11 @@ fn settle_pending_upgrades(
                             && !matches!(g.state, JobState::Downloading | JobState::Finishing)
                             && !g.finalizing
                     });
-                    pos.and_then(|i| q.remove(i))
+                    // The index travels with the row so a refused save
+                    // below can put it back exactly where it sat.
+                    pos.and_then(|i| q.remove(i).map(|j| (i, j)))
                 };
-                if let Some(job) = queued_old {
+                if let Some((old_index, job)) = queued_old {
                     // Tombstoned even though it is leaving the queue
                     // right here: the sidecar handoff above closes the
                     // steady state, and this closes the race window
@@ -661,11 +699,15 @@ fn settle_pending_upgrades(
                     };
                     // The removal is made DURABLE before anything is
                     // destroyed, same order the history half below
-                    // enforces: a queue store that refuses the save
-                    // brings the superseded row back at the next start,
-                    // and destroying custody first would hand that row
-                    // back with its files and spool copy already gone -
-                    // a resume with nothing to resume from.
+                    // enforces. A queue store that refuses the save has
+                    // NOT published the removal, and the row is already
+                    // out of live memory - so the next successful save
+                    // from any other mutation would publish it with the
+                    // files and spool copy still on disk and no record
+                    // naming them (bug sweep 20 Nov 2026, daemon-edge-1).
+                    // So a refusal rewinds: the row goes back where it
+                    // sat, untombstoned, and the pending delete is kept
+                    // for a later pass, the way the history half does.
                     if d.save_queue() {
                         // Through the delete arms' own custody
                         // transaction rather than a bare remove beside
@@ -697,14 +739,22 @@ fn settle_pending_upgrades(
                             p.prev_stem, p.old_nzo
                         );
                     } else {
+                        job.lock_ok().tombstone = false;
+                        {
+                            let mut q = d.queue.lock_ok();
+                            let at = old_index.min(q.len());
+                            q.insert(at, job);
+                        }
                         error!(
                             target: "watch",
                             "{}: the superseded queue row could not be saved out \
-                             of the queue store, so it comes back at the next \
-                             start - its files and spool copy were kept rather \
-                             than removed under it",
+                             of the queue store, so it was put back in the queue \
+                             with its files and spool copy kept - the delete is \
+                             retried on a later pass",
                             p.old_nzo
                         );
+                        state.pending.push(p);
+                        continue;
                     }
                 }
                 let old = d
@@ -754,6 +804,31 @@ fn settle_pending_upgrades(
             Some(JobState::Failed) | None => {
                 // (None = the user deleted the replacement mid-flight.)
                 //
+                // ...or NOMINATED as deleted, which is all the separate
+                // reads above can do. A retry that moves the replacement
+                // history -> queue after the queue read and finishes
+                // before the history read is in neither sample with no
+                // guard registered any more, and reverting on that undid
+                // an upgrade whose replacement was queued again (bug
+                // sweep 20 Nov 2026, daemon-edge-2). So the verdict is
+                // re-taken under ONE combined hold, in the lock order
+                // `drop_spares_if_still_stranded` uses for the same
+                // hazard: queue, then history, then hist_inflight.
+                if verdict.is_none() {
+                    let back = {
+                        let q = d.queue.lock_ok();
+                        let h = d.history.lock_ok();
+                        let inflight = d.hist_inflight.lock_ok();
+                        q.iter().any(|j| j.lock_ok().nzo_id == p.new_nzo)
+                            || h.iter().any(|j| j.lock_ok().nzo_id == p.new_nzo)
+                            || inflight.contains(&p.new_nzo)
+                    };
+                    if back {
+                        state.pending.push(p);
+                        continue;
+                    }
+                }
+                //
                 // Revert EVERY slot the upgrade claimed, not only the
                 // primary. The Upgrade arm wrote the new job into each
                 // slot a multi-episode release covers, while
@@ -797,6 +872,14 @@ fn settle_pending_upgrades(
     dirty
 }
 
+/// Is this Failed history row about to come back on its own? True when
+/// an automatic retry is armed and `run_due_auto_retries` will act on it
+/// - the same predicate that loop uses, so a row it will never retry (a
+/// replaced one, `alt_to_name` set) is not mistaken for one in flight.
+fn failed_but_coming_back(j: &Job) -> bool {
+    j.state == JobState::Failed && j.auto_retry_at.is_some() && j.alt_to_name.is_empty()
+}
+
 /// Step 1b of a watchlist pass: reconcile slots against the download's
 /// REAL outcome. Slots were recorded at enqueue time and never revisited
 /// (the only revert path was the pending-upgrade machinery, gated on
@@ -824,10 +907,18 @@ fn reconcile_slots(d: &Arc<Daemon>, state: &mut nzbfast_meta::watchlist::WatchSt
             .lock_ok()
             .iter()
             .find(|j| j.lock_ok().nzo_id == nzo)
-            .map(|j| j.lock_ok().state);
+            .map(|j| {
+                let g = j.lock_ok();
+                (g.state, failed_but_coming_back(&g))
+            });
         let s = state.slots.get_mut(&key).unwrap();
         match hstate {
-            Some(JobState::Failed) => {
+            // B095 (18 Nov 2026 sweep): an armed automatic retry means
+            // the grab is still in flight, the same as a queued one -
+            // every other consumer of a Failed row (the give-up breaker,
+            // the alternative hunt, stream admit) already reads it so.
+            Some((JobState::Failed, true)) => continue,
+            Some((JobState::Failed, false)) => {
                 // A genuinely failed grab: remember the dead stem so we
                 // don't re-pick it, and free the slot for another
                 // release.
@@ -887,6 +978,14 @@ struct CandCtx<'a> {
     cats: &'a [nzbkit::categories::CustomCategory],
 }
 
+/// The skip reason a tripped give-up breaker records, which
+/// `nzbfast_meta::watchlist::skip_rank` ranks highest. A named constant
+/// because a mechanical `giveup` -> `ctx.giveup` rename once reached
+/// INSIDE both string literals (8433ee065f), and an unknown reason ranks
+/// 0 and is never stored, so the row stopped saying the target was given
+/// up on (18 Nov 2026 sweep B098).
+const SKIP_GIVEUP: &str = "giveup";
+
 /// Fold this item's INDEX hits into the best candidate per slot.
 ///
 /// Moved verbatim out of [`watchlist_pass`] for the 500-line function
@@ -928,7 +1027,7 @@ fn fold_index_hits(
         // §96.3: the give-up breaker has concluded this target is
         // not obtainable - stop pursuing it (any release of it).
         if ctx.giveup.tripped(&p, ctx.giveup_threshold) {
-            wl::note_skip(&mut state.skips, ctx.item.id, "ctx.giveup");
+            wl::note_skip(&mut state.skips, ctx.item.id, SKIP_GIVEUP);
             continue;
         }
         let Some(slot) = wl::slot_of(ctx.item, &p) else {
@@ -1003,9 +1102,19 @@ fn fold_external_hits(
             .get(&ctx.item.id)
             .is_none_or(|last| ctx.now_unix - *last >= WATCH_EXT_INTERVAL_SECS);
         if due {
-            state.ext_checked.insert(ctx.item.id, ctx.now_unix);
-            *dirty = true;
-            let (ext, gated) = watchlist_external_candidates(d, ctx.item);
+            let (ext, gated, asked) = watchlist_external_candidates(d, ctx.item);
+            // Stamped only for a search that was really made (18 Nov
+            // 2026 sweep B096). Stamped up front, an item whose indexers
+            // were all GATED (daily allowance spent, rate-limit backoff)
+            // was not asked again for 12 hours, and the skip note saying
+            // why is rebuilt every pass, so it went silent after one. A
+            // gated leg spent nothing and is simply asked again next
+            // pass. A leg that asked and was refused keeps the full
+            // cadence - see `ext_checked_stamp`.
+            if let Some(at) = ext_checked_stamp(asked, ctx.now_unix) {
+                state.ext_checked.insert(ctx.item.id, at);
+                *dirty = true;
+            }
             // The budget and backoff gates are the reason a "search
             // my indexer accounts" item can go quiet for a day with
             // nothing anywhere saying so - manual search has always
@@ -1022,7 +1131,7 @@ fn fold_external_hits(
                 // external candidate for a dead target would spend
                 // third-party allowance re-proving it.
                 if ctx.giveup.tripped(&p, ctx.giveup_threshold) {
-                    wl::note_skip(&mut state.skips, ctx.item.id, "ctx.giveup");
+                    wl::note_skip(&mut state.skips, ctx.item.id, SKIP_GIVEUP);
                     continue;
                 }
                 if !wl::age_ok(ctx.item, r.posted, ctx.now_unix) {
@@ -1532,8 +1641,10 @@ pub fn upgrade_supersedes_all(
             .all(|(k, s)| s.nzo_id != prev.nzo_id || new_reach.contains(k))
 }
 
-/// A Completed history entry with the same series/movie identity as
-/// `stem` (dupe-key join): (job name, nzo_id).
+/// An existing copy of `stem` that fills `key`'s slot, as (where it was
+/// found - "history" or "the queue", job name, nzo_id): a Completed
+/// history row first, then any queued job, both on the dupe-key join.
+///
 /// §4b: the join both decision arms make before grabbing. History
 /// first - slot state can lag reality (rebuilt state file, RSS/manual
 /// grabs), and relying on the duplicate-hold as the net piled dupe-held
@@ -1625,6 +1736,8 @@ fn adopt_existing_upgrade(
     true
 }
 
+/// A Completed history entry with the same series/movie identity as
+/// `stem` (dupe-key join): (job name, nzo_id).
 pub(super) fn completed_in_history(d: &Arc<Daemon>, stem: &str) -> Option<(String, String)> {
     let key = dupe_key(stem)?;
     d.history.lock_ok().iter().find_map(|j| {
@@ -1852,7 +1965,18 @@ pub(super) fn watchlist_grab(
                     return Err(GrabMiss::Transient);
                 }
             };
-            let r = d.enqueue_fetched(
+            // Counted HERE, at the fetch that spent it, and not only on
+            // an accepted enqueue: the indexer's server-side grab is gone
+            // the moment the enclosure came back, so a refused add (a
+            // duplicate, a pre-queue reject) still used the day's
+            // allowance and the budget must say so (18 Nov 2026 sweep
+            // B099). hunt.rs counts at the same point.
+            {
+                let mut rt = d.indexer_rt.lock_ok();
+                rt.usage.count_grab(indexer);
+            }
+            save_indexer_usage(d);
+            d.enqueue_fetched(
                 &fetched,
                 stem,
                 category,
@@ -1862,14 +1986,7 @@ pub(super) fn watchlist_grab(
                 0,
                 job_origin,
                 DupeExempt::Nobody,
-            );
-            if r.is_ok() {
-                let mut rt = d.indexer_rt.lock_ok();
-                rt.usage.count_grab(indexer);
-                drop(rt);
-                save_indexer_usage(d);
-            }
-            r
+            )
         }
     };
     match nzo {
@@ -1933,7 +2050,7 @@ pub(super) struct ExtCand {
 pub(super) fn watchlist_external_candidates(
     d: &Arc<Daemon>,
     item: &nzbfast_meta::watchlist::WatchItem,
-) -> (Vec<ExtCand>, Option<String>) {
+) -> (Vec<ExtCand>, Option<String>, ExtAsked) {
     let list: Vec<crate::newznab::IndexerConfig> = d
         .indexers
         .lock_ok()
@@ -1942,7 +2059,7 @@ pub(super) fn watchlist_external_candidates(
         .cloned()
         .collect();
     if list.is_empty() {
-        return (Vec::new(), None);
+        return (Vec::new(), None, ExtAsked::Nobody);
     }
     let mut runnable = Vec::new();
     // Per-indexer, and named: "your indexers are out of allowance" is a
@@ -1977,7 +2094,7 @@ pub(super) fn watchlist_external_candidates(
         } else {
             None
         };
-        return (Vec::new(), gated);
+        return (Vec::new(), gated, ExtAsked::Nobody);
     }
     save_indexer_usage(d);
     let q = match (item.kind.as_str(), item.year) {
@@ -2042,7 +2159,40 @@ pub(super) fn watchlist_external_candidates(
     // says nothing, because the answer is what the item wanted.
     let gated = (asked_ok == 0 && !refused.is_empty())
         .then(|| format!("indexer_error:{}", refused.join(", ")));
-    (out, gated)
+    let asked = if asked_ok > 0 {
+        ExtAsked::Answered
+    } else {
+        ExtAsked::AllFailed
+    };
+    (out, gated, asked)
+}
+
+/// What the external leg of one item's search actually did - which is
+/// what decides whether the item has been "checked" (B096).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ExtAsked {
+    /// No account was asked: none enabled, or every one was gated by
+    /// its daily allowance or a limit backoff. Nothing was spent.
+    Nobody,
+    /// Every account asked refused or errored. A hit was spent on each.
+    AllFailed,
+    /// At least one account answered.
+    Answered,
+}
+
+/// The `ext_checked` stamp for an item whose external leg did `asked`,
+/// or None to leave the item due on the next pass.
+///
+/// A leg that asked and was refused by every account keeps the full
+/// cadence, as before B096. Only a `Limit` refusal arms an indexer's
+/// backoff, so an account that is down or has a bad key would otherwise
+/// be asked again by every watched item on a much shorter clock - a
+/// hit, and up to the agent's 15 s ceiling, per item per ask.
+fn ext_checked_stamp(asked: ExtAsked, now_unix: i64) -> Option<i64> {
+    match asked {
+        ExtAsked::Nobody => None,
+        ExtAsked::AllFailed | ExtAsked::Answered => Some(now_unix),
+    }
 }
 
 #[cfg(test)]
@@ -2548,6 +2698,179 @@ mod settle_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Bug sweep 20 Nov 2026, daemon-edge-1: the QUEUE half of the same
+    /// transaction. A superseded copy still sitting in the queue (paused,
+    /// or overtaken by the upgrade) was taken out of live memory and
+    /// tombstoned before `save_queue` was asked, and a refused save only
+    /// LOGGED: the row stayed out of memory (so the next successful save
+    /// from any other mutation published its removal), its spool copy
+    /// stayed adoptable with no record naming it, and the pending entry
+    /// was dropped, so the delete_old the user asked for was never
+    /// retried. It has to rewind exactly the way the history half does.
+    #[test]
+    fn a_refused_queue_save_puts_the_superseded_queue_row_back_and_keeps_the_delete() {
+        use crate::storecut::{Store, arm_store_cut, disarm};
+        let _steady = crate::smart::trash_globals_steady();
+        let dir = tmp("refusedqsave");
+        let d = test_daemon(&dir);
+        completed(&d, &dir, "new8", "New.Show.S01E08.1080p.WEB-TEST");
+        let old_out = dir.join("Old.Show.S01E08.720p.WEB-TEST");
+        std::fs::create_dir_all(&old_out).unwrap();
+        std::fs::write(old_out.join("payload.mkv"), b"x").unwrap();
+        let old_nzb = dir.join("old8.nzb");
+        std::fs::write(&old_nzb, b"<nzb/>").unwrap();
+        let v = json!({
+            "nzo_id": "old8", "name": "Old.Show.S01E08.720p.WEB-TEST",
+            "out_dir": old_out.to_string_lossy(),
+            "nzb_path": old_nzb.to_string_lossy(),
+            "state": "Paused",
+        });
+        let before = Arc::new(Mutex::new(job_from_json(&v).expect("job")));
+        let sib = json!({
+            "nzo_id": "sib8", "name": "Sibling", "state": "Paused",
+            "out_dir": dir.join("Sibling").to_string_lossy(),
+            "nzb_path": dir.join("sib8.nzb").to_string_lossy(),
+        });
+        d.queue
+            .lock_ok()
+            .push_back(Arc::new(Mutex::new(job_from_json(&sib).expect("job"))));
+        d.queue.lock_ok().insert(0, before);
+
+        let mut state = nzbfast_meta::watchlist::WatchState::default();
+        state.pending.push(pending("old8", "new8"));
+
+        arm_store_cut(&[Store::Queue]);
+        let dirty = settle_pending_upgrades(&d, &mut state);
+        disarm();
+
+        assert!(
+            !dirty,
+            "nothing settled, so there is no watch state to persist"
+        );
+        assert_eq!(
+            state.pending.len(),
+            1,
+            "the delete has to stay pending, or a store that recovers never gets asked again"
+        );
+        let q = d.queue.lock_ok();
+        let pos = q.iter().position(|j| j.lock_ok().nzo_id == "old8");
+        assert_eq!(
+            pos,
+            Some(0),
+            "the row has to go back where it sat, or the next successful save \
+             publishes a removal that never happened"
+        );
+        assert!(
+            !q[0].lock_ok().tombstone,
+            "a restored row must not stay tombstoned"
+        );
+        drop(q);
+        assert!(
+            old_out.join("payload.mkv").exists(),
+            "the payload must be kept"
+        );
+        assert!(old_nzb.exists(), "the spool copy must be kept");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Bug sweep 20 Nov 2026, daemon-edge-2: a replacement that moves
+    /// history -> queue (an auto or manual retry) between settlement's
+    /// queue read and its history read is in neither sample, and with no
+    /// guard registered by then that read as "the user deleted it": every
+    /// claimed slot was reverted and the stem barred while the
+    /// replacement was in fact queued again. `spare.rs`'s
+    /// `drop_stranded_spares` documents the same hazard; the cure is the
+    /// same: the separate reads only NOMINATE a `None`, and the verdict
+    /// is re-taken under one combined hold before anything is reverted.
+    ///
+    /// The retry is run from the seam, inside the window, rather than
+    /// hoped for from a background thread.
+    #[test]
+    fn a_retry_landing_between_the_reads_is_not_judged_user_deleted() {
+        let dir = tmp("retryrace");
+        let d = test_daemon(&dir);
+        let v = json!({
+            "nzo_id": "new9", "name": "New.Show.S01E09.1080p.WEB-TEST",
+            "out_dir": dir.join("New.Show.S01E09.1080p.WEB-TEST").to_string_lossy(),
+            "nzb_path": dir.join("new9.nzb").to_string_lossy(),
+            "state": "Failed",
+        });
+        d.history
+            .lock_ok()
+            .push(Arc::new(Mutex::new(job_from_json(&v).expect("job"))));
+
+        SETTLE_AFTER_QUEUE_READ.with(|g| {
+            *g.borrow_mut() = Some(Box::new(|d: &Daemon| {
+                // The whole retry: register, leave history, join the
+                // queue, deregister - all inside the gap.
+                d.hist_inflight.lock_ok().insert("new9".to_string());
+                let job = {
+                    let mut h = d.history.lock_ok();
+                    let i = h
+                        .iter()
+                        .position(|j| j.lock_ok().nzo_id == "new9")
+                        .expect("in history");
+                    h.remove(i)
+                };
+                job.lock_ok().state = JobState::Queued;
+                d.queue.lock_ok().push_back(job);
+                d.hist_inflight.lock_ok().remove("new9");
+            }));
+        });
+
+        let mut state = nzbfast_meta::watchlist::WatchState::default();
+        state.pending.push(pending("old9", "new9"));
+        let dirty = settle_pending_upgrades(&d, &mut state);
+        SETTLE_AFTER_QUEUE_READ.with(|g| *g.borrow_mut() = None);
+
+        assert!(
+            !dirty,
+            "the replacement is queued again, so nothing was lost and nothing \
+             may be reverted"
+        );
+        assert_eq!(
+            state.pending.len(),
+            1,
+            "the pending delete must survive, so the upgrade settles when the \
+             retried replacement finishes"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ...and the control arm of that fix: a replacement that is really
+    /// gone (in neither store, no guard registered) still reads as
+    /// user-deleted through the combined re-check, and the slot reverts.
+    #[test]
+    fn a_replacement_in_neither_store_still_reverts_the_upgrade() {
+        let dir = tmp("trulygone");
+        let d = test_daemon(&dir);
+        let mut state = nzbfast_meta::watchlist::WatchState::default();
+        state.slots.insert(
+            "7:s01e01".into(),
+            nzbfast_meta::watchlist::Slot {
+                rank: 5,
+                stem: "stem-new10".into(),
+                quality: "1080p".into(),
+                nzo_id: "new10".into(),
+                grabbed_at: 0,
+                failed: Vec::new(),
+            },
+        );
+        state.pending.push(pending("old10", "new10"));
+        let dirty = settle_pending_upgrades(&d, &mut state);
+        assert!(dirty, "a lost upgrade reverts, so the state changed");
+        assert!(state.pending.is_empty(), "{:?}", state.pending);
+        let s = &state.slots["7:s01e01"];
+        assert_eq!(
+            s.nzo_id, "old10",
+            "the slot falls back to the version we had"
+        );
+        assert_eq!(s.failed, vec!["stem-new10".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// ...and the far end of the same transaction: a payload the delete
     /// CANNOT remove leaves the record gone for good and reports the
     /// files kept.
@@ -2648,6 +2971,280 @@ mod grab_miss_tests {
             r,
             Err(GrabMiss::Transient),
             "an early gate is not an enqueue refusal"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod skip_reason_tests {
+    /// B098: the reason the give-up skip records must be one the ranker
+    /// knows, and the one it ranks first - a reason ranked 0 is dropped
+    /// by `note_skip` without a trace.
+    #[test]
+    fn the_giveup_skip_reason_is_stored_and_outranks_every_other() {
+        use nzbfast_meta::watchlist as wl;
+        let top = wl::skip_rank(super::SKIP_GIVEUP);
+        assert!(top > 0, "an unknown reason is never stored");
+        for other in [
+            "age",
+            "indexer_budget:geek",
+            "indexer_backoff",
+            "indexer_error",
+        ] {
+            assert!(top > wl::skip_rank(other), "giveup outranks {other}");
+        }
+        let mut skips = std::collections::HashMap::new();
+        wl::note_skip(&mut skips, 7, "age");
+        wl::note_skip(&mut skips, 7, super::SKIP_GIVEUP);
+        assert_eq!(skips["7"], "giveup");
+    }
+}
+
+#[cfg(test)]
+mod armed_retry_tests {
+    use super::*;
+    use crate::testutil::test_daemon;
+
+    fn failed_row(d: &Arc<Daemon>, id: &str, stem: &str, armed: bool) {
+        let mut v = json!({
+            "nzo_id": id, "name": stem, "state": "Failed",
+            "out_dir": std::env::temp_dir().join(stem).to_string_lossy(),
+            "nzb_path": std::env::temp_dir().join(format!("{id}.nzb")).to_string_lossy(),
+        });
+        if armed {
+            v["auto_retry_at"] = json!(unix_now() + 1200);
+        }
+        let job = Arc::new(Mutex::new(job_from_json(&v).expect("job")));
+        d.history.lock_ok().push(job);
+    }
+
+    fn slot(id: &str, stem: &str) -> nzbfast_meta::watchlist::Slot {
+        nzbfast_meta::watchlist::Slot {
+            rank: 3,
+            stem: stem.to_string(),
+            quality: "1080p".to_string(),
+            nzo_id: id.to_string(),
+            grabbed_at: 0,
+            failed: Vec::new(),
+        }
+    }
+
+    /// B095: a Failed grab whose automatic retry is armed keeps its slot
+    /// and is not barred; the same row disarmed is a dead post.
+    #[test]
+    fn an_armed_retry_keeps_the_slot_and_a_disarmed_one_frees_it() {
+        let dir = super::settle_tests::tmp("armed-slot");
+        let d = test_daemon(&dir);
+        failed_row(&d, "armed", "Show.S01E01.1080p-A", true);
+        failed_row(&d, "dead", "Show.S01E02.1080p-B", false);
+        let mut state = nzbfast_meta::watchlist::WatchState::default();
+        state
+            .slots
+            .insert("7:s01e01".into(), slot("armed", "Show.S01E01.1080p-A"));
+        state
+            .slots
+            .insert("7:s01e02".into(), slot("dead", "Show.S01E02.1080p-B"));
+
+        assert!(reconcile_slots(&d, &mut state), "the dead slot moved");
+        let a = &state.slots["7:s01e01"];
+        assert_eq!(a.nzo_id, "armed", "an armed retry lost its slot");
+        assert!(a.failed.is_empty(), "an armed retry's stem was barred");
+        let b = &state.slots["7:s01e02"];
+        assert!(
+            b.nzo_id.is_empty(),
+            "the control: a dead post frees its slot"
+        );
+        assert_eq!(b.failed, vec!["Show.S01E02.1080p-B".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B095, the upgrade half: a pending upgrade whose replacement failed
+    /// with a retry armed stays pending; disarmed, it reverts.
+    #[test]
+    fn an_armed_retry_keeps_a_pending_upgrade_pending() {
+        let dir = super::settle_tests::tmp("armed-upgrade");
+        let d = test_daemon(&dir);
+        failed_row(&d, "new-armed", "Show.S01E01.2160p-A", true);
+        failed_row(&d, "new-dead", "Show.S01E02.2160p-B", false);
+        let pend = |slot: &str, new: &str, old: &str| nzbfast_meta::watchlist::PendingDelete {
+            slot: slot.to_string(),
+            new_nzo: new.to_string(),
+            new_stem: format!("stem-{new}"),
+            old_nzo: old.to_string(),
+            prev_rank: 2,
+            prev_stem: format!("stem-{old}"),
+            prev_quality: "720p".to_string(),
+        };
+        let mut state = nzbfast_meta::watchlist::WatchState::default();
+        state
+            .slots
+            .insert("7:s01e01".into(), slot("new-armed", "stem-new-armed"));
+        state
+            .slots
+            .insert("7:s01e02".into(), slot("new-dead", "stem-new-dead"));
+        state.pending.push(pend("7:s01e01", "new-armed", "old-a"));
+        state.pending.push(pend("7:s01e02", "new-dead", "old-b"));
+
+        settle_pending_upgrades(&d, &mut state);
+        assert_eq!(state.pending.len(), 1, "{:?}", state.pending);
+        assert_eq!(state.pending[0].new_nzo, "new-armed");
+        let a = &state.slots["7:s01e01"];
+        assert_eq!(a.nzo_id, "new-armed");
+        assert!(a.failed.is_empty(), "an armed replacement was barred");
+        let b = &state.slots["7:s01e02"];
+        assert_eq!(b.nzo_id, "old-b", "the control: a dead upgrade reverts");
+        assert_eq!(b.failed, vec!["stem-new-dead".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod ext_checked_tests {
+    use super::*;
+
+    /// B096: only a search that was really made counts as a check. A gated
+    /// leg is due again next pass; a leg that asked, answered or refused,
+    /// keeps the full cadence.
+    #[test]
+    fn only_a_search_that_was_made_is_stamped_as_checked() {
+        let now = 1_800_000_000;
+        assert_eq!(ext_checked_stamp(ExtAsked::Nobody, now), None);
+        assert_eq!(ext_checked_stamp(ExtAsked::Answered, now), Some(now));
+        assert_eq!(ext_checked_stamp(ExtAsked::AllFailed, now), Some(now));
+    }
+
+    /// B096 end to end: an item whose only indexer is out of daily
+    /// allowance is not marked checked, and says why.
+    #[test]
+    fn a_gated_external_leg_leaves_the_item_due() {
+        let dir = super::settle_tests::tmp("ext-gated");
+        let d = crate::testutil::test_daemon(&dir);
+        let ix: crate::newznab::IndexerConfig = serde_json::from_value(json!({
+            "name": "geek", "url": "http://127.0.0.1:9/api", "apikey": "k",
+            "enabled": true, "hits_per_day": 1,
+        }))
+        .expect("indexer config");
+        d.indexers.lock_ok().push(ix.clone());
+        {
+            let mut rt = d.indexer_rt.lock_ok();
+            rt.usage.roll(unix_now());
+            rt.usage.count_hit("geek");
+            assert!(!rt.usage.hit_allowed(&ix), "fixture: allowance spent");
+        }
+        let item: nzbfast_meta::watchlist::WatchItem = serde_json::from_value(json!({
+            "id": 7, "kind": "tv", "title": "Some Show",
+        }))
+        .expect("watch item");
+        let (ext, gated, asked) = watchlist_external_candidates(&d, &item);
+        assert!(ext.is_empty());
+        assert_eq!(asked, ExtAsked::Nobody);
+        assert!(gated.is_some_and(|g| g.starts_with("indexer_budget")));
+        assert_eq!(ext_checked_stamp(asked, unix_now()), None);
+        // Through the call site the pass uses: not stamped, not dirty,
+        // and the skip note says why.
+        assert!(d.watchlist_external_on(), "fixture: the leg runs");
+        let mut state = nzbfast_meta::watchlist::WatchState::default();
+        let mut best = std::collections::HashMap::new();
+        let mut dirty = false;
+        let giveup = crate::giveup::GiveupState::default();
+        let ctx = CandCtx {
+            item: &item,
+            giveup: &giveup,
+            giveup_threshold: 0,
+            now_unix: unix_now(),
+            cats: &[],
+        };
+        fold_external_hits(&mut best, &d, &mut state, &mut dirty, &ctx);
+        assert!(
+            !state.ext_checked.contains_key(&7),
+            "a gated search was recorded as a check"
+        );
+        assert!(!dirty);
+        assert!(
+            state.skips["7"].starts_with("indexer_budget"),
+            "{:?}",
+            state.skips
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B099 (18 Nov 2026 sweep): an external grab whose enclosure came
+    /// back has spent the indexer's grab, so it is counted even when the
+    /// enqueue then refuses it - here because the body is not an NZB.
+    /// A fetch that fails spends nothing and counts nothing.
+    #[test]
+    fn a_fetched_grab_counts_against_the_allowance_even_when_refused() {
+        use std::io::{Read, Write};
+        let dir = super::settle_tests::tmp("grab-count");
+        let d = crate::testutil::test_daemon(&dir);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                let Ok(mut sock) = sock else { return };
+                sock.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .ok();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                let reply = if head.starts_with("GET /gone") {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else {
+                    let body = "this is not an nzb";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = sock.write_all(reply.as_bytes());
+            }
+        });
+        let ix: crate::newznab::IndexerConfig = serde_json::from_value(json!({
+            "name": "geek", "url": base, "apikey": "k",
+            "enabled": true, "grabs_per_day": 5,
+        }))
+        .expect("indexer config");
+        d.indexers.lock_ok().push(ix);
+        let origin = SourceOrigin::witnessed(&base, vec![std::net::Ipv4Addr::LOCALHOST.into()]);
+        let grabs = || {
+            d.indexer_rt
+                .lock_ok()
+                .usage
+                .grabs
+                .get("geek")
+                .copied()
+                .unwrap_or(0)
+        };
+        let ext = |path: &str| CandSrc::External {
+            url: format!("{base}{path}"),
+            indexer: "geek".into(),
+            origin: origin.clone(),
+        };
+        let r = watchlist_grab(
+            &d,
+            &ext("/gone"),
+            "Show.S01E01.1080p-A",
+            "",
+            false,
+            "watchlist",
+        );
+        assert!(r.is_err());
+        assert_eq!(grabs(), 0, "a failed fetch spent nothing");
+        let r = watchlist_grab(
+            &d,
+            &ext("/junk"),
+            "Show.S01E01.1080p-A",
+            "",
+            false,
+            "watchlist",
+        );
+        assert!(r.is_err(), "the enqueue refused the body");
+        assert_eq!(
+            grabs(),
+            1,
+            "the indexer-side grab was spent and not counted"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

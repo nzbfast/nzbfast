@@ -194,6 +194,57 @@ fn keep_media_only_spares_all_episodes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// EE-19: a compressed tar is a packed payload nothing here unpacks, so
+/// it is the only copy of the release - and keep-media-only deleted it
+/// because no packed-archive predicate knew the name.
+#[test]
+fn keep_media_only_keeps_a_tar_it_could_not_unpack() {
+    let _steady = trash_globals_steady();
+    let dir = std::env::temp_dir().join(format!("nzbfast-keeptar-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("feature.mkv"), vec![0u8; 4096]).unwrap();
+    for keep in ["payload.tar.gz", "Other.TGZ", "bundle.tar.xz", "plain.tar"] {
+        std::fs::write(dir.join(keep), b"packed").unwrap();
+    }
+    std::fs::write(dir.join("poster.jpg"), b"x").unwrap();
+    let n = keep_media_only(&dir);
+    assert_eq!(n, 1, "only the poster goes");
+    for keep in ["payload.tar.gz", "Other.TGZ", "bundle.tar.xz", "plain.tar"] {
+        assert!(dir.join(keep).exists(), "{keep} kept");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// EE-19, the locked half: a still-locked RAR 3.x set's `.rev` volumes
+/// carry no marker, so a cleanup list naming `*.r*` deleted them before
+/// the password that would need them arrived. The locked sweep spares
+/// them; the unlocked one still takes them.
+#[test]
+fn a_locked_sweep_spares_rev_volumes() {
+    let _steady = trash_globals_steady();
+    let dir = std::env::temp_dir().join(format!("nzbfast-lockrev-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("set.part1.rev"), b"parity").unwrap();
+    std::fs::write(dir.join("set.part2.REV"), b"parity").unwrap();
+    std::fs::write(dir.join("notes.rtf"), b"x").unwrap();
+    let exts = vec!["*.r*".to_string()];
+    cleanup_sparing_archives(&dir, &exts);
+    assert!(dir.join("set.part1.rev").exists());
+    assert!(dir.join("set.part2.REV").exists());
+    assert!(
+        !dir.join("notes.rtf").exists(),
+        "the rest of the list still applies"
+    );
+    cleanup(&dir, &exts);
+    assert!(
+        !dir.join("set.part1.rev").exists(),
+        "unlocked sweep takes it"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The daemon's own `.nzbfast.*` namespace is not the job's clutter.
 ///
 /// `keep_media_only` sweeps everything that is not media, companion or
@@ -895,6 +946,36 @@ fn rename_movie_file_and_folder() {
     std::fs::write(outm.join("cd2.mkv"), b"b").unwrap();
     let destm = rename_movie(&root, &outm, "Double Feature (2001)").unwrap();
     assert!(destm.join("cd1.mkv").exists() && destm.join("cd2.mkv").exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// EE-26: the stem was cut by stripping the LOWERCASED extension off the
+/// on-disk name, so an uppercase `.MKV` kept its extension inside the
+/// stem and the `.en.srt` sidecar keyed on the real stem was left
+/// behind under the old name.
+#[test]
+fn an_uppercase_extension_still_carries_its_sidecar() {
+    assert_eq!(strip_ext("Movie.MKV", "mkv"), "Movie");
+    assert_eq!(strip_ext("Movie.mkv", "mkv"), "Movie");
+    assert_eq!(strip_ext("Movie.mkv", "mp4"), "Movie.mkv");
+    assert_eq!(strip_ext("mkv", "mkv"), "mkv");
+    assert_eq!(strip_ext("é.MKV", "mkv"), "é");
+    let root = std::env::temp_dir().join(format!("nzbfast-mvren-uc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let stem = "Example.Movie.2024.1080p.BluRay.x264-FGT";
+    let out = root.join(stem);
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join(format!("{stem}.MKV")), b"video").unwrap();
+    std::fs::write(out.join(format!("{stem}.en.srt")), b"subs").unwrap();
+    let dest = rename_movie(&root, &out, "Example Movie (2024)").unwrap();
+    assert!(
+        dest.join("Example Movie (2024).mkv").exists(),
+        "feature renamed"
+    );
+    assert!(
+        dest.join("Example Movie (2024).en.srt").exists(),
+        "sub re-stemmed with the feature"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 

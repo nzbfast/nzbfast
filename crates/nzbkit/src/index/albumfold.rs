@@ -767,9 +767,10 @@ impl Index {
                 }
             }
         }
-        // Both population reads are one indivisible unit; so is each
-        // merge below, whose commit is the dear half.
-        pace.unit_end(unit);
+        // Both population reads are a READ: they teach the pacer their
+        // cost but must not spend the slice's guaranteed first merge
+        // (N-IDX-01). Each merge below is a unit of work.
+        pace.scan_end(unit);
         let (mut albums, mut folded) = (0usize, 0usize);
         let mut cands: Vec<(Vec<AlbMember>, Vec<AlbMember>)> = groups
             .into_iter()
@@ -780,10 +781,26 @@ impl Index {
             })
             .collect();
         // Deterministic order under replay: by lowest member id.
-        cands.sort_by_key(|(v, _)| v.iter().map(|m| m.id).min().unwrap_or(0));
+        let first_id = |v: &[AlbMember]| v.iter().map(|m| m.id).min().unwrap_or(0);
+        cands.sort_by_key(|(v, _)| first_id(v));
+        // Where a slice parked on THIS window left off, so a gate-refused
+        // prefix is not re-walked by every slice (N-IDX-01). Group
+        // granularity: a group's plans are re-derived from what is left of
+        // it, so a plan index would not survive a merge.
+        let resume: Option<i64> = self
+            .fold_resume_get(ALBUM_RESUME, lo)
+            .and_then(|v| v.parse().ok());
+        let mut last_done: Option<i64> = None;
         for (members, anchor) in cands {
+            let first = first_id(&members);
+            if resume.is_some_and(|r| first <= r) {
+                continue;
+            }
             for plan in album_fold_plans(members, anchor, hi) {
                 if !pace.room() {
+                    if let Some(done) = last_done {
+                        self.fold_resume_set(ALBUM_RESUME, lo, &done.to_string())?;
+                    }
                     return Ok((albums, folded, seen, false));
                 }
                 let unit = pace.unit_start();
@@ -794,10 +811,14 @@ impl Index {
                     folded += n;
                 }
             }
-            if !pace.room() {
-                return Ok((albums, folded, seen, false));
-            }
+            // No room check here. The next plan's own check is enough,
+            // and one here refused to call a window complete whose last
+            // merge had just finished it - parking `album_fold_at` on
+            // finished work, and on a window with no plans at all
+            // (N-IDX-01's sibling).
+            last_done = Some(first);
         }
+        self.fold_resume_clear(ALBUM_RESUME)?;
         Ok((albums, folded, seen, true))
     }
 
@@ -1014,3 +1035,8 @@ impl Index {
         Ok(others.len())
     }
 }
+
+/// `album_fold`'s resume point inside a parked window: the lowest member
+/// id of the last (poster, grp) group it fully handled. See `foldpace`'s
+/// `fold_resume_get`.
+const ALBUM_RESUME: &str = "album_fold_resume";

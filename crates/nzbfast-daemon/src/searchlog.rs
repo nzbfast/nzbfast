@@ -115,17 +115,37 @@ impl Daemon {
     /// already merged, so nothing is lost by waiting.
     #[cfg(feature = "indexer")]
     pub fn flush_search_log(&self) -> usize {
+        // The clear generation BEFORE the drain. A clear that lands while
+        // this waits for the index below forgot these searches already -
+        // the Clear button, or recording switched off - and writing them
+        // after it, or putting them back on a failed write, resurrected
+        // exactly what the user asked to forget (DT-16).
+        let gen0 = self.search_log_clear_gen.load(Ordering::Acquire);
+        let still_wanted = || {
+            self.search_log_clear_gen.load(Ordering::Acquire) == gen0
+                && self.index_search_log.load(Ordering::Relaxed)
+        };
         let batch = self.take_search_log_batch();
         if batch.is_empty() {
             return 0;
         }
+        #[cfg(test)]
+        flush_gap(self);
         // with_index, not try_with_index: this is not on an HTTP
         // worker, so waiting for the writer is the right thing rather
-        // than dropping the window's counters on a busy index.
+        // than dropping the window's counters on a busy index. The
+        // generation is asked again INSIDE the hold, which is the same
+        // mutex every clear takes, so the two cannot interleave there.
         let wrote = self
-            .with_index_mut(|ix| ix.search_log_record(&batch).ok())
+            .with_index_mut(|ix| {
+                if still_wanted() {
+                    ix.search_log_record(&batch).ok()
+                } else {
+                    Some(0)
+                }
+            })
             .unwrap_or(0);
-        if wrote == 0 && !batch.is_empty() {
+        if wrote == 0 && !batch.is_empty() && still_wanted() {
             // The index was unavailable (switched off between the
             // note and the flush, or a failed open). Put the counters
             // back rather than losing them - the merge is additive,
@@ -230,6 +250,7 @@ impl Daemon {
     /// already empty.
     #[cfg(feature = "indexer")]
     pub fn clear_search_log(&self) -> Result<usize, IndexBusy> {
+        self.search_log_clear_gen.fetch_add(1, Ordering::AcqRel);
         self.search_log_buf.lock_ok().clear();
         Ok(self
             .index_write_checked(|ix| ix.search_log_clear().ok())?
@@ -264,6 +285,7 @@ impl Daemon {
     #[cfg(feature = "indexer")]
     pub fn search_log_tick(&self) -> usize {
         if self.search_log_clear_pending.swap(false, Ordering::Relaxed) {
+            self.search_log_clear_gen.fetch_add(1, Ordering::AcqRel);
             self.search_log_buf.lock_ok().clear();
             // with_index_mut, not index_write_checked: this is the
             // writer's own blocking thread, so parking on the mutex is
@@ -281,6 +303,21 @@ impl Daemon {
             }
         }
         self.flush_search_log()
+    }
+}
+
+#[cfg(all(test, feature = "indexer"))]
+thread_local! {
+    /// Test seam: run once, between a flush's drain and its index write,
+    /// on this thread - where a clear has to land to race it (DT-16).
+    static FLUSH_GAP: std::cell::RefCell<Option<Box<dyn FnOnce(&Daemon)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, feature = "indexer"))]
+fn flush_gap(d: &Daemon) {
+    if let Some(f) = FLUSH_GAP.with(|g| g.borrow_mut().take()) {
+        f(d);
     }
 }
 
@@ -390,6 +427,31 @@ mod tests {
                 .unwrap();
             let kb = rows.iter().find(|m| m.q == "kill bill").unwrap();
             assert_eq!((kb.n, kb.zero_n), (3, 3));
+        });
+    }
+
+    /// DT-16 (Gemini 4 sweep, 10 Nov 2026): a clear that lands between a
+    /// flush's drain and its index write forgets what the flush is
+    /// holding too. Before the generation check the flush wrote its batch
+    /// straight back into the table the clear had just emptied.
+    #[test]
+    fn a_clear_inside_a_flush_is_not_undone_by_it() {
+        with_daemon("clearrace", |d| {
+            d.note_search("wall", "forget me", "", 0);
+            FLUSH_GAP.with(|g| {
+                *g.borrow_mut() = Some(Box::new(|d: &Daemon| {
+                    d.clear_search_log().expect("the clear ran");
+                }))
+            });
+            d.flush_search_log();
+            let rows = d
+                .with_index(|ix| ix.search_misses(0, 0, None, 50).ok())
+                .unwrap();
+            assert!(
+                rows.iter().all(|m| m.q != "forget me"),
+                "a cleared search was written back by the flush it raced"
+            );
+            assert!(d.search_log_buf.lock_ok().is_empty());
         });
     }
 

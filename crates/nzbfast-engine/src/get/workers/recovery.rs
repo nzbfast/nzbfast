@@ -373,6 +373,7 @@ pub(super) fn par_race_estimate(
         out_bytes: 0,
         out_blocks: 0,
     };
+    let mut keyed: std::collections::HashMap<&str, (usize, u64)> = std::collections::HashMap::new();
     for (sidx, s) in slots.iter().enumerate() {
         let rem = s.remaining.load(Ordering::Relaxed);
         if s.is_par2() || rem == 0 {
@@ -428,10 +429,20 @@ pub(super) fn par_race_estimate(
             // no steady-state gain. The allocation count is exactly
             // what it was; the handles it hands out are shared from
             // here on.
-            let b: Arc<str> = format!("<{}>", seg.message_id).into();
-            est.bytes_of.insert(b.clone(), (sidx, seg.bytes));
-            est.want.insert(b);
+            keyed
+                .entry(seg.message_id.as_str())
+                .or_insert((sidx, seg.bytes));
         }
+    }
+    // EE-10: the plan's first-wins owner of a repeated id, not the raw
+    // segment list's last. A covered slot that repeats an id an EARLIER,
+    // uncovered slot owns would otherwise race that slot's live article,
+    // converting a fetchable file into damage no repair heals.
+    super::metatail::drop_ids_owned_earlier(&mut keyed, slot_file, nzb);
+    for (id, v) in keyed {
+        let b: Arc<str> = format!("<{id}>").into();
+        est.bytes_of.insert(b.clone(), v);
+        est.want.insert(b);
     }
     est
 }
@@ -513,7 +524,17 @@ pub(super) fn par_race_missing_blocks_by_set(
         if s.is_par2() {
             continue;
         }
-        let m = s.missing.load(Ordering::Relaxed);
+        // B078: an article that decoded bad (CRC, not steered away) or
+        // failed to write is charged to `errors`, not `missing`, and was
+        // never fed to the verifier - so its blocks are Pending rather
+        // than bad and `live_bad` does not price them either. Left out
+        // here, the ceiling missed real damage and the give-up could fire
+        // on parity short of it. Charging it can only RAISE a ceiling,
+        // which is the direction this function's doc says to err in.
+        let m = s
+            .missing
+            .load(Ordering::Relaxed)
+            .saturating_add(s.errors.load(Ordering::Relaxed));
         if m == 0 {
             continue;
         }
@@ -634,6 +655,7 @@ pub(super) fn spawn_par_race(
                         &nzb2,
                         &pre,
                         None,
+                        &[],
                         &mut cache,
                     );
                     // The line must be slow enough that repair clearly
@@ -1083,8 +1105,13 @@ pub(super) fn par_race_recheck(
 pub(super) fn par_race_charge(sets: &[SetTail], keep: &[Arc<str>], slots: &[Arc<FileSlot>]) -> u64 {
     let mut freed = 0u64;
     for id in keep {
-        if let Some(&(sidx, b)) = sets.iter().find_map(|t| t.est.bytes_of.get(&**id)) {
-            slots[sidx].remaining.fetch_sub(1, Ordering::AcqRel);
+        // Never below zero (EE-10), as the tail give-up's charge.
+        if let Some(&(sidx, b)) = sets.iter().find_map(|t| t.est.bytes_of.get(&**id))
+            && slots[sidx]
+                .remaining
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |r| r.checked_sub(1))
+                .is_ok()
+        {
             slots[sidx].abandoned.fetch_add(1, Ordering::Relaxed);
             freed += b;
         }
@@ -1209,10 +1236,10 @@ pub(super) type CensusCache = std::collections::HashMap<PathBuf, CensusEntry>;
 /// step 3 falsified it: a nonzero mid-write undercount is poisoned all
 /// the same. What actually separates a scan worth remembering from one
 /// that is not is whether the writer might still be active, and mtime is
-/// the signal for that: a busy file's scan is returned but never cached
-/// (base's re-read-every-tick behavior, self-healing), a quiet file's
-/// scan - zero included, the index par2 genuinely has no slices - is
-/// cached and costs a stat from then on.
+/// the signal for that: a busy file is not read at all and counts 0
+/// (B076 - it used to be scanned and thrown away every tick, see the
+/// gate below), and a quiet file's scan - zero included, the index par2
+/// genuinely has no slices - is cached and costs a stat from then on.
 pub(super) fn cached_recovery_blocks(
     p: &Path,
     set_id: &[u8; 16],
@@ -1230,20 +1257,45 @@ pub(super) fn cached_recovery_blocks(
     {
         return e.count(set_id, block);
     }
+    // B076 (18 Nov 2026 sweep): a BUSY file is not read at all. It used
+    // to be read whole, scanned and thrown away on every 200 ms tick, and
+    // once per adopted set on top - so a multi-GB recovery volume the
+    // spec prefetch was still writing cost a multi-GB allocation, outside
+    // the memory budget and on a runtime worker, five times a second for
+    // as long as the fetch took. Counting it as 0 until it settles is the
+    // documented safe direction (an UNDER-count only makes the give-up
+    // wait, here at most CENSUS_QUIET past the volume's last write), and
+    // it is what a mid-write scan was worth anyway: the R1 lesson above
+    // is that such a scan undercounts.
+    //
+    // An unreadable mtime lands on UNIX_EPOCH, which reads as ancient -
+    // deliberately: a filesystem that cannot report mtime cannot feed
+    // the quiet gate, and permanent re-reads there would resurrect the
+    // cost A5 removed. A mtime in the FUTURE (a skewed network share)
+    // reads as quiet for the same reason: it can never age past the gate,
+    // so treating it as busy would hide the file from the census for
+    // good. The (length, mtime) key still re-reads it whenever a write
+    // moves its stamp.
+    if !mtime.elapsed().map_or(true, |e| e >= CENSUS_QUIET) {
+        return 0;
+    }
+    #[cfg(test)]
+    CENSUS_READS.with(|c| c.set(c.get() + 1));
     let Ok(bytes) = std::fs::read(p) else {
         return 0;
     };
     let groups = nzbkit::par2repair::recovery_slice_census(&bytes);
     let entry = CensusEntry { len, mtime, groups };
     let n = entry.count(set_id, block);
-    // An unreadable mtime lands on UNIX_EPOCH, which reads as ancient -
-    // deliberately: a filesystem that cannot report mtime cannot feed
-    // the quiet gate, and permanent re-reads there would resurrect the
-    // cost A5 removed.
-    if mtime.elapsed().is_ok_and(|e| e >= CENSUS_QUIET) {
-        cache.insert(p.to_path_buf(), entry);
-    }
+    cache.insert(p.to_path_buf(), entry);
     n
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: how many whole-file reads [`cached_recovery_blocks`]
+    /// has made on this thread (B076).
+    pub(super) static CENSUS_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Every adopted set's [`SetTail`] for one tick: its candidates, its
@@ -1269,6 +1321,11 @@ pub(super) fn census_sets(
     nzb: &Nzb,
     prefetched: &std::sync::Mutex<Vec<(usize, Vec<PathBuf>)>>,
     dir: Option<&Path>,
+    // B078: the on-disk files of the par2-main slots (the index and an
+    // elected bootstrap volume). Their packets were CAPTURED at
+    // activation, so a bootstrap volume's slices are already in
+    // `recovery_blocks_seen`; the dir walk must not count it again.
+    own_volumes: &[PathBuf],
     cache: &mut CensusCache,
 ) -> Vec<SetTail> {
     let sets = verifier.sets();
@@ -1301,12 +1358,19 @@ pub(super) fn census_sets(
         .collect();
     // And the job dir walked ONCE for the tick, deduped against the
     // prefetched list so a volume on both roads is never counted twice
-    // toward a margin.
+    // toward a margin - and against the par2-main slots' own files, whose
+    // slices `recovery_blocks_seen` already holds (B078: an NZB-named
+    // bootstrap volume sat on disk under its `.volNN+MM.par2` name and was
+    // counted twice, so on a post whose only parity on hand was that
+    // volume the 2x margin was silently 1x). Compared canonicalized, since
+    // the walk and the writer may spell the same out dir differently.
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let own: std::collections::HashSet<PathBuf> = own_volumes.iter().map(|p| canon(p)).collect();
     let on_disk: Vec<PathBuf> = dir
         .map(disk_recovery_volumes)
         .unwrap_or_default()
         .into_iter()
-        .filter(|p| !pre.contains(p))
+        .filter(|p| !pre.contains(p) && (own.is_empty() || !own.contains(&canon(p))))
         .collect();
     sets.iter()
         .enumerate()
@@ -1362,6 +1426,9 @@ pub(super) fn spawn_tail_giveup(
     slot_file: &[usize],
     nzb: &Arc<Nzb>,
     out_dir: &Path,
+    // The job's writer, asked for each furniture candidate's ON-DISK
+    // name before the metadata tail gives it up (18 Nov sweep F05).
+    extractor: &Arc<nzbkit::extract::Extractor>,
     // The standing order to the spec prefetch (see its parameter doc):
     // set to the 2x block ceiling whenever the census is open but the
     // margin is short, so the prefetch fetches toward exactly the
@@ -1384,6 +1451,7 @@ pub(super) fn spawn_tail_giveup(
         .and_then(|g| super::metatail::candidates(slots, slot_file, nzb).map(|c| (g, c)));
     let mut meta_still = super::metatail::Stillness::default();
     let verifier2 = verifier.clone();
+    let extractor2 = extractor.clone();
     let queue_ctl2 = queue_ctl.clone();
     let stop = prefetch_stop.clone();
     let pre = prefetched.clone();
@@ -1479,6 +1547,13 @@ pub(super) fn spawn_tail_giveup(
                         &slots2,
                         crate::get::census::covered_set_names(&verifier2).as_ref(),
                         cands,
+                        |i| verifier2.slot_in_set(i),
+                        // The writer's name for the bytes already down
+                        // (F05): a `02.nfo` subject written as
+                        // `bonus.mkv` is payload and stays on its ladder.
+                        // A writerless (mapped, chased, unknown) slot's
+                        // latched name counts too (N-ENG-02).
+                        |i| crate::get::census::slot_known_name(&extractor2, i),
                     )
                 {
                     let claimed = queue_ctl2.give_up_covered(&ws);
@@ -1515,6 +1590,12 @@ pub(super) fn spawn_tail_giveup(
             // to veto the whole trade - so on a post carrying one set
             // per file the give-up could never fire for any file but
             // one, at any amount of parity on hand.
+            let own_volumes: Vec<PathBuf> = slots2
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.is_par2_main)
+                .filter_map(|(i, _)| extractor2.slot_path(i))
+                .collect();
             let tails = census_sets(
                 &verifier2,
                 &slots2,
@@ -1522,6 +1603,7 @@ pub(super) fn spawn_tail_giveup(
                 &nzb2,
                 &pre,
                 Some(&dir),
+                &own_volumes,
                 &mut cache,
             );
             if tails.is_empty() {
@@ -1653,8 +1735,14 @@ pub(super) fn spawn_tail_giveup(
                 // The id belongs to exactly one set - `sole_set` is what
                 // put it in the claim - so the first map that knows it
                 // is the one that priced it.
-                if let Some(&(sidx, b)) = tails.iter().find_map(|t| t.est.bytes_of.get(&**id)) {
-                    slots2[sidx].remaining.fetch_sub(1, Ordering::AcqRel);
+                // Never below zero (EE-10): a slot with nothing left to
+                // count down was not owed this article.
+                if let Some(&(sidx, b)) = tails.iter().find_map(|t| t.est.bytes_of.get(&**id))
+                    && slots2[sidx]
+                        .remaining
+                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |r| r.checked_sub(1))
+                        .is_ok()
+                {
                     slots2[sidx].abandoned.fetch_add(1, Ordering::Relaxed);
                     freed += b;
                 }

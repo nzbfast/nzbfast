@@ -917,7 +917,16 @@ async fn a_parked_worker_waits_for_a_reopened_newer_than_its_park() {
     let parker = tokio::spawn(async move {
         let mut finished = sh2.finished.subscribe();
         let (mut bounces, mut fails) = (0u32, 4u32);
-        let step = park_or_probe(&cfg2, ctx, &sh2, &mut finished, &mut bounces, &mut fails).await;
+        let step = park_or_probe(
+            &cfg2,
+            ctx,
+            &sh2,
+            &mut finished,
+            &mut bounces,
+            &mut fails,
+            false,
+        )
+        .await;
         (step, fails)
     });
     tokio::time::sleep(Duration::from_millis(120)).await;
@@ -945,6 +954,220 @@ async fn a_parked_worker_waits_for_a_reopened_newer_than_its_park() {
     );
 }
 
+/// B006 (18 Nov 2026 sweep): a worker that exhausted its OWN connect
+/// attempts while siblings still held sessions parks with no prober
+/// elected, so `Reopened` never comes. A fresh session granted to a
+/// sibling after the park is the evidence it rejoins on - ONE such
+/// parker per grant, on a one-dial ladder, because the same arm is where
+/// surplus workers over-asking an RST-enforced cap land, and waking all
+/// of them with full ladders on every sibling redial was a dial herd. A
+/// CAPACITY yielder is the control: an ordinary sibling redial must not
+/// wake it, or issue #16's back-off becomes a bounce herd.
+#[tokio::test]
+async fn a_connect_outage_parker_rejoins_on_a_sibling_grant_and_a_yielder_does_not() {
+    let srv = MockServer::start(Default::default(), Chaos::default()).await;
+    let sc = srv.server_config();
+    let servers = vec![(sc.clone(), PoolConfig::default())];
+    let (sh, _) = Shared::new(fresh(&["<a@x>"]), &servers);
+    let ctx = ctx_for(&servers, 0);
+    // Siblings serving: plenty of electorate, so nobody becomes prober.
+    sh.alive[0].store(6, Ordering::SeqCst);
+    let cfg = PoolConfig {
+        connect_backoff: Duration::from_millis(1),
+        ..Default::default()
+    };
+    let park = |down: bool| {
+        let (sh2, cfg2) = (sh.clone(), cfg.clone());
+        tokio::spawn(async move {
+            let mut finished = sh2.finished.subscribe();
+            let (mut bounces, mut fails) = (0u32, 5u32);
+            let step = park_or_probe(
+                &cfg2,
+                ctx,
+                &sh2,
+                &mut finished,
+                &mut bounces,
+                &mut fails,
+                down,
+            )
+            .await;
+            (step, fails)
+        })
+    };
+    let (outage1, outage2) = (park(true), park(true));
+    let capacity = park(false);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(!outage1.is_finished() && !outage2.is_finished() && !capacity.is_finished());
+    assert_eq!(sh.auth[0].yielded.load(Ordering::SeqCst), 3);
+    assert!(
+        !sh.auth[0].cap_prober.load(Ordering::SeqCst),
+        "the shape this pins: no prober, so no Reopened is coming"
+    );
+    // ONE sibling's ordinary successful redial, not a prober's.
+    let mut finished = sh.finished.subscribe();
+    let (connects, reconnects) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let mut lad = Ladder::new();
+    match dial_session(
+        &sc,
+        &cfg,
+        ctx,
+        &sh,
+        &connects,
+        &reconnects,
+        &mut finished,
+        &mut lad,
+    )
+    .await
+    {
+        DialStep::Conn(c) => c.quit().await,
+        _ => panic!("the sibling's dial must land"),
+    }
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let woken = [&outage1, &outage2]
+        .iter()
+        .filter(|h| h.is_finished())
+        .count();
+    assert_eq!(woken, 1, "one grant wakes ONE outage parker");
+    assert!(!capacity.is_finished(), "a capacity yielder stays parked");
+    assert_eq!(sh.auth[0].yielded.load(Ordering::SeqCst), 2);
+    sh.finished.send_replace(true);
+    let mut ladders = Vec::new();
+    for h in [outage1, outage2] {
+        let (step, fails) = h.await.expect("parker");
+        if matches!(step, DialStep::Retry) {
+            ladders.push(fails);
+        }
+    }
+    assert_eq!(
+        ladders,
+        [cfg.max_connect_attempts - 1],
+        "the woken parker rejoins on a one-dial ladder"
+    );
+    let _ = capacity.await;
+}
+
+/// B004 (18 Nov 2026 sweep): capacity parkers must not outlive their
+/// server's serving fleet. Left parked they held `workers_live` above
+/// zero, so `seal_run` never ran and the job ended on the stall
+/// watchdog's wedge abort instead of a truthful terminal. Three ways the
+/// serving fleet leaves without an episode event, one test each.
+fn b004_cfg() -> PoolConfig {
+    PoolConfig {
+        connect_backoff: Duration::from_millis(1),
+        ..Default::default()
+    }
+}
+
+fn b004_park(
+    sh: &Arc<Shared>,
+    servers: &[(ServerConfig, PoolConfig)],
+) -> tokio::task::JoinHandle<DialStep> {
+    let (sh2, cfg2) = (sh.clone(), b004_cfg());
+    let ctx = ctx_for(servers, 0);
+    tokio::spawn(async move {
+        let mut finished = sh2.finished.subscribe();
+        let (mut bounces, mut fails) = (0u32, 0u32);
+        park_or_probe(
+            &cfg2,
+            ctx,
+            &sh2,
+            &mut finished,
+            &mut bounces,
+            &mut fails,
+            false,
+        )
+        .await
+    })
+}
+
+/// B004 arm 1: the last non-parked worker bowing out at the
+/// session-attempt ceiling publishes Dead, which releases the parkers.
+#[tokio::test]
+async fn the_last_worker_at_the_session_ceiling_releases_the_parkers() {
+    let servers = vec![(server("s"), PoolConfig::default())];
+    let (sh, _) = Shared::new(fresh(&["<a@x>"]), &servers);
+    sh.alive[0].store(3, Ordering::SeqCst);
+    let (p1, p2) = (b004_park(&sh, &servers), b004_park(&sh, &servers));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(sh.auth[0].yielded.load(Ordering::SeqCst), 2);
+    let mut finished = sh.finished.subscribe();
+    let mut lad = Ladder::paced(MAX_SESSION_ATTEMPTS, None);
+    assert!(
+        !pre_dial_gates(
+            &b004_cfg(),
+            0,
+            &mut None,
+            &mut None,
+            &mut lad,
+            &mut finished,
+            &sh
+        )
+        .await
+    );
+    for p in [p1, p2] {
+        let step = tokio::time::timeout(Duration::from_secs(2), p)
+            .await
+            .expect("a parker outlived the last serving worker")
+            .expect("parker");
+        assert!(
+            matches!(step, DialStep::Quit),
+            "Dead releases the parkers to exit"
+        );
+    }
+}
+
+/// B004 arm 2: the electorate falls to the parkers alone with nothing
+/// published (a race the bow-out's own Dead missed): exactly ONE parker
+/// is released to rejoin, and a live non-parked worker keeps them parked.
+#[tokio::test]
+async fn an_orphaned_park_releases_exactly_one_parker() {
+    let servers = vec![(server("s"), PoolConfig::default())];
+    let (sh, _) = Shared::new(fresh(&["<a@x>"]), &servers);
+    sh.alive[0].store(3, Ordering::SeqCst);
+    let (p1, p2) = (b004_park(&sh, &servers), b004_park(&sh, &servers));
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(
+        !p1.is_finished() && !p2.is_finished(),
+        "control: a live non-parked worker keeps the parkers parked"
+    );
+    sh.alive[0].store(2, Ordering::SeqCst); // the serving worker left silently
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(
+        usize::from(p1.is_finished()) + usize::from(p2.is_finished()),
+        1,
+        "one orphaned parker rejoins; the other stays behind it"
+    );
+    assert_eq!(sh.auth[0].yielded.load(Ordering::SeqCst), 1);
+    sh.finished.send_replace(true);
+    for p in [p1, p2] {
+        let _ = p.await;
+    }
+}
+
+/// B004 arm 3: a spent prepaid block - the parkers quit and give their
+/// yields back, since nothing they could dial may read a body.
+#[tokio::test]
+async fn a_spent_block_releases_the_parkers() {
+    let servers = vec![(
+        server("s"),
+        PoolConfig {
+            budget_bytes: Some(1_000),
+            ..PoolConfig::default()
+        },
+    )];
+    let (sh, _) = Shared::new(fresh(&["<a@x>"]), &servers);
+    sh.alive[0].store(3, Ordering::SeqCst);
+    let p1 = b004_park(&sh, &servers);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    sh.bytes[0].store(1_000, Ordering::SeqCst);
+    let step = tokio::time::timeout(Duration::from_secs(2), p1)
+        .await
+        .expect("a parker outlived a spent block")
+        .expect("parker");
+    assert!(matches!(step, DialStep::Quit));
+    assert_eq!(sh.auth[0].yielded.load(Ordering::SeqCst), 0);
+}
+
 /// The other terminal: the prober's horizon. A server that is capped or
 /// dark for good must not leave the fleet parked forever - at
 /// `cap_probe_bounces` the prober publishes Dead, which releases the
@@ -966,7 +1189,16 @@ async fn the_probers_horizon_declares_the_server_dead_and_frees_the_parked() {
     let parked = tokio::spawn(async move {
         let mut finished = sh2.finished.subscribe();
         let (mut bounces, mut fails) = (0u32, 0u32);
-        park_or_probe(&cfg2, ctx, &sh2, &mut finished, &mut bounces, &mut fails).await
+        park_or_probe(
+            &cfg2,
+            ctx,
+            &sh2,
+            &mut finished,
+            &mut bounces,
+            &mut fails,
+            false,
+        )
+        .await
     });
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert!(
@@ -977,10 +1209,28 @@ async fn the_probers_horizon_declares_the_server_dead_and_frees_the_parked() {
     let mut finished = sh.finished.subscribe();
     let (mut bounces, mut fails) = (0u32, 0u32);
     for _ in 1..cfg.cap_probe_bounces {
-        let step = park_or_probe(&cfg, ctx, &sh, &mut finished, &mut bounces, &mut fails).await;
+        let step = park_or_probe(
+            &cfg,
+            ctx,
+            &sh,
+            &mut finished,
+            &mut bounces,
+            &mut fails,
+            false,
+        )
+        .await;
         assert!(matches!(step, DialStep::Retry), "still inside the horizon");
     }
-    let step = park_or_probe(&cfg, ctx, &sh, &mut finished, &mut bounces, &mut fails).await;
+    let step = park_or_probe(
+        &cfg,
+        ctx,
+        &sh,
+        &mut finished,
+        &mut bounces,
+        &mut fails,
+        false,
+    )
+    .await;
     assert!(
         matches!(step, DialStep::Quit),
         "the horizon ends the prober's ladder"
@@ -1037,7 +1287,16 @@ async fn the_prober_election_counts_admitted_workers_not_parked_ones() {
     };
     let mut finished = sh.finished.subscribe();
     let (mut bounces, mut fails) = (0u32, 0u32);
-    let _ = park_or_probe(&cfg, ctx, &sh, &mut finished, &mut bounces, &mut fails).await;
+    let _ = park_or_probe(
+        &cfg,
+        ctx,
+        &sh,
+        &mut finished,
+        &mut bounces,
+        &mut fails,
+        false,
+    )
+    .await;
     assert_eq!(
         sh.auth[0].yielded.load(Ordering::SeqCst),
         0,
@@ -1062,7 +1321,16 @@ async fn the_prober_election_counts_admitted_workers_not_parked_ones() {
     };
     let mut finished = sh.finished.subscribe();
     let (mut bounces, mut fails) = (0u32, 0u32);
-    let step = park_or_probe(&cfg, ctx, &sh, &mut finished, &mut bounces, &mut fails).await;
+    let step = park_or_probe(
+        &cfg,
+        ctx,
+        &sh,
+        &mut finished,
+        &mut bounces,
+        &mut fails,
+        false,
+    )
+    .await;
     assert!(
         matches!(step, DialStep::Quit),
         "the drain releases the parked worker"
@@ -1113,7 +1381,16 @@ async fn a_permanent_refusal_releases_the_workers_parked_on_a_capacity_episode()
             parked.push(tokio::spawn(async move {
                 let mut finished = sh2.finished.subscribe();
                 let (mut bounces, mut fails) = (0u32, 0u32);
-                park_or_probe(&cfg2, ctx, &sh2, &mut finished, &mut bounces, &mut fails).await
+                park_or_probe(
+                    &cfg2,
+                    ctx,
+                    &sh2,
+                    &mut finished,
+                    &mut bounces,
+                    &mut fails,
+                    false,
+                )
+                .await
             }));
         }
         // They must REALLY be parked before the refusal lands, or the
@@ -1993,6 +2270,164 @@ async fn a_black_holed_idle_socket_is_condemned_at_the_validate_bound() {
     assert_eq!(sh.session_ends(0).peer, 1);
 }
 
+/// B001 (18 Nov 2026 sweep): a 4xx/5xx status read for the FRONT
+/// article is that article's own answer, so the front article is charged
+/// even on a session that already completed responses - and the death is
+/// not counted as a flap. Charging keyed on response count alone let an
+/// article a provider answers "500 backend error" every time cycle
+/// uncharged through pipelined sessions, one session kill per cycle,
+/// until the flap breaker clamped a healthy server to one keeper. The
+/// controls keep the response-count rule where the front article really
+/// is innocent: an account-level 502 and a plain hangup.
+#[tokio::test]
+async fn a_5xx_answer_charges_the_front_article_on_a_busy_session() {
+    let srv = MockServer::start(Default::default(), Chaos::default()).await;
+    let sc = srv.server_config();
+    let servers = vec![(server("s"), PoolConfig::default())];
+    let cfg = PoolConfig::default();
+    let unexpected = |line: &str| crate::nntp::NntpError::Unexpected {
+        cmd: "BODY".into(),
+        line: line.into(),
+    };
+    for (err, charged) in [
+        (unexpected("500 backend error"), true),
+        (unexpected("403 internal fault"), true),
+        (unexpected("502 byte limit exceeded"), false),
+        (unexpected("400 service going away"), false),
+        (unexpected("481 download limit exceeded"), false),
+        (unexpected("482 quota exhausted"), false),
+        (unexpected("503 timeout - closing connection"), false),
+        (crate::nntp::NntpError::Closed, false),
+    ] {
+        let label = err.to_string();
+        let (sh, _) = Shared::new(fresh(&["<x@x>", "<y@x>"]), &servers);
+        let ctx = ctx_for(&servers, 0);
+        sh.alive[0].store(1, Ordering::SeqCst);
+        let (tx, _rx) = mpsc::channel(8);
+        let mut inflight = VecDeque::new();
+        {
+            let mut q = sh.queue.lock().await;
+            while let Some(w) = q.pop_front() {
+                sh.register_inflight(&w, 0);
+                sh.charge_wire();
+                inflight.push_back(w);
+            }
+        }
+        let mut sess = SessionState::from_inflight(inflight);
+        // A session that has been serving: two bodies landed before this.
+        sess.responses = 2;
+        sess.bytes = 4_096;
+        // ...and was established the way `session_loop` holds one, which
+        // is what opens a flap episode for its death (20 Nov 2026 sweep
+        // pool-nntp-1).
+        let _tally = SessionTally::up(&sh, 0);
+        let (conn, _) = Connection::connect(&sc).await.expect("dial the mock");
+        session_died_mid_read(
+            &cfg,
+            ctx,
+            &sh,
+            &tx,
+            conn,
+            PooledBuf::unpooled(Vec::new()),
+            &err,
+            &mut sess,
+        )
+        .await;
+        let q = sh.queue.lock().await;
+        let attempts = |id: &str| q.iter().find(|w| &*w.id == id).expect("requeued").attempts;
+        assert_eq!(
+            attempts("<x@x>"),
+            u8::from(charged),
+            "{label}: the front article"
+        );
+        assert_eq!(
+            attempts("<y@x>"),
+            0,
+            "{label}: the article behind it is never charged"
+        );
+        assert_eq!(
+            sh.flap_deaths[0].lock_ok().len(),
+            usize::from(!charged),
+            "{label}: only a death that was not an article's own answer is a flap"
+        );
+    }
+}
+
+/// B005 (18 Nov 2026 sweep): an idle death paces the redial but never
+/// walks the worker toward the session-attempt ceiling. Twelve of them on
+/// a gated-out fill server (nothing for it to fetch, so nothing ever
+/// clears the counter) used to retire its whole fleet for the run.
+#[tokio::test(start_paused = true)]
+async fn idle_deaths_never_walk_a_worker_to_the_session_ceiling() {
+    let servers = vec![(server("s"), PoolConfig::default())];
+    let (sh, _) = Shared::new(fresh(&["<a@x>"]), &servers);
+    let mut finished = sh.finished.subscribe();
+    let cfg = PoolConfig::default();
+    let mut lad = Ladder::new();
+    for _ in 0..(MAX_SESSION_ATTEMPTS + 3) {
+        lad.lost_idle(&cfg, 0);
+        assert!(
+            lad.pending_backoff.is_some(),
+            "an idle death still paces the redial"
+        );
+        assert!(
+            pre_dial_gates(&cfg, 0, &mut None, &mut None, &mut lad, &mut finished, &sh).await,
+            "an idle-reaped worker must not bow out for the run"
+        );
+    }
+    assert_eq!(lad.session_failures, 0);
+    // Control: the same count of REAL zero-work deaths still bows out.
+    for _ in 0..MAX_SESSION_ATTEMPTS {
+        lad.lost(&cfg, 0);
+    }
+    assert!(!pre_dial_gates(&cfg, 0, &mut None, &mut None, &mut lad, &mut finished, &sh).await);
+}
+
+/// B008 (18 Nov 2026 sweep): the keepalive DATE on a mute socket is
+/// raced against the run ending. It was a bare 8 s timeout, which
+/// outlasts join_fleet's 5 s EXIT_GRACE, so a run that finished while
+/// an idle worker probed a black hole was held open for the whole grace
+/// (and a graceful pause for the full 8 s). Both ends are pinned: the
+/// `finished` latch and a graceful `draining`.
+#[tokio::test]
+async fn an_idle_probe_on_a_mute_socket_yields_to_the_run_ending() {
+    for via_drain in [false, true] {
+        let sc = at(greet_then_mute_provider());
+        let servers = vec![(server("s"), PoolConfig::default())];
+        let (sh, _) = Shared::new(fresh(&["<a@x>"]), &servers);
+        let cfg = PoolConfig::default();
+        let ctx = ctx_for(&servers, 0);
+        let (conn, _) = Connection::connect(&sc)
+            .await
+            .expect("dial the fake provider");
+        tokio::time::pause();
+        let t0 = tokio::time::Instant::now();
+        let sh2 = sh.clone();
+        let ender = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if via_drain {
+                sh2.draining.store(true, Ordering::Release);
+            } else {
+                sh2.finished.send_replace(true);
+            }
+        });
+        let mut quiet = probe_due();
+        match idle_turn(&cfg, &sc, ctx, &sh, conn, &mut quiet).await {
+            IdleTurn::Retire => {}
+            IdleTurn::Dead => panic!("a probe outran by the run's end was reported dead"),
+            IdleTurn::Keep(_) => panic!("a mid-DATE conn was kept for reuse"),
+        }
+        ender.await.expect("ender");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "drain={via_drain}: the probe held the worker {:?} past the run's end",
+            t0.elapsed()
+        );
+        assert_eq!(sh.session_ends(0).peer, 0, "nothing died: the run ended");
+        tokio::time::resume();
+    }
+}
+
 /// A healthy idle socket answers the probe: the worker keeps it, the
 /// quiet clock resets (so the next probe is a full interval away, not
 /// due again on the next 25 ms turn), and nothing is tallied as a death.
@@ -2500,5 +2935,355 @@ async fn a_granted_session_stands_the_dial_gate_down() {
     assert!(
         !sh.auth[0].dial.is_armed(),
         "the cap has room again, so the fleet ramps back in"
+    );
+}
+
+/// NP-02: a prober riding its paced ladder that takes a WARM session
+/// (a reserve refill, or a session a sibling parked) has finished its
+/// ladder. It must hand the probe role back and publish Reopened, or the
+/// parked fleet waits forever on an episode nobody will close and the
+/// role leaks `true` into the next episode. The dial gate stays armed:
+/// a parked session is no evidence the cap has room for a new one.
+#[tokio::test]
+async fn a_prober_that_takes_a_warm_session_closes_the_episode() {
+    let srv = MockServer::start(std::collections::HashMap::new(), Chaos::default()).await;
+    let sc = srv.server_config();
+    let servers = vec![(sc.clone(), PoolConfig::default())];
+    let cfg = PoolConfig {
+        connect_backoff: Duration::from_millis(1),
+        ..Default::default()
+    };
+    let (sh, _) = Shared::new(fresh(&["<a@x>"]), &servers);
+    let ctx = ctx_for(&servers, 0);
+    let mut finished = sh.finished.subscribe();
+    let (connects, reconnects) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    // This worker is mid-ladder as the elected prober.
+    sh.auth[0].cap_prober.store(true, Ordering::SeqCst);
+    sh.auth[0].publish_episode(CapEpisode::Probing);
+    sh.auth[0].dial.arm();
+    let mut lad = Ladder::new();
+    lad.cap_bounces = 3;
+    lad.flap_bounces = 2;
+    let (spare, _) = Connection::connect(&sc)
+        .await
+        .expect("mock grants a session");
+    let mut pre = None;
+    let step = acquire_conn(
+        Some(spare),
+        &mut pre,
+        &sc,
+        &cfg,
+        ctx,
+        &sh,
+        &connects,
+        &reconnects,
+        &mut finished,
+        &mut lad,
+    )
+    .await;
+    assert!(matches!(step, DialStep::Conn(_)));
+    assert_eq!(lad.cap_bounces, 0, "the prober's ladder is over");
+    assert_eq!(lad.flap_bounces, 0);
+    assert!(
+        !sh.auth[0].cap_prober.load(Ordering::SeqCst),
+        "the probe role is handed back for the next episode"
+    );
+    assert!(
+        matches!(*sh.auth[0].episode.borrow(), (CapEpisode::Reopened, _)),
+        "the parked fleet is woken"
+    );
+    assert!(
+        sh.auth[0].dial.is_armed(),
+        "a parked session is no evidence the cap has room for a new one"
+    );
+
+    // A non-prober taking a warm session must not close someone else's
+    // episode: the role stays with the worker riding the ladder.
+    sh.auth[0].cap_prober.store(true, Ordering::SeqCst);
+    sh.auth[0].publish_episode(CapEpisode::Probing);
+    let mut lad = Ladder::new();
+    let (spare, _) = Connection::connect(&sc)
+        .await
+        .expect("mock grants a session");
+    let step = acquire_conn(
+        Some(spare),
+        &mut pre,
+        &sc,
+        &cfg,
+        ctx,
+        &sh,
+        &connects,
+        &reconnects,
+        &mut finished,
+        &mut lad,
+    )
+    .await;
+    assert!(matches!(step, DialStep::Conn(_)));
+    assert!(sh.auth[0].cap_prober.load(Ordering::SeqCst));
+    assert!(matches!(
+        *sh.auth[0].episode.borrow(),
+        (CapEpisode::Probing, _)
+    ));
+}
+
+/// 19 Nov 2026 sweep N-ENG-03: a worker leaving `session_loop` hands back
+/// the flap-keeper slot and an orphaned probe role, whichever exit it
+/// takes. Before, a keeper that bowed out kept its slot for the run (the
+/// last serving worker then lost the keeper claim against nobody), and a
+/// prober that lost the keeper claim at the loop top left the role
+/// `true`, so the next refusal with `bounces == 0` quit the server's last
+/// worker. The release publishes NO Reopened (no session was granted),
+/// leaves a Dead episode's flag alone, and a non-prober never clears a
+/// role somebody else holds.
+#[tokio::test]
+async fn a_retiring_worker_hands_back_its_keeper_slot_and_probe_role() {
+    let servers = vec![(server("s"), PoolConfig::default())];
+    let (sh, _) = Shared::new(fresh(&["<a@x>"]), &servers);
+    let retire = |am_keeper: bool, cap_bounces: u32| {
+        let mut ladder = Ladder::new();
+        ladder.am_keeper = am_keeper;
+        ladder.cap_bounces = cap_bounces;
+        drop(RetireGuard {
+            shared: sh.clone(),
+            idx: 0,
+            ladder,
+        });
+    };
+
+    sh.flap_keeper[0].store(1, Ordering::SeqCst);
+    sh.auth[0].cap_prober.store(true, Ordering::SeqCst);
+    sh.auth[0].publish_episode(CapEpisode::Probing);
+    retire(true, 2);
+    assert_eq!(
+        sh.flap_keeper[0].load(Ordering::SeqCst),
+        0,
+        "the keeper slot is free again"
+    );
+    assert!(
+        !sh.auth[0].cap_prober.load(Ordering::SeqCst),
+        "the probe role is free for the next refusal"
+    );
+    assert!(
+        matches!(*sh.auth[0].episode.borrow(), (CapEpisode::Probing, _)),
+        "no Reopened: nothing was granted, so the parked fleet stays parked"
+    );
+
+    // A worker that held neither touches neither.
+    sh.flap_keeper[0].store(1, Ordering::SeqCst);
+    sh.auth[0].cap_prober.store(true, Ordering::SeqCst);
+    retire(false, 0);
+    assert_eq!(sh.flap_keeper[0].load(Ordering::SeqCst), 1);
+    assert!(sh.auth[0].cap_prober.load(Ordering::SeqCst));
+
+    // Dead is final: the flag stays, so no fresh ladder restarts.
+    sh.auth[0].publish_episode(CapEpisode::Dead);
+    retire(false, 5);
+    assert!(sh.auth[0].cap_prober.load(Ordering::SeqCst));
+
+    // Never below zero.
+    sh.flap_keeper[0].store(0, Ordering::SeqCst);
+    retire(true, 0);
+    assert_eq!(sh.flap_keeper[0].load(Ordering::SeqCst), 0);
+}
+
+/// N-ENG-03 sibling: the elected prober (`bounces > 0`) never parks on a
+/// yield, even when a widened electorate would grant it one. Parked, it
+/// held the role while every newly admitted worker that missed the yield
+/// found it taken with `bounces == 0` and quit.
+#[tokio::test]
+async fn the_elected_prober_walks_its_ladder_instead_of_parking() {
+    let servers = vec![(server("s"), PoolConfig::default())];
+    let (sh, _) = Shared::new(fresh(&["<a@x>"]), &servers);
+    let ctx = ctx_for(&servers, 0);
+    // Room for a yield: four alive, none yielded.
+    sh.alive[0].store(4, Ordering::SeqCst);
+    sh.auth[0].cap_prober.store(true, Ordering::SeqCst);
+    sh.auth[0].publish_episode(CapEpisode::Probing);
+    let cfg = PoolConfig {
+        connect_backoff: Duration::from_millis(1),
+        ..Default::default()
+    };
+    let mut finished = sh.finished.subscribe();
+    let (mut bounces, mut fails) = (1u32, 0u32);
+    let step = tokio::time::timeout(
+        Duration::from_secs(5),
+        park_or_probe(
+            &cfg,
+            ctx,
+            &sh,
+            &mut finished,
+            &mut bounces,
+            &mut fails,
+            false,
+        ),
+    )
+    .await
+    .expect("the prober must not park on its own episode");
+    assert!(
+        matches!(step, DialStep::Retry),
+        "it paces on to its next bounce"
+    );
+    assert_eq!(bounces, 2);
+    assert_eq!(
+        sh.auth[0].yielded.load(Ordering::SeqCst),
+        0,
+        "it took no yield"
+    );
+    assert!(
+        sh.auth[0].cap_prober.load(Ordering::SeqCst),
+        "and still holds the role"
+    );
+}
+
+/// 19 Nov 2026 sweep N-ENG-06: a worker sleeping off rate-limit debt in
+/// `handle_body` stops when the run starts winding down, delivers the
+/// body it already holds, and gives the unslept debt back to the shared
+/// limiter. It used to sleep the full reservation - minutes at a low
+/// cap - so pause, defer and cancel ended in `join_fleet`'s abort with
+/// the body unjournaled, and the debt froze the daemon's next job.
+#[tokio::test]
+async fn a_draining_worker_stops_sleeping_off_rate_debt() {
+    let servers = vec![(server("s"), PoolConfig::default())];
+    let rate = RateLimit::new(1_000);
+    let cfg = PoolConfig {
+        rate: Some(rate.clone()),
+        ..Default::default()
+    };
+    let ids: Vec<String> = (0..70).map(|i| format!("<f{i}@x>")).collect();
+    let mut id_refs: Vec<&str> = vec!["<w@x>", "<v@x>"];
+    id_refs.extend(ids.iter().map(|s| s.as_str()));
+    let (sh, _) = Shared::new(fresh(&id_refs), &servers);
+    let ctx = ctx_for(&servers, 0);
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut sess = SessionState::from_inflight([work("<w@x>")].into_iter().collect());
+    sh.charge_wire();
+    let mut lad = Ladder::new();
+    let t0 = Instant::now();
+    // 20 KB at 1 KB/s is a 20 s reservation; the drain lands at 100 ms.
+    tokio::join!(
+        handle_body(
+            &cfg,
+            ctx,
+            &sh,
+            &tx,
+            PooledBuf::unpooled(vec![1u8; 20_000]),
+            &mut sess,
+            &mut lad,
+        ),
+        async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            sh.draining.store(true, Ordering::Release);
+        }
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "slept on: {:?}",
+        t0.elapsed()
+    );
+    assert!(
+        matches!(rx.try_recv(), Ok(FetchOutcome::Done { .. })),
+        "the body already received is delivered, not lost"
+    );
+    assert!(
+        rate.debt_horizon() <= Instant::now() + Duration::from_millis(300),
+        "the unslept debt is refunded to the shared limiter"
+    );
+
+    // Already draining: the next body is not charged at all.
+    let before = rate.debt_horizon();
+    let mut sess = SessionState::from_inflight(
+        [Work {
+            ord: 1,
+            ..work("<v@x>")
+        }]
+        .into_iter()
+        .collect(),
+    );
+    sh.charge_wire();
+    let t1 = Instant::now();
+    handle_body(
+        &cfg,
+        ctx,
+        &sh,
+        &tx,
+        PooledBuf::unpooled(vec![1u8; 20_000]),
+        &mut sess,
+        &mut lad,
+    )
+    .await;
+    assert!(t1.elapsed() < Duration::from_secs(1));
+    assert!(
+        rate.debt_horizon() <= before.max(Instant::now()),
+        "no new debt while draining"
+    );
+}
+
+/// 20 Nov 2026 sweep pool-nntp-2: a body sleeping off rate-limit debt is
+/// already IN HAND, so it is not a straggler. The sleep runs before the
+/// article leaves the in-flight map (it has to: the map is what keeps the
+/// article visible to `any_live` and to the terminal seals until the
+/// outcome is out), and its `dispatched` age kept growing through it, so
+/// at the tail the fan-out and stale rules duplicated it - a second full
+/// fetch over the user's capped line, for a copy that reserves its slice
+/// behind the original's on the same virtual clock and so loses by
+/// construction. And the sleep was folded into the article-time EWMA the
+/// hedge bound trains on, which then measured limiter queueing, not the
+/// wire.
+#[tokio::test]
+async fn a_body_sleeping_off_rate_debt_is_not_raced() {
+    let fanout = PoolConfig {
+        tail_fanout: true,
+        ..Default::default()
+    };
+    let servers = vec![(server("a"), fanout.clone()), (server("b"), fanout)];
+    let rate = RateLimit::new(1_000);
+    let cfg = PoolConfig {
+        rate: Some(rate.clone()),
+        tail_fanout: true,
+        ..Default::default()
+    };
+    // Three pending: the endgame, where the fan-out arms.
+    let (sh, _) = Shared::new(fresh(&["<w@x>", "<p@x>", "<q@x>"]), &servers);
+    let ctx = ctx_for(&servers, 0);
+    let (tx, mut rx) = mpsc::channel(8);
+    let w = work("<w@x>");
+    sh.register_inflight(&w, 0);
+    // On the wire past the fan-out age floor, so a straggler by age.
+    sh.inflight.lock_ok().get_mut("<w@x>").unwrap().dispatched =
+        Instant::now() - Duration::from_millis(600);
+    sh.bump_inflight_gen();
+    let mut sess = SessionState::from_inflight([w].into_iter().collect());
+    sh.charge_wire();
+    let mut lad = Ladder::new();
+    // 20 KB at 1 KB/s is a 20 s reservation; an idle worker on the other
+    // server looks for a straggler 400 ms into it, then the run drains.
+    let mut raced = None;
+    tokio::join!(
+        handle_body(
+            &cfg,
+            ctx,
+            &sh,
+            &tx,
+            PooledBuf::unpooled(vec![1u8; 20_000]),
+            &mut sess,
+            &mut lad,
+        ),
+        async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            raced = sh.pick_dup(1, 0b10, 0b10, 0, Pipeline::payload(0), 0);
+            sh.draining.store(true, Ordering::Release);
+        }
+    );
+    assert!(matches!(rx.try_recv(), Ok(FetchOutcome::Done { .. })));
+    assert!(
+        raced.is_none(),
+        "a body already in hand was duplicated: {:?}",
+        raced.map(|d| d.id)
+    );
+    let art = sh.art_ms.load(Ordering::Relaxed);
+    assert!(
+        art < 900,
+        "the article-time sample carried the limiter sleep: {art} ms for a \
+         ~600 ms wire time"
     );
 }

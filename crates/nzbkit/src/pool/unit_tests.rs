@@ -51,6 +51,13 @@ mod conn_dark_tests;
 #[cfg(test)]
 mod provider_fault_rigs;
 
+// The flap breaker's episode rule and its "a flapping sibling licenses
+// nothing" rule, 20 Nov 2026 sweep pool-nntp-1. A file of their own so
+// the subject reads in one place. Same `#[cfg(test)]` for the same
+// resolver reason as the five above.
+#[cfg(test)]
+mod flap_episode_tests;
+
 pub(super) fn server(host: &str) -> ServerConfig {
     ServerConfig {
         host: host.into(),
@@ -110,14 +117,22 @@ pub(super) fn work(id: &str) -> Work {
 #[test]
 fn flap_window_trims_old_deaths_before_judging() {
     let (sh, _) = Shared::new(fresh(&["<a@x>"]), &[(server("s"), PoolConfig::default())]);
-    for _ in 0..FLAP_DEATHS - 1 {
+    // Each death is of a freshly dialled session - the flap shape. Deaths
+    // with no redial between them are one episode (pool-nntp-1, pinned in
+    // `flap_episode_tests`).
+    let fresh_death = || {
+        let t = SessionTally::up(&sh, 0);
         sh.note_flap(0);
+        drop(t);
+    };
+    for _ in 0..FLAP_DEATHS - 1 {
+        fresh_death();
     }
     assert!(
         !sh.is_flapping(0),
         "one under the threshold is a rough patch, not a flap"
     );
-    sh.note_flap(0);
+    fresh_death();
     assert!(sh.is_flapping(0));
     // A lone server is never clamped: churn beats zero throughput when
     // there is no alternative.
@@ -969,11 +984,9 @@ fn requeue_inside_the_drain_gap_keeps_the_run_alive() {
     );
 }
 
-/// The on-demand pool-state dump (stall watchdog, NZBFAST_POOL_DEBUG's
-/// idle branch). The throttle static admits one dump per 5 s of a
-/// pool's lifetime and the clock is the pool's own age, so this test
-/// pays real seconds - that is the price of covering a diagnostic whose
-/// whole job is to fire from a hung run in the field.
+/// The on-demand pool-state dump (the stall watchdog). Unthrottled since
+/// B007, so it no longer pays the 5.1 s sleep it once needed to get past
+/// the idle branch's throttle.
 #[test]
 fn dump_state_survives_a_held_queue_and_then_prints_it() {
     let ctl = QueueControl::default();
@@ -991,9 +1004,32 @@ fn dump_state_survives_a_held_queue_and_then_prints_it() {
         let _held = sh.queue.try_lock().expect("test owns the queue");
         ctl.dump_state();
     }
-    std::thread::sleep(Duration::from_millis(5_100));
     ctl.dump_state(); // queue free: the full queue + inflight listing
-    ctl.dump_state(); // and the once-per-5s throttle swallows this one
+    ctl.dump_state(); // and the watchdog's dump is never throttled
+}
+
+/// B007 (18 Nov 2026 sweep): the idle-dump throttle is per RUN. It was a
+/// process-wide static compared against each run's own clock, so once
+/// any pool had dumped at run-second T every younger pool in the process
+/// (the next daemon job, the repair side-fetch) was silent until its own
+/// age passed T.
+#[test]
+fn the_idle_dump_throttle_is_per_run_not_per_process() {
+    let pool = || Shared::new(fresh(&["<a@x>"]), &[(server("s"), PoolConfig::default())]).0;
+    let a = pool();
+    assert!(
+        a.debug_dump_idle(),
+        "a run's first idle dump is never swallowed"
+    );
+    assert!(
+        !a.debug_dump_idle(),
+        "back-to-back on one run is still throttled"
+    );
+    let b = pool();
+    assert!(
+        b.debug_dump_idle(),
+        "a younger run is not silenced by an older one"
+    );
 }
 
 /// A fleet that exhausted with a handed body outstanding never sends
@@ -1277,6 +1313,49 @@ async fn fetch_all_serves_one_server_end_to_end() {
 /// The daemon's production entry point: shard threads with their own
 /// runtimes, one shared queue, the blocking seal after the join. Runs
 /// on a plain test thread exactly like the daemon calls it.
+/// NP-04: a run BORN drained (every article outside every server's
+/// retention, or a crash-resume with nothing left) has no completion to
+/// land `pending` on zero, so the builder both entry points share must
+/// latch `finished` and the drain marker itself. The sharded path once
+/// built through `Shared::new` and skipped the latch.
+#[test]
+fn a_run_born_drained_latches_finished_at_birth() {
+    let mut server: ServerConfig =
+        serde_json::from_value(serde_json::json!({"host": "a.example"})).unwrap();
+    server.retention_days = 10;
+    let servers = vec![(server, PoolConfig::default())];
+    let ancient = ArticleReq {
+        id: "<ancient@x>".into(),
+        age_days: 400,
+        part: 0,
+        file: u32::MAX,
+    };
+    let (sh, unservable) = Shared::for_run(vec![ancient], &servers);
+    assert_eq!(unservable.len(), 1);
+    assert_eq!(sh.pending.load(Ordering::Acquire), 0);
+    assert!(*sh.finished.borrow(), "born drained must latch finished");
+    assert!(sh.drained_at.lock_ok().is_some());
+
+    // And a run with work is NOT finished at birth.
+    let (sh, _) = Shared::for_run(vec![ArticleReq::fresh("<fresh@x>".to_string())], &servers);
+    assert!(sh.pending.load(Ordering::Acquire) > 0);
+    assert!(!*sh.finished.borrow());
+}
+
+/// Both public entry points must build through `Shared::for_run`; a
+/// second direct `Shared::new` call site is how the sharded path lost
+/// the born-drained latch (NP-04).
+#[test]
+fn both_entry_points_build_through_for_run() {
+    let src = include_str!("../pool.rs");
+    assert_eq!(src.matches("Shared::for_run(reqs").count(), 2);
+    assert_eq!(
+        src.matches("Shared::new(reqs, servers)").count(),
+        1,
+        "only for_run itself may call Shared::new on a run's reqs"
+    );
+}
+
 #[test]
 fn sharded_fetch_serves_everything_across_shards() {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1567,7 +1646,11 @@ fn prebyte_expiries_are_not_flap_deaths_but_midflow_stalls_are() {
         "each expiry escalates the article's own next attempt"
     );
     for _ in 0..FLAP_DEATHS {
+        // A freshly dialled session each time: deaths with no redial
+        // between them are one episode (pool-nntp-1).
+        let t = SessionTally::up(&sh, 0);
         note_read_stall(&sh, 0, 1_000_000, false, Some(&mut w));
+        drop(t);
     }
     assert!(sh.is_flapping(0), "mid-flow stalls remain deaths");
     let (sh2, _) = Shared::new(fresh(&["<a@x>"]), &[(server("s"), PoolConfig::default())]);
@@ -1630,9 +1713,12 @@ async fn flap_keeper_claim_admits_the_target_and_bows_the_rest_out() {
         (server("steady"), PoolConfig::default()),
     ];
     let (sh, _) = Shared::new(fresh(&["<a@x>"]), &servers);
-    // Six established-session deaths inside the window: flapping.
+    // Six established-session deaths inside the window, each of a freshly
+    // dialled session (one episode apiece, pool-nntp-1): flapping.
     for _ in 0..FLAP_DEATHS {
+        let t = SessionTally::up(&sh, 0);
         sh.note_flap(0);
+        drop(t);
     }
     // A healthy sibling is what licenses the clamp at all.
     sh.alive[1].fetch_add(1, Ordering::AcqRel);
@@ -2182,5 +2268,26 @@ async fn a_bare_430_counts_bare_then_fence_proven() {
          after it travels FENCED and tallies as proven - ONE bare per \
          absent article and never two, against two proven (soft_430's \
          confirming repeat, then TODO 315's late re-ask)"
+    );
+}
+
+/// B009 (18 Nov 2026 sweep): an abort that lands before anything has
+/// subscribed to `finished` must still latch it. The control is attached
+/// before the workers and join_fleet subscribe, and a watch `send` with
+/// no receiver stores nothing - so every waiter that keys on `finished`
+/// alone (wait_for_slot, the lease acquire, the ramp sleep, join_fleet's
+/// deadline) read `false` and the stop arrived only as each one wandered
+/// into an `aborted` check of its own.
+#[test]
+fn an_abort_before_any_subscriber_still_latches_finished() {
+    let ctl = QueueControl::default();
+    let (sh, _) = Shared::new(fresh(&["<a@x>"]), &[(server("s"), PoolConfig::default())]);
+    ctl.attach(&sh);
+    assert_eq!(sh.finished.receiver_count(), 0, "the window this pins");
+    assert!(ctl.abort());
+    let rx = sh.finished.subscribe();
+    assert!(
+        *rx.borrow(),
+        "a pre-subscribe abort must leave finished latched"
     );
 }

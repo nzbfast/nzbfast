@@ -97,6 +97,7 @@ pub(super) fn disambiguate_colliding_targets(
     contested: &HashSet<String>,
     fold: bool,
     dir: &Path,
+    policy: crate::disk::NamePolicy,
 ) {
     // Identity key → the name the descriptor holding it declared, so a
     // collision can name BOTH sides rather than only the one that moved.
@@ -145,7 +146,9 @@ pub(super) fn disambiguate_colliding_targets(
         // shortening it at the write would split the two. Distinctness
         // across `suffix` rests on `cap_component`'s hash tag, which is
         // exactly what that function's tag is for - the tail is what
-        // truncation removes here, where a prefix survives it.
+        // truncation removes here, where a prefix survives it. Resolved
+        // under the door's own policy, so a CLI target `.env` that must
+        // move becomes `.env.dup-<fid>` beside it, not `_env.dup-<fid>`.
         let base = crate::disk::out_name_of(dir, &t.path);
         let mut suffix = 0u32;
         loop {
@@ -161,10 +164,7 @@ pub(super) fn disambiguate_colliding_targets(
             } else {
                 format!(".dup-{fid}-{suffix}")
             };
-            let alt = crate::disk::join_out_name(
-                dir,
-                &crate::disk::sanitize_out_name(&format!("{base}{tag}")),
-            );
+            let alt = crate::disk::member_path(dir, &format!("{base}{tag}"), policy);
             let key = path_identity_key(fold, &alt);
             if let std::collections::hash_map::Entry::Vacant(e) = claimed.entry(key) {
                 e.insert(t.file.name.clone());

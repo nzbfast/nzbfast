@@ -128,7 +128,7 @@ fn nar_i32(v: &Value, key: &str) -> i32 {
 }
 
 pub fn job_json(j: &Job) -> Value {
-    json!({
+    let mut v = json!({
         // First key on the record, so `head -c` on a spool file answers
         // which generation wrote it. See `JOB_SCHEMA_VERSION` for what
         // bumping it costs.
@@ -302,7 +302,15 @@ pub fn job_json(j: &Job) -> Value {
         "cleaned_files": j.cleaned_files,
         "cleaned_par2": j.cleaned_par2,
         "cleaned_trash": j.cleaned_trash,
-    })
+    });
+    // 18 Nov 2026 sweep F06: the cause a wrong manual password's note
+    // went over. Written outside the literal above because that literal
+    // is already at the `json!` macro's recursion limit (`lib.rs`), and
+    // only when set, so an ordinary record carries no new key.
+    if !j.unlock_cause.is_empty() {
+        v["unlock_cause"] = json!(j.unlock_cause);
+    }
+    v
 }
 
 pub fn job_from_json(v: &Value) -> Option<Job> {
@@ -440,6 +448,8 @@ pub fn job_from_json(v: &Value) -> Option<Job> {
         // ...and the wall-clock twin that does survive, which is what
         // the SAB facade reports as `time_added`.
         queued_unix: v.get("queued_unix").and_then(Value::as_i64),
+        // Not persisted - see the field.
+        run_began_unix: None,
         idle_at_add: false,
         retries: nar_u32(v, "retries"),
         dupe_key: s("dupe_key"),
@@ -524,6 +534,7 @@ pub fn job_from_json(v: &Value) -> Option<Job> {
             .get("password_required")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        unlock_cause: s("unlock_cause").unwrap_or_default(),
         eat_volumes_ok: v
             .get("eat_volumes_ok")
             .and_then(Value::as_bool)

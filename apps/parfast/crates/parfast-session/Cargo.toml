@@ -1,6 +1,6 @@
 [package]
 name = "parfast-session"
-version = "1.10.0"
+version = "1.11.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -63,6 +63,12 @@ sha2 = "0.11"
 # workspace's own MD5 cannot be driven at all and a second MD5
 # implementation would have to be pulled in to hash a checksum file.
 md-5 = "0.10"
+
+# For `O_NONBLOCK` alone (`checksum::open_ordinary`), and already in this
+# workspace's lock at the version `parfast` and `nzbkit` resolve, so this
+# adds an edge to the lock and no crate.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

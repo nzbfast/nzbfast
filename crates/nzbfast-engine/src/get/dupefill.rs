@@ -660,6 +660,30 @@ impl FillReport {
             })
             .count()
     }
+
+    /// The decode/write ERRORS (`FileSlot::errors`) on slots this pass
+    /// proved whole off disk (B085, 18 Nov 2026 sweep).
+    ///
+    /// The sibling of [`Self::whole_files_proved`], on the same evidence
+    /// and for the same reason: a slot whose hole came from a CRC failure
+    /// rather than a loss was never in `incomplete`, but its error is in
+    /// the job's `derrs`, and the clean arm failed the job on it after
+    /// this pass had healed the block and matched the set's whole-file
+    /// MD5. A write error on a proven slot is rightly cleared too: the
+    /// MD5 was taken off the disk, so the bytes are there.
+    ///
+    /// Deduped by slot exactly as its sibling is, and with NO short-slot
+    /// filter: corruption is precisely the case its sibling excludes.
+    pub(super) fn errors_proved(&self, slots: &[Arc<crate::unpack::FileSlot>]) -> u64 {
+        let mut seen = std::collections::HashSet::new();
+        self.proven
+            .iter()
+            .filter(|sidx| seen.insert(**sidx))
+            .filter_map(|sidx| slots.get(*sidx))
+            .filter(|s| !s.is_par2())
+            .map(|s| s.errors.load(std::sync::atomic::Ordering::Relaxed) as u64)
+            .sum()
+    }
 }
 
 /// One target file this pass can work on: a slot with bad blocks, a
@@ -1690,7 +1714,17 @@ async fn fetch_and_offer(
         };
         // A blackholed donor server must not hold the whole pass; the
         // budget is the sum, not the per-server allowance.
-        let _ = tokio::time::timeout(left, one).await;
+        //
+        // And raced against cancellation, as `dial_donor`'s probe is
+        // (Gemini 4 sweep EE-25, 10 Nov 2026): the between-asks check
+        // above cannot see a cancel while one BODY is stalled mid-read,
+        // so a delete waited out the rest of the pass's 90 s budget. The
+        // loop head re-checks the latch and stops.
+        tokio::select! {
+            biased;
+            () = cancelled(cancel) => {}
+            _ = tokio::time::timeout(left, one) => {}
+        }
     }
 }
 

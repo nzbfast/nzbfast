@@ -401,15 +401,16 @@ fn bwrap_lays_the_private_tmp_before_a_readable_donor_under_it() {
 #[test]
 fn unshare_argv_is_the_network_only_rung() {
     let a: Vec<String> = linux::unshare_args(&tool_policy("/jobs/x"))
+        .expect("a tool keeps no network, so the rung confines it")
         .iter()
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
     assert_eq!(a, vec!["--user", "--map-current-user", "--net", "--"]);
-    let s: Vec<String> = linux::unshare_args(&Policy::script(vec![]))
-        .iter()
-        .map(|s| s.to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(s, vec!["--user", "--map-current-user", "--"]);
+    // B128 (18 Nov 2026 sweep): a script keeps its network, so the rung
+    // confines nothing for it - and the bare user namespace it used to
+    // get (`--user --map-current-user --`) broke setuid and sudo inside
+    // the script for no security gain. It runs unwrapped instead.
+    assert!(linux::unshare_args(&Policy::script(vec![])).is_none());
 }
 
 // The four arms below name `/usr/bin/bwrap` as a literal and are NOT
@@ -968,4 +969,29 @@ fn a_confined_unrar_still_extracts_a_real_archive() {
         !produced.is_empty(),
         "confined unrar exited 0 but wrote nothing into the job directory"
     );
+}
+
+/// NP-06: a `$PATH` match is canonicalized like a path-bearing program,
+/// so the policy grants the file the kernel will actually open - not a
+/// symlink to it - and a relative entry comes back absolute.
+#[cfg(unix)]
+#[test]
+fn a_path_match_is_the_resolved_file_not_the_link() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = std::env::temp_dir().join(format!("nzbfast-np06-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let real = root.join("real");
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    let tool = real.join("np06tool");
+    std::fs::write(&tool, b"#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&tool, bin.join("np06tool")).unwrap();
+
+    let found = find_in(bin.as_os_str(), "np06tool").expect("the link is runnable");
+    assert_eq!(found, std::fs::canonicalize(&tool).unwrap());
+    assert!(found.is_absolute());
+    assert_eq!(find_in(bin.as_os_str(), "np06-absent"), None);
+    std::fs::remove_dir_all(&root).unwrap();
 }

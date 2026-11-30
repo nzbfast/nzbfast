@@ -89,6 +89,50 @@ fn a_sized_fast_pair_suggests_then_auto_applies() {
     teardown(&d, ix);
 }
 
+/// A failed outermost RELEASE of `corr_apply` must not strand the
+/// writer inside a transaction (19 Nov 2026 sweep N-IDX-05). The
+/// fixture is the worked example above, failing at the auto apply.
+#[test]
+fn a_failed_corr_apply_commit_restores_autocommit() {
+    let d = dir("corr-release-failure");
+    let mut ix = Index::open(&d.join("index.db")).unwrap();
+    ix.predb_store(
+        &[
+            tpre(
+                "Some.Film.2026.1080p.WEB.H264-GRP",
+                "X264-HD",
+                4_900_000_000,
+                1000,
+            ),
+            bgpre("c1", 100),
+        ],
+        1000,
+    )
+    .unwrap();
+    ix.ingest(
+        "alt.binaries.x264",
+        &[overd(
+            r#""aQ3xY7Bm2ZpK4L.part01.rar" yEnc (1/1)"#,
+            "c1",
+            5_000_000_000,
+            4600,
+        )],
+        5000,
+    )
+    .unwrap();
+    crate::index::testutil::fail_commits_on(&ix, "UPDATE", "releases");
+    let _ = ix.predb_corr_sweep(100, true, 5000);
+    assert!(
+        ix.db.is_autocommit(),
+        "a failed RELEASE left a live transaction"
+    );
+    crate::index::testutil::clear_commit_failure(&ix);
+    let (_, _, applied) = ix.predb_corr_sweep(100, true, 5001).unwrap();
+    assert_eq!(applied, 1);
+    assert!(ix.db.is_autocommit());
+    teardown(&d, ix);
+}
+
 /// The confirm lane's pick: STRONG suggestions only, best first, and
 /// a stamp retires a row from the pick forever - one suggestion never
 /// costs the user's indexer quota twice.
@@ -2161,6 +2205,69 @@ fn a_folded_session_correlates_by_its_true_size() {
     teardown(&d, ix);
 }
 
+/// N-IDX-01 for `shatter_fold`, with no clock in the assertion: every
+/// discovery read (the sub-stride's stems, each stem's filenames) is
+/// made to cost more than the whole budget, so a call can afford exactly
+/// one group - the guaranteed first unit of work. Ahead of the one stem
+/// that folds sit four singleton dark stems that `shatter_fold_members`
+/// refuses without changing a row. Before the fix the reads spent the
+/// guarantee and nothing ever ran; with only that fixed, every call
+/// would spend its one unit on the first singleton for ever, because the
+/// cursor parks at the sub-stride start. The resume point walks it.
+#[test]
+fn a_dear_read_and_a_refused_prefix_still_reach_the_stem_behind_them() {
+    let d = dir("shatter-livelock");
+    let mut ix = Index::open(&d.join("index.db")).unwrap();
+    let post = |ix: &mut Index, stem: &str, members: u32| {
+        let subj = format!(r#"[001/003] - "{stem}.par2" yEnc"#);
+        let batch: Vec<_> = (1..=members)
+            .map(|p| {
+                over(
+                    &format!("{subj} ({}/6) 4200000", p % 6 + 1),
+                    &format!("r{stem}x{p}@h.tld"),
+                    &format!("m{stem}x{p}"),
+                    700_000,
+                )
+            })
+            .collect();
+        ix.ingest("alt.binaries.teevee", &batch, 5_000).unwrap();
+    };
+    // Blob stems, so `stem_is_a_name` damns them; the singletons sort
+    // before the foldable one.
+    for s in 0..4u128 {
+        post(
+            &mut ix,
+            &format!("{:032x}", 0x0e3b0c44298fc1c149afbf4c800000000u128 + s),
+            1,
+        );
+    }
+    let good = format!("{:032x}", 0xfe3b0c44298fc1c149afbf4c80000000u128);
+    post(&mut ix, &good, 6);
+    let rows = |ix: &Index| -> i64 {
+        ix.db
+            .query_row("SELECT COUNT(*) FROM releases", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(rows(&ix), 10);
+    super::super::foldpace::set_scan_sleep(std::time::Duration::from_millis(60));
+    let budget = std::time::Duration::from_millis(40);
+    let mut folded = 0;
+    let mut calls = 0;
+    while folded == 0 && calls < 10 {
+        let (_, n, _) = ix.shatter_fold(6_000, budget).unwrap();
+        folded += n;
+        calls += 1;
+    }
+    super::super::foldpace::set_scan_sleep(std::time::Duration::ZERO);
+    assert_eq!(
+        folded, 5,
+        "after {calls} one-unit slices the stem never folded"
+    );
+    assert_eq!(calls, 5, "one unit per call: four refusals, then the fold");
+    assert_eq!(rows(&ix), 5);
+    teardown(&d, ix);
+}
+
 /// `index_fold_secs` bounds the HOLD, not only the intake.
 ///
 /// The three budgeted folds run one slice per `with_index_mut`, so the
@@ -2339,10 +2446,12 @@ fn a_fold_slice_declines_a_unit_it_has_no_time_for() {
     // separately from a fold's because the budget below needs both and
     // they behave differently under load.
     //
-    // A `shatter_fold` call is a sub-stride candidate READ - the pacer's
-    // own first unit, which always runs whatever the clock says (see
-    // `super::super::foldpace`) - and then a run of stem folds, each
-    // admitted only while the time left covers the dearest unit so far.
+    // A `shatter_fold` call is a sub-stride candidate READ - which always
+    // runs, and since N-IDX-01 (19 Nov 2026) teaches the pacer its cost
+    // without spending the first-unit guarantee (see
+    // `super::super::foldpace`) - and then a run of stem folds, the first
+    // admitted whenever the budget is non-zero and each later one only
+    // while the time left covers the dearest unit so far.
     // So a call at a ZERO budget does exactly the read, declines the
     // first stem, folds nothing, and - because `shatter_fold` writes its
     // cursor only after a whole sub-stride survives the stem loop -
@@ -2354,10 +2463,11 @@ fn a_fold_slice_declines_a_unit_it_has_no_time_for() {
     // direction where being wrong is safe:
     //
     // * `read_hi` sets the admission floor. After the read the pacer's
-    //   worst-unit estimate IS the read, so a slice takes its first stem
-    //   only while `budget - read >= read`, and a budget below twice the
-    //   read folds NOTHING. Taking the dearest sample makes that floor
-    //   generous.
+    //   worst-unit estimate IS the read, so a slice takes its SECOND stem
+    //   only while `budget - read - fold >= read`. (Until N-IDX-01 that
+    //   was the FIRST stem, and a budget below twice the read folded
+    //   nothing at all - the livelock.) Taking the dearest sample makes
+    //   that floor generous.
     // * `read_lo` is what gets SUBTRACTED to leave a fold's own cost
     //   below. Taking the cheapest sample means the subtraction cannot
     //   eat the fold it is trying to isolate.

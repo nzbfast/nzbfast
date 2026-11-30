@@ -550,3 +550,124 @@ fn a_stopped_stream_re_create_keeps_the_previous_set_whole() {
     assert!(set_files(&t.0).iter().all(|(n, _)| !n.starts_with('.')));
     assert_ne!(set_files(&t.0), before);
 }
+
+/// [`stream_set`] with the recovery count and first exponent chosen.
+fn stream_rec(
+    dir: &Path,
+    data: &[u8],
+    recovery: usize,
+    first: usize,
+    control: CreateControl,
+) -> Result<Vec<String>, Par2GenError> {
+    let bs = 1024u64;
+    let mut s = StreamCreate::start(
+        dir,
+        "set",
+        "set.rar",
+        bs,
+        recovery.max(1),
+        first,
+        data.len() as u64,
+        control,
+        4 * bs as usize,
+    )?;
+    feed(&mut s, data, &[3000, 777]);
+    s.finish(
+        recovery,
+        CreatePlan {
+            first_exponent: first,
+            ..CreatePlan::ENGINE
+        },
+        None,
+    )
+}
+
+/// N-PAR-05 / F47. The streamed create's trail is the file create's, re-
+/// create rules included (M03/M18): an overwriting re-create of the SAME
+/// base over an edited member sweeps the previous generation's volumes
+/// it does not replace - with recovery left (a volume name the new layout
+/// lacks) and with none at all - and reports them; and an EXTENSION over
+/// an index describing other content is refused, leaving that set alone.
+#[test]
+fn a_stream_re_create_sweeps_the_previous_generation_and_refuses_a_foreign_extension() {
+    let a = payload(50 * 1024, 41);
+    // Edited past its first 16 KiB at the same length: the SAME set id,
+    // which is the generation the sweep judges (`super::stale`).
+    let mut b = a.clone();
+    b[30_000] ^= 0xff;
+    let foreign = payload(50 * 1024, 42);
+    for recovery in [3usize, 0] {
+        let t = Tmp::new(&format!("npar05-{recovery}"));
+        stream_set(&t.0, &a, CreateControl::default()).expect("the previous set");
+        assert_eq!(set_files(&t.0).len(), 4, "index and three volumes");
+        let control = CreateControl::default();
+        let names = stream_rec(&t.0, &b, recovery, 0, control.clone()).expect("re-create");
+        let mut on_disk: Vec<String> = set_files(&t.0).into_iter().map(|(n, _)| n).collect();
+        on_disk.sort();
+        let mut want = names.clone();
+        want.sort();
+        assert_eq!(
+            on_disk, want,
+            "recovery={recovery}: only the new set is left (stale volumes swept)"
+        );
+        assert!(
+            !control.stale_volumes().is_empty(),
+            "recovery={recovery}: the sweep is reported"
+        );
+    }
+    let t = Tmp::new("npar05-ext");
+    stream_set(&t.0, &a, CreateControl::default()).expect("the previous set");
+    let before = set_files(&t.0);
+    for (what, other) in [("another set id", &foreign), ("changed content", &b)] {
+        let r = stream_rec(&t.0, other, 2, 7, CreateControl::default());
+        assert!(r.is_err(), "an extension over {what}: {r:?}");
+        assert_eq!(set_files(&t.0), before, "{what}: the set is untouched");
+    }
+}
+
+/// F15. A stream dropped while the caller's gate is PAUSED returns: its
+/// fold thread, parked on the gate with windows still queued, gives up
+/// rather than holding the drop's join until a resume nobody can send
+/// from this thread. The gate is left paused, not cancelled - it is the
+/// caller's. The control is the same drop unpaused.
+#[test]
+fn a_stream_dropped_while_paused_does_not_hang() {
+    for paused in [true, false] {
+        let t = Tmp::new(&format!("f15-{paused}"));
+        let gate = Arc::new(crate::par2repair::PauseGate::default());
+        let control = CreateControl::new(None, Some(gate.clone()));
+        let mut s = StreamCreate::start(
+            &t.0,
+            "set",
+            "set.rar",
+            1024,
+            2,
+            0,
+            64 * 1024,
+            control,
+            4 * 1024,
+        )
+        .unwrap();
+        gate.set_paused(paused);
+        // Three windows: fewer than WINDOWS_IN_FLIGHT, so the write itself
+        // never waits on a buffer the paused fold holds.
+        s.write(&payload(12 * 1024, 15)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        // A watchdog frees a hung drop (by cancelling) so the test fails
+        // rather than wedging the suite; whether it had to is the verdict.
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let g = gate.clone();
+        let dog = std::thread::spawn(move || {
+            let hung = rx.recv_timeout(std::time::Duration::from_secs(10)).is_err();
+            if hung {
+                g.cancel();
+            }
+            hung
+        });
+        drop(s);
+        let _ = tx.send(());
+        let hung = dog.join().unwrap();
+        assert!(!hung, "paused={paused}: the drop hung");
+        assert!(!gate.is_cancelled(), "the caller's gate was cancelled");
+    }
+}

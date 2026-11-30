@@ -156,17 +156,95 @@ final class PlannerTests: XCTestCase {
         }
     }
 
-    /// recovery_blocks: a recovery SIZE is a CEILING over the block size.
-    ///
-    /// `bytes.div_ceil(block)`, so a target the block size does not divide buys the slice
-    /// that covers it: 100 MiB plus one byte at a 1 MiB block is 101 slices.
-    func testARecoverySizeRoundsUpToTheSliceThatCoversIt() {
+    /// recovery_blocks: a recovery SIZE is priced by the reference's accounting
+    /// (`parfast::create::target_bytes_blocks`): each recovery file repeats the critical
+    /// packets, 21 bytes a source block, and each block costs its 70-byte packet, rounding
+    /// DOWN. It was `bytes.div_ceil(block)`, 101 here, until the 18 Nov 2026 Mythos sweep;
+    /// the engine, checked against par2cmdline 1.3.0, says 99 (and 9 blocks in 4 files for
+    /// 100 MiB at -s1048576 -rm10). The negative control is the old ceiling division.
+    func testARecoverySizeIsPricedAsTheReferencePricesIt() {
         let mib: Int64 = 1_048_576
         let plan = MockPlanner.plan(
             spec: CreateSpec(block: .size(mib), recovery: .size(100 * mib + 1), output: "/abs/x.par2"),
             sources: sources([1000 * mib]))
-        XCTAssertEqual(plan.recovery_blocks, 101)
-        XCTAssertEqual(plan.recovery_bytes, 101 * mib)
+        XCTAssertEqual(plan.recovery_blocks, 99)
+        XCTAssertEqual(plan.recovery_bytes, 99 * mib)
+
+        let reference = MockPlanner.plan(
+            spec: CreateSpec(block: .size(mib), recovery: .size(10 * mib), output: "/abs/x.par2",
+                             volumes: .pow2),
+            sources: sources([1000 * mib]))
+        XCTAssertEqual(reference.recovery_blocks, 9)
+        XCTAssertEqual(reference.files.count - 1, 4)
+    }
+
+    /// A first recovery block past the CLI parser's 32768 is refused as `bad_plan` in the
+    /// parser's words (the engine's planner runs that parser over the line).
+    func testAFirstRecoveryBlockPastTheParsersCeilingIsRefused() {
+        var spec = CreateSpec(block: .size(1_048_576), recovery: .count(1), output: "/abs/x.par2")
+        spec.first_recovery_block = 40_000
+        let refused = MockPlanner.refusal(spec: spec, sources: sources([10 * 1_048_576]))
+        XCTAssertEqual(refused?.code, "bad_plan")
+        XCTAssertEqual(refused?.message, "Invalid first block option: -f40000")
+        spec.first_recovery_block = 32_768
+        XCTAssertNil(MockPlanner.refusal(spec: spec, sources: sources([10 * 1_048_576])))
+    }
+
+    /// No recovery is `-c0` (an index-only set) and a 0 thread or memory knob is unset,
+    /// as the engine's planner spells them: the create refuses `-r0`, `-rk0`, `-t0` and
+    /// `-m0` since the sweep's M41.
+    func testNoRecoveryIsDashC0AndAZeroKnobIsUnset() {
+        let mib: Int64 = 1_048_576
+        for none in [RecoveryChoice.percent(0), .percent(0.4), .size(0)] {
+            var spec = CreateSpec(block: .size(mib), recovery: none, output: "/abs/x.par2", volumes: .pow2)
+            spec.perf.threads = 0
+            spec.perf.memory_mb = 0
+            let plan = MockPlanner.plan(spec: spec, sources: sources([10 * mib]))
+            XCTAssertEqual(plan.recovery_blocks, 0, "\(none)")
+            XCTAssertEqual(plan.files.count, 1, "\(none)")
+            XCTAssertTrue(plan.command.contains(" -c0"), plan.command)
+            XCTAssertFalse(plan.command.contains(" -r"), plan.command)
+            XCTAssertFalse(plan.command.contains(" -t"), plan.command)
+            XCTAssertFalse(plan.command.contains(" -m"), plan.command)
+        }
+    }
+
+    /// A byte target over uniform files it cannot fill is LOWERED to the count it buys,
+    /// and said (`planner::settle_target_files`).
+    func testAByteTargetLowersAUniformCountToWhatItBuys() {
+        let mib: Int64 = 1_048_576
+        let plan = MockPlanner.plan(
+            spec: CreateSpec(block: .size(mib), recovery: .size(10 * mib), output: "/abs/x.par2",
+                             volumes: .uniformFiles(31)),
+            sources: sources([1000 * mib]))
+        XCTAssertEqual(plan.recovery_blocks, 9)
+        XCTAssertEqual(plan.files.count - 1, 9)
+        XCTAssertTrue(plan.command.contains("-n9"), plan.command)
+        XCTAssertTrue(plan.warnings.contains { $0.contains("31 recovery files were asked for") }, "\(plan.warnings)")
+    }
+
+    /// The two block settings the engine refuses, as the create does; the default count
+    /// is a goal, never a `-b`, and never refused.
+    func testTheEnginesTwoBlockRefusalsAndTheDefaultCount() {
+        let mib: Int64 = 1_048_576
+        for size: Int64 in [1_002, 0, -4] {
+            let spec = CreateSpec(block: .size(size), recovery: .count(1), output: "/abs/x.par2")
+            XCTAssertEqual(MockPlanner.refusal(spec: spec, sources: sources([mib]))?.code, "bad_block_size")
+        }
+        let three = sources([mib, mib, mib])
+        let below = CreateSpec(block: .count(2), recovery: .count(1), output: "/abs/x.par2")
+        let refused = MockPlanner.refusal(spec: below, sources: three)
+        XCTAssertEqual(refused?.code, "block_count_below_files")
+        XCTAssertTrue(refused?.message.contains("fewer than the 3 files") == true)
+        XCTAssertNil(MockPlanner.refusal(
+            spec: CreateSpec(block: .count(3), recovery: .count(1), output: "/abs/x.par2"), sources: three))
+
+        let byDefault = MockPlanner.plan(
+            spec: CreateSpec(block: .count(2000), recovery: .count(3), output: "/abs/x.par2"),
+            sources: sources([3 * mib, 2 * mib, mib]))
+        XCTAssertEqual(byDefault.block_size, 3148)
+        XCTAssertEqual(byDefault.block_count, 2001)
+        XCTAssertFalse(byDefault.command.contains("-b"), byDefault.command)
     }
 
     /// warnings: `-r` is an integer percent in the reference's dialect, so a fractional
@@ -341,18 +419,30 @@ final class PlannerTests: XCTestCase {
         XCTAssertEqual(layout.reduce(0, +), 100)
     }
 
-    /// files: the pow2 ceilings FLOOR-divide, because a ceiling that rounds up is not one.
+    /// files: `-l` is the REFERENCE's layout, and a byte ceiling floor-divides.
     ///
-    /// The largest member here is twenty and a HALF blocks, so no volume may carry more
-    /// than twenty; this file took the ceiling and allowed 21. A byte ceiling divides by
-    /// block + 68 for the same reason a uniform volume size does.
+    /// The largest member here is twenty and a HALF blocks. Until the 18 Nov 2026 Mythos
+    /// sweep (M40) this pinned the exponential split capped at a FLOORED 20, which was the
+    /// engine's rule then and never par2cmdline's: the reference rounds the member UP
+    /// (21), puts `n / per - 1` whole volumes of 21 at the TOP and splits the rest
+    /// exponentially below them. A byte ceiling divides by block + 68 for the same reason
+    /// a uniform volume size does. `PlannerParityTests` holds both to the engine.
     func testPow2CeilingsFloorDivide() {
         let mib: Int64 = 1_048_576
         var warnings: [String] = []
         let largest = MockPlanner.volumeLayout(
             scheme: .pow2LimitLargestSource, recoveryBlocks: 100, blockSize: mib,
             largestSource: 20 * mib + mib / 2, warnings: &warnings)
-        XCTAssertEqual(largest, [1, 2, 4, 8, 16, 20, 20, 20, 9])
+        XCTAssertEqual(largest, [1, 2, 4, 8, 16, 6, 21, 21, 21])
+
+        // And the names: the first field is as wide as the LAST volume's first exponent
+        // (79, two digits), not one past the set.
+        let plan = MockPlanner.plan(
+            spec: CreateSpec(block: .size(mib), recovery: .count(100), output: "/abs/set.par2",
+                             volumes: .pow2LimitLargestSource),
+            sources: sources([20 * mib + mib / 2, 8 * mib]))
+        XCTAssertEqual(plan.files[1].name, "set.vol00+01.par2")
+        XCTAssertEqual(plan.files.last?.name, "set.vol79+21.par2")
 
         let bySize = MockPlanner.volumeLayout(
             scheme: .pow2LimitSize(10 * mib), recoveryBlocks: 100, blockSize: mib,
@@ -442,7 +532,7 @@ final class PlannerTests: XCTestCase {
         let inexact = MockPlanner.plan(
             spec: CreateSpec(block: .size(mib), recovery: .size(100 * mib + 1), output: "/abs/x.par2"),
             sources: sources([1000 * mib]))
-        XCTAssertTrue(inexact.command.contains("-c101"), inexact.command)
+        XCTAssertTrue(inexact.command.contains("-c99"), inexact.command)
     }
 
     // MARK: - warnings

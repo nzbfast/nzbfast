@@ -189,7 +189,7 @@ final class PostingModel: ObservableObject {
                 switch split {
                 case .none: return .none
                 case .size: return .size(max(Self.minVolumeSize, volumeSize))
-                case .count: return .count(max(1, volumeCount))
+                case .count: return .count(max(Self.volumeCountRange.lowerBound, volumeCount))
                 }
             }(),
             compression: compression,
@@ -231,8 +231,15 @@ final class PostingModel: ObservableObject {
     /// replaces it on screen, because that is what actually happened.
     var expectsOnePass: Bool { rarOptions.expectsOnePass }
 
+    /// A split into volumes by COUNT is two to 9,999 of them. The core
+    /// refuses a count under two (`posting::check_spec`: one archive is "no
+    /// split"), and the pane allowed one, so the form said ready and the job
+    /// failed `bad_spec` (19 Nov 2026 sweeps, N-APP-23 / F39).
+    static let volumeCountRange = 2...9999
+
     var canSubmit: Bool {
         !sources.isEmpty && !outputDir.isEmpty && !name.trimmingCharacters(in: .whitespaces).isEmpty
+            && (split != .count || Self.volumeCountRange.contains(volumeCount))
     }
 
     /// A job of this pane that has finished, for the result card.

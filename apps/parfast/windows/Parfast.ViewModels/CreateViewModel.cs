@@ -80,6 +80,8 @@ public sealed class CreateViewModel : Observable
     private PathMode _pathMode = PathMode.Basename;
     private string? _basePath;
     private string _output = string.Empty;
+    private bool _baseEdited;
+    private bool _outputEdited;
     private VolumeScheme _scheme = VolumeScheme.None;
     private int _uniformFiles = 7;
     private int _uniformBlocksPerFile = 100;
@@ -107,8 +109,8 @@ public sealed class CreateViewModel : Observable
             AutoBaseAndOutput();
             Recompute();
         };
-        CreateCommand = new Command(() => Start(), () => Sources.Count > 0);
-        AddToQueueCommand = new Command(() => Start(), () => Sources.Count > 0);
+        CreateCommand = new Command(() => Start(), () => Sources.Count > 0 && !PlanRefused);
+        AddToQueueCommand = new Command(() => Start(), () => Sources.Count > 0 && !PlanRefused);
         RemoveCommand = new Command(RemoveSelected, () => Selected.Count > 0);
         RefreshCommand = new Command(RefreshSizes, () => Sources.Count > 0);
     }
@@ -229,7 +231,7 @@ public sealed class CreateViewModel : Observable
         get => Fmt.Bytes(_blockSize);
         set
         {
-            if (Fmt.ParseSize(value) is { } parsed and > 0)
+            if (Fmt.ParseSizeEdit(value, _blockSize) is { } parsed and > 0)
             {
                 BlockSize = parsed;
             }
@@ -316,7 +318,7 @@ public sealed class CreateViewModel : Observable
         get => Fmt.Bytes(_recoverySize);
         set
         {
-            if (Fmt.ParseSize(value) is { } parsed)
+            if (Fmt.ParseSizeEdit(value, _recoverySize) is { } parsed)
             {
                 RecoverySize = parsed;
             }
@@ -386,16 +388,45 @@ public sealed class CreateViewModel : Observable
 
     public bool ShowBasePath => _pathMode == PathMode.Relative;
 
+    /// <remarks>
+    /// The public setter is the page's door (the text box and Browse), so a
+    /// value that arrives here and differs from the current one is the USER'S
+    /// and stops the autofill for good. The autofill itself writes the field
+    /// directly and never passes through here, which is what lets it tell the
+    /// two apart - the mac app's PathField.userEdits rule.
+    /// </remarks>
     public string? BasePath
     {
         get => _basePath;
-        set { if (Set(ref _basePath, value)) { Recompute(); } }
+        set
+        {
+            // The box shows null as "", so a blur over an unfilled field hands
+            // back "" for null: that is no edit.
+            if (string.IsNullOrEmpty(value) && string.IsNullOrEmpty(_basePath))
+            {
+                return;
+            }
+
+            if (Set(ref _basePath, value))
+            {
+                _baseEdited = true;
+                Recompute();
+            }
+        }
     }
 
+    /// <remarks>As <see cref="BasePath"/>: a change through here is the user's.</remarks>
     public string Output
     {
         get => _output;
-        set { if (Set(ref _output, value)) { Recompute(); } }
+        set
+        {
+            if (Set(ref _output, value))
+            {
+                _outputEdited = true;
+                Recompute();
+            }
+        }
     }
 
     public VolumeScheme Scheme
@@ -470,22 +501,30 @@ public sealed class CreateViewModel : Observable
         set { if (Set(ref _pow2LimitSize, Math.Max(1, value))) { Recompute(); } }
     }
 
+    /// <summary>
+    /// Clamped at 32768, the CLI parser's own ceiling for <c>-f</c> ("Invalid first block
+    /// option", exit 3, as par2cmdline): the engine's preview refuses anything past it as
+    /// <c>bad_plan</c> since the 18 Nov 2026 Mythos sweep. The box's Maximum says the same.
+    /// </summary>
     public int FirstRecoveryBlock
     {
         get => _firstRecoveryBlock;
-        set { if (Set(ref _firstRecoveryBlock, Math.Max(0, value))) { Recompute(); } }
+        set { if (Set(ref _firstRecoveryBlock, Math.Clamp(value, 0, MockPlanner.MaxFirstRecoveryBlock))) { Recompute(); } }
     }
 
+    // Both recompute: the comment sizes the critical packets, can be refused
+    // by the planner and is a --comment flag, and Overwrite is --no-clobber, so
+    // without it the preview, the warning and Copy command went stale (N-APP-14).
     public string Comment
     {
         get => _comment;
-        set => Set(ref _comment, value);
+        set { if (Set(ref _comment, value)) { Recompute(); } }
     }
 
     public bool Overwrite
     {
         get => _overwrite;
-        set => Set(ref _overwrite, value);
+        set { if (Set(ref _overwrite, value)) { Recompute(); } }
     }
 
     public bool StdNaming
@@ -497,7 +536,7 @@ public sealed class CreateViewModel : Observable
     public UnicodePolicy Unicode
     {
         get => _unicode;
-        set => Set(ref _unicode, value);
+        set { if (Set(ref _unicode, value)) { Recompute(); } }
     }
 
     public bool ShowStdNaming => _core.Capabilities.StdNaming;
@@ -538,6 +577,19 @@ public sealed class CreateViewModel : Observable
     public Rows<PlannedFile> PreviewFiles { get; } = [];
 
     public Rows<string> Warnings { get; } = [];
+
+    /// <summary>
+    /// True when the core REFUSED to plan the form as it stands, and its message is the
+    /// first line of <see cref="Warnings"/>.
+    /// </summary>
+    /// <remarks>
+    /// A refused preview came back as an empty one and said nothing, so a block size of
+    /// 1,002 or an explicit count below the file count (both refused since the 18 Nov
+    /// 2026 Mythos sweep, <c>bad_block_size</c> and <c>block_count_below_files</c>, as the
+    /// create refuses them) left the pane blank with Create still enabled. Create and Add
+    /// to queue are off while it holds: the job would only fail the same way.
+    /// </remarks>
+    public bool PlanRefused => _preview.Refused is not null;
 
     public string PreviewTotalText => _preview.Files.Count == 0
         ? string.Empty
@@ -594,11 +646,12 @@ public sealed class CreateViewModel : Observable
     {
         _preview = Sources.Count == 0 ? PlanPreview.Empty : _core.PlanPreview(ToSpec());
         PreviewFiles.Reset(_preview.Files);
-        Warnings.Reset(_preview.Warnings);
+        Warnings.Reset(_preview.Refused is { } refused ? [refused.Message, .. _preview.Warnings] : _preview.Warnings);
         Cost.Update(_preview);
         RaiseAll(nameof(Preview), nameof(DerivedBlockText), nameof(PaddingText), nameof(EfficiencyText),
             nameof(DerivedRecoveryText), nameof(PreviewTotalText), nameof(CommandText), nameof(SourcesFooter),
-            nameof(HasSources), nameof(BlockSizeText), nameof(RecoverySizeText), nameof(Cost));
+            nameof(HasSources), nameof(BlockSizeText), nameof(RecoverySizeText), nameof(Cost),
+            nameof(PlanRefused));
         CreateCommand.Refresh();
         AddToQueueCommand.Refresh();
         RemoveCommand.Refresh();
@@ -619,10 +672,23 @@ public sealed class CreateViewModel : Observable
     }
 
     /// <summary>
-    /// Fills the base folder and the output name from the sources, the first
-    /// time. Both stay editable: this is a starting point, not a policy, and
-    /// overwriting a name the user typed would be the worse bug.
+    /// Derives the base folder and the output name from the sources on EVERY
+    /// change to the list, until the user has set that field themselves. Both
+    /// stay editable: this is a starting point, not a policy, and overwriting a
+    /// name the user typed would be the worse bug.
     /// </summary>
+    /// <remarks>
+    /// THIS WAS "FILL ONLY WHILE EMPTY" until the 18 Nov 2026 Mythos sweep
+    /// (M14). <see cref="Rows{T}"/> raises CollectionChanged once per added row,
+    /// so the fill ran to completion on the FIRST row and every later row found
+    /// both fields set: a drop of x.part1.rar and x.part2.rar was named
+    /// x.part1.par2, files from two folders got the first file's folder as
+    /// their base, and a second set built from folder B after clearing set A
+    /// kept A's folder and name. The rule is now the mac app's
+    /// (CreateModel.autofillFromSources): recompute while not edited by hand,
+    /// and an emptied list leaves both fields as they were for the next add to
+    /// replace.
+    /// </remarks>
     private void AutoBaseAndOutput()
     {
         if (Sources.Count == 0)
@@ -631,23 +697,35 @@ public sealed class CreateViewModel : Observable
         }
 
         var parent = CommonParent(Sources.Select(s => s.Path).ToList());
-        if (string.IsNullOrEmpty(_basePath) && parent is not null)
+        if (!_baseEdited && parent is not null && !string.Equals(_basePath, parent, StringComparison.Ordinal))
         {
             _basePath = parent;
             Raise(nameof(BasePath));
         }
 
-        if (!string.IsNullOrEmpty(_output) || parent is null)
+        if (_outputEdited || parent is null)
         {
             return;
         }
 
-        // The set name: the common stem of the sources when there is one (so
-        // "x.part1.rar", "x.part2.rar" becomes "x.par2"), else the folder's name.
+        // The set name: the common stem of the sources when there is more than
+        // one and they share one ("x.part1.rar", "x.part2.rar" gives "x.par2"),
+        // the file's own stem when there is one source, else the folder's name.
         var stem = CommonStem(Sources.Select(s => s.Name).ToList());
         var name = string.IsNullOrEmpty(stem) ? PathUtil.FileName(parent) : stem;
-        _output = PathUtil.Combine(parent, $"{name}.par2");
-        Raise(nameof(Output));
+        if (string.IsNullOrEmpty(name))
+        {
+            // Files with no common stem in a drive root: the root has no name
+            // either, and this wrote "D:\.par2" (N-APP-24). macOS's fallback.
+            name = "recovery";
+        }
+
+        var output = PathUtil.Combine(parent, $"{name}.par2");
+        if (!string.Equals(_output, output, StringComparison.Ordinal))
+        {
+            _output = output;
+            Raise(nameof(Output));
+        }
     }
 
     public static string? CommonParent(IReadOnlyList<string> paths)
@@ -739,26 +817,7 @@ public sealed class CreateViewModel : Observable
         return cut > 0 ? prefix[..cut] : prefix;
     }
 
-    private static (long Size, DateTimeOffset Modified, bool IsFolder)? DefaultStat(string path)
-    {
-        try
-        {
-            if (Directory.Exists(path))
-            {
-                var dir = new DirectoryInfo(path);
-                var size = dir.EnumerateFiles("*", SearchOption.AllDirectories).Sum(f => f.Length);
-                return (size, dir.LastWriteTimeUtc, true);
-            }
-
-            var file = new FileInfo(path);
-            return file.Exists ? (file.Length, file.LastWriteTimeUtc, false) : null;
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            // A path the user dropped that cannot be read is skipped rather than
-            // throwing into a drop handler. The row simply does not appear, which
-            // is what the user sees when they drop something they cannot read.
-            return null;
-        }
-    }
+    /// <summary>The real filesystem: <see cref="SourceStat"/> holds the one copy of the rule.</summary>
+    private static (long Size, DateTimeOffset Modified, bool IsFolder)? DefaultStat(string path) =>
+        SourceStat.Stat(path);
 }

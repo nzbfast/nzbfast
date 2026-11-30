@@ -594,11 +594,7 @@ pub fn cgroup_probe_lines() -> Vec<String> {
 #[cfg(target_os = "linux")]
 pub fn self_rss_probe() -> Option<String> {
     let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
-    let mut it = statm.split_whitespace();
-    let page = 4096u64;
-    let size: u64 = it.next()?.parse().ok()?;
-    let resident: u64 = it.next()?.parse().ok()?;
-    let shared: u64 = it.next()?.parse().ok()?;
+    let (size, resident, shared) = statm_bytes(&statm, page_size())?;
     let rollup = std::fs::read_to_string("/proc/self/smaps_rollup").unwrap_or_default();
     let pick = |key: &str| -> String {
         rollup
@@ -612,10 +608,10 @@ pub fn self_rss_probe() -> Option<String> {
     Some(format!(
         "self vsize={} rss={} shared={} anon={} smaps_rss_kb={} anonymous_kb={} \
          private_dirty_kb={} shared_clean_kb={}",
-        size * page,
-        resident * page,
-        shared * page,
-        resident.saturating_sub(shared) * page,
+        size,
+        resident,
+        shared,
+        resident.saturating_sub(shared),
         pick("Rss"),
         pick("Anonymous"),
         pick("Private_Dirty"),
@@ -655,10 +651,37 @@ pub fn self_anon_rss() -> Option<u64> {
         return Some(kb.saturating_mul(1024));
     }
     let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
-    let mut it = statm.split_whitespace().skip(1);
-    let resident: u64 = it.next()?.parse().ok()?;
-    let shared: u64 = it.next()?.parse().ok()?;
-    Some(resident.saturating_sub(shared).saturating_mul(4096))
+    let (_, resident, shared) = statm_bytes(&statm, page_size())?;
+    Some(resident.saturating_sub(shared))
+}
+
+/// `/proc/self/statm`'s first three fields (size, resident, shared),
+/// which are in PAGES, as bytes at `page`.
+///
+/// B026 (18 Nov 2026 sweep): both readers multiplied by a literal 4096,
+/// so on a 16K- or 64K-page kernel (the Raspberry Pi 5's default, Asahi,
+/// older RHEL aarch64) every figure was 4x or 16x low. Pure, so the
+/// multiplier is testable off Linux too.
+#[cfg(any(target_os = "linux", test))]
+fn statm_bytes(statm: &str, page: u64) -> Option<(u64, u64, u64)> {
+    let mut it = statm.split_whitespace();
+    let mut next = || {
+        it.next()?
+            .parse::<u64>()
+            .ok()
+            .map(|p| p.saturating_mul(page))
+    };
+    Some((next()?, next()?, next()?))
+}
+
+/// The kernel's page size, from `sysconf` like `physical_ram` reads it;
+/// 4096 only if sysconf cannot answer.
+#[cfg(target_os = "linux")]
+fn page_size() -> u64 {
+    // SAFETY: sysconf is a plain FFI call taking only an integer constant;
+    // it reads no pointers and has no preconditions.
+    let p = unsafe { libc::sysconf(libc::_SC_PAGE_SIZE) };
+    if p > 0 { p as u64 } else { 4096 }
 }
 
 /// Always `None` off Linux. A caller sizing a headroom term must
@@ -1518,12 +1541,18 @@ pub fn set_process_budget(budget: MemBudget) {
 ///
 /// The twin of [`clear_cpu_workers`], for the same caller and the same
 /// reason - a host whose "Auto" has to MEAN the engine's own answer and
-/// not the last job's number. `USER_LIMIT` is deliberately left alone:
-/// [`published_user_limit`] answers by VALUE against the published total,
-/// so clearing the total already makes it `None`, and a stale figure
-/// nothing is published against says nothing.
+/// not the last job's number.
+///
+/// `USER_LIMIT` is cleared too (NP-22). It used to be left alone on the
+/// argument that [`published_user_limit`] answers by VALUE, so a cleared
+/// total already reads `None` - true until the host publishes auto again,
+/// which is what switching to Auto does next. On a small box auto IS
+/// 256 MiB (the floor), so a person who had typed 256 MiB and then chose
+/// Auto was still reported as having chosen 256 MiB, and the repair kept
+/// raising its window to meet a figure nobody was asking for any more.
 pub fn clear_process_budget() {
     PROCESS_BUDGET.store(0, std::sync::atomic::Ordering::Relaxed);
+    USER_LIMIT.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The published budget, or [`MemBudget::auto`] when nothing set one (a
@@ -2169,6 +2198,28 @@ pub fn opt_out_of_power_throttling() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B026 (18 Nov 2026 sweep): statm's fields are pages, and the
+    /// multiplier is the kernel's page size, not a literal 4096. The
+    /// 4096 control shows the answer moves with the page argument, so a
+    /// hard-coded multiplier cannot pass both.
+    #[test]
+    fn statm_fields_are_scaled_by_the_page_size() {
+        let statm = "100 50 10 0 0 0 0\n";
+        assert_eq!(
+            statm_bytes(statm, 16_384),
+            Some((100 * 16_384, 50 * 16_384, 10 * 16_384))
+        );
+        assert_eq!(
+            statm_bytes(statm, 4_096),
+            Some((100 * 4_096, 50 * 4_096, 10 * 4_096))
+        );
+        assert_eq!(
+            statm_bytes("100 50", 4_096),
+            None,
+            "a short statm is no answer"
+        );
+    }
 
     /// The budget a host of THIS pointer width can actually hold.
     /// `MemBudget` clamps to [`MemBudget::ADDRESS_SPACE_CEIL`] on 32-bit

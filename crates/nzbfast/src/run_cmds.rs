@@ -144,9 +144,10 @@ pub(crate) async fn mockserve_cmd(cmd: Command) -> Result<()> {
     else {
         unreachable!("mockserve_cmd is only reached from the `Command::Mockserve` arm of `run`")
     };
-    let fsize = serve::parse_size(&file_size)
+    // Sizes of bytes, so a lowercase `b` is BYTES (`2gb` is 2 GB).
+    let fsize = serve::parse_byte_size(&file_size)
         .ok_or_else(|| anyhow::anyhow!("bad --file-size {file_size:?}"))?;
-    let asize = serve::parse_size(&article_size)
+    let asize = serve::parse_byte_size(&article_size)
         .ok_or_else(|| anyhow::anyhow!("bad --article-size {article_size:?}"))?
         as usize;
     if par2 {
@@ -201,6 +202,12 @@ pub(crate) async fn serve_cmd(
     config: PathBuf,
     budget: nzbkit::mem::MemBudget,
 ) -> Result<()> {
+    serve::serve(config, serve_opts(cmd, budget)?).await
+}
+
+/// The flags of `nzbfast serve` resolved into [`serve::ServeOpts`],
+/// apart from starting anything, so a test can read what a flag became.
+pub(crate) fn serve_opts(cmd: Command, budget: nzbkit::mem::MemBudget) -> Result<serve::ServeOpts> {
     let Command::Serve {
         port,
         bind,
@@ -240,13 +247,17 @@ pub(crate) async fn serve_cmd(
     else {
         unreachable!("serve_cmd is only reached from the `Command::Serve` arm of `run`")
     };
+    // `--min-free` and `--quota` are quantities of bytes, never a rate,
+    // so a lowercase `b` is BYTES: `--quota 100gb` is 100 GB. The rate
+    // parser read it as gigaBITS and set a 12.5 GB quota without a word.
     let size = |name: &str, v: Option<String>| -> Result<Option<u64>> {
         v.map(|s| {
-            serve::parse_size(&s).ok_or_else(|| anyhow::anyhow!("--{name}: can't parse size {s:?}"))
+            serve::parse_byte_size(&s)
+                .ok_or_else(|| anyhow::anyhow!("--{name}: can't parse size {s:?}"))
         })
         .transpose()
     };
-    let opts = serve::ServeOpts {
+    Ok(serve::ServeOpts {
         // Off unless the dashboard turns it on; settings.json
         // overrides this on load.
         group_desc_isc: false,
@@ -293,6 +304,5 @@ pub(crate) async fn serve_cmd(
         index_max_age_secs: parse_age(&index_max_age)?,
         #[cfg(feature = "indexer")]
         index_gates: index_gates.as_deref().map(gates::Gates::load).transpose()?,
-    };
-    serve::serve(config, opts).await
+    })
 }

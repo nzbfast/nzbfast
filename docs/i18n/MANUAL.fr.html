@@ -801,14 +801,16 @@ et le vrai téléchargement démarre quand vous l'ouvrez pour la première fois.
 </ul>
 <div class="note"><b>Note lecteurs</b>VLC, IINA, mpv et Infuse ouvrent tous les URL
 <code>/stream</code>. Pour vérifier depuis une autre machine, utilisez l'adresse LAN de votre
-machine à la place de <code>localhost</code>.</div>
+machine à la place de <code>localhost</code>.
+Avec une connexion au tableau de bord définie, une adresse nue saisie à la main ne s'ouvre pas : donnez au lecteur la liste de lecture ou le fichier pointeur que fournit l'application, qui porte le jeton de la tâche.</div>
 <div class="note"><b>Note authentification</b>Avec une clé API définie, ouvrir une
 entrée de bibliothèque en attente via <code>/stream/&lt;id&gt;</code> exige un jeton
 par tâche (<code>?t=…</code>) - les lecteurs ne savent pas envoyer de clé API, donc
 le relais <code>/m3u</code> et le pointeur <code>.strm</code> l'intègrent pour vous ;
 le générer (<code>/m3u</code>) exige la clé. Le simple service d'octets d'un
 téléchargement déjà actif reste ouvert, et les installations sans clé se comportent
-comme avant.</div>
+comme avant.
+Avec une connexion au tableau de bord définie, il n'est pas ouvert : chaque requête <code>/stream</code> exige la clé, le jeton de la tâche ou un navigateur connecté. Les relais ci-dessus portent déjà le jeton, y compris la liste de lecture de ce qui se télécharge en ce moment, donc les lecteurs continuent de fonctionner.</div>
 
 <p><b>Vérifier un dossier longtemps après.</b> Chaque téléchargement établit une
 somme de contrôle pour chaque fichier récupéré, et les fichiers <code>.par2</code>
@@ -841,7 +843,7 @@ entrer ou sortir n'importe quel serveur du pool. Chaque serveur a :</p>
 <div class="tblwrap"><table>
 <tr><th>Champ</th><th>Notes</th></tr>
 <tr><td>Hôte / port</td><td>Utilisez le port SSL <b>563</b>. TLS ne coûte rien de mesurable - nzbfast chiffre toujours.</td></tr>
-<tr><td>Nom d'utilisateur / mot de passe</td><td>Stockés localement dans <code>config.local.json</code>, jamais renvoyés au navigateur. Laisser le mot de passe vide à la modification conserve celui qui est stocké. Les mots de passe sont <a href="#passwords">obscurcis sur le disque, pas chiffrés</a>.</td></tr>
+<tr><td>Nom d'utilisateur / mot de passe</td><td>Stockés localement dans <code>config.local.json</code>, jamais renvoyés au navigateur. Laisser le mot de passe vide à la modification conserve celui qui est stocké, sauf si vous changez l'hôte ou le port : il n'est alors pas conservé, et vous le saisissez à nouveau. Les mots de passe sont <a href="#passwords">obscurcis sur le disque, pas chiffrés</a>.</td></tr>
 <tr><td>Connexions</td><td>Connexions simultanées par serveur. Utilisez le <b>Réglage des connexions</b> (<a href="#performance">§14</a>) pour trouver l'optimum de chaque fournisseur plutôt que de viser haut au hasard.</td></tr>
 <tr><td>Niveau (tier)</td><td>0 = primaire ; les niveaux supérieurs sont des serveurs de fill, sollicités uniquement pour les articles manqués par tous les niveaux inférieurs. Mettez les comptes illimités à 0, les comptes à bloc à 1+.</td></tr>
 <tr><td>Taille du bloc (GB)</td><td>Pour les comptes à bloc (payés au GB) : nzbfast suit l'usage cumulé par rapport à cette taille et cesse d'utiliser le serveur une fois le bloc épuisé (avertissement à 85 %).</td></tr>
@@ -1110,7 +1112,7 @@ se trouve au <a href="#pullsearch">§5</a>.</p>
 <tr><th>Champ</th><th>Ce qu'il fait</th></tr>
 <tr><td>Nom</td><td>Une étiquette de votre choix, et l'identité sous laquelle les compteurs et les limites du jour sont tenus. Renommer une ligne crée une nouvelle entrée : ressaisissez la clé.</td></tr>
 <tr><td>Adresse d'API</td><td>L'adresse d'API du site. Son adresse web ordinaire suffit ; une entrée Prowlarr ou NZBHydra2 ressemble à <code>http://host:9696/1/api</code>.</td></tr>
-<tr><td>Clé API</td><td>Prise sur votre page de compte du site. Gardée sur cette machine, envoyée seulement au site à qui elle appartient, jamais réaffichée et jamais écrite dans le journal. Laisser vide conserve celle qui est enregistrée.</td></tr>
+<tr><td>Clé API</td><td>Prise sur votre page de compte du site. Gardée sur cette machine, envoyée seulement au site à qui elle appartient, jamais réaffichée et jamais écrite dans le journal. Laisser vide conserve celle qui est enregistrée tant que l'adresse reste sur le même site ; déplacez-la vers un autre site et saisissez à nouveau la clé.</td></tr>
 <tr><td>Recherches par jour</td><td>Combien de recherches ce compte peut dépenser par jour. 0 = illimité, et c'est la valeur par défaut.</td></tr>
 <tr><td>Téléchargements par jour</td><td>Combien de récupérations il peut dépenser par jour. 0 = illimité. Les deux compteurs repartent de zéro à minuit UTC.</td></tr>
 <tr><td>actif, Tester</td><td><b>actif</b> est ce qui rend une ligne interrogeable ; décochez pour garder un compte sans l'utiliser. <b>Tester</b> demande au site ce qu'il sait faire et affiche la réponse, ou l'erreur, sur place.</td></tr>

@@ -103,8 +103,11 @@ pub enum TrackConfig {
     Aac(Vec<u8>),
     /// An `OpusHead` blob, byte-swapped into `dOps`.
     Opus(Vec<u8>),
-    /// FLAC `STREAMINFO` (and any following metadata blocks), written
-    /// into `dfLa`.
+    /// The 34-byte FLAC `STREAMINFO` body, written into `dfLa` behind
+    /// a metadata block header of its own. From Matroska it is found by
+    /// `flac_streaminfo` walking CodecPrivate, which is the whole FLAC
+    /// header (`fLaC` marker, then block headers), never CodecPrivate
+    /// itself.
     Flac(Vec<u8>),
     /// An MP4 source: the whole `stsd` entry, copied through unchanged.
     Mp4Entry {
@@ -124,6 +127,13 @@ pub struct SelectedTrack {
     pub(crate) kind: TrackKind,
     /// The source's own id: Matroska `TrackNumber`, MP4 `track_ID`.
     pub(crate) src_id: u64,
+    /// MP4 only: which `trak` in `Mp4Layout::tracks` this is (EE-24).
+    /// `track_ID` alone does not say - a file can carry a disabled or
+    /// wrong-handler `trak` under the same id (or two `0`s when `tkhd`
+    /// is missing), and a lookup by id found that one instead of the
+    /// track `select_mp4` chose. `None` for Matroska, and for a hand-
+    /// built track, which [`mp4_track_for`] then finds by id.
+    pub(crate) src_idx: Option<usize>,
     /// Ticks per second for this track in the OUTPUT file. Copied from
     /// an MP4 source; derived from `TimestampScale` for Matroska.
     pub(crate) timescale: u32,
@@ -941,9 +951,26 @@ pub struct MkvSampleIter {
     queue: VecDeque<Sample>,
     /// Set once the walk has passed the end of the segment.
     done: bool,
+    /// Elements the walk may still step over without emitting a sample
+    /// (B071, see [`WALK_REFILL`]).
+    walk_budget: u32,
     /// Warnings the session hands to the panel.
     pub warnings: Vec<String>,
 }
+
+/// What each EMITTED sample gives back to [`MkvSampleIter`]'s walk
+/// budget, which starts (and is capped) at [`MAX_ELEMENTS`].
+///
+/// B071 (18 Nov 2026 sweep): every other walk in this file charges a
+/// budget and the sample walk did not, so one `next()` on a file whose
+/// cluster is followed by ~1 GiB of 2-byte Void elements (or blocks of an
+/// unselected track) stepped half a billion elements at two preads each:
+/// minutes of a preview thread per request. A per-CALL budget alone
+/// still multiplies under a seek (`skip_to_keyframe` pulls up to 200,000
+/// samples), so the budget lives on the iterator and refills per sample:
+/// a real mux needs a handful of elements per sample, and the walk's
+/// whole cost is bounded by `MAX_ELEMENTS + WALK_REFILL x samples`.
+const WALK_REFILL: u32 = 64;
 
 impl MkvSampleIter {
     /// A sample iterator over `lay`, carrying only `tracks`.
@@ -966,6 +993,7 @@ impl MkvSampleIter {
             map,
             queue: VecDeque::new(),
             done: lay.first_cluster_off.is_none(),
+            walk_budget: MAX_ELEMENTS,
             warnings: Vec::new(),
         })
     }
@@ -1200,11 +1228,25 @@ impl SampleIter for MkvSampleIter {
     fn next(&mut self, src: &dyn Source, wait: Duration) -> Result<Option<Sample>, RemuxError> {
         loop {
             if let Some(s) = self.queue.pop_front() {
+                self.walk_budget = self
+                    .walk_budget
+                    .saturating_add(WALK_REFILL)
+                    .min(MAX_ELEMENTS);
                 return Ok(Some(s));
             }
             if self.done || self.pos >= self.seg_end {
                 return Ok(None);
             }
+            // Out of budget is the end of what this file can be read as,
+            // like a structurally impossible id below: everything emitted
+            // so far stands.
+            if self.walk_budget == 0 {
+                self.done = true;
+                self.warnings
+                    .push("mkv: too many elements between samples; stopped".into());
+                return Ok(None);
+            }
+            self.walk_budget -= 1;
             let (id, idl) = match read_id(src, self.pos, wait) {
                 Ok(v) => v,
                 Err(e) if e.is_pending() => return Err(e),
@@ -1540,6 +1582,11 @@ fn read_trak(
     // clipped to its parent's extent and the depth is bounded by the
     // container list itself.
     let containers: &[&[u8; 4]] = &[b"trak", b"mdia", b"minf", b"stbl"];
+    // EE-14: `stsz`/`stz2` is mandatory, and the default above is not a
+    // size table - it is `Uniform(0)`, every sample empty. A `trak` that
+    // omitted both then described as many zero-byte samples as its
+    // `stts` claimed, each free against the session's byte ceiling.
+    let mut sizes_seen = false;
     let mut stack: Vec<(u64, u64)> = vec![(start, end)];
     while let Some((pos, pend)) = stack.pop() {
         if pos >= pend {
@@ -1612,11 +1659,17 @@ fn read_trak(
                     .map(|(c, v)| (c, v as i32))
                     .collect();
             }
-            b"stsz" => read_stsz(src, &mut t, b.body, b.end, wait)?,
+            b"stsz" => {
+                read_stsz(src, &mut t, b.body, b.end, wait)?;
+                sizes_seen = true;
+            }
             // NOT read_stsz: stz2 is a different box with a different
             // layout, and sharing the reader silently mis-decoded every
             // one of them - see [`read_stz2`].
-            b"stz2" => read_stz2(src, &mut t, b.body, b.end, wait)?,
+            b"stz2" => {
+                read_stz2(src, &mut t, b.body, b.end, wait)?;
+                sizes_seen = true;
+            }
             b"stsc" => {
                 t.stsc = read_pairs3(src, b.body, b.end, wait)?;
             }
@@ -1635,7 +1688,7 @@ fn read_trak(
             _ => {}
         }
     }
-    if t.timescale == 0 || t.stsd_entry.is_empty() {
+    if t.timescale == 0 || t.stsd_entry.is_empty() || !sizes_seen {
         return Ok(None);
     }
     Ok(Some(t))
@@ -2063,7 +2116,7 @@ impl Mp4SampleIter {
         let mut picked = Vec::new();
         let mut cursors = Vec::new();
         for sel in tracks {
-            let Some(t) = lay.tracks.iter().find(|t| t.track_id == sel.src_id) else {
+            let Some(t) = mp4_track_for(lay, sel) else {
                 continue;
             };
             cursors.push(Mp4Cursor::new(t, sel.id));
@@ -2265,9 +2318,36 @@ fn mkv_config(t: &MkvTrack) -> Option<(TrackConfig, &'static str)> {
             Some((TrackConfig::Aac(t.codec_private.clone()), "aac"))
         }
         "A_OPUS" => priv_ok(19).map(|p| (TrackConfig::Opus(p), "opus")),
-        "A_FLAC" => priv_ok(4).map(|p| (TrackConfig::Flac(p), "flac")),
+        "A_FLAC" => flac_streaminfo(&t.codec_private).map(|p| (TrackConfig::Flac(p), "flac")),
         _ => None,
     }
+}
+
+/// The STREAMINFO body out of a Matroska A_FLAC CodecPrivate.
+///
+/// CodecPrivate is the FLAC stream header: the `fLaC` marker, then
+/// metadata blocks, each behind a 4-byte header (bit 7 last-block, bits
+/// 0-6 type, then a 24-bit length). STREAMINFO is type 0 and exactly 34
+/// bytes. The blocks are walked rather than an offset assumed, and
+/// anything without a whole STREAMINFO is refused (`None`): a guessed
+/// record is a decoder configuration the browser rejects in silence.
+/// Before 20 Nov 2026 (sweep wire-parsers-2) the first 34 bytes of
+/// CodecPrivate were taken as STREAMINFO, 8 bytes out of place.
+fn flac_streaminfo(cp: &[u8]) -> Option<Vec<u8>> {
+    let mut rest = cp.strip_prefix(b"fLaC").unwrap_or(cp);
+    while rest.len() >= 4 {
+        let (kind, last) = (rest[0] & 0x7F, rest[0] & 0x80 != 0);
+        let len = usize::from(rest[1]) << 16 | usize::from(rest[2]) << 8 | usize::from(rest[3]);
+        let body = rest.get(4..4 + len)?;
+        if kind == 0 {
+            return (len == 34).then(|| body.to_vec());
+        }
+        if last {
+            break;
+        }
+        rest = &rest[4 + len..];
+    }
+    None
 }
 
 /// The fourcc families an MP4 sample entry can be copied through as.
@@ -2330,6 +2410,7 @@ pub fn select_mkv(
             id: 1,
             kind: TrackKind::Video,
             src_id: t.number,
+            src_idx: None,
             timescale,
             config,
             width: u16::try_from(t.width).unwrap_or(0),
@@ -2351,6 +2432,7 @@ pub fn select_mkv(
             id: out.len() as u32 + 1,
             kind: TrackKind::Audio,
             src_id: t.number,
+            src_idx: None,
             timescale,
             config,
             width: 0,
@@ -2371,6 +2453,17 @@ pub fn select_mkv(
     Ok(out)
 }
 
+/// The `trak` a selected track came from: by its index where
+/// `select_mp4` recorded one, so a second `trak` sharing its `track_ID`
+/// (disabled, another handler, or a missing `tkhd`'s 0) is never taken
+/// for it (EE-24); by id for a track built without one.
+pub(crate) fn mp4_track_for<'a>(lay: &'a Mp4Layout, sel: &SelectedTrack) -> Option<&'a Mp4Track> {
+    match sel.src_idx {
+        Some(i) => lay.tracks.get(i).filter(|t| t.track_id == sel.src_id),
+        None => lay.tracks.iter().find(|t| t.track_id == sel.src_id),
+    }
+}
+
 /// The ISO-BMFF twin of `select_mkv`, and it counts tracks the same way:
 /// disabled tracks are filtered out FIRST, then `want_audio` indexes what
 /// is left. See that function's note - the two must agree, or `a=N` means
@@ -2380,23 +2473,26 @@ pub fn select_mp4(
     want_audio: Option<usize>,
 ) -> Result<Vec<SelectedTrack>, RemuxError> {
     let mut out = Vec::new();
-    let video: Vec<&Mp4Track> = lay
+    let video: Vec<(usize, &Mp4Track)> = lay
         .tracks
         .iter()
-        .filter(|t| &t.handler == b"vide" && t.enabled)
+        .enumerate()
+        .filter(|(_, t)| &t.handler == b"vide" && t.enabled)
         .collect();
-    let audio: Vec<&Mp4Track> = lay
+    let audio: Vec<(usize, &Mp4Track)> = lay
         .tracks
         .iter()
-        .filter(|t| &t.handler == b"soun" && t.enabled)
+        .enumerate()
+        .filter(|(_, t)| &t.handler == b"soun" && t.enabled)
         .collect();
-    if let Some(t) = video.first()
+    if let Some(&(idx, t)) = video.first()
         && let Some((config, codec)) = mp4_config(t)
     {
         out.push(SelectedTrack {
             id: 1,
             kind: TrackKind::Video,
             src_id: t.track_id,
+            src_idx: Some(idx),
             timescale: t.timescale,
             config,
             width: t.width,
@@ -2411,13 +2507,14 @@ pub fn select_mp4(
         Some(i) => audio.get(i).copied(),
         None => audio.first().copied(),
     };
-    if let Some(t) = a
+    if let Some((idx, t)) = a
         && let Some((config, codec)) = mp4_config(t)
     {
         out.push(SelectedTrack {
             id: out.len() as u32 + 1,
             kind: TrackKind::Audio,
             src_id: t.track_id,
+            src_idx: Some(idx),
             timescale: t.timescale,
             config,
             width: 0,
@@ -2490,6 +2587,7 @@ mod tests {
             map: vec![(1, 1, None)],
             queue: VecDeque::new(),
             done: false,
+            walk_budget: MAX_ELEMENTS,
             warnings: Vec::new(),
         };
         let mut n = 0;
@@ -2497,6 +2595,51 @@ mod tests {
             n += 1;
         }
         assert_eq!(n, 1, "a block past the Cues is outside every cluster");
+    }
+
+    /// B071 (18 Nov 2026 sweep): the sample walk is bounded by element
+    /// count. A cluster whose one block is followed by more Voids than
+    /// `MAX_ELEMENTS`, then a second block, used to walk every Void
+    /// inside one `next()`; now the walk stops at the budget and ends the
+    /// stream, keeping what it emitted. Control: the same file with the
+    /// Voids under the budget still yields both blocks.
+    #[test]
+    fn the_sample_walk_stops_at_its_element_budget() {
+        let block = |rel: u8| vec![0x81, 0x00, rel, 0x80, 0xAA, 0xBB];
+        let walk = |voids: usize| {
+            let mut file = vec![0x1F, 0x43, 0xB6, 0x75, 0xFF]; // unknown-size Cluster
+            file.extend(testmux::uint(&[0xE7], 0));
+            file.extend(testmux::el(&[0xA3], &block(0)));
+            for _ in 0..voids {
+                file.extend_from_slice(&[0xEC, 0x80]); // Void, size 0
+            }
+            file.extend(testmux::el(&[0xA3], &block(40)));
+            let src = MemSource(file.clone());
+            let mut it = MkvSampleIter {
+                scale_ns: 1_000_000,
+                tick_mul: 1,
+                seg_end: file.len() as u64,
+                pos: 0,
+                cluster_end: 0,
+                cluster_ts: 0,
+                map: vec![(1, 1, None)],
+                queue: VecDeque::new(),
+                done: false,
+                walk_budget: MAX_ELEMENTS,
+                warnings: Vec::new(),
+            };
+            let mut n = 0;
+            while it.next(&src, NOW).unwrap().is_some() {
+                n += 1;
+            }
+            n
+        };
+        assert_eq!(
+            walk(MAX_ELEMENTS as usize + 10),
+            1,
+            "the walk must stop at its budget"
+        );
+        assert_eq!(walk(1_000), 2, "an ordinary gap is walked");
     }
 
     /// A timescale that divides a second passes ticks straight through;
@@ -2570,6 +2713,76 @@ mod tests {
         sel.iter()
             .find(|t| t.kind == TrackKind::Audio)
             .map(|t| t.src_id)
+    }
+
+    fn flac_track(codec_private: Vec<u8>) -> MkvTrack {
+        MkvTrack {
+            codec_private,
+            ..mkv_track(2, 2, "A_FLAC", true)
+        }
+    }
+
+    /// A recognisable 34-byte STREAMINFO body (block sizes 4096/4096,
+    /// 44.1 kHz stereo 16-bit), so an offset error shows as wrong bytes.
+    fn streaminfo_body() -> Vec<u8> {
+        let mut b = vec![0x10, 0x00, 0x10, 0x00, 0, 0, 0x0E, 0, 0x30, 0x00];
+        b.extend_from_slice(&[0x0A, 0xC4, 0x42, 0xF0, 0, 0, 0, 0]);
+        b.extend((0..16).map(|i| 0xA0 + i));
+        assert_eq!(b.len(), 34);
+        b
+    }
+
+    /// Matroska's A_FLAC CodecPrivate is the whole FLAC header: the
+    /// `fLaC` marker, then metadata blocks each behind a 4-byte header.
+    /// The configuration must carry the STREAMINFO body itself, not the
+    /// first 34 bytes of CodecPrivate (20 Nov 2026 sweep wire-parsers-2:
+    /// that put `fLaC` where min_blocksize goes).
+    #[test]
+    fn mkv_flac_config_is_the_streaminfo_body_not_the_codec_private() {
+        let si = streaminfo_body();
+        let mut cp = b"fLaC".to_vec();
+        cp.extend_from_slice(&[0x00, 0x00, 0x00, 0x22]); // STREAMINFO, not last
+        cp.extend_from_slice(&si);
+        cp.extend_from_slice(&[0x84, 0x00, 0x00, 0x08]); // VORBIS_COMMENT, last
+        cp.extend_from_slice(&[0; 8]);
+        match mkv_config(&flac_track(cp)) {
+            Some((TrackConfig::Flac(got), "flac")) => assert_eq!(got, si),
+            other => panic!("A_FLAC did not map to its STREAMINFO: {other:?}"),
+        }
+
+        // A block before STREAMINFO is walked over rather than assumed.
+        let mut cp = b"fLaC".to_vec();
+        cp.extend_from_slice(&[0x01, 0x00, 0x00, 0x04, 0, 0, 0, 0]); // PADDING
+        cp.extend_from_slice(&[0x80, 0x00, 0x00, 0x22]);
+        cp.extend_from_slice(&si);
+        match mkv_config(&flac_track(cp)) {
+            Some((TrackConfig::Flac(got), _)) => assert_eq!(got, si),
+            other => panic!("STREAMINFO after a padding block was missed: {other:?}"),
+        }
+    }
+
+    /// No STREAMINFO, or a truncated one, is refused - never a guess
+    /// the browser's decoder then rejects in silence.
+    #[test]
+    fn mkv_flac_config_without_a_streaminfo_block_is_refused() {
+        let si = streaminfo_body();
+        // Only a VORBIS_COMMENT block.
+        let mut cp = b"fLaC".to_vec();
+        cp.extend_from_slice(&[0x84, 0x00, 0x00, 0x22]);
+        cp.extend_from_slice(&si);
+        assert!(mkv_config(&flac_track(cp)).is_none());
+        // STREAMINFO header declaring more bytes than are present.
+        let mut cp = b"fLaC".to_vec();
+        cp.extend_from_slice(&[0x80, 0x00, 0x00, 0x22]);
+        cp.extend_from_slice(&si[..20]);
+        assert!(mkv_config(&flac_track(cp)).is_none());
+        // STREAMINFO with the wrong declared length.
+        let mut cp = b"fLaC".to_vec();
+        cp.extend_from_slice(&[0x80, 0x00, 0x00, 0x21]);
+        cp.extend_from_slice(&si);
+        assert!(mkv_config(&flac_track(cp)).is_none());
+        // Nothing but the marker.
+        assert!(mkv_config(&flac_track(b"fLaC".to_vec())).is_none());
     }
 
     /// `a=` counts ENABLED audio tracks. A file whose second audio track
@@ -2653,6 +2866,29 @@ mod tests {
         let sel = select_mp4(&lay, None).unwrap();
         let v = sel.iter().find(|t| t.kind == TrackKind::Video).unwrap();
         assert_eq!(v.src_id, 2);
+    }
+
+    /// EE-24: the disabled track shares the enabled one's `track_ID`, so
+    /// the id names both. Selection skips the disabled one, and the
+    /// iterator (and the session's index and seek lookups) must read the
+    /// SAME `trak` - finding by id took the first match, the disabled
+    /// track, and remuxed its sample tables under the chosen track's
+    /// codec config.
+    #[test]
+    fn a_shared_track_id_resolves_to_the_selected_trak() {
+        let mut off = mp4_track(1, b"vide", b"avc1", false);
+        off.stts = vec![(7, 100)];
+        let on = mp4_track(1, b"vide", b"avc1", true);
+        let lay = Mp4Layout {
+            timescale: 1000,
+            duration: 1000,
+            tracks: vec![off, on],
+        };
+        let sel = select_mp4(&lay, None).unwrap();
+        let v = sel.iter().find(|t| t.kind == TrackKind::Video).unwrap();
+        assert!(mp4_track_for(&lay, v).unwrap().enabled);
+        let it = Mp4SampleIter::new(&lay, &sel).unwrap();
+        assert_eq!(it.tracks[0].stts, vec![(1, 100)], "read the disabled trak");
     }
 
     #[test]

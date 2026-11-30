@@ -2214,3 +2214,165 @@ async fn a_400_to_date_is_a_dead_session_and_a_500_is_not() {
         .expect("connect");
     assert_eq!(conn.date().await.expect("still alive").code, 500);
 }
+
+/// NP-18: a deflate bomb in the bytes slurped past the 206 must be
+/// inflated a read at a time, not all at once. 64 MiB of zeros compress
+/// to ~64 KiB, all of which sits in `cbuf` before the first read; the
+/// decompressed buffer must stay bounded by what was asked for.
+#[tokio::test]
+async fn a_deflate_bomb_is_inflated_a_read_at_a_time() {
+    use tokio::io::AsyncReadExt as _;
+    let (client, _peer) = tokio::io::duplex(64 * 1024);
+    let mut enc = flate2::Compress::new(flate2::Compression::best(), false);
+    let leftover = sync_flush(&mut enc, &vec![0u8; 64 << 20]);
+    assert!(leftover.len() < 1 << 20, "the bomb is small on the wire");
+    let mut t = DeflateTransport::new(client, leftover);
+    let mut head = vec![0u8; 10];
+    t.read_exact(&mut head).await.expect("a small read");
+    assert!(
+        t.dbuf.len() <= 1 << 20,
+        "inflated {} bytes for a 10-byte read",
+        t.dbuf.len()
+    );
+}
+
+/// B020 (18 Nov 2026 sweep): one command is ONE write. Neither the plain
+/// nor the TLS wire buffers writes, so the old verb / id / CRLF
+/// `write_all`s were three syscalls, segments and TLS records per
+/// pipelined BODY. Counted at the transport, with the exact bytes.
+#[tokio::test]
+async fn one_command_is_one_write_on_the_wire() {
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf};
+    struct Counting(tokio::io::DuplexStream, Arc<AtomicUsize>);
+    impl AsyncRead for Counting {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            b: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_read(cx, b)
+        }
+    }
+    impl AsyncWrite for Counting {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            b: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            Pin::new(&mut self.0).poll_write(cx, b)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+    let (client, mut peer) = tokio::io::duplex(64 * 1024);
+    let writes = Arc::new(AtomicUsize::new(0));
+    let mut conn = Connection {
+        wire: Wire::buffered(Box::new(Counting(client, writes.clone()))),
+        line: Vec::new(),
+        over_supported: None,
+        header_gzip: false,
+        desynced: false,
+        over_progress: None,
+        runtime: None,
+    };
+    conn.send_body("<a@b>").await.expect("send");
+    assert_eq!(writes.load(Ordering::SeqCst), 1, "BODY <id> is one write");
+    conn.send_unflushed("DATE").await.expect("send");
+    assert_eq!(
+        writes.load(Ordering::SeqCst),
+        2,
+        "a bare command is one write"
+    );
+    let mut got = vec![0u8; 64];
+    let n = peer.read(&mut got).await.expect("peer read");
+    assert_eq!(&got[..n], b"BODY <a@b>\r\nDATE\r\n");
+    // A line past the stack buffer still goes out whole, once.
+    let long = format!("<{}@b>", "x".repeat(900));
+    conn.send_body(&long).await.expect("send");
+    assert_eq!(writes.load(Ordering::SeqCst), 3);
+    // The CR/LF backstop still refuses with nothing written.
+    assert!(conn.send_body("<a@b>\r\nQUIT").await.is_err());
+    assert_eq!(writes.load(Ordering::SeqCst), 3);
+}
+
+/// A username with no password still logs in (sweep 30 Nov 2026, item
+/// 13): `AUTHINFO USER` goes out, and a server that accepts the user
+/// alone (RFC 4643's 281 to USER) has the session it asked for. Before,
+/// the connect path logged in only when BOTH halves were set, so this
+/// server was sent nothing and its first article would have been a 480.
+#[tokio::test]
+async fn a_username_alone_still_sends_authinfo_user() {
+    use std::io::{BufRead as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let Ok((s, _)) = listener.accept() else {
+            return;
+        };
+        let mut w = s.try_clone().expect("clone");
+        let mut r = std::io::BufReader::new(s);
+        let _ = w.write_all(b"200 hello\r\n");
+        let mut line = String::new();
+        while r.read_line(&mut line).is_ok_and(|n| n > 0) {
+            let cmd = line.trim_end().to_string();
+            line.clear();
+            let reply: &[u8] = if cmd.starts_with("AUTHINFO USER") {
+                b"281 ok\r\n"
+            } else if cmd == "QUIT" {
+                b"205 bye\r\n"
+            } else {
+                b"500 what\r\n"
+            };
+            let _ = w.write_all(reply);
+            let quit = cmd == "QUIT";
+            let _ = tx.send(cmd);
+            if quit {
+                break;
+            }
+        }
+    });
+    let mut server = MockServer::start(Default::default(), Chaos::default())
+        .await
+        .server_config();
+    server.port = port;
+    server.username = Some("u".into());
+    server.password = None;
+    let (conn, _) = Connection::connect(&server)
+        .await
+        .expect("a 281 to USER is a complete login");
+    conn.quit().await;
+    let first = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the server heard a command");
+    assert_eq!(
+        first, "AUTHINFO USER u",
+        "the username alone asks for a login"
+    );
+
+    // The rule itself, on the accessor both login paths share.
+    let mut sc = server.clone();
+    sc.username = Some(String::new());
+    assert_eq!(sc.login(), None, "an empty username names no account");
+    sc.username = None;
+    sc.password = Some("p".into());
+    assert_eq!(
+        sc.login(),
+        None,
+        "a password with no username is not a login"
+    );
+    sc.username = Some("u".into());
+    assert_eq!(sc.login(), Some(("u", "p")));
+}

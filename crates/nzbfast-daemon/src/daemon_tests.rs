@@ -1695,6 +1695,55 @@ fn recategorize_case(tag: &str, sub: Option<&str>) {
     });
 }
 
+/// DT-07 (Gemini 4 sweep, 10 Nov 2026): a Completed row recategorized
+/// lands where the mover would put a job of the new category - a
+/// `cat_meta.dir` rename carried under the destination - and the move it
+/// still owed is settled by this one rather than left pending.
+#[test]
+fn a_completed_recategorize_lands_where_the_mover_would_and_owes_nothing() {
+    with_daemon("recat-dest", |d| {
+        let root = crate::naming::out_dir(d);
+        let nas = root.parent().unwrap().join("nas");
+        std::fs::create_dir_all(&nas).unwrap();
+        *d.move_completed.write_ok() = Some(nas.clone());
+        d.cat_meta.lock_ok().insert(
+            "movies".to_string(),
+            CatMeta {
+                dir: "films".to_string(),
+                ..CatMeta::default()
+            },
+        );
+        let src = root.join("tv").join("Owed.Job");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("payload.bin"), b"ours").unwrap();
+        let job = jv(
+            "SABnzbd_nzo_recat_owed",
+            "Owed.Job",
+            serde_json::json!({
+                "out_dir": src.to_string_lossy(),
+                "category": "tv",
+                "state": "Completed",
+                "move_pending": true,
+                "move_failed": "the share was not mounted",
+                "auto_retry_at": 4_000_000_000u64,
+                "auto_retry_why": "move",
+            }),
+        );
+        d.history.lock_ok().push(job.clone());
+        let v = crate::history::history_change_cat(d, "SABnzbd_nzo_recat_owed", "movies");
+        let g = job.lock_ok();
+        assert_eq!(
+            g.out_dir,
+            nas.join("films").join("Owed.Job"),
+            "the cat_meta dir rename was dropped under the destination: {v}"
+        );
+        assert!(g.out_dir.join("payload.bin").exists(), "{v}");
+        assert!(!g.move_pending, "the row still owes a move it has made");
+        assert!(g.move_failed.is_empty());
+        assert!(g.auto_retry_at.is_none() && g.auto_retry_why.is_none());
+    });
+}
+
 /// Gemini 14 Oct 2026 sweep, M11: a replace interrupted between its two
 /// renames is put back at startup wherever the canonical directory
 /// lives, not only within one level of the download root.
@@ -1866,6 +1915,72 @@ fn retry_keeps_an_out_dir_that_is_still_under_the_current_root() {
         );
         // Its journal is intact at that folder, so its progress is kept.
         assert_eq!(g.downloaded_bytes, 4096);
+    });
+}
+
+/// 18 Nov 2026 sweep B093: a retry is a fresh run, so the locked verdict
+/// of the last one must not ride along. Left set, a re-run that fails on
+/// missing articles parks as "locked" and offers the password control
+/// instead of Retry. The supplied password itself is kept.
+#[test]
+fn retry_drops_the_last_runs_locked_verdict_but_keeps_the_password() {
+    with_daemon("retry-unlocks", |d| {
+        let dir = crate::naming::out_dir(d).join("Locked.Release.2024");
+        d.history.lock_ok().push(jv(
+            "SABnzbd_nzo_locked",
+            "Locked.Release.2024",
+            serde_json::json!({
+                "out_dir": dir.to_string_lossy(),
+                "state": "Failed",
+                "fail_code": "local",
+                "fail_message": "the archive needs a password",
+                "password_required": true,
+                "password": "hunter2",
+            }),
+        ));
+        {
+            let h = d.history.lock_ok();
+            let g = h[0].lock_ok();
+            assert!(g.password_required, "fixture really is locked");
+        }
+
+        assert!(d.retry("SABnzbd_nzo_locked"), "retry accepted");
+
+        let q = d.queue.lock_ok();
+        let job = q
+            .iter()
+            .find(|j| j.lock_ok().nzo_id == "SABnzbd_nzo_locked")
+            .expect("re-queued")
+            .clone();
+        let g = job.lock_ok();
+        assert!(
+            !g.password_required,
+            "a retried run starts with no locked verdict"
+        );
+        assert_eq!(g.password.as_deref(), Some("hunter2"));
+    });
+}
+
+/// B125: a retry is a new run, so the manifest dates it from its own
+/// first pick, not from the run that failed.
+#[test]
+fn retry_starts_a_new_run_for_the_manifest() {
+    with_daemon("retry-runstamp", |d| {
+        let dir = crate::naming::out_dir(d).join("Rerun.Release.2024");
+        d.history.lock_ok().push(jv(
+            "SABnzbd_nzo_rerun",
+            "Rerun.Release.2024",
+            serde_json::json!({"out_dir": dir.to_string_lossy(), "state": "Failed"}),
+        ));
+        d.history.lock_ok()[0].lock_ok().run_began_unix = Some(1_234);
+        assert!(d.retry("SABnzbd_nzo_rerun"));
+        let q = d.queue.lock_ok();
+        let j = q
+            .iter()
+            .find(|j| j.lock_ok().nzo_id == "SABnzbd_nzo_rerun")
+            .expect("re-queued")
+            .clone();
+        assert_eq!(j.lock_ok().run_began_unix, None);
     });
 }
 

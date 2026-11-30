@@ -260,6 +260,10 @@ async fn untried_promoted_work_is_left_for_a_faster_server() {
         1,
         "stepping past is not a pick - the promise stays charged"
     );
+    assert!(
+        sh.tail_started.lock_ok().is_none(),
+        "NP-05: work left for a faster server is still queued - no tail latch"
+    );
     // Once ANY backbone has 430'd it, latency beats speed-matching:
     // whoever can serve it, serves it.
     sh.scan_futile[0].store(u64::MAX, Ordering::Relaxed);
@@ -583,6 +587,80 @@ async fn the_re_armed_pass_is_capped_so_the_run_still_terminates() {
     );
 }
 
+/// 20 Nov 2026 sweep pool-nntp-3: the re-arm map holds only articles
+/// that can still use a pass. `take_soft_rearm` is its one consumer and
+/// only a later bare refusal of that same article reaches it, so an
+/// entry for an article that is already terminal was there for the rest
+/// of the run - and the map REFUSES new ids at `SOFT_REARM_MAX`. On a
+/// large dead post with bare refusals, sixteen desync proofs of a full
+/// 512-id ledger filled it with ids nothing would ever ask about again,
+/// and from then on a proven desync could no longer give any live
+/// article its pass back.
+///
+/// Both orders: an article that goes terminal AFTER its id was voided
+/// leaves the map with its claim, and one voided after it went terminal
+/// never enters.
+#[tokio::test]
+async fn the_re_arm_map_holds_no_terminal_article() {
+    let servers = vec![(server("s"), PoolConfig::default())];
+    let (sh, _) = Shared::new(fresh(&["<a@x>", "<b@x>"]), &servers);
+    let cfg = PoolConfig {
+        recheck_430: false,
+        ..PoolConfig::default()
+    };
+    let ctx = ctx_for(&servers, 0);
+    let (tx, _rx) = mpsc::channel(8);
+    let mut sess = SessionState::from_inflight(VecDeque::new());
+    let mut ords = Vec::new();
+    // Two bare refusals on one session: both go in its ledger.
+    for id in ["<a@x>", "<b@x>"] {
+        // By id, not by position: the refusal requeues its article at
+        // the front for the recheck.
+        let w = {
+            let mut q = sh.queue.lock().await;
+            let at = q.iter().position(|w| &*w.id == id).expect("seeded work");
+            q.remove(at).expect("seeded work")
+        };
+        ords.push((w.id.clone(), w.ord));
+        sess.inflight.push_back(w);
+        sh.charge_wire();
+        handle_missing(
+            &cfg,
+            ctx,
+            &sh,
+            &tx,
+            PooledBuf::unpooled(Vec::new()),
+            false,
+            false,
+            &mut sess,
+        )
+        .await;
+    }
+    assert_eq!(sess.bare_refused.len(), 2);
+
+    // <a> is delivered by another route before the session's desync is
+    // proven, so it is terminal when the window is voided.
+    assert!(sh.claim_done(&ords[0].0, ords[0].1));
+    sh.void_soft_430(&sess.bare_refused, ctx.group_bits);
+    assert!(
+        !sh.soft_rearm.lock_ok().contains_key("<a@x>"),
+        "a terminal article was given a pass nothing will ever take"
+    );
+    assert!(
+        sh.soft_rearm.lock_ok().contains_key("<b@x>"),
+        "the live article still gets its pass back"
+    );
+
+    // <b> then goes terminal too: its unclaimed pass leaves with it.
+    assert!(sh.claim_done(&ords[1].0, ords[1].1));
+    assert_eq!(
+        sh.soft_rearm_n.load(Ordering::Acquire),
+        0,
+        "the claim must drop the article's re-arm entry, as it does its spent bits"
+    );
+    assert!(sh.soft_rearm.lock_ok().is_empty());
+}
+
 /// 27 Aug 2026 sweep finding 8. `live_mask` is the set of servers with a
 /// worker RUNNING, and the terminal test is `tried_430 & live == live` -
 /// so the instant a server's last worker leaves mid-run its bit drops
@@ -830,5 +908,35 @@ fn only_missing_cause_decides_a_terminal_refusals_cause() {
             .iter()
             .all(|&(rel, n)| rel == hrel && n >= hfrom && n <= hto),
         "and they must live inside `missing_cause` ({hrel}:{hfrom}-{hto}): {sites:?}"
+    );
+}
+
+/// NP-05: the primary tier is the run's LOWEST level, not the literal 0.
+/// With the level-0 server disabled (or a SABnzbd import whose
+/// priorities start at 1) the remaining primaries sit at level 1, and a
+/// hard-coded `== 0` meant no worker could ever latch the tail.
+#[tokio::test]
+async fn a_run_whose_lowest_level_is_one_still_latches_the_tail() {
+    let mut a = server("a");
+    a.level = 1;
+    let mut b = server("b");
+    b.level = 2;
+    let servers = vec![(a, PoolConfig::default()), (b, PoolConfig::default())];
+    let (sh, _) = Shared::new(fresh(&["<x@x>"]), &servers);
+    assert!(sh.is_primary_level(1));
+    assert!(!sh.is_primary_level(2));
+    // The only article is in flight elsewhere: queue dry, pending > 0.
+    sh.queue.lock().await.clear();
+    sh.alive[0].fetch_add(1, Ordering::AcqRel);
+    let (tx, _rx) = mpsc::channel(4);
+    let ctx = ctx_for(&servers, 0);
+    assert!(
+        next_work(&sh, ctx, &tx, Pipeline::payload(0))
+            .await
+            .is_none()
+    );
+    assert!(
+        sh.tail_started.lock_ok().is_some(),
+        "the level-1 primary is the primary tier here"
     );
 }

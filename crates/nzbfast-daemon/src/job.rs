@@ -181,6 +181,19 @@ pub struct Job {
     /// shape a strict client refuses to parse - the same class as the
     /// `finished_unix` fix above.
     pub queued_unix: Option<i64>,
+    /// When this run FIRST started writing, in unix seconds: stamped at
+    /// the first pick (ordinary or insurance) and kept across a pause or
+    /// a demote, cleared by a retry. Process-local, like `queued_at`.
+    ///
+    /// It is what the settle manifest's carry-forward reads as "when
+    /// this job began" (NP-07). That used to be `queued_unix`, so an
+    /// earlier episode in a shared season folder that FINISHED after a
+    /// later one was QUEUED read as this job's work: its entry was
+    /// re-hashed and re-stamped with the wrong job and NZB, losing its
+    /// md5 (18 Nov 2026 sweep B125). Set through
+    /// [`Job::stamp_run_began`]; a restored job has None until its next
+    /// pick and reads `queued_unix` meanwhile, which is the old rule.
+    pub run_began_unix: Option<i64>,
     /// Snapshot at add time: was the runner free to take this job at
     /// once (nothing downloading, queue not paused, no runnable job
     /// ahead)? Only then is a slow pick evidence the runner itself was
@@ -516,6 +529,20 @@ pub struct Job {
     /// M24: completion found password-protected volumes and no (or a
     /// wrong) password - the dashboard offers "unlock" on this job.
     pub password_required: bool,
+    /// The failure a locked record was parked with, kept when a WRONG
+    /// manual password writes its own note over `fail_message`.
+    ///
+    /// `set_password` decides whether a successful unlock answers the
+    /// failure, and it has to decide on the CAUSE, not on whatever the
+    /// row now reads: a wrong attempt first rewrote the reason to
+    /// "password did not unlock the archive", which an unlock answers,
+    /// so a wrong-then-right sequence promoted an unrelated failure
+    /// ("stopped by user") to Completed (18 Nov 2026 sweep F06). Empty
+    /// means the reason was never overwritten, so `fail_message` IS the
+    /// cause. Cleared with the failure (`clear_failure`). Persisted,
+    /// because a restart between the two attempts must not lose it;
+    /// absent on any older record, which reads as empty.
+    pub unlock_cause: String,
     /// TODO 101: this job's own consent to the volume-eating unpack,
     /// given in the disk-full drawer ("extract in place by deleting the
     /// archive parts as they are used").
@@ -992,6 +1019,7 @@ impl Job {
     pub fn clear_failure(&mut self) {
         self.fail_message.clear();
         self.fail_code = None;
+        self.unlock_cause.clear();
     }
 }
 
@@ -1693,12 +1721,22 @@ pub(super) async fn finalize_completed_gen(
             // message for the same reason every other writer here is -
             // a failure the download itself already recorded outranks
             // anything post-processing has to add.
-            if let Some(why) = unlock_refused
-                && j.fail_message.is_empty()
-            {
-                j.fail_message = why;
+            //
+            // And the job FAILS on it, as it does on `needs_pw` below: the
+            // payload is still packed either way, so an *arr that read
+            // Completed here imported a folder of archives (18 Nov 2026
+            // sweep F01). The remedy is Retry, which re-runs this whole
+            // tail, unlock included.
+            let still_locked = needs_pw || unlock_refused.is_some();
+            if let Some(why) = unlock_refused {
+                if j.fail_message.is_empty() {
+                    j.fail_message = why;
+                }
                 // A bomb verdict is this disk's, not the post's.
-                j.fail_code = Some(FailKind::Local);
+                if j.fail_code.is_none() {
+                    j.fail_code = Some(FailKind::Local);
+                }
+                j.state = JobState::Failed;
             }
             // TODO 358, decided 9 Nov 2026:
             // an encrypted set with no working password is FAILED, with
@@ -1760,7 +1798,7 @@ pub(super) async fn finalize_completed_gen(
             // the download root, and would relocate it into a folder
             // beneath itself.
             j.move_pending =
-                !needs_pw && !j.write_through && d.move_destination_configured(&j.category);
+                !still_locked && !j.write_through && d.move_destination_configured(&j.category);
             // TODO 358 item 13 (D2): a refused payload FAILS, which is
             // what a SAB/NZBGet client reads to give up on this post and
             // grab another. Written over whatever the download said,
@@ -2680,6 +2718,29 @@ pub enum FilesGone {
     Yes(crate::smart::Removed),
     /// The files are STILL on disk, and this is why.
     Kept(String),
+}
+
+impl Job {
+    /// Stamp [`Job::run_began_unix`] at the first write of a run - the
+    /// runner's pick (ordinary or insurance) and a prefetch sidecar's
+    /// spawn - and keep an existing stamp across a pause or a demote.
+    ///
+    /// A run that RESUMES with bytes already on disk (a restart, a retry
+    /// that keeps its folder) is stamped with the queue time instead of
+    /// now: those bytes were written before this pick, and a stamp later
+    /// than a job's own files reads them as an earlier job's, so the
+    /// manifest would carry a previous entry of the same name over them.
+    /// The queue time is the old rule, which can only re-hash too much.
+    pub fn stamp_run_began(&mut self) {
+        if self.run_began_unix.is_none() {
+            let now = unix_now();
+            self.run_began_unix = Some(if self.downloaded_bytes > 0 {
+                self.queued_unix.unwrap_or(now).min(now)
+            } else {
+                now
+            });
+        }
+    }
 }
 
 /// What a filed job's files really carry after the episode base, and so

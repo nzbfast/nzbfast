@@ -778,6 +778,17 @@ fn post_event(p: &Pending) -> Result<u16, SendErr> {
         )
     };
     match crate::netfetch::send_keeping_refusal(req, &p.body[..]) {
+        // Redirects are off, so a 3xx arrives as a response - and the
+        // receiver did not get the event. Terminal like any other non-2xx
+        // answer (the doc above); it used to read as delivered, the same
+        // defect notify had (18 Nov 2026 sweep B127, sibling site).
+        Ok(r) if r.status().is_redirection() => {
+            let code = r.status().as_u16();
+            Err(SendErr::Terminal(
+                code,
+                format!("HTTP {code}: the receiver redirected and the redirect is not followed"),
+            ))
+        }
         Ok(r) => Ok(r.status().as_u16()),
         // `Refusal`'s Display is `netfetch::error_brief`, which is the
         // rule this used to reach into `notify::transport_brief` for:
@@ -902,6 +913,37 @@ mod tests {
             String::from_utf8_lossy(&raw[..head_end]).to_string(),
             String::from_utf8_lossy(&raw[head_end..head_end + body_len]).to_string(),
         )
+    }
+
+    /// B127, sibling site: the event sender follows no redirect, so a 3xx
+    /// is an event the receiver never got - terminal, never "delivered".
+    #[test]
+    fn a_redirected_event_is_not_delivered() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p = Pending {
+            key: "k".into(),
+            name: "hooktest".into(),
+            url: format!("http://{}/hook", l.local_addr().unwrap()),
+            secret: String::new(),
+            kind: "job.completed".into(),
+            delivery: "1-1".into(),
+            body: "{}".into(),
+            attempt: 1,
+            due: Instant::now(),
+        };
+        let srv = std::thread::spawn(move || {
+            accept_one(
+                &l,
+                "308 Permanent Redirect\r\nLocation: https://elsewhere/hook",
+            );
+        });
+        match post_event(&p) {
+            Err(SendErr::Terminal(308, why)) => assert!(!why.contains("elsewhere"), "{why}"),
+            Ok(c) => panic!("a {c} redirect read as delivered"),
+            Err(SendErr::Terminal(c, why)) => panic!("terminal {c}: {why}"),
+            Err(SendErr::Transient(why)) => panic!("transient: {why}"),
+        }
+        srv.join().unwrap();
     }
 
     /// A retry answers to the configuration as it is NOW.

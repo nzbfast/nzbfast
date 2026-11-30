@@ -353,7 +353,20 @@ struct WriteState {
     files: HashMap<String, usize>,
     /// Destination names already claimed by an `S` line this run.
     used_names: HashSet<String>,
+    /// A write failed this run, so the file may end mid-line (B070).
+    /// The next write leads with [`TORN_SEAL`] so the torn fragment
+    /// never glues onto it.
+    torn: bool,
 }
+
+/// What ends a torn journal fragment: a byte that is never valid UTF-8,
+/// then the newline. Every reader goes through `utf8_lines`, which skips
+/// a line that is not UTF-8, so a sealed fragment is ignored by this
+/// open and every later one - it can neither parse as a truncated record
+/// (`S 3 734003200 movie.mk` is a VALID line naming the wrong file; B069)
+/// nor have the next record glued onto it (`S 7 ... show.mkH 1a2b...`,
+/// a valid S naming garbage; B070). Both 18 Nov 2026 sweep.
+const TORN_SEAL: &[u8] = b"\xff\n";
 
 /// The batch rule for placement records (TODO 30a, Finding 6 - full
 /// measurement in `research/PROFILE-30a-store-path-2026-08-22.md`): a
@@ -383,12 +396,32 @@ impl WriteState {
     /// Land everything queued. Errors are dropped exactly as the
     /// per-record write dropped them - the journal is an optimisation
     /// over a refetch, never a correctness dependency.
+    ///
+    /// Dropped, but not FORGOTTEN (B070): a failed `write_all` can leave
+    /// a PREFIX of the batch on disk ending mid-line, so the next write
+    /// is sealed off from it (see [`TORN_SEAL`]), and the `F` table is
+    /// cleared so the next record restates the files it names - the
+    /// lost batch may have carried their only `F` lines, and an `R`
+    /// resolved against an earlier run's table at the same index names
+    /// the wrong file.
     fn flush(&mut self) {
         if !self.pending.is_empty() {
-            let _ = self.file.write_all(&self.pending);
+            if self.torn {
+                self.pending.splice(0..0, TORN_SEAL.iter().copied());
+            }
+            let ok = self.file.write_all(&self.pending).is_ok();
+            self.note_write(ok);
             self.pending.clear();
         }
         self.last_land = std::time::Instant::now();
+    }
+
+    /// Record a write's outcome for the torn-tail rule in [`Self::flush`].
+    fn note_write(&mut self, ok: bool) {
+        self.torn = !ok;
+        if !ok {
+            self.files.clear();
+        }
     }
 
     /// Land `rec` immediately, behind whatever is queued - for the rare
@@ -399,7 +432,16 @@ impl WriteState {
     /// for older journals, so nothing lands one any more.
     fn land(&mut self, rec: &[u8]) -> std::io::Result<()> {
         self.flush();
-        self.file.write_all(rec)
+        let r = if self.torn {
+            let mut sealed = Vec::with_capacity(TORN_SEAL.len() + rec.len());
+            sealed.extend_from_slice(TORN_SEAL);
+            sealed.extend_from_slice(rec);
+            self.file.write_all(&sealed)
+        } else {
+            self.file.write_all(rec)
+        };
+        self.note_write(r.is_ok());
+        r
     }
 }
 
@@ -786,7 +828,10 @@ impl Journal {
         {
             let mut last = [0u8; 1];
             if crate::disk::read_exact_at(&file, &mut last, len - 1).is_ok() && last[0] != b'\n' {
-                writeln!(file)?;
+                // Sealed, not merely terminated (B069): a bare newline
+                // made the torn fragment a COMPLETE line to every later
+                // open, and a truncated `S`/`V`/`M` is still a valid one.
+                file.write_all(TORN_SEAL)?;
             }
         }
         writeln!(file, "G {generation}")?;
@@ -804,6 +849,7 @@ impl Journal {
                     slots_emitted: HashSet::new(),
                     files: HashMap::new(),
                     used_names: HashSet::new(),
+                    torn: false,
                 }),
                 path,
                 generation,
@@ -1235,11 +1281,17 @@ fn utf8_lines<R: std::io::BufRead>(mut r: R) -> impl Iterator<Item = String> {
             match r.read_until(b'\n', &mut buf) {
                 Ok(0) => return None,
                 Ok(_) => {
-                    if buf.last() == Some(&b'\n') {
+                    // An unterminated LAST line is a torn append (ENOSPC,
+                    // power loss mid-write), never a record: a truncated
+                    // `S <slot> <size> <name>` still parses, naming the
+                    // wrong file (B069). `read_until` only stops short of
+                    // a newline at EOF, so this is always the tail.
+                    if buf.last() != Some(&b'\n') {
+                        return None;
+                    }
+                    buf.pop();
+                    if buf.last() == Some(&b'\r') {
                         buf.pop();
-                        if buf.last() == Some(&b'\r') {
-                            buf.pop();
-                        }
                     }
                     match std::str::from_utf8(&buf) {
                         Ok(s) => return Some(s.to_owned()),

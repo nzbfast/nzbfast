@@ -205,7 +205,10 @@ fn tar_pass(
     // chased) sees an empty arm here and skips the walk entirely. On the
     // forfeit itself the extra read buys back a full write of everything
     // the chase had already decoded, which is the trade TODO 213 exists
-    // to make.
+    // to make. An EMPTY plan is not an empty ledger, though: a
+    // stood-down arm or a moved partial offers nothing and still leaves
+    // a file at a member's published path, so the clear half of
+    // `plan_pass` also runs per member in the walk below (unpack-4).
     let resume = if crate::resumeout::plan(publish).is_empty() {
         std::collections::HashMap::new()
     } else {
@@ -281,7 +284,26 @@ fn tar_pass(
                 }
                 // Creating the file here is also what makes a zero-byte
                 // member land: the copy loop below never runs for one.
-                None => (std::fs::File::create(&target)?, 0, 0),
+                //
+                // First, the clear-before-publish half of `plan_pass`,
+                // one member at a time. `plan_pass` runs above only when
+                // `plan` offered something, and `plan` is empty for a
+                // stood-down arm and for a partial whose length moved -
+                // both of which still leave the chase's partial at this
+                // member's PUBLISHED path, where the publish would
+                // disambiguate around it and land the real member as
+                // `extracted-1-<name>` (bug sweep 20 Nov 2026, unpack-4).
+                // Asked per member, as the walk reaches it, so no second
+                // read of the container is paid for it; with nothing
+                // armed it is one thread-local look.
+                None => {
+                    crate::resumeout::clear_unresumed(
+                        publish,
+                        std::iter::once(entry.name.clone()),
+                        &resume,
+                    );
+                    (std::fs::File::create(&target)?, 0, 0)
+                }
             };
             let mut w = crate::resumeout::ResumeWriter::verified(
                 skip,

@@ -333,19 +333,45 @@ impl Daemon {
     /// cost. This is the raw one, for the bulk migration pass whose
     /// answer to a refusal is to leave its version stamp alone.
     pub(super) fn history_upsert_if_present(&self, job: &Arc<Mutex<Job>>) -> HistWrite {
+        self.history_upsert_present(std::slice::from_ref(job))
+    }
+
+    /// [`Daemon::history_upsert_if_present`] over a batch, in ONE hold of
+    /// [`HIST_IO`] and one append: every job still in history is written,
+    /// every job a delete has already pulled out is skipped. `Absent`
+    /// when none was present, `Refused` when the append was. For a
+    /// caller that puts several records back at once - the history Undo,
+    /// whose raw `history_upsert` after `history_restore` was the H6
+    /// shape above (30 Nov 2026 sweep).
+    pub(super) fn history_upsert_present(&self, jobs: &[Arc<Mutex<Job>>]) -> HistWrite {
         let _g = HIST_IO.lock_ok();
-        if !self.history.lock_ok().iter().any(|j| Arc::ptr_eq(j, job)) {
+        let present: Vec<&Arc<Mutex<Job>>> = {
+            // By Arc identity, as the single-record form always matched.
+            let hist: std::collections::HashSet<*const Mutex<Job>> =
+                self.history.lock_ok().iter().map(Arc::as_ptr).collect();
+            jobs.iter()
+                .filter(|job| hist.contains(&Arc::as_ptr(job)))
+                .collect()
+        };
+        if present.is_empty() {
             return HistWrite::Absent;
         }
-        let (id, line) = {
-            let g = job.lock_ok();
-            (g.nzo_id.clone(), job_json(&g).to_string())
-        };
-        match self.history_write_locked(&[line]) {
+        let (ids, lines): (Vec<String>, Vec<String>) = present
+            .iter()
+            .map(|job| {
+                let g = job.lock_ok();
+                (g.nzo_id.clone(), job_json(&g).to_string())
+            })
+            .unzip();
+        match self.history_write_locked(&lines) {
             true => {
-                // The record is in its own store now, so the queue store
-                // no longer has to carry it - see `Daemon::hist_owed`.
-                self.hist_owed.lock_ok().remove(&id);
+                // The records are in their own store now, so the queue
+                // store no longer has to carry them - see
+                // `Daemon::hist_owed`.
+                let mut owed = self.hist_owed.lock_ok();
+                for id in &ids {
+                    owed.remove(id);
+                }
                 HistWrite::Wrote
             }
             false => HistWrite::Refused,
@@ -1539,7 +1565,11 @@ impl Daemon {
     /// Only the RECORD and its spooled .nzb go: the downloaded files are
     /// the user's, and nothing here reaches them.
     pub fn history_enforce_retention(&self) {
-        let keep_count = self.history_keep_count.load(Ordering::Relaxed) as usize;
+        // `try_from`, not `as`: a count past a 32-bit `usize` wrapped to
+        // a small one (or 0, "unlimited") on armv7, and reaped history
+        // the user asked to keep (Gemini 4 sweep 10 Nov 2026, DT-18).
+        let keep_count =
+            usize::try_from(self.history_keep_count.load(Ordering::Relaxed)).unwrap_or(usize::MAX);
         let keep_secs = self.history_keep_secs.load(Ordering::Relaxed);
         if keep_count == 0 && keep_secs == 0 {
             return;
@@ -1557,7 +1587,19 @@ impl Daemon {
         {
             let mut h = self.history.lock_ok();
             let moving = self.moving.lock_ok();
-            let untouchable = |g: &Job| g.finalizing || moving.contains(&g.nzo_id);
+            // A row that still OWES a move is as untouchable as one being
+            // moved: `moving` names a job only once its mover lane starts
+            // the move, so a Completed row queued behind
+            // `MOVER_MAX_CONCURRENT` (or armed to try a failed move
+            // again) was reaped in the wait, and the mover then found no
+            // record and left the payload in the download folder for
+            // good (Gemini 4 sweep 10 Nov 2026, DT-02).
+            let untouchable = |g: &Job| {
+                g.finalizing
+                    || moving.contains(&g.nzo_id)
+                    || g.move_pending
+                    || (g.auto_retry_at.is_some() && g.auto_retry_why.as_deref() == Some("move"))
+            };
             if keep_secs > 0 {
                 // Saturating: the knob is a u64 the API clamps, but a
                 // hand-written settings.json can hold anything, and a
@@ -2237,6 +2279,52 @@ mod store_tests {
         let ids: Vec<String> = rows.iter().map(|j| j.nzo_id.clone()).collect();
         assert_eq!(ids, ["r3"], "the store forgot the two it reaped");
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// DT-02 (Gemini 4 sweep, 10 Nov 2026): a Completed row waiting in a
+    /// mover lane owes a move, and `moving` only names it once the lane
+    /// starts the move. Retention reaped it in that wait, and the mover
+    /// then found the record gone and left the finished payload in the
+    /// download folder for good. A row whose move failed and is armed to
+    /// try again owes the same visit.
+    #[test]
+    fn retention_spares_a_row_that_still_owes_a_move() {
+        let dir = tmp("retainmove");
+        let d = test_daemon(&dir);
+        for (id, extra) in [
+            ("m-owed", json!({"move_pending": true})),
+            (
+                "m-retry",
+                json!({"auto_retry_at": 4_000_000_000i64, "auto_retry_why": "move"}),
+            ),
+            ("m-done", json!({})),
+        ] {
+            let mut v = json!({
+                "nzo_id": id, "name": format!("Release.{id}"),
+                "out_dir": "/tmp/o", "nzb_path": dir.join(format!("{id}.nzb")).to_string_lossy(),
+                "state": "Completed", "finished_unix": 1,
+            });
+            for (k, val) in extra.as_object().unwrap() {
+                v[k] = val.clone();
+            }
+            let job = Arc::new(Mutex::new(job_from_json(&v).expect("job")));
+            d.history.lock_ok().push(job);
+        }
+        d.history_keep_secs.store(60, Ordering::Relaxed);
+        d.history_enforce_retention();
+        let ids: Vec<String> = d
+            .history
+            .lock_ok()
+            .iter()
+            .map(|j| j.lock_ok().nzo_id.clone())
+            .collect();
+        assert_eq!(ids, ["m-owed", "m-retry"], "age cap");
+
+        d.history_keep_secs.store(0, Ordering::Relaxed);
+        d.history_keep_count.store(1, Ordering::Relaxed);
+        d.history_enforce_retention();
+        assert_eq!(d.history.lock_ok().len(), 2, "count cap");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

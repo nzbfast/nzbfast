@@ -85,8 +85,55 @@ final class ChecksumsModel: ObservableObject {
 
     var result: ChecksumResult? { verifySnapshot?.result?.checksum }
 
+    /// One table row: an entry and its POSITION, which is the row's identity.
+    ///
+    /// `ChecksumEntry.id` is the file name, and a manifest may list a name
+    /// twice; the core keeps both lines, so the table was handed two rows
+    /// with one id, which SwiftUI does not promise to draw (19 Nov 2026
+    /// sweep, N-APP-23). Keyed here, by index, rather than by changing the
+    /// shared `ChecksumEntry` the core's contract defines.
+    struct EntryRow: Identifiable {
+        let id: Int
+        let entry: ChecksumEntry
+    }
+
+    var entryRows: [EntryRow] {
+        entries.enumerated().map { EntryRow(id: $0.offset, entry: $0.element) }
+    }
+
+    /// "and N more" under a table the core capped (`entries_omitted`), or nil. The
+    /// counts in the pill cover the whole manifest and the table only what it was
+    /// sent, so without this a capped table read as the whole of it. English: the
+    /// shared table has no key for it yet.
+    var omittedText: String? {
+        guard let n = result?.entries_omitted, n > 0 else { return nil }
+        return "\(Fmt.count(entries.count)) listed, and \(Fmt.count(n)) more"
+    }
+
     var isBusy: Bool {
         guard let s = verifySnapshot else { return false }
         return !s.state.isFinished
     }
+
+    /// How a verify that ended WITH NO RESULT ended, for the pill; nil while
+    /// there is a result or the job runs.
+    ///
+    /// A checksum file the core refuses (empty, not UTF-8, mixed shapes)
+    /// answers Failed with an error and no result, and the pill was drawn only
+    /// from a result, so the pane showed the file's name over an empty table:
+    /// a manifest with no entries, to the eye (18 Nov 2026 Mythos sweep, M55).
+    /// The wording is the Windows pane's for the same case.
+    var endedText: String? {
+        guard result == nil, let s = verifySnapshot, s.state.isFinished else { return nil }
+        switch s.state {
+        case .failed:
+            guard let reason = s.error?.message, !reason.isEmpty else { return S.queueStateFailed }
+            return S.notifyFailed(job: (file as NSString).lastPathComponent, reason: reason)
+        case .interrupted: return S.queueStateInterrupted
+        case .cancelled: return S.verifyPillCancelled
+        default: return nil
+        }
+    }
+
+    var endedFailed: Bool { result == nil && verifySnapshot?.state == .failed }
 }

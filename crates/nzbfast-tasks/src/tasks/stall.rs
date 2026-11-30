@@ -1406,6 +1406,40 @@ fn idle_prefetch_fleet(
 ///   capacity already downloading the next job, every server is busy
 ///   and demoting the slow job would only idle its lone server.
 /// Thresholds are env-tunable so tests can compress the timeline.
+/// The idle-server prefetch's pick: [`Daemon::pick_job`]'s ordering,
+/// minus deferred jobs (their articles live on the BUSY server - the
+/// idle set has already rejected them), library entries, and jobs already
+/// tried this cycle.
+///
+/// AND pick_job's own refusals, which this copy had dropped: a row whose
+/// earlier progress is still being merged into a new folder
+/// (`relocating`, a recategorize across volumes) had the prefetch write
+/// its journal and volumes into that folder mid-merge, and a tombstoned
+/// row is deleted (Gemini 4 sweep 10 Nov 2026, DT-S1).
+pub(super) fn sidecar_pick(
+    d: &Daemon,
+    attempted: &std::collections::HashSet<String>,
+) -> Option<Arc<Mutex<Job>>> {
+    let mut best: Option<(i32, Arc<Mutex<Job>>)> = None;
+    for j in d.queue.lock_ok().iter() {
+        let g = j.lock_ok();
+        if g.state != JobState::Queued
+            || g.paused
+            || g.tombstone
+            || g.relocating > 0
+            || g.deferred
+            || g.library
+            || attempted.contains(&g.nzo_id)
+        {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(bp, _)| g.priority > *bp) {
+            best = Some((g.priority, j.clone()));
+        }
+    }
+    best.map(|(_, j)| j)
+}
+
 pub fn spawn_slow_job_watchdog(
     daemon: &Arc<Daemon>,
     config: &std::path::Path,
@@ -1705,9 +1739,15 @@ pub fn spawn_slow_job_watchdog(
             // Nor while offline, which outranks everything: a resume
             // clears `paused` and leaves `offline` standing (TODO 65), so
             // `paused` alone is not the whole promise.
+            //
+            // Nor under a queue HOLD - the disk-full guard, a storage
+            // pause, the post-processing backpressure - which stops the
+            // runner's own pick and so has to stop this second one too
+            // (Gemini 4 sweep 10 Nov 2026, DT-S1).
             if d.auto_prefetch.load(Ordering::Relaxed)
                 && !d.paused.load(Ordering::Relaxed)
                 && !d.offline.load(Ordering::Relaxed)
+                && d.queue_hold.lock_ok().is_none()
                 && d.quota.load(Ordering::Relaxed) == 0
                 && d.sidecar.lock_ok().is_none()
                 && !handing_over
@@ -1719,22 +1759,7 @@ pub fn spawn_slow_job_watchdog(
                     // (their articles live on the BUSY server - the
                     // idle set has already rejected them), library
                     // entries, and jobs already tried this cycle.
-                    let mut best: Option<(i32, Arc<Mutex<Job>>)> = None;
-                    for j in d.queue.lock_ok().iter() {
-                        let g = j.lock_ok();
-                        if g.state != JobState::Queued
-                            || g.paused
-                            || g.deferred
-                            || g.library
-                            || attempted.contains(&g.nzo_id)
-                        {
-                            continue;
-                        }
-                        if best.as_ref().is_none_or(|(bp, _)| g.priority > *bp) {
-                            best = Some((g.priority, j.clone()));
-                        }
-                    }
-                    if let Some((_, nj)) = best {
+                    if let Some(nj) = sidecar_pick(&d, &attempted) {
                         // The same door the runner's pick keeps: a twin of
                         // the row this fleet is ALREADY fetching would
                         // download the same articles beside it, on the
@@ -1773,12 +1798,10 @@ pub fn spawn_slow_job_watchdog(
             if !others_waiting(&d) {
                 continue;
             }
-            let (top_host, top_bytes) = deltas.iter().max_by_key(|(_, b)| *b).cloned().unwrap();
-            let share = top_bytes as f64 / total as f64;
-            let best = d.best_rate_bps.load(Ordering::Relaxed);
-            if share < 0.90 || best < 1_000_000 || rate >= 0.4 * best as f64 {
+            let Some((top_host, share, best)) = single_server_bound(&d, &deltas, total, rate)
+            else {
                 continue;
-            }
+            };
             slow_cost.seen = slow_cost.seen.take().or_else(&cost);
             if slow_keeps_its_slot(&d, &id, rate, best, &mut slow_cost) {
                 continue;
@@ -1795,6 +1818,91 @@ pub fn spawn_slow_job_watchdog(
             fire_defer(&job, &reason, slow_cost.seen.take(), &w, &mut win);
         }
     });
+}
+
+/// The single-server-bound arm's own predicate: one host supplied
+/// >=90% of the window's bytes and the job runs under 40% of the
+/// session's best rate. `Some((top_host, share, best))` means the arm
+/// may fire (the caller still asks the sidecar, the queue and the
+/// requeue cost).
+///
+/// Two guards it lacked (bug sweep 18 Nov 2026, B134):
+///
+/// - The slow-job watchdog's own switch. The loop runs when EITHER
+///   `auto_defer` or `auto_prefetch` is on (24e5e734c7 widened that gate
+///   for the idle-server prefetch), and every other demoting arm checks
+///   `auto_defer` itself; this one did not, so "Slow-job watchdog off"
+///   with prefetch at its default still demoted jobs.
+/// - The global limiter. `best_rate_bps` is a session MAXIMUM, never
+///   reset when a speed limit, a schedule or auto-speed caps the line,
+///   so under any cap below 40% of the best a perfectly healthy job read
+///   as "the other servers had nothing for this job" and was sent to
+///   the back of the queue. A job running at (or near) the cap is the
+///   cap's doing, the same test tuner.rs's `rate_limited` makes.
+fn single_server_bound(
+    d: &Daemon,
+    deltas: &[(String, u64)],
+    total: u64,
+    rate: f64,
+) -> Option<(String, f64, u64)> {
+    if !d.auto_defer.load(Ordering::Relaxed) || total == 0 {
+        return None;
+    }
+    let cap = d.hub.rate.get();
+    if cap > 0 && rate >= cap as f64 * 0.85 {
+        return None;
+    }
+    let (top_host, top_bytes) = deltas.iter().max_by_key(|(_, b)| *b).cloned()?;
+    let share = top_bytes as f64 / total as f64;
+    let best = d.best_rate_bps.load(Ordering::Relaxed);
+    if share < 0.90 || best < 1_000_000 || rate >= 0.4 * best as f64 {
+        return None;
+    }
+    Some((top_host, share, best))
+}
+
+#[cfg(test)]
+mod single_server_bound_tests {
+    use super::*;
+
+    /// B134: the arm obeys the watchdog's switch and stands down while
+    /// the global limiter, not the servers, sets the pace. The controls
+    /// pin that a genuinely slow job under a cap still fires.
+    #[test]
+    fn a_throttled_or_switched_off_watchdog_does_not_demote() {
+        let dir = std::env::temp_dir().join(format!("nzbfast-tasks-ssb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = crate::testutil::test_daemon(&dir);
+        d.best_rate_bps.store(100_000_000, Ordering::Relaxed);
+        d.auto_defer.store(true, Ordering::Relaxed);
+        d.hub.rate.set(0);
+        let span = 30.0;
+        let at = |rate: f64| -> (Vec<(String, u64)>, u64) {
+            let bytes = (rate * span) as u64;
+            (
+                vec![("a.example".into(), bytes), ("b.example".into(), 0)],
+                bytes,
+            )
+        };
+        let (deltas, total) = at(20e6);
+        // The arm as it was: 100% from one host at a fifth of the best.
+        assert!(single_server_bound(&d, &deltas, total, 20e6).is_some());
+        // The switch: off means off, prefetch or not.
+        d.auto_defer.store(false, Ordering::Relaxed);
+        d.auto_prefetch.store(true, Ordering::Relaxed);
+        assert!(single_server_bound(&d, &deltas, total, 20e6).is_none());
+        d.auto_defer.store(true, Ordering::Relaxed);
+        // A 20 MB/s limit and a job running at it: the cap's doing.
+        d.hub.rate.set(20_000_000);
+        assert!(single_server_bound(&d, &deltas, total, 20e6).is_none());
+        // ...but a job at a quarter of the cap is slow for real.
+        let (deltas, total) = at(5e6);
+        assert!(single_server_bound(&d, &deltas, total, 5e6).is_some());
+        d.hub.rate.set(0);
+        drop(d);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// TODO 309(d): the demotion watchdog now asks what the requeue it is

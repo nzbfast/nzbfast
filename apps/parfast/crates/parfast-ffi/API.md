@@ -56,14 +56,19 @@ memory is released when the last of them lets go. Do not call any other
 `pf_*` function on a session concurrently with freeing it.
 
 Freeing the session also REMOVES the wake, so no worker still winding
-down can ring it. That is not the same as a promise that no callback is
-running: one already inside your function when the free happens keeps
-running to its end. So a host that frees the wake's `ctx` must first
-either remove the wake (`pf_session_set_wake(s, NULL, NULL)`) or free the
-session, and then make sure no callback is still in flight - both shipped
-wrappers clear the callback before the free and marshal the callback onto
-their UI thread, which does exactly that. A `ctx` that outlives the
-process, or one owned by the callback itself, needs none of this.
+down can ring it. And since the Gemini 4 sweep's PF-15, removing it is a
+FENCE: `pf_session_set_wake(s, NULL, NULL)` and `pf_session_free` return
+only once no other thread is still inside your callback, so the wake's
+`ctx` (or, on Windows, the marshalled delegate) may be released the
+moment either returns. REPLACING the wake (`pf_session_set_wake` with a
+new function) is the same fence over the callback it replaces, since the
+Mythos sweep of 18 Nov 2026 (G-F14); before that a call that had already
+read the old function could still run it after the replacement returned.
+A callback that removes or replaces its own wake does not wait for
+itself, and that change is therefore not a fence against the call it is
+made from. Before PF-15 a call already inside your function kept
+running past the removal, which is why both shipped wrappers also clear
+the callback before the free and marshal it onto their UI thread.
 
 Settings that do not parse are NOT a refusal to start. A corrupt
 preferences file must be an app that launches and complains, never an
@@ -368,6 +373,7 @@ As section 4.5, with these additions:
 |---|---|---|
 | `state: "interrupted"` | **ADDED** enum value | Section 5.5 requires a job that was running when the app quit to come back marked *Interrupted* and re-runnable. Reached only by loading a persisted queue. |
 | `result.checksum.entries` | **ADDED** | One row per checksum entry, in the file's own order: `{"name","expected","actual","status"}` with `status` one of `ok` / `mismatch` / `missing`. Section 5.4's Verify table is *Name \| Expected \| Status* per file and the three counts cannot draw it. `actual` is what the file on disk came to, and is empty for a `missing` row. Omitted for a checksum CREATE, which has nothing to compare. |
+| `result.checksum.entries_omitted` | **ADDED** (18 Nov 2026) | How many rows are NOT in `entries`: a verify keeps at most 10,000 rows (`checksum::ENTRY_ROWS_CAP`), every non-OK row ahead of any OK one, because the rows ride in every snapshot and in the persisted queue and a manifest of millions of lines made each of those hundreds of MB. The three counts are always over the whole manifest. Omitted when 0; a host that draws the table says "and N more" when it is present. A checksum file over 512 MiB is refused unread (`error.code = "too_large"`). |
 | `result.exit_code` | **ADDED** | The process exit code the equivalent `parfast` line would have returned. The CLI's dialect is the one thing a script user already knows, and a GUI that hides it makes its own behaviour unreproducible from a terminal. |
 | `result.warnings` | **ADDED** (17 Sep 2026) | What the job could not take in: a folder that could not be read, a link a walk did not follow, an item that is not an ordinary file. Omitted when empty. On the RESULT and not only on the preview because the walk happens AGAIN when the job runs, over a tree that may have changed - a folder that became unreadable since the pane was drawn would otherwise reach nobody. Never an error: show it beside Done. It matters most on a checksum CREATE, where what is not in the manifest is not checked and the verify that reads it back reports CLEAN over the gap. |
 | `command` | **ADDED** | The `parfast` command line equivalent to this job, for the Advanced pane's "show the equivalent command". Empty for the two checksum kinds, which have no CLI equivalent. |
@@ -377,7 +383,26 @@ As section 4.5, with these additions:
 
 `eta_ms`, `rate_bytes_per_s`, `survey`, `result` and `error` are OMITTED
 when they have no value rather than sent as `null`. A host decodes them
-as optional.
+as optional. `rate_bytes_per_s` and `eta_ms` are figures about work in
+progress and are omitted once a job has finished.
+
+EVERY NUMBER FITS A SIGNED TYPE, since 18 Nov 2026: a size, a rate or a
+time is at most `i64::MAX`, a count at most `i32::MAX`, and `progress` is
+finite. The core holds every snapshot to that before a host or the store
+sees it, a restored store included. Until then a hostile `.par2` that
+declared a 2^62-byte member drove the verify's rate to `u64::MAX`, and a
+host decoding the whole queue as one document could decode none of it.
+A host should still decode per job, so one row it cannot read never hides
+the others.
+
+A job PAUSED WHILE QUEUED is held: its state is `paused` at once, the
+scheduler does not start it, and resuming it makes it `queued` again. A
+held job is persisted as held: a relaunch restores it `paused`, still
+held and resumable (`pf_job_resume`), never `interrupted`.
+A job whose worker has started but is waiting for the job ahead (above
+concurrency 1, every job but a paired create waits for the one before
+it) says "Waiting for the job ahead to finish" in `phase_text`, and a
+Cancel or Pause reaches it while it waits.
 
 `progress` is 0.0 to 1.0 and never goes backwards within a phase. It
 is only meaningful while the phase can measure itself - see the
@@ -422,6 +447,18 @@ Two things a host must know:
    present ones are drawn first. A VERIFY job draws the real positions;
    run one for the map. When a repair completes, the strip is redrawn
    as one present run, which is then exact.
+3. **A file row's identity is its `slot`, never its `name`.** `slot` is
+   the member's 0-based position in the set. Two members of one set may
+   carry the same FileDesc name (distinct file ids), so a host keying
+   rows, strips or list identities by `name` collapses them. A row saved
+   before the field existed reads `slot` 0.
+4. **Every number fits the narrower host.** Counts (`source_blocks`,
+   `recovery_available`, `recovery_needed`, `blocks_ok`,
+   `blocks_total`, a run's length) are at most 2^31 - 1, and `size` and
+   `block_size` at most 2^63 - 1, because a FileDesc length is wire data
+   and an IFSC-less member can declare anything. A strip longer than
+   2^20 blocks (32 times PAR2's own source-block limit) is sent EMPTY:
+   draw nothing rather than a picture of a set no reader can hold.
 
 `verdict` is the CLI's own two predicates, CALLED and not restated, in
 the order `parfast::verify::print_verdict` applies them to produce its
@@ -454,6 +491,34 @@ As section 4.5, plus:
 | `source_bytes` | **ADDED** | The padding percentage is unreadable without it. |
 | `source_files` | **ADDED** | Same. |
 
+Anything else the CLI's own parser refuses on the line the run re-parses
+is refused too, as `bad_plan` in the parser's words (an `-f` past 32768:
+"Invalid first block option: -f40000"); a posting set is checked the same
+way before its archive is written. Two block settings are REFUSED rather
+than drawn, because the create would
+refuse them: a block size that is not a positive multiple of 4
+(`bad_block_size`) and an explicit block count below the number of files
+(`block_count_below_files`). The DEFAULT block count, 2000, is a goal and
+not a `-b`: it is left off the command line, as par2cmdline's own default
+is, so a create over more than 2,000 files is a plan and not a refusal.
+
+WHICH FILES A SET TAKES (decision D4 of the 18 Nov 2026 Mythos sweep). A
+file you NAME as a source is protected whatever it is called, a dot-file
+(`.env`) and a `.par2` included. What a WALK of a chosen folder finds is
+taken except a dot-entry (a dot-file, or a dot-folder such as `.git`,
+which is not entered) and a `.par2` file; those are LEFT OUT and counted,
+in a `warnings` line on the preview and on the job's `result.warnings`
+("N hidden item(s) ... are NOT protected: .git, .env, ..."). The same rule
+picks a posting set's archive contents. A name the set could never find
+again under the CLI's read-back test (a control or format character other
+than a joiner, a path past the depth cap, and on Windows a trailing dot or
+space or a device name) is left out and counted when walked, and REFUSED
+(`unprotectable_name`, in the CLI's own words) when named, as the CLI
+refuses it. A name that is not valid Unicode is counted when walked and
+refused (`unsupported_source`) when named. Until then a walked
+`.git/config` failed the whole create at exit 3 and a named `.env` was
+dropped with nothing said.
+
 `pf_plan_preview` accepts BOTH the whole job spec
 (`{"kind":"create","create":{...}}`) and the bare create object: a pane
 building a spec has the first, a pane previewing while the kind is
@@ -468,6 +533,16 @@ promise is the volume COUNT under memory pressure: the engine widens a
 plan whose volumes would not fit the accumulator budget, and that
 budget depends on what else is creating at that moment. Present the
 count as what an idle machine would write.
+
+The budget the layout is priced under is the one THE JOB WILL RUN UNDER,
+since the Mythos sweep of 18 Nov 2026 (G-F6): the spec's
+`perf.memory_mb`, else the session settings' `performance.memory_mb`,
+else the engine's automatic figure, exactly as the runner publishes it
+when the job starts. It used to be whatever the PREVIOUS job had
+published, so after a job under a large limit a 512 MB job's preview
+listed one volume where the run wrote two. A host passes nothing new:
+the session reads its own settings, so the preview follows a Settings
+change as soon as `pf_settings_set` has returned.
 
 The volume NAMES in the preview are par2cmdline's, measured field widths
 and all (`vol00+1` for a thirteen-slice set, not `vol000+001`). This

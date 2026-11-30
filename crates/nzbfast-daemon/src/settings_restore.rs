@@ -1471,6 +1471,7 @@ pub fn seed_server_outage_mins(settings_path: &Path) -> AtomicU64 {
         load_settings(settings_path)
             .get("server_outage_mins")
             .and_then(|v| v.as_u64())
+            .map(|m| m.min(crate::settings::MAX_OUTAGE_MINS))
             .unwrap_or(nzbkit::pool::default_outage_mins()),
     )
 }

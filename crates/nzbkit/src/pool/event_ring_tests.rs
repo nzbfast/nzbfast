@@ -183,6 +183,61 @@ fn racing_bursts_mark_once_per_window() {
     assert_eq!(l.recent_events(10).len(), 1);
 }
 
+/// B016 (18 Nov 2026 sweep): a burst window is judged when the run
+/// drains, not only by a later event, and its marker is dated where the
+/// window OPENED with the span it covered - so a window judged twenty
+/// minutes late is placed twenty minutes back, not stamped "the last 10
+/// seconds" at the late event. Control: a window closed on time says
+/// the span it actually covered.
+#[test]
+fn burst_windows_are_flushed_at_the_end_and_never_misdated() {
+    // Trailing window: a burst inside one window, then nothing.
+    let l = live(&["a.example"]);
+    let s = &l.servers[0];
+    s.articles_missing.fetch_add(1, Ordering::Relaxed);
+    l.note_missing_burst(0);
+    s.articles_missing
+        .fetch_add(MISSING_BURST + 5, Ordering::Relaxed);
+    assert!(l.recent_events(10).is_empty(), "still inside the window");
+    l.flush_bursts();
+    let e = l.recent_events(10);
+    assert_eq!(e.len(), 1, "the trailing window is judged at the end");
+    assert_eq!(e[0].kind, "missing");
+    // Late arrival: a window opened 20 minutes ago is dropped.
+    let l = live(&["a.example"]);
+    let s = &l.servers[0];
+    s.articles_missing.fetch_add(1, Ordering::Relaxed);
+    l.note_missing_burst(0);
+    s.articles_missing.fetch_add(30, Ordering::Relaxed);
+    let opened = now_ms() - 20 * 60 * 1000;
+    s.missing_note_at.store(opened, Ordering::Relaxed);
+    l.note_missing_burst(0);
+    let e = l.recent_events(10);
+    assert_eq!(e.len(), 1, "a late window is still reported");
+    assert_eq!(
+        e[0].at_ms, opened,
+        "dated where it opened, not at the late event"
+    );
+    assert!(e[0].detail.contains("1200 seconds"), "{}", e[0].detail);
+    // Control: closed 11 s after opening, it says 11 seconds.
+    s.articles_missing
+        .fetch_add(MISSING_BURST + 1, Ordering::Relaxed);
+    s.missing_note_at
+        .store(now_ms() - 11_000, Ordering::Relaxed);
+    l.note_missing_burst(0);
+    let e = l.recent_events(10);
+    assert_eq!(e.len(), 2);
+    assert!(e[0].detail.contains("11 seconds"), "{}", e[0].detail);
+    // The racing twin, through the drain path the pool calls.
+    let (shared, l) = shared_with_live(&["a.example"]);
+    shared.dups_issued.store(1, Ordering::Relaxed);
+    shared.note_race_burst();
+    shared.dups_issued.store(RACE_BURST + 5, Ordering::Relaxed);
+    shared.flush_bursts();
+    let e = l.recent_events(10);
+    assert_eq!(e.iter().filter(|e| e.kind == "racing").count(), 1);
+}
+
 /// A server whose LAST worker leaves mid-run (pending work, no abort,
 /// no drain) marks the graph once; the same departure during a
 /// natural wind-down - nothing pending - marks nothing, because every

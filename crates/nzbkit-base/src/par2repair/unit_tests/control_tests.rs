@@ -1827,21 +1827,22 @@ fn a_cancelled_no_set_walk_stops_on_its_set_and_is_not_a_run_of_broken_ones() {
 /// 8,192 missing blocks. Blocks are four bytes here, the format's own
 /// floor, so 8,193 of them is 32 KB of payload.
 ///
-/// The recovery set is deliberately SHORT (three scattered exponents)
-/// rather than full-with-a-gap, and that is a price rather than a
-/// shortcut: parity for 8,193 blocks costs the generator an 8,193 x
-/// 8,194 fold, which is minutes in a unit suite, while three exponents
-/// is instant. It reaches the same forecast by the same route -
-/// `select_consecutive_run` cannot return a consecutive run of 8,193
-/// out of three, so `solve` is `Unstructured` and `is_long` is true.
+/// The recovery set is FULL BUT GAPPED - every exponent below `N + 1`
+/// but one, so `select_consecutive_run` picks a gapped run and the
+/// forecast is `Unstructured` - and its slices are PLACEHOLDERS:
+/// packet-valid (their MD5 is over what they carry) but not parity of
+/// anything. Real parity for 8,193 blocks costs the generator an
+/// 8,193 x 8,194 fold, which is minutes in a unit suite, and the veto is
+/// answered at the survey point, before a single slice is read for the
+/// solve, so what the slices hold is never asked.
 ///
-/// AND IT DOCUMENTS A REAL PROPERTY rather than dodging one: the
-/// forecast is ADVISORY and is taken BEFORE the recovery slices are
-/// picked, so a set that is going to turn out short defers first and
-/// reports the shortfall on the pass after. That is exactly as true of
-/// the "large repair ahead" WARN this veto acts on, and deliberately so
-/// - the whole design is a caller acting on the same fact the log
-/// already prints, at the same instant, rather than on a second one.
+/// This test used to reach the veto with a SHORT set (three exponents
+/// against 8,193 missing), on the reasoning that a short set forecast as
+/// `Unstructured` too. That was 18 Nov 2026 Mythos sweep B031: a short
+/// set runs no solve at all, so calling it the half-hour one printed a
+/// false "large repair ahead" and spent the job's one deferral on a
+/// repair that was going to end `Unrepairable` at once. The short set
+/// is kept below as the other half: it is NOT deferred.
 #[test]
 fn an_armed_veto_stops_a_long_repair_before_a_byte_is_written() {
     const B: usize = 4;
@@ -1850,11 +1851,15 @@ fn an_armed_veto_stops_a_long_repair_before_a_byte_is_written() {
     let data = payload(B * N, 31);
     let files: Vec<(&str, &[u8])> = vec![("long.bin", data.as_slice())];
     std::fs::write(dir.join("set.par2"), par2_index(SET, B, &files)).unwrap();
-    std::fs::write(
-        dir.join("set.vol000+03.par2"),
-        par2_volume(SET, B, &files, &[0u32, 5, 9]),
-    )
-    .unwrap();
+    // N + 1 exponents with one hole at 5: enough rows for every missing
+    // block, and no consecutive run of them.
+    let mut gapped = Vec::new();
+    for e in (0..=N as u32 + 1).filter(|&e| e != 5) {
+        let mut body = e.to_le_bytes().to_vec();
+        body.extend_from_slice(&[0u8; B]);
+        gapped.extend(pkt(SET, par2::TYPE_RECVSLIC, &body));
+    }
+    std::fs::write(dir.join("set.vol0000+8194.par2"), &gapped).unwrap();
     // Every block wrong, so `missing` is the whole set.
     let wrecked = vec![0xA5u8; B * N];
     std::fs::write(dir.join("long.bin"), &wrecked).unwrap();
@@ -1890,20 +1895,36 @@ fn an_armed_veto_stops_a_long_repair_before_a_byte_is_written() {
          recovery data"
     );
 
-    // AND WITH NO GATE the identical call reaches the shortfall it
-    // always did - the negative control, without which the assertions
+    // AND A SHORT SET IS NOT LONG (B031): the same member against three
+    // scattered exponents runs no solve, so an ARMED gate must let it
+    // through to its real verdict, `Unrepairable`, and stay unfired -
+    // which is also the negative control, without which the assertions
     // above would pass over a door that refused everything.
-    let plain = crate::par2repair::repair_dir_set_with_donors_controlled_as(
+    std::fs::remove_file(dir.join("set.vol0000+8194.par2")).unwrap();
+    std::fs::write(
+        dir.join("set.vol000+03.par2"),
+        par2_volume(SET, B, &files, &[0u32, 5, 9]),
+    )
+    .unwrap();
+    let gate = crate::par2repair::DeferGate::armed();
+    let control = RepairControl::new(Some(Arc::new(Rec::default())), Some(PauseGate::new()))
+        .with_defer(Some(gate.clone()));
+    let short = crate::par2repair::repair_dir_set_with_donors_controlled_as(
         &dir,
         &SET,
         &[],
         Default::default(),
-        RepairControl::default(),
+        control,
     );
     assert!(
-        matches!(plain, Ok(RepairStatus::Unrepairable { .. })),
-        "an unarmed caller sees this set's real verdict: {plain:?}"
+        matches!(short, Ok(RepairStatus::Unrepairable { .. })),
+        "a short set reaches its real verdict past an armed gate: {short:?}"
     );
+    assert!(
+        gate.fired().is_none(),
+        "the gate spent its one deferral on a repair that runs no solve"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Parfast sweep A7. A cancel raised during the patch of a SHORT set is

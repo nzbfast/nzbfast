@@ -173,6 +173,13 @@ fn pbkdf2_chain(password: &[u8], salt: &[u8; 16], lg2_count: u8) -> Rar5Keys {
 static KDF_CACHE: Mutex<Option<HashMap<(Vec<u8>, [u8; 16], u8), Rar5Keys>>> = Mutex::new(None);
 const KDF_CACHE_MAX: usize = 512;
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only: RAR5 KDFs actually RUN (cache misses) on this thread.
+    /// Per thread so parallel tests cannot see each other's.
+    pub(crate) static KDF_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Derive (or fetch cached) RAR5 keys. Returns None for a hostile
 /// iteration count.
 pub fn derive_keys(password: &str, salt: &[u8; 16], lg2_count: u8) -> Option<Rar5Keys> {
@@ -186,6 +193,8 @@ pub fn derive_keys(password: &str, salt: &[u8; 16], lg2_count: u8) -> Option<Rar
             return Some(hit.clone());
         }
     }
+    #[cfg(test)]
+    KDF_RUNS.with(|n| n.set(n.get() + 1));
     let keys = pbkdf2_chain(password.as_bytes(), salt, lg2_count);
     let mut g = KDF_CACHE.lock_ok();
     let m = g.get_or_insert_with(HashMap::new);
@@ -299,10 +308,20 @@ fn rar4_schedule_long(raw: &mut Vec<u8>) -> Rar4Keys {
     raw.resize(raw_size + 64, 0);
     let mut sha1 = Sha1::new();
     let mut iv = [0u8; 16];
-    let mut pos = 0u32;
+    // The SHA-1 stream position, in u64 like the fork's and like the
+    // 64-bit byte count unrar's hasher keeps (EE-23). It was a u32, and
+    // 0x40000 rounds of a UTF-16 password + salt of 16,381 bytes or more
+    // ran it past `u32::MAX`: `pos + raw_size` panicked in a debug build
+    // and wrapped in release, where the block arithmetic below then read
+    // `cur - pos` across the wrap. The password is user input with no
+    // length cap, so the overflow was one long paste away. u64 cannot
+    // get there (0x40000 rounds of a `usize` password would need one of
+    // 2^46 bytes), and below the old wrap the two answer identically.
+    let raw_len = raw_size as u64;
+    let mut pos = 0u64;
     for i in 0..RAR4_ROUNDS {
         sha1.update(&raw[..raw_size]);
-        let end_pos = (pos + raw_size as u32) & !(64 - 1);
+        let end_pos = (pos + raw_len) & !(64 - 1);
         if end_pos > pos + 64 {
             let mut cur = (pos & !(64 - 1)) + 64;
             while cur != end_pos {
@@ -311,13 +330,13 @@ fn rar4_schedule_long(raw: &mut Vec<u8>) -> Rar4Keys {
                 cur += 64;
             }
         }
-        pos = pos.wrapping_add(raw_size as u32);
+        pos += raw_len;
         sha1.update([
             (i & 0xff) as u8,
             ((i >> 8) & 0xff) as u8,
             ((i >> 16) & 0xff) as u8,
         ]);
-        pos = pos.wrapping_add(3);
+        pos += 3;
         if i.is_multiple_of(RAR4_ROUNDS / 16) {
             iv[(i / (RAR4_ROUNDS / 16)) as usize] = sha1.clone().finalize()[19];
         }
@@ -637,6 +656,27 @@ mod tests {
                 0xea, 0xfd, 0x54, 0xed,
             ]
         );
+    }
+
+    /// EE-23: a password whose UTF-16 form plus salt reaches 16,381 bytes
+    /// carried the u32 stream position past `u32::MAX` inside the 0x40000
+    /// rounds, a debug panic and a release wrap. Nothing caps a password's
+    /// length before it gets here, so the schedule must survive one. It
+    /// hashes ~4.3 GB by construction (that is the overflow's own price),
+    /// which is why it is `#[ignore]`d out of the default sweep:
+    /// `cargo test -p nzbkit-base --lib --features test-support --
+    /// --ignored rar4_kdf_survives` runs it.
+    #[test]
+    #[ignore = "hashes ~4.3 GB to reach the overflow; run by hand"]
+    fn rar4_kdf_survives_a_password_long_enough_to_wrap_a_u32_position() {
+        let pw = "p".repeat(8_200);
+        assert!(
+            (pw.len() * 2 + 8) as u64 * u64::from(RAR4_ROUNDS) > u64::from(u32::MAX),
+            "case must carry the stream position past u32::MAX"
+        );
+        let a = derive_keys_v4(&pw, Some(*b"longsalt"));
+        let b = derive_keys_v4(&pw, Some(*b"longsal2"));
+        assert_ne!(a.key, b.key);
     }
 
     /// The salt is part of the key, so a set whose header omits it (the

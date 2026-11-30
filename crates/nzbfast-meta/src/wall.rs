@@ -1946,10 +1946,34 @@ pub fn fetch_image_res(url: &str) -> Result<Vec<u8>, ArtMiss> {
         .take(CAP + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| ArtMiss::Transient)?;
-    if bytes.is_empty() || bytes.len() as u64 > CAP {
+    vet_image_body(bytes, CAP)
+}
+
+/// The verdict on a fully read art body: empty or past `cap` is no
+/// image, and so is anything that is not one.
+///
+/// A 200 is not an image. A CDN error page, a captive portal or a JSON
+/// error body all arrive as 200 with a body inside the cap, and the art
+/// dir never re-fetches what it holds, so whatever passes here is the
+/// card's art for good. Same sniff the pasted-poster route applies
+/// (Gemini4 AIU-16).
+fn vet_image_body(bytes: Vec<u8>, cap: u64) -> Result<Vec<u8>, ArtMiss> {
+    if bytes.is_empty() || bytes.len() as u64 > cap || !looks_image(&bytes) {
         return Err(ArtMiss::NoImage);
     }
     Ok(bytes)
+}
+
+/// Minimal magic-number sniff for poster bytes: JPEG / PNG / GIF / WebP.
+/// Anything else is refused before it can land in the art cache - both
+/// the fetched art above and the user-supplied bytes of the M21
+/// `wall_art` route (the daemon's `httputil::looks_image` is this one,
+/// re-exported, so the two can never disagree).
+pub fn looks_image(b: &[u8]) -> bool {
+    b.starts_with(&[0xFF, 0xD8, 0xFF])
+        || b.starts_with(&[0x89, b'P', b'N', b'G'])
+        || b.starts_with(b"GIF8")
+        || (b.len() >= 12 && b.starts_with(b"RIFF") && &b[8..12] == b"WEBP")
 }
 
 // ---------------------------------------------------------------------------
@@ -2112,6 +2136,12 @@ pub fn wikidata_filmography(qid: &str) -> Option<Vec<FilmoEntry>> {
            SERVICE wikibase:label {{ bd:serviceParam wikibase:language \"en,mul\" }} \
          }} LIMIT 400"
     );
+    // The SPARQL service says "slow down" with 429/503 and a
+    // Retry-After like every other provider here, and honouring it is
+    // the same two calls `get_body` makes (Gemini4 AIU-17).
+    if cooling_off(Provider::WikidataSparql) {
+        return None;
+    }
     ratelimit::acquire(Provider::WikidataSparql);
     let body = crate::netfetch::call_body(
         crate::netfetch::shared_enrich_agent()
@@ -2128,10 +2158,24 @@ pub fn wikidata_filmography(qid: &str) -> Option<Vec<FilmoEntry>> {
             .timeout_global(Some(std::time::Duration::from_secs(30)))
             .build(),
     )
+    .map_err(|e| note_sparql_refusal(&e))
     .ok()?;
     serde_json::from_str(&body)
         .ok()
         .map(|v: serde_json::Value| parse_sparql_filmography(&v))
+}
+
+/// Book a 429/503 from the Wikidata SPARQL service against its bucket,
+/// so the next caller cools off instead of asking again at once. Any
+/// other failure is the caller's to report.
+fn note_sparql_refusal(e: &crate::netfetch::Refusal) {
+    if let Some(code @ (429 | 503)) = e.code() {
+        note_refusal(
+            Provider::WikidataSparql,
+            e,
+            if code == 429 { 30 } else { 5 },
+        );
+    }
 }
 
 /// Both halves of a person's filmography, fetched concurrently because

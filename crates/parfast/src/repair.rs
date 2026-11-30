@@ -96,13 +96,17 @@ pub fn run_watched(opts: &Options, sink: &mut Sink, watch: &dyn RepairWatch) -> 
     // WHICH set and WHERE, before anything expensive. The engine's own
     // pass needs nothing from us but these two, so it can run BESIDE
     // the load instead of after it - see the scope below.
-    let (_named, dir, want) = match verify::locate(opts, sink) {
+    let (named, dir, want) = match verify::locate(opts, sink) {
         Ok(v) => v,
         Err(code) => return code,
     };
 
     let mut stopped: Option<Stopped> = None;
     let mut surveyed: Option<Survey> = None;
+    // Did the deferred tail hold "Repair is possible." back because the
+    // engine's outlook was already a shortfall? Then `finish` owes the
+    // reference's bare negative verdict and none of the post-fold block.
+    let mut verdict_held = false;
     let mut loaded_slot: Option<Loaded> = None;
     let mut early: Option<u8> = None;
     // What `back_up_damaged` made, kept outside the scope because the
@@ -113,6 +117,9 @@ pub fn run_watched(opts: &Options, sink: &mut Sink, watch: &dyn RepairWatch) -> 
     let mut created: Vec<std::path::PathBuf> = Vec::new();
     // Which member each of `created` copies, for `untouched_backups`.
     let mut created_of: Vec<String> = Vec::new();
+    // Did the engine reach `before_write`, its promise that nothing was
+    // written before it? See the discard after the scope.
+    let mut write_began = false;
 
     // ONE PASS OVER THE PACKETS, AND THE ORDER IS HELD BY THE CHANNELS.
     //
@@ -157,7 +164,7 @@ pub fn run_watched(opts: &Options, sink: &mut Sink, watch: &dyn RepairWatch) -> 
         /// needed: the printing thread must get the lines out before
         /// the fold's meter starts writing to the same terminal, and
         /// only a blocking handshake can promise that.
-        tx_extra: std::sync::mpsc::Sender<Vec<par2repair::ExtraFileMatch>>,
+        tx_extra: std::sync::mpsc::Sender<(Vec<par2repair::ExtraFileMatch>, Option<Outlook>)>,
         rx_extra_ack: std::sync::mpsc::Receiver<()>,
         /// THE THIRD HANDSHAKE, and it exists for the same reason the
         /// extra-file one does: a damaged original this run could not
@@ -171,6 +178,11 @@ pub fn run_watched(opts: &Options, sink: &mut Sink, watch: &dyn RepairWatch) -> 
         tx_backup_failed: std::sync::mpsc::Sender<Vec<BackupFailure>>,
         rx_backup_ack: std::sync::mpsc::Receiver<()>,
         pending: BackupBatch,
+        /// The engine's block arithmetic, from `repair_outlook`, which
+        /// fires immediately before `extra_files_scanned` and rides the
+        /// same handshake so the deferred tail can tell "possible" from
+        /// "about to be refused" (sweep finding 09, 18 Nov 2026).
+        outlook: Option<Outlook>,
         /// The watch's, taken once on the main thread before the engine
         /// thread is spawned - the trait's contract is that it is the
         /// same value every time, and this observer crosses a thread.
@@ -198,10 +210,17 @@ pub fn run_watched(opts: &Options, sink: &mut Sink, watch: &dyn RepairWatch) -> 
                 Err(_) => AfterSurvey::Stop,
             }
         }
+        fn repair_outlook(&mut self, needed: usize, available: usize) {
+            self.outlook = Some(Outlook { needed, available });
+        }
         fn extra_files_scanned(&mut self, matches: &[par2repair::ExtraFileMatch]) {
             // A dead receiver is a main thread that is no longer
             // printing - it refused, or it failed. Nothing to wait for.
-            if self.tx_extra.send(matches.to_vec()).is_err() {
+            if self
+                .tx_extra
+                .send((matches.to_vec(), self.outlook))
+                .is_err()
+            {
                 return;
             }
             let _ = self.rx_extra_ack.recv();
@@ -249,7 +268,8 @@ pub fn run_watched(opts: &Options, sink: &mut Sink, watch: &dyn RepairWatch) -> 
         let (tx_report, rx_report) = std::sync::mpsc::channel::<ScanReport>();
         let (tx_members, rx_members) = std::sync::mpsc::channel::<Vec<MemberSurvey>>();
         let (tx_action, rx_action) = std::sync::mpsc::channel::<(AfterSurvey, BackupBatch)>();
-        let (tx_extra, rx_extra) = std::sync::mpsc::channel::<Vec<par2repair::ExtraFileMatch>>();
+        let (tx_extra, rx_extra) =
+            std::sync::mpsc::channel::<(Vec<par2repair::ExtraFileMatch>, Option<Outlook>)>();
         let (tx_extra_ack, rx_extra_ack) = std::sync::mpsc::channel::<()>();
         let (tx_backup_failed, rx_backup_failed) = std::sync::mpsc::channel::<Vec<BackupFailure>>();
         let (tx_backup_ack, rx_backup_ack) = std::sync::mpsc::channel::<()>();
@@ -278,11 +298,15 @@ pub fn run_watched(opts: &Options, sink: &mut Sink, watch: &dyn RepairWatch) -> 
                 tx_backup_failed,
                 rx_backup_ack,
                 pending: BackupBatch::default(),
+                outlook: None,
                 control,
             };
-            let status = par2repair::repair_dir_set_surveyed_as(
+            // NAMED, so the engine settles the set from the file the user
+            // gave, as the load above does (`v` and `r` read one set).
+            let status = par2repair::repair_dir_set_surveyed_named_as(
                 &edir,
                 &want,
+                Some(&named),
                 &donors,
                 &mut observe,
                 par2repair::RetentionCaller::new(par2repair::CallerSite::ParfastRepair),
@@ -386,6 +410,10 @@ pub fn run_watched(opts: &Options, sink: &mut Sink, watch: &dyn RepairWatch) -> 
                                     // refused run (sweep A22).
                                     discard_backups(std::mem::take(&mut backups));
                                     stopped = Some(Stopped::Cancelled);
+                                    // Nothing is coming to complete the
+                                    // held tail: the fold never starts
+                                    // (19 Nov 2026 sweep N-PAR-07).
+                                    deferred_tail = false;
                                 }
                                 created = backups.created.clone();
                                 created_of = backups.sources.clone();
@@ -408,8 +436,14 @@ pub fn run_watched(opts: &Options, sink: &mut Sink, watch: &dyn RepairWatch) -> 
         // nobody to acknowledge and nothing to print but the tail we
         // were holding.
         let scanned = rx_extra.recv();
-        if deferred_tail {
-            let matches: &[par2repair::ExtraFileMatch] = scanned.as_deref().unwrap_or(&[]);
+        // ONLY WITH THE ENGINE'S ANSWER IN HAND. A `recv` error here is a
+        // run that never reached the adoption pass - a Ctrl-C, an I/O
+        // error, or M4-69's `NoDamage` - and completing the tail with no
+        // matches and no outlook printed "Repair is possible." over a
+        // cancelled or hopeless set (19 Nov 2026 sweep N-PAR-07).
+        if deferred_tail && let Ok((matches, outlook)) = scanned.as_ref() {
+            let (matches, outlook): (&[par2repair::ExtraFileMatch], Option<Outlook>) =
+                (matches.as_slice(), *outlook);
             let (Some(loaded), Some(survey)) = (loaded_slot.as_ref(), surveyed.as_ref()) else {
                 // Unreachable: `deferred_tail` is only ever set by the
                 // `announce` call above, which runs with both in hand
@@ -417,7 +451,8 @@ pub fn run_watched(opts: &Options, sink: &mut Sink, watch: &dyn RepairWatch) -> 
                 unreachable!("a deferred tail always has the load and the survey behind it")
             };
             let mut ignored = None;
-            let verdict = announce_tail(loaded, opts, survey, matches, sink, &mut ignored);
+            verdict_held = outlook.is_some_and(|o| o.available < o.needed);
+            let verdict = announce_tail(loaded, opts, survey, matches, outlook, sink, &mut ignored);
             debug_assert!(
                 matches!(verdict, AfterSurvey::Repair) && ignored.is_none(),
                 "the tail is only deferred where its verdict cannot be a stop"
@@ -434,6 +469,7 @@ pub fn run_watched(opts: &Options, sink: &mut Sink, watch: &dyn RepairWatch) -> 
         // so the engine is still parked and the fold's meter has not
         // started.
         if let Ok(failed) = rx_backup_failed.recv() {
+            write_began = true;
             report_backup_failures(&failed, sink);
             let _ = tx_backup_ack.send(());
         }
@@ -445,6 +481,22 @@ pub fn run_watched(opts: &Options, sink: &mut Sink, watch: &dyn RepairWatch) -> 
     // worth knowing whichever way the run then went.
     report_backup_failures(&join_backups(leftover), sink);
 
+    // AN ENGINE THAT STOPPED BEFORE ITS FIRST WRITE TOUCHED NO MEMBER, so
+    // this run's `.n` copies are duplicates of files that are still
+    // whole: a cancel (M28, sweep `B-F5`: a 400 MB `big.bin.1` per
+    // Ctrl-C that no rerun ever removed) and a failure before the write
+    // (M22's CLI half, `C-F6`/`B-F4`: one more full copy per failed
+    // attempt). Removed the way the handshake refusal removes them (sweep
+    // A22). `before_write` is the engine's promise that nothing was
+    // written before it, so once it fired the copies stay: they may be
+    // the only copy of an original the failed run replaced.
+    if engine.is_err() && !write_began {
+        for p in &created {
+            let _ = std::fs::remove_file(p);
+        }
+        created.clear();
+        created_of.clear();
+    }
     if let Some(code) = early {
         return code;
     }
@@ -469,7 +521,7 @@ pub fn run_watched(opts: &Options, sink: &mut Sink, watch: &dyn RepairWatch) -> 
         );
     }
     if let Some(Stopped::Unmatched) = stopped {
-        return run_resurveying(&loaded, opts, sink);
+        return run_resurveying(&loaded, opts, watch, sink);
     }
     let status = match engine {
         // `Ok(None)` is our own `Stop` coming back: `announce` printed
@@ -480,29 +532,172 @@ pub fn run_watched(opts: &Options, sink: &mut Sink, watch: &dyn RepairWatch) -> 
         Err(e) => Err(e),
     };
     let Some(survey) = surveyed else {
-        // The engine folded BEFORE it reached the survey observer, so
-        // there is no survey for `finish` to report against and its
-        // error is the whole verdict. Reachable, not defensive: the
-        // engine refuses a set whose Main packet names a file id with
-        // no FileDesc packet (`par2repair`'s pre-verify walk), while
-        // `verify::load` DROPS that id and hands back an Ok set - so
-        // ordinary index damage lands here. `stop_code` degrades the
-        // same way one arm above rather than panicking; this used to
-        // `expect`, which aborted the process with an exit code
-        // outside the dialect this crate's whole interface is.
-        // The SAME line as `finish`'s `Err` arm, through the same
-        // helper, on purpose: this is a failed repair too, it returns
-        // the same exit code, and SAB reads the stream and not the code.
-        // Leaving one of the two arms unmapped would give a caller a
-        // reason for some repair failures and silence for others, which
-        // is the half-mapped dialect `repair_failed_line` exists to
-        // close.
-        if let Err(e) = &status {
-            sink.err(&repair_failed_line(e));
-        }
-        return crate::EXIT_REPAIR_FAILED;
+        return failed_before_survey(loaded, opts, &status, watch, sink);
     };
-    finish(&loaded, opts, &survey, status, &created, &created_of, sink)
+    finish(
+        &loaded,
+        opts,
+        &survey,
+        status,
+        &created,
+        &created_of,
+        verdict_held,
+        sink,
+    )
+}
+
+/// The surveyed route's answer when the engine failed BEFORE it reached
+/// the survey observer - split out of [`run_watched`] at that function's
+/// size ceiling, unchanged in what it says.
+fn failed_before_survey(
+    loaded: Loaded,
+    opts: &Options,
+    status: &Result<RepairStatus, par2repair::RepairError>,
+    watch: &dyn RepairWatch,
+    sink: &mut Sink,
+) -> u8 {
+    // The engine folded BEFORE it reached the survey observer, so
+    // there is no survey for `finish` to report against and its
+    // error is the whole verdict. Reachable, not defensive: the
+    // engine refuses a set whose Main packet names a file id with
+    // no FileDesc packet (`par2repair`'s pre-verify walk), while
+    // `verify::load` DROPS that id and hands back an Ok set - so
+    // ordinary index damage lands here. `stop_code` degrades the
+    // same way one arm above rather than panicking; this used to
+    // `expect`, which aborted the process with an exit code
+    // outside the dialect this crate's whole interface is.
+    // The SAME line as `finish`'s `Err` arm, through the same
+    // helper, on purpose: this is a failed repair too, it returns
+    // the same exit code, and SAB reads the stream and not the code.
+    // Leaving one of the two arms unmapped would give a caller a
+    // reason for some repair failures and silence for others, which
+    // is the half-mapped dialect `repair_failed_line` exists to
+    // close.
+    // A MEMBER NOTHING DESCRIBES is the one fold here with the
+    // reference's own answer: its two lines and exit 6, the code
+    // `parfast v` already gives the same set (Mythos sweep M34,
+    // `B-F12`). The engine's text carried a Rust byte array (`B-N2`).
+    if verify::refuse_undescribed(&loaded, sink) {
+        return crate::EXIT_FILE_IO_ERROR;
+    }
+    // A MEMBER THE ENGINE CANNOT OPEN failed the engine's verify pass
+    // before the survey, so `r` printed no table at all and exited 5
+    // where `v` had just said "Repair is possible." (Mythos sweep M32,
+    // `B-F10`). The two shapes get the references' two answers, measured
+    // against par2cmdline 1.3.0 and Turbo 1.5.0, which agree:
+    //
+    //  * a DIRECTORY where the member should be is renamed aside to the
+    //    member's first free backup name (`a.bin.1`), as both references
+    //    rename it, and the repair runs again with the member missing,
+    //    so `v`'s exit 1 is a repair `r` completes;
+    //  * a FILE it may not read gets the CLI's own survey (the member
+    //    reads missing, as in `v`), the verdict, the member and the
+    //    reason, exit 6, where both references print the same table and
+    //    stop with "Could not create ...", exit 6.
+    //
+    // THE RENAME IS UNDONE UNLESS THE REPAIR SUCCEEDS (19 Nov 2026
+    // sweeps N-PAR-04 / F16). It used to run before anything knew
+    // whether a repair would follow, so an unrepairable set, `-O`, or a
+    // caller's refusal left the user's directory permanently at
+    // `a.bin.1/` where both references leave it untouched and exit 2. A
+    // member the set PROTECTS is never a slot, and an unreadable FILE
+    // member is answered first, by the arm below, since the re-survey
+    // would only fail on it with the wrong code.
+    if matches!(status, Err(par2repair::RepairError::Io(_)))
+        && unopenable_member(&loaded, false).is_none()
+    {
+        let moved = set_directories_aside(&loaded);
+        if !moved.is_empty() {
+            let code = run_resurveying(&loaded, opts, watch, sink);
+            if code != crate::EXIT_SUCCESS {
+                for (orig, dst) in moved.iter().rev() {
+                    if std::fs::symlink_metadata(orig).is_err() {
+                        let _ = std::fs::rename(dst, orig);
+                    }
+                }
+            }
+            return code;
+        }
+    }
+    if let Err(par2repair::RepairError::Io(e)) = status
+        && let Some(blocked) = unopenable_member(&loaded, true)
+    {
+        let mut loaded = loaded;
+        let mut survey = verify::survey(&loaded, opts, sink);
+        if survey.damaged() {
+            survey.recovery_blocks = verify::ensure_recovery(&mut loaded);
+        }
+        verify::print_targets(&survey, sink);
+        // A set too short to repair WITH the member readable is "not
+        // possible", exit 2, as par2cmdline answers it; the unreadable
+        // member is only the reason when a repair was otherwise on
+        // (19 Nov 2026 sweep F42, its second half).
+        if verify::print_verdict(&loaded, &survey, sink) == crate::EXIT_REPAIR_NOT_POSSIBLE {
+            return crate::EXIT_REPAIR_NOT_POSSIBLE;
+        }
+        sink.err(&format!(
+            "Could not repair \"{}\": {e}",
+            verify::shown(&blocked)
+        ));
+        return crate::EXIT_FILE_IO_ERROR;
+    }
+    if let Err(e) = status {
+        sink.err(&repair_failed_line(e));
+    }
+    crate::EXIT_REPAIR_FAILED
+}
+
+/// Rename every DIRECTORY that stands where a member should be to the
+/// member's first free numbered name (`a.bin.1`, `a.bin.2`, ...), the
+/// name par2cmdline 1.3.0 and Turbo 1.5.0 both move it to before they
+/// rebuild the member (M32). `true` when one was moved. A slot taken by
+/// anything, a dangling link included, is skipped, as the backups skip it.
+fn set_directories_aside(loaded: &Loaded) -> Vec<(std::path::PathBuf, std::path::PathBuf)> {
+    let protected = loaded.protected_keys();
+    let mut moved = Vec::new();
+    for f in &loaded.set.files {
+        let p = loaded.data_path(&f.name);
+        if !p.is_dir() {
+            continue;
+        }
+        for n in 1..=u32::from(u16::MAX) {
+            let dst = loaded.data_path(&format!("{}.{n}", f.name));
+            // A slot another member owns is that member's, present or
+            // not, as `back_up_damaged` already skips it.
+            if std::fs::symlink_metadata(&dst).is_ok()
+                || protected.contains(&verify::path_key(&dst))
+            {
+                continue;
+            }
+            if std::fs::rename(&p, &dst).is_ok() {
+                moved.push((p, dst));
+            }
+            break;
+        }
+    }
+    moved
+}
+
+/// The first member whose destination exists and cannot be opened as a
+/// file - a directory in its place (counted only when `dirs` is set), or
+/// one this process may not read. See the surveyed-route arm in
+/// [`run_watched`] that asks.
+fn unopenable_member(loaded: &Loaded, dirs: bool) -> Option<String> {
+    loaded.set.files.iter().find_map(|f| {
+        let p = loaded.data_path(&f.name);
+        let blocked = if p.is_dir() {
+            dirs
+        } else {
+            // `try_exists`, not `exists`: a path under a directory this
+            // process may not search answers `Err(PermissionDenied)`,
+            // which `exists` folds into "absent" - and an absent member
+            // is a missing one, so the run fell to a bare "Repair
+            // Failed." and exit 5 where both references print the table
+            // and exit 6 (19 Nov 2026 sweep F42).
+            !matches!(p.try_exists(), Ok(false)) && std::fs::File::open(&p).is_err()
+        };
+        blocked.then(|| f.name.clone())
+    })
 }
 
 /// Do two directory arguments name ONE directory? Resolved through the
@@ -562,6 +757,14 @@ fn announce(
         *stopped = Some(Stopped::Undescribed);
         return (AfterSurvey::Stop, BackupBatch::default(), false);
     }
+    // A non-recovery member that fails its MD5 refuses the repair on
+    // EVERY arm, before a byte is written: it cannot be repaired, and a
+    // run that repaired the rest then printed "Repair complete." and let
+    // `-p` purge its only checksum (M30 and its review).
+    if verify::refuse_nonrecovery(loaded, sink, true) {
+        *stopped = Some(Stopped::NotPossible);
+        return (AfterSurvey::Stop, BackupBatch::default(), false);
+    }
     if !survey.damaged() {
         sink.line(Level::Terse, "");
         sink.line(
@@ -599,12 +802,22 @@ fn announce(
     if defer && !opts.rename_only && adoption_possible(loaded, opts, survey) {
         return (AfterSurvey::Repair, back_up_damaged(loaded, survey), true);
     }
-    let action = announce_tail(loaded, opts, survey, &[], sink, stopped);
+    let action = announce_tail(loaded, opts, survey, &[], None, sink, stopped);
     let backups = match action {
         AfterSurvey::Repair => back_up_damaged(loaded, survey),
         AfterSurvey::Stop => BackupBatch::default(),
     };
     (action, backups, false)
+}
+
+/// The engine's block arithmetic after adoption and the donor-parity
+/// harvest: `needed` data blocks still missing against `available`
+/// recovery blocks. `available < needed` is the `Unrepairable` verdict
+/// the fold is about to return. See `SurveyObserver::repair_outlook`.
+#[derive(Clone, Copy, Debug)]
+struct Outlook {
+    needed: usize,
+    available: usize,
 }
 
 /// Everything `announce` prints from the extra-file scan onwards, and
@@ -619,12 +832,33 @@ fn announce_tail(
     opts: &Options,
     survey: &Survey,
     matches: &[par2repair::ExtraFileMatch],
+    outlook: Option<Outlook>,
     sink: &mut Sink,
     stopped: &mut Option<Stopped>,
 ) -> AfterSurvey {
+    // `-O` RECONSTRUCTS NOTHING, so its verdict is the whole-file renames
+    // it can make plus the recovery blocks for the rest - never the
+    // engine's block adoption, which `-O` does not run. Asking
+    // `adoption_possible` here said "Repair is possible." and exit 1 over
+    // a set nothing could fix, where par2cmdline says "not possible" and
+    // exits 2 (19 Nov 2026 sweeps N-PAR-06 / F17). The matches are the
+    // same plan `rename_only` carries out, and they print as the
+    // reference prints its extra-file scan.
+    let planned;
+    let matches = if opts.rename_only && matches.is_empty() {
+        planned = verify::whole_file_donors(loaded, opts, survey);
+        planned.as_slice()
+    } else {
+        matches
+    };
     verify::print_extra_scan(loaded, survey, matches, sink);
     sink.line(Level::Terse, "Repair is required.");
-    verify::print_damage_detail(survey, matches, sink);
+    // The census counts what the extra files supply, as `v` and the
+    // reference count it (M33, `B-F11`): "62 out of 136 ... 74 recovery
+    // blocks will be used" was printed over a set an adopted file made
+    // whole, which the repair then completed with no parity at all.
+    let credited = verify::credit_matches(survey, matches);
+    verify::print_damage_detail(&credited, matches, sink);
     // The block-count gate may only refuse when there is NOTHING for the
     // engine's adoption pass to find.
     //
@@ -644,20 +878,37 @@ fn announce_tail(
     // rows pin. When a candidate exists we say nothing and let the
     // engine answer; its own `Unrepairable` arm below prints the same
     // block.
-    if !survey.repairable() && !adoption_possible(loaded, opts, survey) {
+    let hopeless = if opts.rename_only {
+        !credited.repairable()
+    } else {
+        !survey.repairable() && !adoption_possible(loaded, opts, survey)
+    };
+    if hopeless {
         sink.line(Level::Terse, "Repair is not possible.");
         sink.line(
             Level::Terse,
             &format!(
                 "You need {} more recovery blocks to be able to repair.",
-                survey.owed() - survey.recovery_blocks
+                credited.owed().saturating_sub(survey.recovery_blocks)
             ),
         );
         *stopped = Some(Stopped::NotPossible);
         return AfterSurvey::Stop;
     }
+    // THE ENGINE HAS ALREADY DONE ITS DONOR ARITHMETIC on the deferred
+    // route, and when it is short the fold is about to come back
+    // `Unrepairable`, whose arm in `finish` prints "Repair is not
+    // possible." and the shortfall. Printing "Repair is possible." here
+    // as well gave a script reading the first matching line the wrong
+    // verdict (parfast sweep finding 09, 18 Nov 2026: one member missing,
+    // one intact, an unrelated README beside them). So the positive
+    // verdict waits for the engine to establish it, and the negative one
+    // stays where `finish` prints it, exactly once.
+    if outlook.is_some_and(|o| o.available < o.needed) {
+        return AfterSurvey::Repair;
+    }
     sink.line(Level::Terse, "Repair is possible.");
-    print_plan(survey, sink);
+    print_plan(&credited, sink);
 
     // `-O` is rename-only: par2cmdline fixes files that are perfect
     // matches under another name and does NOT reconstruct anything, so
@@ -696,6 +947,47 @@ fn adoption_possible(loaded: &Loaded, opts: &Options, survey: &Survey) -> bool {
     if !extra_candidates(loaded, survey).is_empty() {
         return true;
     }
+    // A MEMBER ON DISK WHOSE BYTES ARE NOT ITS OWN is a candidate too:
+    // two members swapped under each other's names each hold every byte
+    // the other is missing, and the engine's adoption pass reads them
+    // (parfast sweep finding 06, 18 Nov 2026). The flat walk above leaves
+    // every member name out, so the set refused with "You need 16 more
+    // recovery blocks" until an unrelated file happened to open this
+    // gate, and then repaired both byte-for-byte. Whether the engine
+    // actually finds enough is its answer to give, and the deferred tail
+    // prints it (`Outlook`); this only decides whether to ask.
+    if survey
+        .targets
+        .iter()
+        .any(|(_, t)| matches!(t, Target::Damaged { .. }))
+    {
+        return true;
+    }
+    // A FILE IN A SUBDIRECTORY is a candidate too: the engine's donor
+    // walk is nested, so `a.bin` moved to `sub/obfuscated.bin` was
+    // repaired only when an unrelated root file happened to open this
+    // gate, and refused with "Repair is not possible." otherwise (19 Nov
+    // 2026 sweep F19). Asked through the engine's OWN walk
+    // (`source_candidate_files`, the door that exists so a predicate and
+    // the walk it predicts cannot reach different distances), keeping
+    // only what is below the root, is no member and is no `.par2`: the
+    // root itself is the flat walk's above.
+    let protected = loaded.protected_keys();
+    let nested = par2repair::source_candidate_files(&loaded.data_dir).is_ok_and(|found| {
+        found.iter().any(|(p, _)| {
+            let below = p
+                .strip_prefix(&loaded.data_dir)
+                .is_ok_and(|r| r.components().count() > 1);
+            let par2 = p
+                .extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| x.eq_ignore_ascii_case("par2"));
+            below && !par2 && !protected.contains(&verify::path_key(p))
+        })
+    });
+    if nested {
+        return true;
+    }
     let Ok(home) = std::fs::canonicalize(&loaded.data_dir) else {
         // No data directory to compare against: every existing argument
         // is something the (empty) walk did not reach.
@@ -708,11 +1000,23 @@ fn adoption_possible(loaded: &Loaded, opts: &Options, survey: &Survey) -> bool {
         if real.is_dir() {
             return real != home;
         }
+        // A named `.par2` is never a donor here: one in the set's
+        // directory is already in the engine's catalog and in the load's
+        // count (`verify::named_volumes`), and one anywhere else is
+        // ignored by par2cmdline 1.3.0 and Turbo 1.5.0 and is not
+        // harvested by the engine either, so counting it as a candidate
+        // made `v` promise a repair `r` then refused (review of M26).
         let par2 = real
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("par2"));
-        real.is_file() && !par2 && real.parent() != Some(home.as_path())
+        // A file in the data directory counts when it was NAMED and is no
+        // member: the flat walk leaves `<member>.1` out as this crate's
+        // own backup, but a user who names `a.bin.1` is pointing at a
+        // donor, and the engine adopts it (sweep F19).
+        real.is_file()
+            && !par2
+            && (real.parent() != Some(home.as_path()) || !protected.contains(&verify::path_key(p)))
     })
 }
 
@@ -739,10 +1043,11 @@ fn stop_code(
         Some(Stopped::NotPossible) => crate::EXIT_REPAIR_NOT_POSSIBLE,
         // The surveyed route's code for the same set, where the engine
         // refuses it and `finish` never runs: one condition, one answer
-        // from either route.
-        Some(Stopped::Undescribed) => crate::EXIT_REPAIR_FAILED,
+        // from either route, and since 18 Nov 2026 the reference's (and
+        // `v`'s) exit 6 rather than 5 (Mythos sweep M34, `B-F12`).
+        Some(Stopped::Undescribed) => crate::EXIT_FILE_IO_ERROR,
         Some(Stopped::RenameOnly) => match survey {
-            Some(s) => rename_only(loaded, s, sink),
+            Some(s) => rename_only(loaded, opts, s, sink),
             // Unreachable: `announce` sets `RenameOnly` from a survey it
             // is holding, and both call sites pass that survey on.
             None => crate::EXIT_REPAIR_POSSIBLE,
@@ -780,7 +1085,7 @@ fn stop_code(
 /// Run AFTER the engine has stopped, never from inside the observer:
 /// the engine still holds the directory's packet catalog open there,
 /// which is the same reason the `-p` purge waits until here.
-fn rename_only(loaded: &Loaded, survey: &Survey, sink: &mut Sink) -> u8 {
+fn rename_only(loaded: &Loaded, opts: &Options, survey: &Survey, sink: &mut Sink) -> u8 {
     // A candidate that IS a member's own file under another case is not
     // a spare copy, however its bytes compare. `extra_candidates` claims
     // members by exact path, so on a case-insensitive volume `movie.mkv`
@@ -793,7 +1098,10 @@ fn rename_only(loaded: &Loaded, survey: &Survey, sink: &mut Sink) -> u8 {
     // a case-sensitive volume that is a member renamed only in case, and
     // putting it back is exactly what `-O` is for.
     let protected = loaded.protected_keys();
-    let mut candidates = extra_candidates(loaded, survey);
+    // The directory AND the command line (19 Nov 2026 sweeps N-PAR-06 /
+    // F17): `parfast r -O set.par2 sub/obf.bin` announced the repair the
+    // named donor made possible and then renamed nothing.
+    let mut candidates = verify::donor_candidates(loaded, opts, survey);
     let mut renamed = 0usize;
     for (name, target) in &survey.targets {
         if !matches!(target, Target::Missing) {
@@ -810,7 +1118,10 @@ fn rename_only(loaded: &Loaded, survey: &Survey, sink: &mut Sink) -> u8 {
             continue;
         }
         let dest = loaded.data_path(name);
-        if dest.exists() {
+        // Occupied by anything, a dangling link included: `exists`
+        // follows the link and calls it free, and the rename then
+        // replaced it despite this command's no-overwrite rule.
+        if dest.symlink_metadata().is_ok() {
             continue;
         }
         let own = verify::path_key(&dest);
@@ -827,12 +1138,23 @@ fn rename_only(loaded: &Loaded, survey: &Survey, sink: &mut Sink) -> u8 {
             .and_then(|s| s.to_str())
             .unwrap_or_default()
             .to_string();
-        match std::fs::rename(&src, &dest) {
+        // A TREE-SHAPED member needs its parent first: `sub/movie.bin`
+        // under a `sub/` that does not exist failed ENOENT here, where the
+        // fold's own write creates it (N-PAR-06). The same symlink-refusing
+        // walk the engine uses, so the rename cannot leave the directory.
+        let out_name = nzbkit::disk::member_out_name(name, nzbkit::disk::NamePolicy::Declared);
+        let landed = nzbkit::disk::create_out_dirs(&loaded.data_dir, &out_name)
+            .and_then(|()| std::fs::rename(&src, &dest));
+        match landed {
             Ok(()) => {
                 renamed += 1;
                 sink.line(
                     Level::Terse,
-                    &format!("Renamed \"{from_name}\" to \"{name}\"."),
+                    &format!(
+                        "Renamed \"{}\" to \"{}\".",
+                        verify::shown(&from_name),
+                        verify::shown(name)
+                    ),
                 );
             }
             // THE REFERENCE'S OWN SENTENCE, unquoted and without the
@@ -845,7 +1167,15 @@ fn rename_only(loaded: &Loaded, survey: &Survey, sink: &mut Sink) -> u8 {
             // a second spelling of a line the dialect already has. The
             // errno goes with it, which is the price of the dialect -
             // the reference does not print one either.
-            Err(_) => sink.err(&format!("{from_name} cannot be renamed to {name}")),
+            //
+            // Both names through `shown`, as the success line has them:
+            // a FileDesc name is untrusted, and printed raw its control
+            // bytes reached the terminal and SABnzbd's stream (N-PAR-06).
+            Err(_) => sink.err(&format!(
+                "{} cannot be renamed to {}",
+                verify::shown(&from_name),
+                verify::shown(name)
+            )),
         }
     }
     // Everything the set was missing is now at its own name and nothing
@@ -859,9 +1189,36 @@ fn rename_only(loaded: &Loaded, survey: &Survey, sink: &mut Sink) -> u8 {
     if renamed > 0 && renamed == outstanding {
         sink.line(Level::Terse, "");
         sink.line(Level::Terse, "Repair complete.");
+        // A SUCCESSFUL REPAIR IS A SUCCESSFUL REPAIR, however it got there,
+        // and `-p` is owed on it. This arm returned before the cleanup
+        // `finish` runs, so `r -O -p` restored the payload and left every
+        // `.par2` behind where par2cmdline removes them (parfast sweep
+        // finding 10, 18 Nov 2026). No backup was made on this route, so
+        // there is nothing of this run's own to remove beyond the set.
+        purge_after_success(loaded, opts, &[], sink);
         crate::EXIT_SUCCESS
     } else {
         crate::EXIT_REPAIR_POSSIBLE
+    }
+}
+
+/// The cleanup a SUCCESSFUL repair owes, from whichever route reached it
+/// (the fold's `finish`, or `-O`'s rename-only arm): `-p` purges the set
+/// and, unless the host keeps them, this run's own backups. The backups'
+/// fate is `-p`'s on the command line, which never sets anything but
+/// `Reference`; a host may hold the two apart (see `cli::BackupPolicy`).
+/// One copy, so the two routes cannot drift apart again (finding 10).
+fn purge_after_success(
+    loaded: &Loaded,
+    opts: &Options,
+    created: &[std::path::PathBuf],
+    sink: &mut Sink,
+) {
+    match (opts.purge, opts.backups) {
+        (true, crate::cli::BackupPolicy::Keep) => verify::purge(loaded, &[], sink),
+        (true, _) => verify::purge(loaded, created, sink),
+        (false, crate::cli::BackupPolicy::Remove) => verify::purge_backups(loaded, created, sink),
+        (false, _) => {}
     }
 }
 
@@ -870,7 +1227,17 @@ fn rename_only(loaded: &Loaded, survey: &Survey, sink: &mut Sink) -> u8 {
 /// here, then hand the directory to the engine, which surveys it again.
 /// Correct, and slower by exactly the pass this module exists to stop
 /// paying.
-fn run_resurveying(loaded: &Loaded, opts: &Options, sink: &mut Sink) -> u8 {
+///
+/// The caller's `before_fold` is asked here too, as the surveyed route
+/// asks it (19 Nov 2026 sweeps F16 / N-PAR-04: a GUI Cancel was ignored
+/// on this route). The engine door below takes no `RepairControl`, so a
+/// cancel or pause raised during the fold itself is not seen here.
+fn run_resurveying(
+    loaded: &Loaded,
+    opts: &Options,
+    watch: &dyn RepairWatch,
+    sink: &mut Sink,
+) -> u8 {
     let survey = verify::survey(loaded, opts, sink);
     let mut stopped: Option<Stopped> = None;
     // No observer on this entry point, so nothing can deliver an
@@ -878,6 +1245,10 @@ fn run_resurveying(loaded: &Loaded, opts: &Options, sink: &mut Sink) -> u8 {
     let (action, backups, _) = announce(loaded, opts, &survey, sink, &mut stopped, false);
     if action == AfterSurvey::Stop {
         return stop_code(loaded, opts, stopped, Some(&survey), sink);
+    }
+    if !watch.before_fold(&survey) {
+        discard_backups(backups);
+        return stop_code(loaded, opts, Some(Stopped::Cancelled), Some(&survey), sink);
     }
     // The batch is consumed by the join; `-p` still needs to know what
     // it made, so the destinations are taken off it first.
@@ -889,13 +1260,26 @@ fn run_resurveying(loaded: &Loaded, opts: &Options, sink: &mut Sink) -> u8 {
     // of the first write with no handshake to arrange.
     report_backup_failures(&join_backups(backups), sink);
     let set_id = loaded.set.recovery_set_id;
-    let status = par2repair::repair_dir_set_with_donors_as(
+    // The CLI's declared door, not the daemon's `_with_donors_as`: that
+    // one let a neighbour set divert this repair to `.dup-` (M02) and
+    // resolved `.env` as `_env` (M01). See `repair_dir_set_declared_as`.
+    let status = par2repair::repair_dir_set_declared_named_as(
         &loaded.dir,
         &set_id,
+        loaded.par_files.first().map(std::path::PathBuf::as_path),
         &opts.files,
         par2repair::RetentionCaller::new(par2repair::CallerSite::ParfastResurvey),
     );
-    finish(loaded, opts, &survey, status, &created, &created_of, sink)
+    finish(
+        loaded,
+        opts,
+        &survey,
+        status,
+        &created,
+        &created_of,
+        false,
+        sink,
+    )
 }
 
 /// How many bytes the run may say it wrote, and whether to say anything
@@ -982,7 +1366,11 @@ fn adoption_lines(adopted: usize, rebuilt: usize, adopted_from: &[String]) -> Ve
     )];
     if !adopted_from.is_empty() {
         const SHOWN: usize = 5;
-        let mut from = adopted_from[..adopted_from.len().min(SHOWN)].join(", ");
+        let mut from = adopted_from[..adopted_from.len().min(SHOWN)]
+            .iter()
+            .map(|n| verify::shown(n))
+            .collect::<Vec<_>>()
+            .join(", ");
         if adopted_from.len() > SHOWN {
             from.push_str(&format!(" and {} more", adopted_from.len() - SHOWN));
         }
@@ -1003,6 +1391,13 @@ fn finish(
     created: &[std::path::PathBuf],
     // The member each of `created` copies, in the same order.
     created_of: &[String],
+    // The deferred tail already knew this was a shortfall and printed no
+    // positive verdict (`Outlook`). The reference goes straight from the
+    // damage census to "Repair is not possible." there, so the post-fold
+    // header is not ours to print either (conformance row
+    // `repair-hopeless`, which parfast sweep finding 06 opened onto this
+    // route).
+    verdict_held: bool,
     sink: &mut Sink,
 ) -> u8 {
     // Every copy of an original this run did not touch goes now, before
@@ -1049,13 +1444,17 @@ fn finish(
         let damaged: Vec<(String, u64)> = survey
             .targets
             .iter()
-            .filter(|(_, t)| !matches!(t, Target::Found))
-            .filter_map(|(n, _)| {
+            .enumerate()
+            .filter(|(_, (_, t))| !matches!(t, Target::Found))
+            .filter_map(|(slot, (n, _))| {
+                // By slot first, as the re-verify below reads them: two
+                // members may share a name and not a length.
                 loaded
                     .set
                     .files
-                    .iter()
-                    .find(|f| &f.name == n)
+                    .get(slot)
+                    .filter(|f| &f.name == n)
+                    .or_else(|| loaded.set.files.iter().find(|f| &f.name == n))
                     .map(|f| (n.clone(), f.length))
             })
             .collect();
@@ -1079,18 +1478,45 @@ fn finish(
             }
         }
     }
-    sink.line(Level::Terse, "");
-    sink.line(Level::Terse, "");
-    sink.line(Level::Terse, "Verifying repaired files:");
-    sink.line(Level::Terse, "");
+    let bare_refusal = verdict_held && matches!(status, Ok(RepairStatus::Unrepairable { .. }));
+    if !bare_refusal {
+        sink.line(Level::Terse, "");
+        sink.line(Level::Terse, "");
+        sink.line(Level::Terse, "Verifying repaired files:");
+        sink.line(Level::Terse, "");
+    }
     match status {
         Ok(RepairStatus::NoDamage) | Ok(RepairStatus::Repaired(_)) => {
             // What the ENGINE already proved, so the re-verify below can
             // stop re-deriving it. See [`engine_proved`].
-            let proved = match &status {
+            // A member that shares its file with another member here is
+            // never proved BY NAME, on either arm: the engine diverted it
+            // to `.dup-` and its answer is about that path (sweep 20 Nov
+            // 2026, `par2-4`; [`verify::Loaded::colliding_members`]).
+            let colliding = loaded.colliding_members();
+            if let Ok(RepairStatus::Repaired(report)) = &status {
+                for line in diverted_lines(loaded, report, &colliding) {
+                    sink.err(&line);
+                }
+            }
+            let mut proved = match &status {
                 Ok(RepairStatus::Repaired(report)) => engine_proved(survey, report),
+                // `NoDamage` IS the engine's proof: it answers that only
+                // once each member's whole-file MD5 matched its FileDesc
+                // (M4-69's shortfall arbitration). Re-deriving it through
+                // `verify_one`, whose block pass stops on the same bad
+                // IFSC entry that made the survey say damaged, turned an
+                // intact file into "Repair Failed." and exit 5 (19 Nov
+                // 2026 sweep F20).
+                Ok(RepairStatus::NoDamage) => survey
+                    .targets
+                    .iter()
+                    .filter(|(_, t)| !matches!(t, Target::Found))
+                    .map(|(n, _)| n.clone())
+                    .collect(),
                 _ => std::collections::HashSet::new(),
             };
+            proved.retain(|n| !colliding.contains(n));
             // The reference re-verifies and prints a Target line per
             // member a second time. The harness gathers the whole
             // `Target:` family at its first position, so these join the
@@ -1101,14 +1527,18 @@ fn finish(
             // `Target:` line under a file that was never damaged, and the
             // captured `repair-damaged` row carries exactly three: the
             // damaged member before and after, and the clean one once.
-            let repaired: Vec<String> = survey
+            // Each with its SLOT, so a name two members share is
+            // re-verified against each member's own descriptor (see
+            // [`verify::verify_one`]).
+            let repaired: Vec<(usize, String)> = survey
                 .targets
                 .iter()
-                .filter(|(_, t)| !matches!(t, Target::Found))
-                .map(|(n, _)| n.clone())
+                .enumerate()
+                .filter(|(_, (_, t))| !matches!(t, Target::Found))
+                .map(|(slot, (n, _))| (slot, n.clone()))
                 .collect();
             let mut all_found = true;
-            for name in &repaired {
+            for (slot, name) in &repaired {
                 if proved.contains(name) {
                     // The engine wrote this member and proved it by its
                     // whole-file FileDesc MD5 before reporting it. Reading
@@ -1116,9 +1546,11 @@ fn finish(
                     // the THIRD whole-set pass over the payload, and it was
                     // 1.510 s of the 1,500-block leg's 2.810 s. The lines
                     // are the ones `verify_one` would have printed.
+                    let name = verify::shown(name);
                     sink.line(Level::Normal, &format!("Opening: \"{name}\""));
                     sink.line(Level::Terse, &format!("Target: \"{name}\" - found."));
-                } else if let Target::Found = verify::verify_one(loaded, opts, name, sink) {
+                } else if let Target::Found = verify::verify_one(loaded, opts, *slot, name, sink) {
+                    let name = verify::shown(name);
                     sink.line(Level::Terse, &format!("Target: \"{name}\" - found."));
                 } else {
                     all_found = false;
@@ -1142,17 +1574,7 @@ fn finish(
                 return crate::EXIT_REPAIR_FAILED;
             }
             sink.line(Level::Terse, "Repair complete.");
-            // The backups' fate is `-p`'s on the command line, which
-            // never sets anything but `Reference`; a host may hold the
-            // two apart (see `cli::BackupPolicy`).
-            match (opts.purge, opts.backups) {
-                (true, crate::cli::BackupPolicy::Keep) => verify::purge(loaded, &[], sink),
-                (true, _) => verify::purge(loaded, created, sink),
-                (false, crate::cli::BackupPolicy::Remove) => {
-                    verify::purge_backups(loaded, created, sink)
-                }
-                (false, _) => {}
-            }
+            purge_after_success(loaded, opts, created, sink);
             crate::EXIT_SUCCESS
         }
         Ok(RepairStatus::Unrepairable { needed, have, .. }) => {
@@ -1250,6 +1672,31 @@ fn failure_reason(e: &par2repair::RepairError) -> String {
         }
         other => other.to_string(),
     }
+}
+
+/// One line per colliding member ([`verify::Loaded::colliding_members`])
+/// the engine landed somewhere OTHER than at its name, saying where, so
+/// the rebuilt bytes a `Repair Failed.` leaves behind can be found. Only
+/// names the set declares once, for [`engine_proved`]'s reason.
+fn diverted_lines(
+    loaded: &Loaded,
+    report: &par2repair::RepairReport,
+    colliding: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    report
+        .per_file
+        .iter()
+        .filter(|f| colliding.contains(&f.name))
+        .filter(|f| report.files_patched.iter().filter(|n| **n == f.name).count() == 1)
+        .filter(|f| verify::path_key(&f.path) != verify::path_key(&loaded.data_path(&f.name)))
+        .map(|f| {
+            format!(
+                "\"{}\" was rebuilt as \"{}\": another member of the set is the same file on this volume.",
+                verify::shown(&f.name),
+                f.path.display()
+            )
+        })
+        .collect()
 }
 
 /// Members the engine has ALREADY proved, by the same whole-file
@@ -1446,17 +1893,7 @@ fn back_up_damaged(loaded: &verify::Loaded, survey: &verify::Survey) -> BackupBa
                     let Some((src, dst, mut out)) = next else {
                         return;
                     };
-                    // INTO THE CLAIMED HANDLE, never by path: the path
-                    // could have been swapped since the claim, the handle
-                    // cannot. `io::copy` between two files is the
-                    // kernel's copy on linux (`copy_file_range`).
-                    // The source's permissions follow, as `fs::copy`'s did.
-                    let copied = std::fs::File::open(&src).and_then(|mut input| {
-                        let n = std::io::copy(&mut input, &mut out)?;
-                        out.set_permissions(input.metadata()?.permissions())?;
-                        Ok(n)
-                    });
-                    if let Err(e) = copied {
+                    if let Err(e) = fill_backup(&src, &dst, &mut out) {
                         failed.lock().unwrap_or_else(|p| p.into_inner()).push((
                             src,
                             dst,
@@ -1491,8 +1928,10 @@ fn back_up_damaged(loaded: &verify::Loaded, survey: &verify::Survey) -> BackupBa
 /// whose member is absent from `files_patched` - a shortfall still
 /// publishes members it could finish without parity, and those
 /// originals were replaced, so their copies stay. Any other outcome,
-/// errors included, keeps everything: whether an `Err` wrote first is
-/// not something the status says.
+/// errors included, keeps everything here: whether an `Err` wrote first
+/// is not something the status says. The surveying route knows it from
+/// another source, the `before_write` handshake, and drops a pre-write
+/// failure's copies before this runs (see `run_watched`).
 fn untouched_backups(
     status: &Result<RepairStatus, par2repair::RepairError>,
     created: &[std::path::PathBuf],
@@ -1510,6 +1949,38 @@ fn untouched_backups(
         })
         .map(|(dst, _)| dst.clone())
         .collect()
+}
+
+/// Copy `src` into the claimed backup slot `dst` through its handle, and
+/// on ANY failure remove `dst` again: a backup is whole or absent. A copy
+/// that died part-way (a full disk; a FAT volume, where macOS has no
+/// clone to take) left a short `name.1` beside the warning that no backup
+/// was kept, looking like one, and on `created` for `-p` to delete as if
+/// it were (Mythos sweep M35, `B-F13`). The slot was claimed exclusively
+/// by this run, so the path is ours to remove.
+///
+/// INTO THE CLAIMED HANDLE, never by path: the path could have been
+/// swapped since the claim, the handle cannot. `io::copy` between two
+/// files is the kernel's copy on linux (`copy_file_range`). The source's
+/// permissions follow, as `fs::copy`'s did.
+fn fill_backup(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+    out: &mut std::fs::File,
+) -> std::io::Result<u64> {
+    let copied = std::fs::File::open(src).and_then(|mut input| {
+        // Amortize Windows backup I/O over a 1 MiB buffer on the claimed handle.
+        #[cfg(windows)]
+        let n = nzbkit::disk::copy_file_streaming(&mut input, out)?;
+        #[cfg(not(windows))]
+        let n = std::io::copy(&mut input, out)?;
+        out.set_permissions(input.metadata()?.permissions())?;
+        Ok(n)
+    });
+    if copied.is_err() {
+        let _ = std::fs::remove_file(dst);
+    }
+    copied
 }
 
 /// Wait for a batch whose repair will not run, and remove every copy it
@@ -1578,8 +2049,30 @@ struct StagedClone {
 #[cfg(target_os = "macos")]
 impl Drop for StagedClone {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.file);
+        // A clone of an IMMUTABLE member (`chflags uchg`) is immutable
+        // too, `clonefile` copying the flags, so a plain unlink failed and
+        // the run left `.parfast-backup.<pid>.<n>/clone` behind - on a
+        // refused or failed run as well as a cancelled one - which `rm`
+        // cannot remove either (Mythos sweep M37). `stage_clone` clears
+        // the flags as it clones; this is the belt for a clone it could
+        // not clear.
+        if std::fs::remove_file(&self.file).is_err() {
+            clear_file_flags(&self.file);
+            let _ = std::fs::remove_file(&self.file);
+        }
         let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+/// Clear every BSD file flag on `path` (`uchg`, `uappnd` and the rest
+/// this process may clear), so this run's own staging copy can be linked
+/// as a backup a user can delete, and removed. Best effort.
+#[cfg(target_os = "macos")]
+fn clear_file_flags(path: &std::path::Path) {
+    use std::os::unix::ffi::OsStrExt;
+    if let Ok(p) = std::ffi::CString::new(path.as_os_str().as_bytes()) {
+        // SAFETY: `p` is a NUL-terminated string that lives for the call.
+        unsafe { libc::chflags(p.as_ptr(), 0) };
     }
 }
 
@@ -1606,7 +2099,14 @@ fn stage_clone(src: &std::path::Path) -> Option<StagedClone> {
     let d = std::ffi::CString::new(staged.file.as_os_str().as_bytes()).ok()?;
     // SAFETY: both pointers are NUL-terminated strings that live for
     // the whole call; `clonefile` reads them and nothing else.
-    (unsafe { libc::clonefile(s.as_ptr(), d.as_ptr(), 0) } == 0).then_some(staged)
+    if unsafe { libc::clonefile(s.as_ptr(), d.as_ptr(), 0) } != 0 {
+        return None;
+    }
+    // The clone carries the member's flags: an immutable member's clone
+    // could be neither linked into its slot as a deletable backup nor
+    // removed (M37). Ours, so cleared here.
+    clear_file_flags(&staged.file);
+    Some(staged)
 }
 
 /// Copy lanes and only their newly selected destinations. Existing numbered
@@ -1740,7 +2240,7 @@ fn report_backup_failures(failed: &[BackupFailure], sink: &mut Sink) {
         };
         sink.err(&format!(
             "Could not keep a backup of the damaged \"{}\" as \"{}\": {err}. \
-             Repairing in place anyway, so the damaged original will not be recoverable.",
+             Repairing without one, so the damaged original will not be recoverable.",
             name(src),
             name(dst),
         ));
@@ -1750,21 +2250,7 @@ fn report_backup_failures(failed: &[BackupFailure], sink: &mut Sink) {
 /// The `-v` lines between "Repair is required." and "Repair is
 /// possible.".
 fn print_plan(survey: &verify::Survey, sink: &mut Sink) {
-    if !sink.shows(Level::Normal) {
-        return;
-    }
-    let owed = survey.owed();
-    sink.line(
-        Level::Normal,
-        &format!(
-            "You have an excess of {} recovery blocks.",
-            survey.recovery_blocks.saturating_sub(owed)
-        ),
-    );
-    sink.line(
-        Level::Normal,
-        &format!("{owed} recovery blocks will be used to repair."),
-    );
+    verify::print_repairable_detail(survey, sink);
 }
 
 /// The `-v` solve trace.
@@ -1949,12 +2435,167 @@ mod tests {
         assert!(super::join_backups(batch).is_empty());
     }
 
+    /// Sweep 20 Nov 2026 `par2-4`: a set over `File.bin` and `file.bin`
+    /// on a case-insensitive volume. The engine rebuilt `file.bin` at
+    /// `file.bin.dup-...` and reports it patched BY NAME; the file at its
+    /// name is still `File.bin`'s bytes. `finish` must re-verify it at its
+    /// name, fail the run, say where the rebuild went, and never purge -
+    /// it printed found / "Repair complete." / exit 0 and let `-p` delete
+    /// the recovery set.
+    #[test]
+    fn a_member_the_engine_diverted_to_dup_is_not_proved_by_name() {
+        let dir = std::env::temp_dir().join(format!("parfast-case-dup.{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        std::fs::write(dir.join("File.bin"), b"AAAA").unwrap();
+        let f = |name: &str| nzbkit::par2::Par2File {
+            file_id: [1; 16],
+            name: name.to_string(),
+            length: 4,
+            md5: [0; 16],
+            md5_16k: [0; 16],
+            blocks: Vec::new(),
+        };
+        let index = dir.join("set.par2");
+        std::fs::write(&index, b"index").unwrap();
+        let loaded = crate::verify::Loaded {
+            set: nzbkit::par2::Par2Set {
+                recovery_set_id: [7; 16],
+                block_size: 4,
+                files: vec![f("File.bin"), f("file.bin")],
+                undescribed: Vec::new(),
+                nonrecovery: Vec::new(),
+                recovery_blocks_seen: 1,
+                comment: None,
+            },
+            dir: dir.clone(),
+            data_dir: dir.clone(),
+            par_files: vec![index.clone()],
+            deferred: Vec::new(),
+            recovery_validated: Some(1),
+        };
+        let survey = crate::verify::Survey {
+            targets: vec![
+                ("File.bin".to_string(), crate::verify::Target::Found),
+                ("file.bin".to_string(), crate::verify::Target::Missing),
+            ],
+            total_blocks: 2,
+            available_blocks: 1,
+            recovery_blocks: 1,
+        };
+        let dup = dir.join("file.bin.dup-010101010101");
+        let mut rep = report(&["file.bin"]);
+        rep.per_file = vec![nzbkit::par2repair::FileRepair {
+            name: "file.bin".to_string(),
+            blocks_rebuilt: 1,
+            blocks_adopted: 0,
+            path: dup.clone(),
+        }];
+        let opts = crate::cli::Options {
+            purge: true,
+            ..Default::default()
+        };
+        let mut sink = crate::out::Sink::buffered();
+        let code = super::finish(
+            &loaded,
+            &opts,
+            &survey,
+            Ok(RepairStatus::Repaired(rep)),
+            &[],
+            &[],
+            false,
+            &mut sink,
+        );
+        let (out, err) = sink.take();
+        let purged = !index.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(code, crate::EXIT_REPAIR_FAILED, "{out}{err}");
+        assert!(!out.contains("Repair complete."), "{out}{err}");
+        assert!(!purged, "the recovery set was purged:\n{out}{err}");
+        assert!(err.contains(&dup.display().to_string()), "{out}{err}");
+    }
+
+    /// Item 23 of the 30 Nov 2026 sweep, the residue `par2-4` left: two
+    /// members declaring the SAME name, not two spellings of one. The
+    /// file at that name is the first member's bytes, so the second can
+    /// only be wrong there - but the re-verify looked members up by
+    /// name, checked the first descriptor twice, printed found twice,
+    /// "Repair complete." and exit 0, and `-p` purged the recovery set.
+    #[test]
+    fn two_members_sharing_one_name_are_re_verified_each_against_its_own() {
+        use nzbkit::md5fast::{Digest, Md5};
+        let dir = std::env::temp_dir().join(format!("parfast-same-name.{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        std::fs::write(dir.join("a.bin"), b"AAAA").unwrap();
+        let f = |id: u8, body: &[u8]| nzbkit::par2::Par2File {
+            file_id: [id; 16],
+            name: "a.bin".to_string(),
+            length: 4,
+            md5: Md5::digest(body).into(),
+            md5_16k: Md5::digest(body).into(),
+            blocks: Vec::new(),
+        };
+        let index = dir.join("set.par2");
+        std::fs::write(&index, b"index").unwrap();
+        let loaded = crate::verify::Loaded {
+            set: nzbkit::par2::Par2Set {
+                recovery_set_id: [7; 16],
+                block_size: 4,
+                files: vec![f(1, b"AAAA"), f(2, b"BBBB")],
+                undescribed: Vec::new(),
+                nonrecovery: Vec::new(),
+                recovery_blocks_seen: 2,
+                comment: None,
+            },
+            dir: dir.clone(),
+            data_dir: dir.clone(),
+            par_files: vec![index.clone()],
+            deferred: Vec::new(),
+            recovery_validated: Some(2),
+        };
+        let damaged = || crate::verify::Target::Damaged { have: 0, total: 1 };
+        let survey = crate::verify::Survey {
+            targets: vec![
+                ("a.bin".to_string(), damaged()),
+                ("a.bin".to_string(), damaged()),
+            ],
+            total_blocks: 2,
+            available_blocks: 0,
+            recovery_blocks: 2,
+        };
+        let opts = crate::cli::Options {
+            purge: true,
+            ..Default::default()
+        };
+        let mut sink = crate::out::Sink::buffered();
+        let code = super::finish(
+            &loaded,
+            &opts,
+            &survey,
+            Ok(RepairStatus::Repaired(report(&["a.bin", "a.bin"]))),
+            &[],
+            &[],
+            false,
+            &mut sink,
+        );
+        let (out, err) = sink.take();
+        let purged = !index.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(code, crate::EXIT_REPAIR_FAILED, "{out}{err}");
+        assert!(!out.contains("Repair complete."), "{out}{err}");
+        assert!(!purged, "the recovery set was purged:\n{out}{err}");
+    }
+
     /// A1 on the RE-SURVEYING route: the load's set declares a member
     /// nothing describes, so the survey has nothing to call damaged. The
-    /// route must stop on the repair's sentence and exit 5, never reach
-    /// "All files are correct" (and a `-p` purge) or the engine.
+    /// route must stop on the repair's sentence and exit 6 (the
+    /// reference's code, M34), never reach "All files are correct" (and a
+    /// `-p` purge) or the engine.
     #[test]
-    fn the_resurveying_route_refuses_an_undescribed_member_with_exit_5() {
+    fn the_resurveying_route_refuses_an_undescribed_member_with_exit_6() {
         let dir = std::env::temp_dir().join(format!("parfast-resurvey-a1.{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let loaded = crate::verify::Loaded {
@@ -1978,16 +2619,66 @@ mod tests {
             ..Default::default()
         };
         let mut sink = crate::out::Sink::buffered();
-        let code = super::run_resurveying(&loaded, &opts, &mut sink);
+        let code = super::run_resurveying(&loaded, &opts, &(), &mut sink);
         let (out, err) = sink.take();
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(code, crate::EXIT_REPAIR_FAILED, "{out}{err}");
+        assert_eq!(code, crate::EXIT_FILE_IO_ERROR, "{out}{err}");
         assert!(
             err.contains("No details available for recoverable file number 1."),
             "{out}{err}"
         );
         assert!(!out.contains("All files are correct"), "{out}{err}");
         assert!(!out.contains("Purge par files."), "{out}{err}");
+    }
+
+    /// M37: staging the backup of an IMMUTABLE member leaves no
+    /// `.parfast-backup.*` directory behind and no immutable copy. macOS
+    /// only, which is the only platform that stages through a clone.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn staging_an_immutable_members_clone_leaves_nothing_behind() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!("parfast-m37-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("locked.bin");
+        std::fs::write(&src, b"locked member").unwrap();
+        let c = std::ffi::CString::new(src.as_os_str().as_bytes()).unwrap();
+        // SAFETY: NUL-terminated, live for the call. UF_IMMUTABLE = 0x2.
+        assert_eq!(unsafe { libc::chflags(c.as_ptr(), 0x2) }, 0);
+        let staged = super::stage_clone(&src);
+        if let Some(st) = &staged {
+            let meta = std::fs::symlink_metadata(&st.file).unwrap();
+            use std::os::macos::fs::MetadataExt;
+            assert_eq!(meta.st_flags() & 0x2, 0, "the staged clone is immutable");
+        }
+        drop(staged);
+        let left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        super::clear_file_flags(&src);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(left, ["locked.bin"], "staging left {left:?}");
+    }
+
+    /// M35 (`B-F13`): a backup copy that fails leaves no `.n` behind. The
+    /// failure here is a source that cannot be opened after the slot was
+    /// claimed, which is the same arm a mid-copy ENOSPC takes.
+    #[test]
+    fn a_failed_backup_copy_leaves_no_partial_file() {
+        let dir = std::env::temp_dir().join(format!("parfast-m35-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dst = dir.join("gone.bin.1");
+        let _ = std::fs::remove_file(&dst);
+        let Ok(Some(Some(mut out))) = super::claim_slot(None, &dst) else {
+            panic!("the slot claims");
+        };
+        let r = super::fill_backup(&dir.join("gone.bin"), &dst, &mut out);
+        assert!(r.is_err());
+        assert!(!dst.exists(), "a failed copy left {dst:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A11: one directory under two spellings is one directory, and two

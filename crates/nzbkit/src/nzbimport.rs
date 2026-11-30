@@ -216,8 +216,13 @@ pub fn nzb_identity(xml: &[u8]) -> Result<NzbIdentity, crate::nzb::NzbError> {
     let mut lead_ids: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<String> = Default::default();
     let mut segments = 0usize;
-    let mut stems: std::collections::HashMap<String, usize> = Default::default();
-    for f in &nzb.files {
+    // stem -> (count, index of the first file that named it). The index
+    // breaks a tie toward the earliest file, so the pick is a function of
+    // the document: max_by_key over a bare HashMap returned whichever
+    // tied stem the per-map random seed iterated last (20 Nov 2026 sweep
+    // wire-parsers-4).
+    let mut stems: std::collections::HashMap<String, (usize, usize)> = Default::default();
+    for (fi, f) in nzb.files.iter().enumerate() {
         segments += f.segments.len() + f.dropped_segments;
         for (i, s) in f.segments.iter().enumerate() {
             // Stored form is bracketed (OVER keeps the brackets); the
@@ -233,13 +238,13 @@ pub fn nzb_identity(xml: &[u8]) -> Result<NzbIdentity, crate::nzb::NzbError> {
         if let Some(name) = f.filename_hint() {
             let stem = crate::names::release_stem(name);
             if !stem.is_empty() {
-                *stems.entry(stem).or_default() += 1;
+                stems.entry(stem).or_insert((0, fi)).0 += 1;
             }
         }
     }
     let inner_stem = stems
         .into_iter()
-        .max_by_key(|(_, n)| *n)
+        .max_by_key(|(_, (n, first))| (*n, std::cmp::Reverse(*first)))
         .map(|(stem, _)| stem);
     let meta_title = nzb
         .meta
@@ -348,6 +353,48 @@ mod tests {
         assert_eq!(id.segments, 3);
         assert_eq!(id.msgids, vec!["<a@x>", "<b@x>", "<c@x>"]);
         assert_eq!(id.inner_stem.as_deref(), Some("Show.S01E01.1080p-GRP"));
+    }
+
+    /// A tie at the top count is resolved by the DOCUMENT, never by
+    /// HashMap iteration order, which std seeds afresh per map - so the
+    /// same NZB bytes must answer the same stem on every call (20 Nov
+    /// 2026 sweep wire-parsers-4). Eight stems, one file each, and many
+    /// calls: a seeded-order pick lands on the first-seen stem only 1 in
+    /// 8 times per call.
+    #[test]
+    fn identity_stem_tie_is_resolved_by_document_order() {
+        let names: Vec<String> = (0..8)
+            .map(|i| format!("&quot;Stem{i}.2026.1080p-GRP.part1.rar&quot; yEnc (1/1)"))
+            .collect();
+        let ids: Vec<String> = (0..8).map(|i| format!("m{i}@x")).collect();
+        let files: Vec<(&str, Vec<&str>)> = names
+            .iter()
+            .zip(&ids)
+            .map(|(n, id)| (n.as_str(), vec![id.as_str()]))
+            .collect();
+        let refs: Vec<(&str, &[&str])> = files.iter().map(|(n, v)| (*n, v.as_slice())).collect();
+        let xml = nzb_xml(&refs);
+        for _ in 0..64 {
+            let id = nzb_identity(&xml).unwrap();
+            assert_eq!(id.inner_stem.as_deref(), Some("Stem0.2026.1080p-GRP"));
+        }
+        // A strictly higher count still wins wherever it sits.
+        let xml = nzb_xml(&[
+            (
+                r#"&quot;Lone.2026-GRP.part1.rar&quot; yEnc (1/1)"#,
+                &["l@x"],
+            ),
+            (
+                r#"&quot;Pair.2026-GRP.part1.rar&quot; yEnc (1/1)"#,
+                &["p1@x"],
+            ),
+            (
+                r#"&quot;Pair.2026-GRP.part2.rar&quot; yEnc (1/1)"#,
+                &["p2@x"],
+            ),
+        ]);
+        let id = nzb_identity(&xml).unwrap();
+        assert_eq!(id.inner_stem.as_deref(), Some("Pair.2026-GRP"));
     }
 
     #[test]

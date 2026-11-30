@@ -3076,6 +3076,52 @@ fn an_outer_release_failure_restores_autocommit_and_allows_a_clean_retry() {
     teardown(&dir, ix);
 }
 
+/// The REPLAY lane's outermost RELEASE is a COMMIT too, and it used to
+/// be a bare `execute_batch(..)?`: a failed one left the savepoint live
+/// and the daemon's long-lived writer inside a transaction nothing would
+/// ever commit (bug sweep 18 Nov 2026, B055). A deferred foreign-key
+/// violation fails that RELEASE deterministically, and unlike a
+/// commit-hook refusal it does NOT roll the transaction back itself,
+/// which is the stranded state a full disk produces.
+#[test]
+fn a_failed_replay_commit_restores_autocommit_and_allows_a_clean_retry() {
+    let (dir, mut ix) = open("replay-release-failure");
+    let xml = nzb_xml(&[(
+        r#"&quot;payload.mkv&quot; yEnc (1/3)"#,
+        &["strand1@x", "strand2@x", "strand3@x"],
+    )]);
+    ix.nzb_seed_store_xml(spec("licensed", "guid-strand", REAL_NAME), &xml, 10)
+        .unwrap();
+    ix.db
+        .execute_batch(
+            "PRAGMA foreign_keys=ON;
+             CREATE TEMP TABLE fk_p(id INTEGER PRIMARY KEY);
+             CREATE TEMP TABLE fk_c(pid INTEGER REFERENCES fk_p(id)
+                                   DEFERRABLE INITIALLY DEFERRED);
+             CREATE TEMP TRIGGER fk_t AFTER UPDATE ON main.nzb_seed_sets
+             BEGIN INSERT INTO fk_c VALUES(999); END;",
+        )
+        .unwrap();
+    assert!(ix.nzb_seed_reconcile(20, 10).is_err());
+    assert!(
+        ix.db.is_autocommit(),
+        "a failed replay RELEASE left a live transaction"
+    );
+    ix.db.execute_batch("DROP TRIGGER fk_t").unwrap();
+    ix.nzb_seed_reconcile(30, 10).unwrap();
+    assert!(ix.db.is_autocommit());
+    // Visible to another connection, so it really committed.
+    let other = rusqlite::Connection::open(dir.join("index.db")).unwrap();
+    let last: i64 = other
+        .query_row("SELECT MAX(last_reconciled) FROM nzb_seed_sets", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(last, 30);
+    drop(other);
+    teardown(&dir, ix);
+}
+
 #[test]
 fn legacy_seed_rows_backfill_the_exact_usage_ledger_after_reopen() {
     let (dir, mut ix) = open("capacity-backfill");
@@ -4191,5 +4237,66 @@ fn a_failed_schema_release_does_not_strand_the_writer_in_a_transaction() {
     // The stranded-transaction consequence: the next writer would fail with
     // "cannot start a transaction within a transaction".
     ix.db.unchecked_transaction().unwrap().rollback().unwrap();
+    teardown(&dir, ix);
+}
+
+/// Gemini4 AIU-11 (schema-repair half). The prototype-DB repair
+/// withdrew every external-NZB name with a bare
+/// `UPDATE releases SET pre_title='',pre_source=''`, leaving kind,
+/// title_key and junk describing the name the row no longer carried -
+/// and `revoke_pre_name` skips a row whose `pre_title` is already empty,
+/// so nothing put them right afterwards. The repair now revokes through
+/// it, re-deriving every column from the stem.
+///
+/// NEGATIVE CONTROL, run: put the bare UPDATE back and the title_key
+/// stays the external name's.
+#[test]
+fn the_schema_repair_rederives_what_a_withdrawn_name_set() {
+    let (dir, mut ix) = open("schema-repair-rederive");
+    ix.ensure_nzb_seed_schema().unwrap();
+    ix.ingest(
+        "alt.binaries.misc",
+        &[entry(
+            r#""p5cbKvaDJ1Y0PW6DvKCIfztzZ.part01.rar" yEnc (1/1)"#,
+            "poster@x",
+            "o1",
+            4 << 30,
+        )],
+        1000,
+    )
+    .unwrap();
+    let rid: i64 = ix
+        .db
+        .query_row("SELECT id FROM releases", [], |r| r.get(0))
+        .unwrap();
+    let before: String = ix
+        .db
+        .query_row("SELECT title_key FROM releases WHERE id=?1", [rid], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    // As an external-NZB proven name leaves the row.
+    ix.db
+        .execute(
+            "UPDATE releases SET pre_title=?2,
+                    pre_source='proven:msgid-set:external-nzb:src',
+                    kind='tv', title_key='t:realshow', junk=0
+              WHERE id=?1",
+            rusqlite::params![rid, REAL_NAME],
+        )
+        .unwrap();
+    // A prototype DB: tables present, cleanup objects missing.
+    Index::drop_nzb_seed_file_cleanup_triggers_on(&ix.db).unwrap();
+    ix.ensure_nzb_seed_schema().unwrap();
+    let (pre, key): (String, String) = ix
+        .db
+        .query_row(
+            "SELECT pre_title, title_key FROM releases WHERE id=?1",
+            [rid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(pre, "", "the external name was not withdrawn");
+    assert_eq!(key, before, "the withdrawn name's title_key survived");
     teardown(&dir, ix);
 }

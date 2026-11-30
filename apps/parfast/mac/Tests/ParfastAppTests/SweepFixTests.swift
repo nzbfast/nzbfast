@@ -429,6 +429,12 @@ final class SpyCore: CoreClient {
     var failSettingsGet = false
     /// When set, every snapshot carries this title, as a core that sends one.
     var coreTitle: String?
+    /// When set, every queue snapshot reports this post-queue action as due,
+    /// until a clear that succeeds.
+    var duePostAction: PostAction?
+    /// A post-action clear that throws, leaving the action due.
+    var failClearPostAction = false
+    private(set) var clearPostActionCalls = 0
 
     private func strip(_ job: JobSnapshot) -> JobSnapshot {
         var job = job
@@ -444,6 +450,10 @@ final class SpyCore: CoreClient {
         if failSnapshots { throw ClientError.badSpec("no answer") }
         var q = try inner.queueSnapshot()
         q.jobs = q.jobs.map(strip)
+        if let duePostAction {
+            q.post_action = duePostAction
+            q.post_action_due = true
+        }
         return q
     }
     func cancel(job id: Int64) throws { try inner.cancel(job: id) }
@@ -452,7 +462,12 @@ final class SpyCore: CoreClient {
     func remove(job id: Int64) throws { try inner.remove(job: id) }
     func runNext(job id: Int64) throws { try inner.runNext(job: id) }
     func setLowPriority(job id: Int64, _ on: Bool) throws { try inner.setLowPriority(job: id, on) }
-    func clearQueuePostAction() throws { try inner.clearQueuePostAction() }
+    func clearQueuePostAction() throws {
+        clearPostActionCalls += 1
+        if failClearPostAction { throw ClientError.badSpec("clear refused") }
+        duePostAction = nil
+        try inner.clearQueuePostAction()
+    }
     func setQueuePaused(_ paused: Bool) throws { try inner.setQueuePaused(paused) }
     func setQueueConcurrency(_ n: UInt32) throws { try inner.setQueueConcurrency(n) }
     func setQueuePostAction(_ action: PostAction) throws { try inner.setQueuePostAction(action) }
@@ -466,6 +481,7 @@ final class SpyCore: CoreClient {
         settingsWrites += 1
         try inner.settingsSet(settings)
     }
+    func settingsDefaults() throws -> CoreSettings { try inner.settingsDefaults() }
     func clearDigestCache() throws -> Int { try inner.clearDigestCache() }
     func lastError() -> CoreError? { inner.lastError() }
 }

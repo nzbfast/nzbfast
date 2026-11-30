@@ -605,12 +605,7 @@ pub async fn get_with_progress(job: JobSpec<'_>) -> Result<()> {
     // TODO 358 item 12: the group a session selects if a server answers
     // a BODY with `412 no newsgroup selected` - the job's first, in
     // document order. Never sent otherwise (see `PoolConfig::group`).
-    let first_group: Option<Arc<str>> = nzb
-        .files
-        .iter()
-        .flat_map(|f| f.groups.first())
-        .next()
-        .map(|g| Arc::from(g.as_str()));
+    let first_group: Option<Arc<str>> = nzb.first_group().map(Arc::from);
     for (_, c) in &mut servers {
         c.loss_doubt = Some(extractor.loss_doubt());
         c.group = first_group.clone();
@@ -711,6 +706,7 @@ pub async fn get_with_progress(job: JobSpec<'_>) -> Result<()> {
         &fetch_done,
         &counters.decoded_bytes,
         &slot_file,
+        &extractor,
     );
     // The network fetch itself - sharded across I/O runtimes when the
     // fleet is big enough (D1), single-runtime otherwise: see run_fetch.

@@ -346,3 +346,76 @@ fn pending_census_if_opens_in_any_state_but_only_for_wanted_articles() {
     sh.draining.store(true, Ordering::Release);
     assert!(ctl.pending_census_if(&|_| true).is_none());
 }
+
+/// B002 (18 Nov 2026 sweep): a retention seed is not a refusal. Every
+/// article older than a retention-limited server's window is BORN with
+/// that server's `tried_430` bit, so the census read a fresh, never-asked
+/// download as a pure refusal tail - which on a SAB-imported block
+/// account opened the give-up's demand arm (every recovery volume
+/// fetched for an undamaged job) and, near the tail, its claim arm
+/// (healthy payload made terminal and rebuilt by repair). Controls: a
+/// real 430 on top of the seed still makes a walker, and the same
+/// article with no retention window and a real 430 still does too.
+#[test]
+fn a_retention_seed_never_makes_a_census_walker() {
+    let mut limited = server("old");
+    limited.retention_days = 10;
+    let servers = [
+        (limited, PoolConfig::default()),
+        (server("new"), PoolConfig::default()),
+    ];
+    let aged = |ids: &[&str]| {
+        fresh(ids)
+            .into_iter()
+            .map(|mut r| {
+                r.age_days = 100;
+                r
+            })
+            .collect::<Vec<_>>()
+    };
+    let ctl = QueueControl::default();
+    let (sh, _) = Shared::new(aged(&["<a@x>", "<b@x>"]), &servers);
+    ctl.attach(&sh);
+    assert_eq!(
+        sh.queue.try_lock().expect("test owns the queue")[0].tried_430,
+        0b01,
+        "the shape this pins: the seed sits in tried_430"
+    );
+    assert_eq!(
+        ctl.verdict_walkers(),
+        None,
+        "untried seeded payload is a download"
+    );
+    // One seeded article on the wire at the unlimited server.
+    {
+        let mut q = sh.queue.try_lock().expect("test owns the queue");
+        let w = q.pop_front().expect("queued");
+        sh.register_inflight(&w, 1);
+    }
+    assert_eq!(
+        ctl.verdict_walkers(),
+        None,
+        "a seeded article being served is clean"
+    );
+    // Control 1: a REAL refusal from the unlimited server on top of the
+    // seed (queued and in flight) is evidence, and the census opens.
+    {
+        let mut q = sh.queue.try_lock().expect("test owns the queue");
+        q[0].tried_430 |= 0b10;
+    }
+    sh.inflight
+        .lock_ok()
+        .values_mut()
+        .for_each(|e| e.tried_430 |= 0b10);
+    assert_eq!(ctl.verdict_walkers().map(|w| w.len()), Some(2));
+    // Control 2: no window at all, a real 430 from server 0 - a walker.
+    let ctl = QueueControl::default();
+    let plain = [
+        (server("a"), PoolConfig::default()),
+        (server("b"), PoolConfig::default()),
+    ];
+    let (sh, _) = Shared::new(aged(&["<c@x>"]), &plain);
+    ctl.attach(&sh);
+    sh.queue.try_lock().expect("test owns the queue")[0].tried_430 = 0b01;
+    assert_eq!(ctl.verdict_walkers().map(|w| w.len()), Some(1));
+}

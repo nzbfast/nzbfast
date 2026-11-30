@@ -743,6 +743,26 @@ impl Extractor {
         self.inner.lock_ok().protect_sources = true;
     }
 
+    /// Re-extraction mode's other half: the names of the source volumes
+    /// being read are taken before anything unpacks, in the claim set
+    /// every nesting level shares, so no member writer at any depth can
+    /// open one of them (sweep 18 Nov 2026 B119). A member named like a
+    /// volume - `Rel.rar` inside `Rel.rar` - is disambiguated instead of
+    /// truncating the file the feed loop still has open.
+    ///
+    /// Taken straight into `names_taken`, NOT through
+    /// [`Extractor::preclaim_name`]: a preclaim is a grant to a slot,
+    /// and the child route of that slot's group adopts it, which is the
+    /// very truncation this exists to stop.
+    pub fn reserve_source_names<S: AsRef<str>>(&self, names: impl IntoIterator<Item = S>) {
+        let inner = self.inner.lock_ok();
+        let fold = inner.fold_names;
+        let mut taken = inner.names_taken.lock_ok();
+        for name in names {
+            taken.insert(name_collision_key(fold, name.as_ref()));
+        }
+    }
+
     /// Archive password for encrypted RAR5 store sets. Set before any
     /// span is written - mappers capture it at slot classification.
     pub fn set_password(&self, pw: &str) {

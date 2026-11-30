@@ -167,10 +167,34 @@ impl Shared {
 
     /// Flap breaker: record an established-session death, trimming the
     /// window in the same visit.
+    ///
+    /// One entry per EPISODE, not per socket (20 Nov 2026 sweep
+    /// pool-nntp-1): a death counts only if a session has been
+    /// established on this server since the last death that counted. A
+    /// server that keeps killing what we dial passes that every time - each
+    /// death is followed by its worker's redial - so it trips exactly as it
+    /// did. One correlated event (a path blackhole past the stall bound, a
+    /// laptop waking with every socket reset, a frontend restart) kills
+    /// sessions that were all up before it began, and no dial lands while
+    /// the path is down, so all of them are the one death. Counting each
+    /// socket put six entries in the window of every server with six or
+    /// more connections at once, and the clamp it tripped retires workers
+    /// for the run.
+    ///
+    /// The stated limit: the gate is per SERVER, not per session (this
+    /// call carries no session identity - `note_read_stall` reaches it
+    /// too), so an event whose deaths are spread over longer than a redial
+    /// takes can count a death of an old session once a sibling's redial
+    /// has landed. It is a collapse of the burst, not proof of which
+    /// session died; [`Self::other_live`]'s flapping test is the second
+    /// line for the fleet-wide case.
     pub(super) fn note_flap(&self, idx: usize) {
         let mut d = self.flap_deaths[idx].lock_ok();
         let now = Instant::now();
-        d.push_back(now);
+        let est = self.flap_est[idx].load(Ordering::Acquire);
+        if self.flap_counted_est[idx].swap(est, Ordering::AcqRel) != est {
+            d.push_back(now);
+        }
         while d
             .front()
             .is_some_and(|t| now.duration_since(*t) > FLAP_WINDOW)
@@ -180,7 +204,10 @@ impl Shared {
     }
 
     /// Flap breaker: has this server accumulated [`FLAP_DEATHS`]
-    /// established-session deaths inside [`FLAP_WINDOW`]?
+    /// counted deaths inside [`FLAP_WINDOW`]? A counted death is one
+    /// episode as `note_flap` gates it (a session was established on
+    /// this server since the last counted death), not every socket one
+    /// event took down.
     pub(super) fn is_flapping(&self, idx: usize) -> bool {
         let mut d = self.flap_deaths[idx].lock_ok();
         let now = Instant::now();
@@ -229,13 +256,22 @@ impl Shared {
         }
     }
 
-    /// Some OTHER server has live workers - the precondition for
-    /// clamping this one (a lone server keeps its whole fleet: churn
-    /// beats zero throughput when there is no alternative).
+    /// Some OTHER server has live workers and is not itself flapping -
+    /// the precondition for clamping this one (a lone server keeps its
+    /// whole fleet: churn beats zero throughput when there is no
+    /// alternative).
+    ///
+    /// The flapping test is 20 Nov 2026 sweep pool-nntp-1: "alive" alone
+    /// is passed by the other victim of the same fleet-wide event, whose
+    /// workers are alive and redialling, so every server judged the
+    /// others healthy and ALL of them clamped to one keeper. A server that
+    /// is failing the same way carries nothing, so it licenses nothing.
+    /// Only reached once `me` is already flapping, so the per-server
+    /// locks it takes are off the hot path.
     pub(super) fn other_live(&self, me: usize) -> bool {
         self.alive
             .iter()
             .enumerate()
-            .any(|(i, a)| i != me && a.load(Ordering::Relaxed) > 0)
+            .any(|(i, a)| i != me && a.load(Ordering::Relaxed) > 0 && !self.is_flapping(i))
     }
 }

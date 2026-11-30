@@ -87,6 +87,17 @@ pub(super) async fn metadata_only(st: &Runner, p: &PreStart<'_>) -> Start {
         .lock_ok()
         .insert(nzo_id.to_string(), "preflight");
     let verdict = crate::check(config, nzb_path, 10, 4, 50, true).await;
+    // The sample awaited the network; a pause that landed meanwhile owns
+    // the row now, and a terminal verdict must not be stamped under it
+    // (DT-21). Same refusal the runner asks before the pipeline.
+    if let Some(ended) = super::prestart_gap_refusal(d, job, nzo_id, false) {
+        job_ended_before_pipeline(d, overlapping);
+        return ended;
+    }
+    // A row deleted while the sample ran is the delete's to file; it
+    // gets no `.strm` pointer written into the folder the delete is
+    // removing.
+    let gone = job.lock_ok().tombstone || !d.queue.lock_ok().iter().any(|q| Arc::ptr_eq(q, job));
     // The lane's unit of backlog, taken BEFORE the terminal
     // state is stamped: from the stamp to the submit the row is
     // terminal in the queue, which `note_queue_idle`'s walk reads
@@ -113,6 +124,9 @@ pub(super) async fn metadata_only(st: &Runner, p: &PreStart<'_>) -> Start {
                     crate::check::impossible_reason(est_missing, recovery, &measured)
                 ));
                 j.fail_code = Some(FailKind::PreflightImpossible);
+            }
+            Ok(_) if gone => {
+                j.state = JobState::Completed;
             }
             Ok(_) => {
                 j.state = JobState::Completed;
@@ -373,6 +387,12 @@ pub(super) async fn preflight_verdict(
             .lock_ok()
             .insert(nzo_id.to_string(), "preflight");
         match crate::check(config, nzb_path, 10, 4, 50, true).await {
+            Ok(crate::Verdict::Impossible { .. }) if super::paused_or_gone(d, job, insurance) => {
+                // The sample awaited the network, and a pause or a
+                // delete that landed meanwhile owns the row: no terminal
+                // verdict under it. The runner's gap refusal right after
+                // this arm parks the paused one (DT-21).
+            }
             Ok(crate::Verdict::Impossible {
                 est_missing,
                 recovery,

@@ -16,7 +16,8 @@ mod extract;
 mod write;
 
 pub use extract::{
-    extract_volume_sequence_to, extract_volume_sequence_to_with_progress, extract_volumes_to,
+    extract_volume_sequence_to, extract_volume_sequence_to_with_progress,
+    extract_volume_sequence_to_with_progress_and_redirections, extract_volumes_to,
     extract_volumes_to_concurrent, extract_volumes_to_with_progress,
     extract_volumes_to_with_redirections, ConcurrentOpen,
 };
@@ -122,10 +123,18 @@ pub struct Archive {
 /// cannot re-derive, because the BLOCK_TYPE_ENCRYPTION block that carries their salt
 /// sits at offset 8 - behind the trim. Boxed for the reason the key cache
 /// gives: moving the archive must not memcpy AES keys around the heap.
+/// The walk's two budgets ride here too, so a resume continues them
+/// rather than refilling them: the key cache (B162's `MAX_DISTINCT_KDF`,
+/// and the derivations it saves) and the unknown-block count (B159's
+/// `MAX_UNKNOWN_BLOCKS`). Until 19 Nov 2026 each resume started both from
+/// zero, so a chased volume bought fresh budgets at every frontier
+/// advance. (nzbfast-local change, Neon sweep N-UNP-20; see VENDORING.md.)
 #[derive(Debug, Clone)]
 struct PendingWalk {
     from: usize,
     header_keys: Option<Box<Rar50Keys>>,
+    key_cache: Rar50KeyCache,
+    unknown: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -564,7 +573,7 @@ impl Archive {
         let path = Arc::new(path.as_ref().to_path_buf());
         let mut file = File::open(path.as_ref())?;
         let len = file.metadata()?.len();
-        let scan_len = len.min(SFX_SCAN_LIMIT as u64) as usize;
+        let scan_len = len.min(crate::detect::SFX_SCAN_READ_LEN as u64) as usize;
         let mut scan = vec![0; scan_len];
         file.read_exact(&mut scan)?;
         let sig = find_archive_start(&scan, SFX_SCAN_LIMIT).ok_or(Error::UnsupportedSignature)?;
@@ -812,7 +821,7 @@ impl Archive {
         // (nzbfast-local change, 21 Sep 2026; see VENDORING.md.)
         let live_len = || source.stream_len().unwrap_or(archive_len);
         let mut truncated_tail = false;
-        let (main, blocks, pending) = parse_archive_blocks(
+        let (main, blocks, mut pending) = parse_archive_blocks(
             &live_len,
             password,
             &mut key_cache,
@@ -824,6 +833,10 @@ impl Archive {
             tail,
             &mut truncated_tail,
         )?;
+        // What this walk derived serves the resume (Neon sweep N-UNP-20).
+        if let Some(pending) = pending.as_mut() {
+            pending.key_cache = key_cache;
+        }
 
         Ok(Self {
             sfx_offset: 0,
@@ -919,7 +932,13 @@ impl Archive {
         password: Option<&[u8]>,
         arrived: Option<&dyn Fn() -> usize>,
     ) -> Result<()> {
-        let Some(pending) = self.pending.take() else {
+        let Some(PendingWalk {
+            from,
+            header_keys,
+            mut key_cache,
+            mut unknown,
+        }) = self.pending.take()
+        else {
             return Ok(());
         };
         let archive_len = match &self.source {
@@ -933,14 +952,16 @@ impl Archive {
         let live_len = || source.stream_len().unwrap_or(archive_len);
         let tail = self.tail;
         let mut truncated_tail = self.truncated_tail;
-        let mut key_cache = Rar50KeyCache::default();
+        // The key cache and unknown count come from the pending walk rather
+        // than starting afresh (nzbfast-local change, 19 Nov 2026, Neon
+        // sweep N-UNP-20; see VENDORING.md).
         let mut blocks = std::mem::take(&mut self.blocks);
         let walked = walk_archive_blocks(
-            pending.from,
+            from,
             &live_len,
             password,
             &mut key_cache,
-            pending.header_keys.as_deref(),
+            header_keys.as_deref(),
             |offset| read_block_header_from_source(source, offset, live_len(), 0, tail),
             |offset, keys| {
                 read_encrypted_block_header_from_source(source, offset, live_len(), 0, keys, tail)
@@ -953,6 +974,7 @@ impl Archive {
             arrived.is_some(),
             tail,
             &mut truncated_tail,
+            &mut unknown,
         );
         self.blocks = blocks;
         self.truncated_tail = truncated_tail;
@@ -963,7 +985,9 @@ impl Archive {
         );
         self.pending = stopped.map(|from| PendingWalk {
             from,
-            header_keys: pending.header_keys,
+            header_keys,
+            key_cache,
+            unknown,
         });
         Ok(())
     }
@@ -2257,8 +2281,16 @@ fn parse_archive_encryption_header(
 /// `parse_blocks` walk, so keys never outlive the parse that needed them.
 /// Per-member password checks still run against each member's own
 /// check value.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Rar50KeyCache {
+    /// SHA-256 of the password every entry below was derived under. The
+    /// entries are keyed by (salt, kdf_count) alone, which was safe while
+    /// a cache lived for one walk under one password; carried across a
+    /// resume (`PendingWalk`, N-UNP-20) a caller could pass another, so a
+    /// different password clears the entries rather than serving keys it
+    /// did not derive. (nzbfast-local change, 19 Nov 2026; see
+    /// VENDORING.md.)
+    password_digest: Option<[u8; 32]>,
     /// Keys are BOXED, not stored inline. `Rar50Keys` is ZeroizeOnDrop, but
     /// that only clears the live value: growing a Vec of them memcpys the
     /// AES-256 file and MAC keys into a new allocation and frees the old one
@@ -2273,6 +2305,24 @@ pub(crate) struct Rar50KeyCache {
     pub(crate) derives: usize,
 }
 
+/// Most distinct (salt, kdf_count) derivations one read session may run
+/// (nzbfast-local, sweep 18 Nov 2026 B162). Keys are derived eagerly at
+/// parse, for every encrypted header, and nothing else bounds how many
+/// distinct salts an archive declares: 20,000 tiny headers at kdf_count
+/// 24 were hours of uncancellable PBKDF2 inside one parse call. One
+/// archiver run uses one salt; a directory of a handful of encrypted sets
+/// parsed in one session uses a handful.
+pub(crate) const MAX_DISTINCT_KDF: usize = 64;
+
+/// Redacted: the entries are key material, so only their count is shown.
+impl std::fmt::Debug for Rar50KeyCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Rar50KeyCache")
+            .field("entries", &self.entries.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Rar50KeyCache {
     pub(crate) fn get_or_derive(
         &mut self,
@@ -2280,6 +2330,12 @@ impl Rar50KeyCache {
         salt: [u8; 16],
         kdf_count: u8,
     ) -> Result<Rar50Keys> {
+        use sha2::Digest;
+        let digest: [u8; 32] = sha2::Sha256::digest(password).into();
+        if self.password_digest != Some(digest) {
+            self.entries.clear();
+            self.password_digest = Some(digest);
+        }
         if let Some((_, _, keys)) = self
             .entries
             .iter()
@@ -2288,6 +2344,12 @@ impl Rar50KeyCache {
             })
         {
             return Ok((**keys).clone());
+        }
+        if self.entries.len() >= MAX_DISTINCT_KDF {
+            return Err(Error::UnsupportedFeature {
+                version: crate::version::ArchiveVersion::Rar50,
+                feature: "RAR 5 archive with too many distinct encryption salts",
+            });
         }
         #[cfg(test)]
         {
@@ -2419,6 +2481,7 @@ where
     pos = first.next_offset;
 
     let mut blocks = Vec::new();
+    let mut unknown = 0usize;
     let stopped = walk_archive_blocks(
         pos,
         archive_len,
@@ -2432,10 +2495,15 @@ where
         false,
         tail,
         truncated,
+        &mut unknown,
     )?;
+    // The key cache is the caller's; `parse_stream_impl` moves it into
+    // the pending walk once this returns (Neon sweep N-UNP-20).
     let pending = stopped.map(|from| PendingWalk {
         from,
         header_keys: header_keys.map(Box::new),
+        key_cache: Rar50KeyCache::default(),
+        unknown,
     });
     Ok((main, blocks, pending))
 }
@@ -2464,6 +2532,8 @@ fn walk_archive_blocks<F, G>(
     read_first: bool,
     tail: TailPolicy,
     truncated: &mut bool,
+    // Carried by `PendingWalk` across resumes (Neon sweep N-UNP-20).
+    unknown: &mut usize,
 ) -> Result<Option<usize>>
 where
     F: FnMut(usize) -> Result<ParsedBlockHeader>,
@@ -2471,6 +2541,7 @@ where
 {
     let mut first = read_first;
     while pos < archive_len() {
+        crate::admit_block(blocks.len(), *unknown)?;
         // The header at `pos` has not arrived: stop rather than block on
         // it. A file block's data area is skipped arithmetically, so the
         // next header sits a whole member's packed length ahead - on a
@@ -2545,7 +2616,11 @@ where
                 blocks.push(Block::End(block));
                 return Ok(None);
             }
-            _ => blocks.push(Block::Unknown(parsed.block)),
+            _ => {
+                *unknown += 1;
+                crate::admit_block(blocks.len(), *unknown)?;
+                blocks.push(Block::Unknown(parsed.block));
+            }
         }
         pos = next;
     }
@@ -3233,6 +3308,37 @@ fn decode_compression_info(raw: u64) -> Result<CompressionInfo> {
 mod tests {
     use super::*;
 
+    /// nzbfast-local, sweep 18 Nov 2026 B159: the header walk retained
+    /// one `Block` per header with no bound, and an unknown 7-byte block
+    /// costs hundreds of bytes of heap each. Past `MAX_UNKNOWN_BLOCKS`
+    /// the parse refuses rather than enumerating them all; at the cap it
+    /// still parses.
+    #[test]
+    fn a_volume_of_unknown_blocks_is_refused_past_the_cap() {
+        fn block(body: &[u8]) -> Vec<u8> {
+            let mut data = vec![u8::try_from(body.len()).unwrap()];
+            data.extend_from_slice(body);
+            let mut out = crc32(&data).to_le_bytes().to_vec();
+            out.extend(data);
+            out
+        }
+        let archive = |unknown: usize| {
+            let mut a = b"Rar!\x1a\x07\x01\x00".to_vec();
+            a.extend(block(&[1, 0, 0]));
+            for _ in 0..unknown {
+                a.extend(block(&[6, 0]));
+            }
+            a.extend(block(&[5, 0, 0]));
+            a
+        };
+        let at_cap = Archive::parse(&archive(crate::MAX_UNKNOWN_BLOCKS));
+        assert!(at_cap.is_ok(), "{:?}", at_cap.err());
+        let err = Archive::parse(&archive(crate::MAX_UNKNOWN_BLOCKS + 1))
+            .err()
+            .expect("past the cap the parse refuses");
+        assert!(err.to_string().contains("too many unknown"), "{err}");
+    }
+
     /// A RAR 5 file-time extra record written by WinRAR: a Windows
     /// FILETIME, not Unix seconds, and the header's own mtime flag left
     /// clear beside it. Reading only the header field is what left every
@@ -3527,6 +3633,106 @@ mod tests {
         let other_count = cache.get_or_derive(password, salt_a, 5).unwrap();
         assert_ne!(other_count, first);
         assert_eq!(cache.entries.len(), 3);
+    }
+
+    /// Neon sweep 19 Nov 2026 N-UNP-20: `resume_walk` built a fresh key
+    /// cache and `walk_archive_blocks` a fresh unknown-block count on every
+    /// resume, so an incrementally parsed (chased) volume refilled the B159
+    /// and B162 budgets at every frontier advance. Both ride `PendingWalk`
+    /// now: unknown blocks split across a resume are counted together.
+    #[test]
+    fn an_incremental_walk_counts_unknown_blocks_across_resumes() {
+        fn block(body: &[u8]) -> Vec<u8> {
+            let mut data = vec![u8::try_from(body.len()).unwrap()];
+            data.extend_from_slice(body);
+            let mut out = crc32(&data).to_le_bytes().to_vec();
+            out.extend(data);
+            out
+        }
+        let half = crate::MAX_UNKNOWN_BLOCKS / 2 + 10;
+        let mut a = b"Rar!\x1a\x07\x01\x00".to_vec();
+        a.extend(block(&[1, 0, 0]));
+        for _ in 0..half {
+            a.extend(block(&[6, 0]));
+        }
+        let head = a.len();
+        for _ in 0..half {
+            a.extend(block(&[6, 0]));
+        }
+        a.extend(block(&[5, 0, 0]));
+        assert!(
+            Archive::parse(&a).is_err(),
+            "the whole volume is past the cap in one walk"
+        );
+        let trickle = std::sync::Arc::new(crate::source::GrowableBuffer::with_total_len(
+            a.len() as u64,
+        ));
+        trickle.append(&a[..head]);
+        let mut partial = Archive::parse_stream_incremental(
+            std::sync::Arc::clone(&trickle) as _,
+            a.len() as u64,
+            crate::ArchiveReadOptions::default(),
+        )
+        .unwrap();
+        assert!(partial.is_partially_enumerated());
+        // The key cache rides the pending walk too: what the first walk
+        // derived is still held after a resume that stops short again.
+        partial
+            .pending
+            .as_mut()
+            .unwrap()
+            .key_cache
+            .get_or_derive(b"pw", [3; 16], 0)
+            .unwrap();
+        // `enumerate_next` BLOCKS on the header at the stop, so deliver a
+        // few blocks past it (each unknown block is 7 bytes), not all.
+        let more = head + 7 * 16;
+        trickle.append(&a[head..more]);
+        partial.enumerate_next(None).unwrap();
+        let pending = partial.pending.as_ref().expect("still short of the frontier");
+        assert_eq!(pending.key_cache.derives, 1, "the resume dropped the key cache");
+        trickle.append(&a[more..]);
+        let err = partial
+            .enumerate_rest(None)
+            .err()
+            .expect("the resumed walk refuses past the cap");
+        assert!(err.to_string().contains("too many unknown"), "{err}");
+    }
+
+    /// A cache carried across a resume must not serve keys derived under
+    /// another password for the same salt (N-UNP-20's carried cache).
+    #[test]
+    fn key_cache_does_not_serve_another_passwords_keys() {
+        let mut cache = Rar50KeyCache::default();
+        let first = cache.get_or_derive(b"one", [9; 16], 0).unwrap();
+        let second = cache.get_or_derive(b"two", [9; 16], 0).unwrap();
+        assert_eq!(cache.derives, 2);
+        assert!(first.password_check_record() != second.password_check_record());
+        assert!(cache.get_or_derive(b"two", [9; 16], 0).is_ok());
+        assert_eq!(cache.derives, 2, "the held password is still a hit");
+    }
+
+    /// nzbfast-local, sweep 18 Nov 2026 B162: past `MAX_DISTINCT_KDF`
+    /// distinct salts the cache refuses instead of deriving, while a salt
+    /// it already holds is still served.
+    #[test]
+    fn key_cache_refuses_past_the_distinct_salt_cap() {
+        let mut cache = Rar50KeyCache::default();
+        let password = b"hunter2";
+        for n in 0..MAX_DISTINCT_KDF {
+            let mut salt = [0u8; 16];
+            salt[..8].copy_from_slice(&(n as u64).to_le_bytes());
+            cache.get_or_derive(password, salt, 0).unwrap();
+        }
+        assert_eq!(cache.derives, MAX_DISTINCT_KDF);
+        let err = cache
+            .get_or_derive(password, [0xff; 16], 0)
+            .err()
+            .expect("one more distinct salt is refused");
+        assert!(err.to_string().contains("too many distinct"), "{err}");
+        assert_eq!(cache.derives, MAX_DISTINCT_KDF, "no derivation past the cap");
+        // A held salt is still a hit.
+        assert!(cache.get_or_derive(password, [0u8; 16], 0).is_ok());
     }
 
     /// A8 of the 9 Nov 2026 sweep: on a stream whose length is

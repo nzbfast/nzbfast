@@ -477,6 +477,56 @@ fn probe_a_shatter_fold_keeps_distinct_archive_volume_filenames() {
     teardown(&d, ix);
 }
 
+/// The shatter fold recomputes a file's size from the raw per-part
+/// counts in the segments blob, which ingest stores UNCAPPED (only the
+/// per-file total goes through `file_bytes`). A plain `sum()` and
+/// `as i64` there turned one part declaring 2^63 bytes into a NEGATIVE
+/// total, which `prune_size`'s min arm then deletes, and two parts near
+/// `u64::MAX` panicked a debug build (bug sweep 18 Nov 2026, B056).
+#[test]
+fn the_shatter_fold_caps_an_untrusted_part_size_like_ingest_does() {
+    const STEM: &str = "8f14e45fceea167a5a36dedd4bea2543";
+    for (case, huge) in [("neg", 1u64 << 63), ("ovf", u64::MAX - 1)] {
+        let d = dir(&format!("shatter-bytes-{case}"));
+        let mut ix = Index::open(&d.join("index.db")).unwrap();
+        for (part, bytes) in [(1u32, huge), (2u32, 1_000u64)] {
+            ix.ingest(
+                "alt.binaries.tv",
+                &[over(
+                    &format!(r#""{STEM}.bin" yEnc ({part}/2)"#),
+                    &format!("p{part}@test"),
+                    &format!("shatter-bytes-{case}-{part}@test"),
+                    bytes,
+                )],
+                5_000,
+            )
+            .unwrap();
+        }
+        let n: i64 = ix
+            .db
+            .query_row("SELECT COUNT(*) FROM releases", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 2, "{case}: two one-article fragments to fold");
+        let folded = ix.shatter_fold(6_000, WALK).unwrap();
+        assert_eq!(folded.1, 1, "{case}: one member folded away");
+        let (total, file): (i64, i64) = ix
+            .db
+            .query_row(
+                "SELECT r.total_bytes, f.bytes FROM releases r
+                   JOIN files f ON f.release_id=r.id",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (total, file),
+            (1i64 << 40, 1i64 << 40),
+            "{case}: the fold must store the capped size ingest would"
+        );
+        teardown(&d, ix);
+    }
+}
+
 /// Review probe D: a posting bigger than the member cap must still
 /// reach one complete row. "It folds on a later lap" was never true -
 /// the cursor parks at the top id, so a posting that has stopped

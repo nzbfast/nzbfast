@@ -868,7 +868,7 @@ impl QueueControl {
                 if done.contains(e.ord) {
                     continue; // already terminal - a lingering original
                 }
-                if walkers_only && e.tried_430 == 0 {
+                if walkers_only && sh.refused_430(e.tried_430, e.age_days) == 0 {
                     drop(inf);
                     closed("a clean article is on the wire");
                     return None; // a clean article is still on the wire
@@ -900,7 +900,7 @@ impl QueueControl {
             if done.contains(w.ord) {
                 continue; // already terminal - a zombie queue entry
             }
-            if walkers_only && w.tried_430 == 0 && w.soft_430 == 0 {
+            if walkers_only && sh.refused_430(w.tried_430, w.age_days) == 0 && w.soft_430 == 0 {
                 drop(q);
                 closed("untried payload still queued");
                 return None; // untried payload still queued
@@ -1336,7 +1336,7 @@ impl QueueControl {
             .as_ref()
             .and_then(std::sync::Weak::upgrade)
         {
-            sh.debug_dump_idle();
+            sh.dump_state_now();
         }
     }
 
@@ -1358,7 +1358,13 @@ impl QueueControl {
             return false;
         };
         sh.aborted.store(true, Ordering::Release);
-        let _ = sh.finished.send(true);
+        // `send_replace`, not `send`: a watch `send` with no receiver
+        // alive STORES NOTHING, and the control is attached before any
+        // worker or join_fleet has subscribed (the sharded path deals
+        // plans and builds runtimes in that window), so an abort landing
+        // there left `finished` false for every waiter that keys on it
+        // alone - the same trap `finish_if_drained` documents (B009).
+        sh.finished.send_replace(true);
         true
     }
 

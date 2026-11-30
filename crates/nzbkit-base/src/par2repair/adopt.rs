@@ -101,7 +101,7 @@ pub(crate) fn disabled_for_screen() -> bool {
 /// UNDER, not IN, since wave-4 row X6-02 (31 Aug 2026). This was a flat
 /// `read_dir` filtered on `is_file()`, and the relpath-preserve ruling
 /// (29 Aug 2026) means targets resolve INTO subdirectories - `par2repair.rs`
-/// joins every FileDesc through `sanitize_out_name`, so a set spelling
+/// joins every FileDesc through `disk::member_path`, so a set spelling
 /// `VIDEO_TS/VTS_01_1.VOB` has its target a directory down. A directory
 /// fails `is_file()` in one step, so on such a set the candidate list
 /// and the `identified` set were disjoint BY CONSTRUCTION: nothing was
@@ -195,8 +195,12 @@ pub(crate) fn disabled_for_screen() -> bool {
 /// are donor-directory files. The split matters because the tolerance
 /// above extends to the FILE level - a donor file that vanishes between
 /// this walk and the read that wanted it (the same racing cleanup, one
-/// step later) is dropped by the passes below, while an unreadable file
-/// in the repair's own `dir` stays fatal exactly as it always was. The
+/// step later) is dropped by the passes below. An unreadable file in the
+/// repair's own `dir` used to stay fatal "exactly as it always was",
+/// which recorded behaviour the donor change preserved rather than a
+/// decision anyone made, and aborted a repair over a log file it needed
+/// nothing from (M20, 18 Nov 2026): now only a file that IS one of this
+/// set's targets stays fatal - [`may_drop_on_error`]. The
 /// reads AFTER the adoption decision - the solve feed and the patch -
 /// are covered separately: [`pin_donor_sources`] holds the surviving
 /// donors open through both.
@@ -1359,6 +1363,65 @@ fn prefetch_md5s(
     }
 }
 
+/// Which adoption candidates an I/O error may DROP - the candidate then
+/// donates nothing - rather than fail the whole repair on (M20, 18 Nov
+/// 2026).
+///
+/// A DONOR directory's file always could, because a donor is somebody
+/// else's directory racing its own cleanup. A file of the repair's own
+/// directory could not, and the reason given was only that it never
+/// had: a chmod-000 log, or a file another process deletes or shortens
+/// between the walk and the scan, aborted a repair that needed nothing
+/// from it, where the reference skips the file and repairs. So any
+/// candidate that is not one of this set's TARGETS is droppable now.
+///
+/// A TARGET's own file stays fatal, because there the error is about the
+/// member being repaired and not about a neighbour: an unidentified
+/// target is a candidate on purpose ([`adoption_candidates`]'s header),
+/// and the escalation's identified damaged targets are appended for the
+/// same reason. Matched by exact path, which is how both are spelled
+/// (`Target::path`). A target reached under ANOTHER spelling on a
+/// case-insensitive volume reads as droppable, which costs at most the
+/// blocks it would have donated - a dropped candidate is never a byte
+/// written and never a file removed.
+fn may_drop_on_error(
+    cands: &[(PathBuf, u64)],
+    donors: std::ops::Range<usize>,
+    targets: &[Target],
+) -> Vec<bool> {
+    let own: HashSet<&Path> = targets.iter().map(|t| t.path.as_path()).collect();
+    cands
+        .iter()
+        .enumerate()
+        .map(|(ci, (p, _))| donors.contains(&ci) || !own.contains(p.as_path()))
+        .collect()
+}
+
+/// How many FURTHER identical targets one whole-file match may serve by
+/// copy in a single repair, on the parfast CLI's two doors only (M23,
+/// 18 Nov 2026).
+///
+/// The fast path gave a matched candidate to exactly one target, so a
+/// set declaring two members with identical bytes, both missing, with
+/// one copy on disk under another name (`a.bin == b.bin`, `mv a.bin
+/// x.dat; rm b.bin`), priced the second member wholly missing: the
+/// first `parfast r` said "Repair is not possible", published the first
+/// member as a copy under the shortfall, and an identical second run
+/// then found that copy and repaired. A verdict that depends on how many
+/// times the command is run. Letting the match serve its twin settles it
+/// in one run.
+///
+/// CAPPED AND CLI-ONLY, because a twin is a DUPLICATE DESCRIPTOR and
+/// materializing one is an amplification this engine leaves to a capped
+/// caller ([`harvest_in_set`]'s decline, W4-14): a kilobyte of packet can
+/// name hundreds of aliases for one payload. The daemon IS that caller -
+/// `get::emptydesc::land_duplicate_filedescs` materializes 32 and
+/// refuses the rest - so its doors keep the old one-target rule and no
+/// daemon behaviour moves. The CLI has no such caller, so its door is
+/// given the daemon's own number. A twin past the cap stays missing and
+/// is priced against the recovery data, as every twin was before.
+const TWIN_SERVE_CAP: usize = 32;
+
 /// Locate missing blocks' content in the candidate files. Fast path
 /// first: a candidate that is a missing file whole (same length + MD5,
 /// prefiltered on md5_16k) adopts every slice at aligned offsets - the
@@ -1413,6 +1476,9 @@ pub(super) fn adopt_blocks(
         return Ok((cands, donor_from, adopted, whole_claims));
     }
     let missing_set: HashSet<usize> = missing.iter().copied().collect();
+    // Which candidates a read error may DROP rather than fail on - see
+    // [`may_drop_on_error`] (M20).
+    let droppable = may_drop_on_error(&cands, donor_from..cands.len(), targets);
 
     let mut consumed = vec![false; cands.len()];
     // Each candidate is hashed at most once, however many targets probe
@@ -1429,71 +1495,96 @@ pub(super) fn adopt_blocks(
         .collect();
     prefetch_heads(&cands, &probing, &mut head_cache);
     prefetch_wholes(&cands, &probing, &head_cache, &mut md5_cache);
+    // How many FURTHER targets each whole-file match has served - see
+    // [`TWIN_SERVE_CAP`] (M23). Zero headroom off the CLI's doors, which
+    // `DirContext::cli` marks (the one CLI marker; the site is a label).
+    let twin_cap = if ctx.cli.is_some() { TWIN_SERVE_CAP } else { 0 };
+    let mut twins_served = vec![0usize; cands.len()];
 
-    for t in targets {
+    'target: for t in targets {
         let unidentified = !(t.exists && (t.intact || t.present.iter().any(|&p| p)));
         if t.n_slices == 0 || t.file.length == 0 || !unidentified {
             continue;
         }
-        for (ci, (p, len)) in cands.iter().enumerate() {
-            if consumed[ci] || *len != t.file.length {
-                continue;
+        // TWO PASSES, and the order is the point: a fresh candidate
+        // first, and only when none matches may a candidate a whole-file
+        // MD5 already gave to one target serve an identical TWIN by copy
+        // (M23). In one pass the first copy served both twins before a
+        // second identical copy was ever tried, so neither copy could be
+        // renamed (`whole_file_renames` needs a sole target), the payload
+        // was written twice and both copies were stranded (F11, 19 Nov
+        // 2026 parfast sweep, `distinct_copies_are_renamed_before_one_serves_a_twin`).
+        for serve_twin in [false, true] {
+            if serve_twin && twin_cap == 0 {
+                break;
             }
-            // A donor file that cannot be read anymore - vanished or
-            // unreadable since the walk - is dropped for good (consumed
-            // keeps it out of the sliding scan too), never fatal: the
-            // directory-level tolerance in `adoption_candidates`, kept
-            // at file granularity. The distinction is OWNERSHIP, not
-            // error kind - the same error on one of the repair's own
-            // `dir` files still fails the repair exactly as before.
-            let head = match head_cache[ci] {
-                Some(h) => h,
-                None => match md5_of_file(p, Some((*len).min(16384))) {
-                    Ok(h) => {
-                        head_cache[ci] = Some(h);
-                        h
-                    }
-                    Err(_) if ci >= donor_from => {
-                        consumed[ci] = true;
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                },
-            };
-            if head != t.file.md5_16k {
-                continue;
-            }
-            let whole = match md5_cache[ci] {
-                Some(h) => h,
-                None => match md5_of_file(p, None) {
-                    Ok(h) => {
-                        md5_cache[ci] = Some(h);
-                        h
-                    }
-                    Err(_) if ci >= donor_from => {
-                        consumed[ci] = true;
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                },
-            };
-            if whole != t.file.md5 {
-                continue;
-            }
-            // PAST THE WHOLE-FILE MD5, which is the only place in this
-            // module that compares one - see [`adoption_tally`].
-            whole_claims.insert(ci);
-            for i in 0..t.n_slices {
-                let g = t.first_slice + i;
-                if missing_set.contains(&g) {
-                    adopted.entry(g).or_insert(AdoptSrc {
-                        cand: ci,
-                        offset: i as u64 * bs as u64,
-                    });
+            for (ci, (p, len)) in cands.iter().enumerate() {
+                let twin = serve_twin
+                    && consumed[ci]
+                    && whole_claims.contains(&ci)
+                    && twins_served[ci] < twin_cap;
+                if consumed[ci] != twin || *len != t.file.length {
+                    continue;
                 }
+                // A donor file that cannot be read anymore - vanished or
+                // unreadable since the walk - is dropped for good (consumed
+                // keeps it out of the sliding scan too), never fatal: the
+                // directory-level tolerance in `adoption_candidates`, kept
+                // at file granularity. The distinction is OWNERSHIP, not
+                // error kind: since M20 (18 Nov 2026) an unrelated file in
+                // the repair's own `dir` is dropped the same way, and only
+                // a file that IS one of this set's targets still fails the
+                // repair - see [`may_drop_on_error`].
+                let head = match head_cache[ci] {
+                    Some(h) => h,
+                    None => match md5_of_file(p, Some((*len).min(16384))) {
+                        Ok(h) => {
+                            head_cache[ci] = Some(h);
+                            h
+                        }
+                        Err(_) if droppable[ci] => {
+                            consumed[ci] = true;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    },
+                };
+                if head != t.file.md5_16k {
+                    continue;
+                }
+                let whole = match md5_cache[ci] {
+                    Some(h) => h,
+                    None => match md5_of_file(p, None) {
+                        Ok(h) => {
+                            md5_cache[ci] = Some(h);
+                            h
+                        }
+                        Err(_) if droppable[ci] => {
+                            consumed[ci] = true;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    },
+                };
+                if whole != t.file.md5 {
+                    continue;
+                }
+                // PAST THE WHOLE-FILE MD5, which is the only place in this
+                // module that compares one - see [`adoption_tally`].
+                whole_claims.insert(ci);
+                twins_served[ci] += usize::from(twin);
+                for i in 0..t.n_slices {
+                    let g = t.first_slice + i;
+                    if missing_set.contains(&g) {
+                        adopted.entry(g).or_insert(AdoptSrc {
+                            cand: ci,
+                            offset: i as u64 * bs as u64,
+                        });
+                    }
+                }
+                consumed[ci] = true;
+                continue 'target;
             }
-            consumed[ci] = true;
-            break;
         }
     }
 
@@ -1561,9 +1652,11 @@ pub(super) fn adopt_blocks(
 /// a different question and stays in scope - repairing a file from its
 /// twin is recovery, and it is bounded by what is on the disk already.
 ///
-/// The appended candidates are the repair's OWN files, and the caller
-/// appends them past the donor boundary: an I/O error here stays fatal,
-/// exactly as it does for `dir`'s own files in [`adoption_candidates`].
+/// The appended candidates are the repair's OWN files - this set's
+/// targets - and the caller appends them past the donor boundary: an I/O
+/// error here stays fatal, exactly as it does for a target's own file in
+/// [`adopt_blocks`] ([`may_drop_on_error`]; an UNRELATED file of `dir`
+/// is dropped since M20).
 pub(super) fn harvest_in_set(
     targets: &[Target],
     missing: &[usize],
@@ -1982,9 +2075,14 @@ fn sliding_scan_planned(
     // adoptions, never wrong ones - rests on the whole candidate's
     // claims going with it, and a candidate's claims are spread across
     // its units.
+    //
+    // ...AND FROM AN UNRELATED FILE OF THE REPAIR'S OWN DIRECTORY, since
+    // M20 (18 Nov 2026): [`may_drop_on_error`] is the one predicate both
+    // tolerances read.
+    let droppable = may_drop_on_error(cands, donor_cands, targets);
     let mut dead: HashSet<usize> = HashSet::new();
     for (u, slot) in slots.iter().enumerate() {
-        if matches!(slot, Some(Err(_))) && donor_cands.contains(&indices[units[u].pos]) {
+        if matches!(slot, Some(Err(_))) && droppable[indices[units[u].pos]] {
             dead.insert(units[u].pos);
         }
     }

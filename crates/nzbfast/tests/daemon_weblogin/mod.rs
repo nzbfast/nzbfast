@@ -742,6 +742,81 @@ async fn a_login_gates_the_poster_wall_too() {
     .unwrap();
 }
 
+/// 30 Nov 2026 sweep question Q2: `/stream` with a login configured.
+///
+/// Before the ruling the route was open on every install, so with the
+/// form on a stranger could still play the download in front of the
+/// owner. Now a login install wants the full key, the job's `?t=` token
+/// or a live session; an install with no login is unchanged.
+///
+/// Nothing has run on this daemon, so a request that PASSES the gate
+/// gets the route's ordinary 404 ("no active media" / "unknown nzo_id")
+/// and one that is refused gets the sign-in gate's own 401 - the body
+/// is asserted, not just the code, because the finished-download gate
+/// inside `stream_request` also answers 401 and must not be mistaken
+/// for this one. The token half on a REAL job (a 206 under a login) is
+/// in `playback_contract`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_closes_stream_to_a_caller_with_no_credential() {
+    let (d, _dir) = daemon_with_key("weblogin-stream").await;
+    let port = d.port;
+    tokio::task::spawn_blocking(move || {
+        const GATE: &str = "this daemon has a sign-in";
+        // THE control arm: no login, no credential, both spellings reach
+        // the route and get its own answer, exactly as before.
+        let bare = req(port, "GET /stream", "", None);
+        assert_eq!(status(&bare), 404, "{bare}");
+        assert!(bare.contains("no active media"), "{bare}");
+        let by_id = req(port, "GET /stream/SABnzbd_nzo_nope", "", None);
+        assert_eq!(status(&by_id), 404, "{by_id}");
+        assert!(by_id.contains("unknown nzo_id"), "{by_id}");
+
+        configure_login(port, "owner", "correct horse");
+
+        // The key still opens it, in the query or the header.
+        let k = req(port, "GET /stream?apikey=fullkey", "", None);
+        assert_eq!(status(&k), 404, "the key was refused: {k}");
+        let k = req(
+            port,
+            "GET /stream/SABnzbd_nzo_nope",
+            "X-Api-Key: fullkey\r\n",
+            None,
+        );
+        assert_eq!(status(&k), 404, "the header key was refused: {k}");
+
+        // And so does a signed-in browser, with no CSRF token: this is a
+        // read the browser loads as a media `src`.
+        let ok = req(
+            port,
+            "POST /login",
+            "",
+            Some("username=owner&password=correct+horse"),
+        );
+        assert_eq!(status(&ok), 200, "{ok}");
+        let (jar, _csrf) = cookies_of(&ok);
+        let s = req(port, "GET /stream", &jar, None);
+        assert_eq!(status(&s), 404, "a live session was refused: {s}");
+        assert!(!s.contains(GATE), "{s}");
+        let s = req(port, "GET /stream/SABnzbd_nzo_nope", &jar, None);
+        assert_eq!(status(&s), 404, "a live session was refused: {s}");
+
+        // No credential at all: refused, under both spellings, by THIS
+        // gate. A wrong token and a wrong key are no better.
+        for (line, why) in [
+            ("GET /stream", "the bare route"),
+            ("GET /stream/SABnzbd_nzo_nope", "a job id"),
+            ("GET /stream/SABnzbd_nzo_nope?t=deadbeef", "a wrong token"),
+            ("GET /stream?apikey=nope", "a wrong key"),
+        ] {
+            let r = req(port, line, "", None);
+            assert_eq!(status(&r), 401, "{why} was served with a login on: {r}");
+            assert!(r.contains(GATE), "{why} was refused by another gate: {r}");
+        }
+    })
+    .await
+    .unwrap();
+}
+
 /// "Sign out every browser" - `mode=config&name=web_logout_all`.
 ///
 /// `changing_the_credential_signs_every_browser_out` above is NOT this:
@@ -1079,6 +1154,80 @@ async fn the_owner_still_signs_in_while_that_same_address_floods_the_door() {
             elapsed < std::time::Duration::from_secs(30),
             "the owner took {elapsed:?} to sign in under a flood: {waits:?}"
         );
+    })
+    .await
+    .unwrap();
+}
+
+/// B140 (18 Nov 2026 sweep): `/login` used to take its body read from the
+/// same four-slot pre-credential pool as /api's key-in-body uploads, so
+/// four uncredentialed /api POSTs dripping their bodies held it full and
+/// the owner's sign-in was refused `login.busy` for as long as they lasted.
+/// A credential form is already in memory when the handler gets it, so it
+/// needs no slot. Control: the same four drips still refuse a FIFTH
+/// uncredentialed /api body, so the pool is genuinely full while the
+/// owner signs in.
+#[tokio::test(flavor = "multi_thread")]
+async fn four_dripping_uploads_do_not_lock_the_owner_out_of_signing_in() {
+    use std::io::Write as _;
+    let (d, _dir) = daemon_with_key("weblogin-preauth").await;
+    let port = d.port;
+    tokio::task::spawn_blocking(move || {
+        configure_login(port, "owner", "correct horse");
+        let drip = || {
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.write_all(
+                b"POST /api?mode=addfile HTTP/1.1\r\nHost: x\r\n\
+                  Content-Type: application/x-www-form-urlencoded\r\n\
+                  Content-Length: 100000\r\n\r\nname=",
+            )
+            .unwrap();
+            s
+        };
+        let held: Vec<_> = (0..4).map(|_| drip()).collect();
+        // Every drip has to have reached a worker and taken its slot
+        // before the probes below mean anything: wait until a fifth body
+        // read is refused for want of one.
+        let t0 = std::time::Instant::now();
+        let mut full = String::new();
+        while t0.elapsed() < std::time::Duration::from_secs(20) {
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            // A body over 1 KiB, so it is read by a worker, not the parser.
+            let body = format!("pad={}", "a".repeat(2000));
+            let _ = s.write_all(
+                format!(
+                    "POST /api?mode=addfile HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
+                     Content-Type: application/x-www-form-urlencoded\r\n\
+                     Content-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+            let mut got = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut s, &mut got);
+            full = String::from_utf8_lossy(&got).to_string();
+            if status(&full) == 503 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(
+            status(&full),
+            503,
+            "the four drips never filled the pool: {full}"
+        );
+        let ok = req(
+            port,
+            "POST /login",
+            "",
+            Some("username=owner&password=correct+horse"),
+        );
+        assert_eq!(status(&ok), 200, "the owner was refused: {ok}");
+        let (jar, _) = cookies_of(&ok);
+        assert!(jar.contains("nzbfast_session_"), "no session cookie: {ok}");
+        drop(held);
     })
     .await
     .unwrap();

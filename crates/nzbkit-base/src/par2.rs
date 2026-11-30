@@ -372,6 +372,9 @@ pub enum Par2Error {
     /// question every block checksum and every repair plan is derived
     /// from. Refused rather than resolved: picking either one lets the
     /// order the packets arrived in decide what the set is taken to say.
+    /// A Main whose body hashes to the set id is not "either one", it is
+    /// the set's own, and out-ranks the others in any order (`MainClaim`,
+    /// M24); this is what is left when no Main binds, or two do.
     #[error("contradictory PAR2 Main packets in one recovery set")]
     ContradictoryPackets,
 }
@@ -414,6 +417,8 @@ pub struct Par2File {
 // `verify_file*` doors are spelled the same at every call site they
 // already have.
 mod verify;
+#[cfg(test)]
+pub(crate) use verify::FAST_CHECK_TEST_SERIAL;
 pub(crate) use verify::fit_ifsc;
 pub use verify::{
     BlockCheck, VERIFY_MAX_WORKERS, clear_fast_check, fast_check_enabled, lane_plan,
@@ -929,8 +934,9 @@ pub(crate) fn filedesc_id(d: &Desc) -> [u8; 16] {
 /// holds that by construction (one distinct reading settles, two or
 /// more settle nothing, and the latch makes repeats free). A rule
 /// layered on top holds it only if the rule is itself a function of
-/// that set; [`DescClaim`] is the only such rule, and the shape of the
-/// mistake is written up there.
+/// that set; [`DescClaim`] and [`MainClaim`] (the same rule over the set
+/// id, since 18 Nov 2026) are the only such rules, and the shape of the
+/// mistake is written up at the first.
 struct Claim<T> {
     value: Option<T>,
     contradicted: bool,
@@ -1059,6 +1065,73 @@ impl DescClaim {
     }
 }
 
+/// A claim over one set's Main packets: [`DescClaim`]'s tiebreak applied
+/// to the set id (M24, 18 Nov 2026 Mythos sweep, `C-F8`, `E-F6`).
+///
+/// The set id is not an opaque label either: the spec defines it as the
+/// MD5 of the Main packet's body, and both producers this repo measures
+/// (par2cmdline and parfast's own create) write it that way. So a Main
+/// whose body hashes to the id it carries BINDS that id, and one that
+/// merely copied the id cannot also bind it without an MD5 collision.
+/// Before this, any second checksum-valid Main under the right id - one
+/// planted packet, in any file - annihilated the real one and refused the
+/// whole set (`ContradictoryPackets`, which the CLI prints as "You must
+/// specify a Recovery file.", exit 4), and on the repair side which file
+/// sorted first decided it.
+///
+/// THE RULE is [`DescClaim`]'s, over the SET of Mains offered: the
+/// binding class answers wherever it is non-empty, the unbound class only
+/// where nothing bound the id, each folded by W4-10 on its own. It
+/// out-ranks rather than refuses, so a set from a producer that numbers
+/// its sets some other way still parses exactly as it did, and two
+/// unbound Mains that disagree still annihilate. The three readings a
+/// Main carries - the geometry, the non-recovery list and the ids it
+/// mentions - move TOGETHER: a forged Main that is out-ranked says
+/// nothing about any of them.
+///
+/// `par2repair`'s `SetReplay` carries the same rule for the disk repair,
+/// so the two halves still read one hostile set one way.
+#[derive(Default)]
+struct MainClaim {
+    geo: Claim<(u64, Vec<[u8; 16]>)>,
+    /// The NON-recovery id list (M4-21) - see `SetClaims` for why it is
+    /// claimed apart from the geometry.
+    nonrec: Claim<Vec<[u8; 16]>>,
+    /// The UNION of every id a Main of the ANSWERING class mentioned, in
+    /// either half - see `SetClaims` for what it scopes.
+    mentioned: std::collections::HashSet<[u8; 16]>,
+    /// Whether any Main offered so far binds the set id; once one has,
+    /// the unbound class is never consulted again (as `DescClaim`).
+    bound_seen: bool,
+}
+
+impl MainClaim {
+    fn offer_main(
+        &mut self,
+        set_id: [u8; 16],
+        body: &[u8],
+        parsed: (u64, Vec<[u8; 16]>, Vec<[u8; 16]>),
+    ) {
+        let binds = <[u8; 16]>::from(Md5::digest(body)) == set_id;
+        if binds {
+            if !self.bound_seen {
+                // The first binder discards the whole unbound class,
+                // including one that has already annihilated.
+                *self = MainClaim {
+                    bound_seen: true,
+                    ..MainClaim::default()
+                };
+            }
+        } else if self.bound_seen {
+            return;
+        }
+        let (bs, ids, non) = parsed;
+        self.mentioned.extend(ids.iter().chain(non.iter()).copied());
+        self.geo.offer((bs, ids));
+        self.nonrec.offer(non);
+    }
+}
+
 /// Everything one recovery set's packets claim, accumulated across every
 /// input. Sets are kept APART during the walk - a stray packet from
 /// another set inside one physical file must not be able to say anything
@@ -1066,38 +1139,37 @@ impl DescClaim {
 /// seen used to let it do (X5-14).
 #[derive(Default)]
 struct SetClaims {
-    main: Claim<(u64, Vec<[u8; 16]>)>,
-    /// Whether any structurally parseable Main packet was seen at all -
-    /// true even once `main` has been contradicted empty, because a set
-    /// that CLAIMS to be a recovery set is still a candidate and must
-    /// not be silently passed over in favour of one that does not.
-    saw_main: bool,
-    /// The Main packet's NON-recovery id list (M4-21), claimed APART
-    /// from the geometry above rather than as part of it.
+    /// The Main packets, under the binding tiebreak of [`MainClaim`]. Its
+    /// three readings, as they used to be three fields here:
     ///
-    /// Folding it into `main` would make two Main packets that agree
-    /// about the block size and the recovery set, and differ only about
-    /// which verify-only members the set describes, a CONTRADICTED main
-    /// - which is fatal, and would refuse a set that repairs perfectly
-    /// over a disagreement about files carrying no parity. Claimed here
-    /// it annihilates on its own, degrading to what this build did
-    /// before the list was read at all.
-    nonrec: Claim<Vec<[u8; 16]>>,
-    /// The UNION of every id any structurally valid Main packet of this
-    /// set mentioned, in either half - not a claim, and deliberately not
-    /// one. It is what scopes the ORPHAN pass (M4-64): a descriptor is an
-    /// orphan only when NO Main packet ever named it, so an id that was
-    /// named and then lost to a contradiction stays lost.
+    /// * `geo`, the block size and recovery list.
+    /// * `nonrec`, the Main packet's NON-recovery id list (M4-21), claimed
+    ///   APART from the geometry rather than as part of it. Folding it
+    ///   into the geometry would make two Main packets that agree about
+    ///   the block size and the recovery set, and differ only about which
+    ///   verify-only members the set describes, a CONTRADICTED main -
+    ///   which is fatal, and would refuse a set that repairs perfectly
+    ///   over a disagreement about files carrying no parity. Claimed
+    ///   apart it annihilates on its own, degrading to what this build
+    ///   did before the list was read at all.
+    /// * `mentioned`, the UNION of every id a structurally valid Main
+    ///   packet of the answering class mentioned, in either half - not a
+    ///   claim, and deliberately not one. It is what scopes the ORPHAN
+    ///   pass (M4-64): a descriptor is an orphan only when NO Main packet
+    ///   ever named it, so an id that was named and then lost to a
+    ///   contradiction stays lost. Without it the two rules would not
+    ///   compose: two Main packets agreeing about the geometry and
+    ///   disagreeing about which verify-only members exist annihilate
+    ///   `nonrec` on purpose (W4-10), and an orphan pass over "whatever
+    ///   is left in `descs`" would hand every one of those descriptors
+    ///   straight back - quietly making that annihilation inert. Main
+    ///   saying nothing is not the same as Main contradicting itself.
     ///
-    /// Without this the two rules would not compose. Two Main packets
-    /// agreeing about the geometry and disagreeing about which
-    /// verify-only members exist annihilate `nonrec` on purpose (W4-10),
-    /// and an orphan pass over "whatever is left in `descs`" would hand
-    /// every one of those descriptors straight back - quietly making that
-    /// annihilation inert. Both rules are about the same question from
-    /// opposite ends, and the honest reading is: Main saying nothing is
-    /// not the same as Main contradicting itself.
-    mentioned: std::collections::HashSet<[u8; 16]>,
+    /// Whether the set carries a Main AT ALL is no longer recorded here:
+    /// the walk decides which set is described before any claim is
+    /// built (`with_main` in `parse_walk`), so a set with a contradicted
+    /// Main is still a candidate exactly as it was.
+    main: MainClaim,
     descs: HashMap<[u8; 16], DescClaim>,
     ifscs: HashMap<[u8; 16], Claim<Vec<BlockCheck>>>,
     /// file id -> the optional Unicode Filename packet's spelling of the
@@ -1134,7 +1206,303 @@ struct SetClaims {
     exps: std::collections::HashMap<u32, usize>,
 }
 
+// How many packet records the last `parse_walk` on this thread retained,
+// for the M07 bound's test (`par2/tests/named_set.rs`).
+#[cfg(test)]
+thread_local! {
+    static WALK_KEPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The packet types a set's claims read; every other checksum-valid
+/// packet (Creator, and any type this build does not know) is censused
+/// and deduped and then RETAINS NOTHING. Until 18 Nov 2026 each one still
+/// allocated a whole `SetClaims` for its set id, so a file of Creator
+/// packets under distinct ids cost about 1.7 KB of RSS per 68-byte packet
+/// (M07: 500,000 of them, 34 MB on disk, took 872 MB).
+fn claims_anything(ptype: &[u8; 16]) -> bool {
+    [
+        TYPE_MAIN,
+        TYPE_FILEDESC,
+        TYPE_IFSC,
+        TYPE_UNIFILEN,
+        TYPE_COMMASCI,
+        TYPE_COMMUNI,
+        TYPE_RECVSLIC,
+    ]
+    .contains(&ptype)
+}
+
+impl SetClaims {
+    /// Fold one deduped, checksum-valid packet of THIS set into its claims.
+    fn offer(&mut self, pkt: &packet::RawPacket<'_>) {
+        match &pkt.ptype {
+            // Main body: slice_size u64, file-count u32, then 16-byte
+            // file ids (recovery-set files first, then optional
+            // non-recovery file ids).
+            t if t == TYPE_MAIN => {
+                if let Some(parsed) = parse_main(pkt.body) {
+                    self.main.offer_main(pkt.set_id, pkt.body, parsed);
+                }
+            }
+            t if t == TYPE_FILEDESC => {
+                if let Some((fid, desc)) = parse_filedesc(pkt.body) {
+                    self.descs.entry(fid).or_default().offer_desc(fid, desc);
+                }
+            }
+            t if t == TYPE_IFSC => {
+                if let Some((fid, blocks)) = parse_ifsc(pkt.body) {
+                    self.ifscs.entry(fid).or_default().offer(blocks);
+                }
+            }
+            // The optional Unicode name, claimed per file id under the
+            // same rule as everything else here: two that disagree
+            // annihilate, and the FileDesc's own spelling is what stands
+            // (M4-22).
+            t if t == TYPE_UNIFILEN => {
+                if let Some((fid, name)) = parse_unifilen(pkt.body) {
+                    self.unis.entry(fid).or_default().offer(name);
+                }
+            }
+            // The two optional Text packets. Neither names a file or
+            // carries a checksum, so a set that has lost both to a
+            // contradiction is exactly as repairable as one whose
+            // producer wrote no comment at all.
+            t if t == TYPE_COMMASCI => {
+                if let Some(c) = parse_comm_ascii(pkt.body) {
+                    self.comm_ascii.offer(c);
+                }
+            }
+            t if t == TYPE_COMMUNI => {
+                if let Some(c) = parse_comm_uni(pkt.body) {
+                    self.comm_uni.offer(c);
+                }
+            }
+            // A RecvSlic too short to carry an exponent falls to the
+            // catch-all: it names no row of the coding matrix, so it is
+            // no repair power.
+            //
+            // Whether the payload behind that exponent is long enough to
+            // SERVE the row is a second question, and it cannot be asked
+            // here - the Main packet that declares the block size may not
+            // have been scanned yet. So the length is banked and judged
+            // at the count, where `block_size` has settled (Y4b).
+            t if t == TYPE_RECVSLIC && pkt.body.len() >= 4 => {
+                let e = u32::from_le_bytes(pkt.body[0..4].try_into().unwrap());
+                let data = pkt.body.len() - 4;
+                let seen = self.exps.entry(recovery_row(e)).or_insert(0);
+                *seen = (*seen).max(data);
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the critical packets are DECIDED: the same predicate as
+    /// `par2repair`'s `SetReplay::criticals_complete`, which is what
+    /// stops the disk repair reading further `.par2` files. Only a
+    /// BINDING Main and binding FileDescs decide early (an unbound
+    /// reading can still be out-ranked by a binder in a later file); an
+    /// IFSC is decided once held or contradicted. A Main whose binders
+    /// annihilated (an MD5 collision) is decided too: nothing can move it.
+    fn criticals_decided(&self) -> bool {
+        if !self.main.bound_seen {
+            return false;
+        }
+        let Some((_, ids)) = &self.main.geo.value else {
+            return true;
+        };
+        ids.iter().all(|fid| {
+            let Some(d) = self.descs.get(fid).filter(|d| d.bound_seen) else {
+                return false;
+            };
+            // A 0-byte member has no slices and so, per spec and per
+            // `par2gen`, NO IFSC packet: waiting for one never decided a
+            // set that carried an empty recovery member, and a stale
+            // generation's volumes then annihilated its descriptors (F07,
+            // 19 Nov 2026 parfast sweep). Same rule in
+            // `SetReplay::criticals_complete`.
+            d.inner.value.as_ref().is_some_and(|v| v.length == 0)
+                || self
+                    .ifscs
+                    .get(fid)
+                    .is_some_and(|c| c.value.is_some() || c.contradicted)
+        })
+    }
+
+    /// [`Par2Set::parse_for`]'s settle, over THIS set's kept packets in
+    /// input order (see its doc for the rule and why).
+    fn settle_named_first(
+        &mut self,
+        mine: &[&(usize, packet::RawPacket<'_>)],
+        generations: &[(usize, [u8; 16], &[u8])],
+    ) {
+        let critical =
+            |p: &packet::RawPacket<'_>| [TYPE_MAIN, TYPE_FILEDESC, TYPE_IFSC].contains(&&p.ptype);
+        let recovery = |p: &packet::RawPacket<'_>| p.ptype == *TYPE_RECVSLIC;
+        // The criticals, input by input, until an input leaves them
+        // decided; every later input's critical packets are not offered.
+        let mut decided = false;
+        let mut at = 0usize;
+        while at < mine.len() {
+            let input = mine[at].0;
+            let end = at + mine[at..].iter().take_while(|k| k.0 == input).count();
+            for (_, p) in mine[at..end].iter().copied() {
+                if recovery(p) || (decided && critical(p)) {
+                    continue;
+                }
+                self.offer(p);
+            }
+            decided = decided || self.criticals_decided();
+            at = end;
+        }
+        // Then the parity, except from an input whose own Main or FileDesc
+        // disagrees with what settled: its slices were computed over some
+        // other generation's bytes. Read off `generations`, which holds
+        // every input's copy, NOT off `mine`: every volume of a generation
+        // repeats the same packets, so the deduped list holds only the
+        // first and would mark one volume of the generation and count the
+        // parity of all the others (18 Nov 2026 review).
+        let conflicting: std::collections::HashSet<usize> = generations
+            .iter()
+            .filter(|(_, ptype, body)| self.contradicts(ptype, body))
+            .map(|(input, _, _)| *input)
+            .collect();
+        for (input, p) in mine.iter().copied() {
+            if recovery(p) && !conflicting.contains(input) {
+                self.offer(p);
+            }
+        }
+    }
+
+    /// Whether `pkt` is a Main or FileDesc of this set that DISAGREES with
+    /// what the claims settled to - the mark of a file from another
+    /// generation of the same set id (see [`Par2Set::parse_for`]).
+    ///
+    /// NOT an IFSC, deliberately. A generation that changed a member's
+    /// bytes changed its whole-file MD5, so its FileDesc already differs;
+    /// an IFSC that disagrees beside an agreeing FileDesc is a damaged or
+    /// planted packet, not another generation, and dropping the parity of
+    /// every volume carrying the honest copy (which, under a forged index,
+    /// is every volume) would turn a repairable set into a refused one.
+    fn contradicts(&self, ptype: &[u8; 16], body: &[u8]) -> bool {
+        match ptype {
+            t if t == TYPE_MAIN => parse_main(body).is_some_and(|(bs, ids, _)| {
+                self.main
+                    .geo
+                    .value
+                    .as_ref()
+                    .is_some_and(|held| *held != (bs, ids))
+            }),
+            t if t == TYPE_FILEDESC => parse_filedesc(body).is_some_and(|(fid, d)| {
+                self.descs
+                    .get(&fid)
+                    .and_then(|c| c.inner.value.as_ref())
+                    .is_some_and(|held| *held != d)
+            }),
+            _ => false,
+        }
+    }
+}
+
 impl Par2Set {
+    /// Whether the parse described the WHOLE set: every member the Main
+    /// packet declares resolved to a FileDesc. (A parse with no Main is an
+    /// error and never gets here.)
+    ///
+    /// A member WITHOUT its IFSC is not counted short. The spec requires
+    /// one, but a set without it still verifies by whole-file MD5, and
+    /// the in-crate fixtures that pin the deferral are built that way, so
+    /// treating it as damage would re-hash every such parse. A swallowed
+    /// IFSC is caught where the swallowing span is actually read (parfast's
+    /// undeferred seeking load sees a non-recovery packet come out of a
+    /// failed span's rescan) and missed where nothing is read at all.
+    ///
+    /// The fast loaders frame a file by the UNVERIFIED lengths in its
+    /// recovery headers ([`sparse_frame`], `packet::scan_packets_deferring`)
+    /// and never hash the parity, so a RecvSlic whose length field is
+    /// damaged swallows the critical packets behind it and nothing fails
+    /// an MD5 to say so. The hashing walk resyncs past it. A parse that
+    /// comes out short is the one symptom the fast path can see, and its
+    /// answer is to take the hashing walk; a set that really is short
+    /// costs only that slower read to reach the same verdict (Gemini 4
+    /// sweep PF-01).
+    pub fn describes_every_member(&self) -> bool {
+        self.undescribed.is_empty()
+    }
+
+    /// The leading part of [`Par2Set::nonrecovery`] that the Main packet
+    /// actually DECLARED (its second id list), without the ORPHAN
+    /// descriptors (M4-64) that follow them.
+    ///
+    /// A VERDICT reads this and never the whole list (sweep 20 Nov 2026,
+    /// `par2-1`): parfast refuses a set whose declared verify-only member
+    /// is missing or damaged (M30), and applying that to an orphan made
+    /// one stray `.nfo` descriptor nobody listed fail `v` and block `r`
+    /// on a set that repairs - the opposite of the rule written at the
+    /// orphan pass in `parse_walk` ("a set does not fail because a
+    /// descriptor nobody asked for went unmatched"). Naming and
+    /// protection still read the whole list.
+    ///
+    /// DERIVED, not stored, because a new field on this struct would be a
+    /// breaking change to every struct literal of it in the workspace.
+    /// The spec defines the set id as the MD5 of the Main packet's body,
+    /// whose second half is exactly the declared non-recovery ids in
+    /// order, and the declared entries precede the orphans in this list.
+    /// So the declared count is the one prefix length `k` for which the
+    /// body rebuilt from the recovery ids (`files` with `undescribed`
+    /// put back at their positions) plus the first `k` entries hashes to
+    /// `recovery_set_id`. Longest first, so the answer leans to MORE
+    /// declared.
+    ///
+    /// Where no prefix binds - a producer that numbers its sets some
+    /// other way (the unbound class `MainClaim` still accepts), a
+    /// declared id that lost its descriptor, a contradicted second list
+    /// - the WHOLE list is returned, which is the conservative reading
+    /// and exactly what every caller did before this existed.
+    pub fn declared_nonrecovery(&self) -> &[Par2File] {
+        if self.nonrecovery.is_empty() {
+            return &self.nonrecovery;
+        }
+        let total = self.files.len() + self.undescribed.len();
+        let mut rec: Vec<Option<[u8; 16]>> = vec![None; total];
+        for &(at, fid) in &self.undescribed {
+            match rec.get_mut(at) {
+                Some(slot) => *slot = Some(fid),
+                None => return &self.nonrecovery,
+            }
+        }
+        let mut described = self.files.iter();
+        for slot in rec.iter_mut().filter(|s| s.is_none()) {
+            *slot = described.next().map(|f| f.file_id);
+        }
+        let Ok(count) = u32::try_from(total) else {
+            return &self.nonrecovery;
+        };
+        let mut h = Md5::new();
+        h.update(self.block_size.to_le_bytes());
+        h.update(count.to_le_bytes());
+        for id in &rec {
+            match id {
+                Some(id) => h.update(id),
+                None => return &self.nonrecovery,
+            }
+        }
+        // One running hash, finalized at every prefix: linear in the
+        // list, where rehashing each prefix from scratch is quadratic.
+        let mut binds: Option<usize> = None;
+        for k in 0..=self.nonrecovery.len() {
+            if <[u8; 16]>::from(h.clone().finalize()) == self.recovery_set_id {
+                binds = Some(k);
+            }
+            if let Some(f) = self.nonrecovery.get(k) {
+                h.update(f.file_id);
+            }
+        }
+        match binds {
+            Some(k) => &self.nonrecovery[..k],
+            None => &self.nonrecovery,
+        }
+    }
+
     /// Parse the raw bytes of one or more .par2 files (main index + any
     /// .volNN+MM volumes). Duplicated packets are deduped by packet MD5,
     /// unknown packet types and corrupt packets are skipped, and trailing
@@ -1192,6 +1560,85 @@ impl Par2Set {
         (set, census)
     }
 
+    /// The set `want`, for a caller that already KNOWS which set it means
+    /// - `parfast`, which takes the set id off the file the user named -
+    /// and reads `inputs` in priority order, that named file first.
+    ///
+    /// TWO THINGS DIFFER FROM [`Par2Set::parse`], and both are what a
+    /// named set needs and a download job does not:
+    ///
+    /// 1. ANOTHER SET'S PACKETS ARE NOT EVIDENCE. Packets of any other set
+    ///    id are censused and then retain nothing, Main packets included,
+    ///    so one physical file carrying a second set (two indexes
+    ///    concatenated, or a foreign Main appended) no longer refuses the
+    ///    wanted one with `MixedRecoverySets` (M27, `E-F4`: `parfast v`
+    ///    and `r` exited 4 where par2cmdline answers 1 and 0), and a file
+    ///    of distinct-id junk costs nothing (M07).
+    /// 2. THE NAMED FILE'S CRITICAL PACKETS WIN (M03's reader half,
+    ///    decision D2; M25). The Main, FileDesc and IFSC packets are
+    ///    settled INPUT BY INPUT, under the same W4-10 and binding rules
+    ///    as `parse`, and stop being offered once an input leaves them
+    ///    decided (`criticals_decided`); a critical packet in a later
+    ///    input never moves the answer. Parity from an input whose OWN
+    ///    Main or FileDesc disagrees with that answer is dropped, because
+    ///    those slices were computed over another generation's bytes (an
+    ///    IFSC alone does not mark a generation - see `contradicts`).
+    ///    The optional Unicode name and comment packets are still claimed
+    ///    from every input.
+    ///
+    /// Why the second. A directory holding two generations of one set id
+    /// (an overwriting re-create that left old volumes behind, M03) has
+    /// FileDescs that disagree, and the order-free rule annihilates them:
+    /// the member leaves the set and `parfast v` answered "No details
+    /// available for recoverable file number 1", exit 6, over an intact
+    /// file, where par2cmdline - which takes the named index's packets
+    /// because it loads that file first - answers "All files are
+    /// correct". And it is the rule the disk repair has: `par2repair`'s
+    /// `SetReplay` stops reading `.par2` files the moment the criticals
+    /// are decided, so `r` took the first file's IFSC while `v`
+    /// annihilated it against a contradicting copy in a later volume (M25,
+    /// `E-F7`). Settling the same way, with the same stop predicate, makes
+    /// the two read one set one way ONLY because they also start from the
+    /// same file: `parfast r` hands the engine the file it named
+    /// (`par2repair::repair_dir_set_surveyed_named_as`), and the replay
+    /// feeds it first (`SetReplay::for_door`). Until that seed existed the
+    /// replay started from whichever `.par2` sorted first in the
+    /// directory, and two generations of one set id under different base
+    /// names were read one way by `v` and the other by `r`, which then
+    /// "repaired" a member the user had edited back to its old bytes (18
+    /// Nov 2026 review). A caller of this function owes the same: the
+    /// named file first.
+    ///
+    /// The order-free rule stays the default and the downloader's: a
+    /// download job has no named file, and article arrival order is not
+    /// evidence about anything.
+    pub fn parse_for(inputs: &[&[u8]], want: [u8; 16]) -> Result<Par2Set, Par2Error> {
+        Par2Set::parse_walk(inputs, None, None, Some(want))
+    }
+
+    /// [`Par2Set::parse_censused`] under [`Par2Set::parse_for`]'s rule.
+    pub fn parse_censused_for(
+        inputs: &[&[u8]],
+        want: [u8; 16],
+    ) -> (Result<Par2Set, Par2Error>, Vec<Vec<PacketInfo>>) {
+        let mut census: Vec<Vec<PacketInfo>> = vec![Vec::new(); inputs.len()];
+        let set = Par2Set::parse_walk(inputs, Some(&mut census), None, Some(want));
+        (set, census)
+    }
+
+    /// [`Par2Set::parse_deferred`] under [`Par2Set::parse_for`]'s rule.
+    #[expect(clippy::type_complexity)]
+    pub fn parse_deferred_for(
+        inputs: &[&[u8]],
+        want: [u8; 16],
+    ) -> (
+        Result<Par2Set, Par2Error>,
+        Vec<Vec<PacketInfo>>,
+        Vec<Vec<(usize, usize)>>,
+    ) {
+        Par2Set::parse_deferred_as(inputs, Some(want))
+    }
+
     /// [`Par2Set::parse_censused`] with the recovery packets DEFERRED:
     /// they are framed, censused (an unverified entry each, so a file's
     /// packet count and set membership read as they would) and their
@@ -1219,9 +1666,24 @@ impl Par2Set {
         Vec<Vec<PacketInfo>>,
         Vec<Vec<(usize, usize)>>,
     ) {
+        Par2Set::parse_deferred_as(inputs, None)
+    }
+
+    /// [`Par2Set::parse_deferred`] with the walk's `want` (see
+    /// `parse_walk`) passed through, so the eager re-settle below keeps
+    /// the rule the deferred pass used.
+    #[expect(clippy::type_complexity)]
+    fn parse_deferred_as(
+        inputs: &[&[u8]],
+        want: Option<[u8; 16]>,
+    ) -> (
+        Result<Par2Set, Par2Error>,
+        Vec<Vec<PacketInfo>>,
+        Vec<Vec<(usize, usize)>>,
+    ) {
         let mut census: Vec<Vec<PacketInfo>> = vec![Vec::new(); inputs.len()];
         let mut deferred: Vec<Vec<(usize, usize)>> = vec![Vec::new(); inputs.len()];
-        let set = Par2Set::parse_inner_with(inputs, Some(&mut census), Some(&mut deferred));
+        let set = Par2Set::parse_walk(inputs, Some(&mut census), Some(&mut deferred), want);
         // A corrupt critical packet makes one input fall back to the
         // hashing scan, which counts ITS recovery exponents into the
         // set; another input may still have DEFERRED the very same
@@ -1236,10 +1698,18 @@ impl Par2Set {
         // possible) where par2cmdline 1.2.0 exits 2. Settle the whole
         // set together in that exceptional mix, which costs the deferral
         // only where the input was already damaged enough to lose it.
-        if set.as_ref().is_ok_and(|s| s.recovery_blocks_seen != 0)
+        // And the same eager re-settle when deferring left the set SHORT:
+        // a deferred RecvSlic with a damaged length swallows whatever
+        // critical packets sit behind it, nothing is hashed to notice,
+        // and the parse then misses a Main, a FileDesc or an IFSC that
+        // the hashing walk's resync finds (Gemini 4 sweep PF-01; see
+        // `describes_every_member`). Only a short or failed parse pays.
+        let short = !set.as_ref().is_ok_and(Par2Set::describes_every_member);
+        if (short || set.as_ref().is_ok_and(|s| s.recovery_blocks_seen != 0))
             && deferred.iter().any(|spans| !spans.is_empty())
         {
-            let (set, census) = Self::parse_censused(inputs);
+            let mut census: Vec<Vec<PacketInfo>> = vec![Vec::new(); inputs.len()];
+            let set = Par2Set::parse_walk(inputs, Some(&mut census), None, want);
             return (set, census, vec![Vec::new(); inputs.len()]);
         }
         (set, census, deferred)
@@ -1254,97 +1724,75 @@ impl Par2Set {
 
     fn parse_inner_with(
         inputs: &[&[u8]],
+        census: Option<&mut Vec<Vec<PacketInfo>>>,
+        deferred: Option<&mut Vec<Vec<(usize, usize)>>>,
+    ) -> Result<Par2Set, Par2Error> {
+        Par2Set::parse_walk(inputs, census, deferred, None)
+    }
+
+    /// The one walk behind every parse entry point. `want` is `None` for
+    /// the order-free rule [`Par2Set::parse`] documents and `Some` for
+    /// [`Par2Set::parse_for`]'s named-set rule.
+    fn parse_walk<'a>(
+        inputs: &[&'a [u8]],
         mut census: Option<&mut Vec<Vec<PacketInfo>>>,
         mut deferred: Option<&mut Vec<Vec<(usize, usize)>>>,
+        want: Option<[u8; 16]>,
     ) -> Result<Par2Set, Par2Error> {
-        // Every set's claims are kept until the walk ends, because which
-        // set is described is not known until the last packet has been
-        // read. That holds more than the old first-set-wins walk did on
-        // a multi-set input - bounded by roughly the input's own size,
-        // since each stored claim is smaller than the packet it came
-        // from, and the input is already resident. Deciding the set from
-        // a cheap header pre-pass instead would trade that back for a
-        // worse answer: a forged Main HEADER whose MD5 does not check
-        // would win the pre-pass and take the real set down with it.
-        let mut groups: HashMap<[u8; 16], SetClaims> = HashMap::new();
+        // WHAT IS RETAINED, AND THE BOUND. Which set is described is not
+        // known until the last packet has been read, so the packets a
+        // claim could read are KEPT, one fixed-size record each (the
+        // packet's header fields and a borrow of its body, which is
+        // already resident in the input), and the claims are built once,
+        // for the chosen set only. Every packet is at least 64 bytes of
+        // that input, so the walk retains at most about one input's worth
+        // whatever the packets say - the bound this comment claimed until
+        // 18 Nov 2026 and did not have: claims were built PER SET ID as
+        // the walk went, and a set id costs a whole `SetClaims` (about
+        // 1.7 KB of RSS, measured) however small the packet that named
+        // it, so 34 MB of distinct-id Creator packets took 872 MB (M07).
+        // A packet no claim reads (`claims_anything`) is not kept at all,
+        // and under `want` neither is a packet of any other set.
+        //
+        // Deciding the set from a cheap header pre-pass instead would
+        // trade a worse answer for nothing: a forged Main HEADER whose MD5
+        // does not check would win the pre-pass and take the real set
+        // down with it.
+        let mut kept: Vec<(usize, packet::RawPacket<'a>)> = Vec::new();
+        // Under `want` only: every input's copy of a Main or FileDesc of
+        // the wanted set, duplicates included (`settle_named_first`).
+        let mut generations: Vec<(usize, [u8; 16], &'a [u8])> = Vec::new();
+        // Set ids carrying at least one structurally parseable Main - true
+        // even where those Mains will contradict, because a set that
+        // CLAIMS to be a recovery set is still a candidate and must not be
+        // silently passed over in favour of one that does not.
+        let mut with_main: std::collections::HashSet<[u8; 16]> = Default::default();
         let mut seen: std::collections::HashSet<[u8; 16]> = Default::default();
 
-        for (i, input) in inputs.iter().enumerate() {
+        for (i, &input) in inputs.iter().enumerate() {
             let mut census = census.as_deref_mut().map(|c| &mut c[i]);
             let deferred = deferred.as_deref_mut().map(|d| &mut d[i]);
-            let mut claim = |pkt: packet::RawPacket<'_>| {
+            let mut claim = |pkt: packet::RawPacket<'a>| {
                 // BEFORE the dedupe: a census is per FILE and a packet
                 // repeated across volumes is present in each of them.
                 if let Some(c) = census.as_deref_mut() {
                     c.push(census_entry(&pkt));
                 }
+                if want == Some(pkt.set_id)
+                    && (pkt.ptype == *TYPE_MAIN || pkt.ptype == *TYPE_FILEDESC)
+                {
+                    generations.push((i, pkt.ptype, pkt.body));
+                }
                 if !seen.insert(pkt.md5) {
                     return; // duplicate (packets repeat across volumes)
                 }
-                let g = groups.entry(pkt.set_id).or_default();
-                match &pkt.ptype {
-                    // Main body: slice_size u64, file-count u32, then
-                    // 16-byte file ids (recovery-set files first, then
-                    // optional non-recovery file ids).
-                    t if t == TYPE_MAIN => {
-                        if let Some((bs, ids, non)) = parse_main(pkt.body) {
-                            g.saw_main = true;
-                            g.mentioned.extend(ids.iter().chain(non.iter()).copied());
-                            g.main.offer((bs, ids));
-                            g.nonrec.offer(non);
-                        }
-                    }
-                    t if t == TYPE_FILEDESC => {
-                        if let Some((fid, desc)) = parse_filedesc(pkt.body) {
-                            g.descs.entry(fid).or_default().offer_desc(fid, desc);
-                        }
-                    }
-                    t if t == TYPE_IFSC => {
-                        if let Some((fid, blocks)) = parse_ifsc(pkt.body) {
-                            g.ifscs.entry(fid).or_default().offer(blocks);
-                        }
-                    }
-                    // The optional Unicode name, claimed per file id under
-                    // the same rule as everything else here: two that
-                    // disagree annihilate, and the FileDesc's own spelling
-                    // is what stands (M4-22).
-                    t if t == TYPE_UNIFILEN => {
-                        if let Some((fid, name)) = parse_unifilen(pkt.body) {
-                            g.unis.entry(fid).or_default().offer(name);
-                        }
-                    }
-                    // The two optional Text packets. Neither names a file
-                    // or carries a checksum, so a set that has lost both
-                    // to a contradiction is exactly as repairable as one
-                    // whose producer wrote no comment at all.
-                    t if t == TYPE_COMMASCI => {
-                        if let Some(c) = parse_comm_ascii(pkt.body) {
-                            g.comm_ascii.offer(c);
-                        }
-                    }
-                    t if t == TYPE_COMMUNI => {
-                        if let Some(c) = parse_comm_uni(pkt.body) {
-                            g.comm_uni.offer(c);
-                        }
-                    }
-                    // A RecvSlic too short to carry an exponent falls to
-                    // the catch-all: it names no row of the coding matrix,
-                    // so it is no repair power.
-                    //
-                    // Whether the payload behind that exponent is long
-                    // enough to SERVE the row is a second question, and
-                    // it cannot be asked here - the Main packet that
-                    // declares the block size may not have been scanned
-                    // yet. So the length is banked and judged at the
-                    // count below, where `block_size` has settled (Y4b).
-                    t if t == TYPE_RECVSLIC && pkt.body.len() >= 4 => {
-                        let e = u32::from_le_bytes(pkt.body[0..4].try_into().unwrap());
-                        let data = pkt.body.len() - 4;
-                        let seen = g.exps.entry(recovery_row(e)).or_insert(0);
-                        *seen = (*seen).max(data);
-                    }
-                    _ => {} // Creator + anything unknown: skip
+                if want.is_some_and(|w| w != pkt.set_id) || !claims_anything(&pkt.ptype) {
+                    return;
                 }
+                if pkt.ptype == *TYPE_MAIN && parse_main(pkt.body).is_some() {
+                    with_main.insert(pkt.set_id);
+                }
+                kept.push((i, pkt));
             };
             match deferred {
                 None => scan_packets(input, &mut claim),
@@ -1375,32 +1823,50 @@ impl Par2Set {
             }
         }
 
+        #[cfg(test)]
+        WALK_KEPT.with(|k| k.set(kept.len()));
         // Exactly one set claiming to be a recovery set is a set to
         // describe; several is a post to group; none is nothing at all.
-        // Answered from the COUNT, so the (unordered) map iteration
-        // cannot reach the verdict.
-        let candidates: Vec<[u8; 16]> = groups
-            .iter()
-            .filter(|(_, g)| g.saw_main)
-            .map(|(id, _)| *id)
-            .collect();
-        let set_id = match candidates.len() {
-            0 => return Err(Par2Error::NoMainPacket),
-            1 => candidates[0],
-            _ => return Err(Par2Error::MixedRecoverySets),
+        // Answered from the COUNT, so the (unordered) set iteration cannot
+        // reach the verdict. Under `want` the caller has already chosen.
+        let set_id = match want {
+            Some(w) if with_main.contains(&w) => w,
+            Some(_) => return Err(Par2Error::NoMainPacket),
+            None => {
+                let mut ids = with_main.iter();
+                match (ids.next(), ids.next()) {
+                    (None, _) => return Err(Par2Error::NoMainPacket),
+                    (Some(id), None) => *id,
+                    _ => return Err(Par2Error::MixedRecoverySets),
+                }
+            }
         };
+        let mine: Vec<&(usize, packet::RawPacket<'a>)> =
+            kept.iter().filter(|(_, p)| p.set_id == set_id).collect();
+        let mut g = SetClaims::default();
+        if want.is_some() {
+            g.settle_named_first(&mine, &generations);
+        } else {
+            for (_, pkt) in &mine {
+                g.offer(pkt);
+            }
+        }
+        drop(mine);
         let SetClaims {
-            main,
-            saw_main: _,
-            nonrec,
+            main:
+                MainClaim {
+                    geo: main,
+                    nonrec,
+                    mentioned,
+                    bound_seen: _,
+                },
             mut descs,
             mut ifscs,
             mut unis,
             comm_ascii,
             comm_uni,
             exps,
-            mentioned,
-        } = groups.remove(&set_id).expect("candidate came from groups");
+        } = g;
         let (block_size, file_ids) = main.into_settled().ok_or(Par2Error::ContradictoryPackets)?;
         // A contradicted NON-recovery list is not fatal, and that is the
         // whole reason it is claimed apart from the geometry beside it.
@@ -1534,6 +2000,72 @@ impl Par2Set {
         })
     }
 
+    /// The MD5s of the critical packets in `inputs` that carry THIS set's
+    /// id and DISAGREE with it as settled: a Main whose block size or
+    /// recovery-file list differs, or a FileDesc for one of [`Self::files`]
+    /// whose length or digests differ. A file holding one is another
+    /// generation of the same set id, so its recovery packets were
+    /// computed over other bytes, and [`Par2Set::parse_for`] already
+    /// leaves them out of [`Self::recovery_blocks_seen`]; a caller that
+    /// counts DEFERRED recovery packets on its own (`parfast`'s loaders)
+    /// asks this to leave out the same files (Mythos sweep M03, reader
+    /// half). By packet MD5 rather than by input, so a caller that framed
+    /// only some files can test each file's own census against it.
+    ///
+    /// The name is not compared: a FileDesc's file id hashes its name, so
+    /// a renamed member is a different id, and a settled Unicode Filename
+    /// spelling must not read as a disagreement. Hashes the critical
+    /// packets only; recovery packets are framed and passed over.
+    pub fn disagreeing_criticals(&self, inputs: &[&[u8]]) -> std::collections::HashSet<[u8; 16]> {
+        // The settled Main's recoverable list IN ITS OWN ORDER: `files`
+        // in order with each undescribed id put back at its position. The
+        // order is part of the Main (it numbers the input slices), and the
+        // repair half compares it so (`SetReplay::conflicts`); comparing
+        // sorted lists here let a volume with a permuted Main count as
+        // parity on `v` that `r` then rejects (F55, 19 Nov 2026 sweep).
+        let mut ids: Vec<[u8; 16]> = Vec::with_capacity(self.files.len() + self.undescribed.len());
+        let mut described = self.files.iter().map(|f| f.file_id);
+        let mut gaps = self.undescribed.iter().peekable();
+        for at in 0..self.files.len() + self.undescribed.len() {
+            match gaps.peek() {
+                Some(&&(pos, fid)) if pos == at => {
+                    ids.push(fid);
+                    gaps.next();
+                }
+                _ => ids.extend(described.next()),
+            }
+        }
+        let mut bad = std::collections::HashSet::new();
+        for input in inputs {
+            packet::scan_packets_deferring(
+                input,
+                |p| {
+                    if p.set_id != self.recovery_set_id {
+                        return;
+                    }
+                    let differs = if p.ptype == *TYPE_MAIN {
+                        parse_main(p.body)
+                            .is_some_and(|(bs, got, _)| bs != self.block_size || got != ids)
+                    } else if p.ptype == *TYPE_FILEDESC {
+                        parse_filedesc(p.body).is_some_and(|(fid, d)| {
+                            self.files.iter().any(|f| {
+                                f.file_id == fid
+                                    && (f.length, f.md5, f.md5_16k) != (d.length, d.md5, d.md5_16k)
+                            })
+                        })
+                    } else {
+                        false
+                    };
+                    if differs {
+                        bad.insert(p.md5);
+                    }
+                },
+                |_, _| {},
+            );
+        }
+        bad
+    }
+
     /// Which recovery set a physical `.par2` file mostly BELONGS to, or
     /// `None` if the buffer holds no structurally valid packet at all.
     ///
@@ -1574,15 +2106,54 @@ impl Par2Set {
     /// version made the mixed fallback hash a large input about three
     /// times over - once in the initial parse, again per input here, and
     /// again in the grouped parse (the scan budget X5-14 asked for).
+    ///
+    /// ONE PACKET IS HASHED, AND IT IS THE MAIN: rule 1 makes a Main the
+    /// deciding vote, so an unverified one was a single flipped bit in its
+    /// set-id field away from naming a set that does not exist, and
+    /// `parfast` then filtered every honest packet out ("You must specify
+    /// a Recovery file.", F08, 19 Nov 2026 parfast sweep). A Main is a few
+    /// hundred bytes, so this keeps the walk header-bounded in every sense
+    /// that mattered; a Main that fails its MD5 is tallied as an ordinary
+    /// packet of whatever id it carries.
     pub fn set_id_of(input: &[u8]) -> Option<[u8; 16]> {
+        Par2Set::set_id_of_spans(packet_spans(input).into_iter().map(|(start, end)| {
+            let id: [u8; 16] = input[start + 32..start + 48].try_into().unwrap();
+            (
+                id,
+                is_verified_main(&input[start..end]),
+                (end - start) as u64,
+            )
+        }))
+    }
+
+    /// [`Par2Set::set_id_of`] over a [`SparseFrame`]: the same tally, with
+    /// each skipped recovery packet counted from its header. The answer is
+    /// the whole read's, without the whole read - `parfast` named a 50 MB
+    /// volume and its RSS grew by 50 MB to learn 16 bytes (Mythos sweep
+    /// M31, `B-F8`).
+    pub fn set_id_of_frame(frame: &SparseFrame) -> Option<[u8; 16]> {
+        let input = &frame.bytes;
+        let critical = packet_spans(input).into_iter().map(|(start, end)| {
+            let id: [u8; 16] = input[start + 32..start + 48].try_into().unwrap();
+            (
+                id,
+                is_verified_main(&input[start..end]),
+                (end - start) as u64,
+            )
+        });
+        let recovery = frame.recovery.iter().map(|r| (r.set_id, false, r.len));
+        Par2Set::set_id_of_spans(critical.chain(recovery))
+    }
+
+    /// The tally behind both: `(set id, is a verified Main, packet bytes)`
+    /// per packet.
+    fn set_id_of_spans(packets: impl Iterator<Item = ([u8; 16], bool, u64)>) -> Option<[u8; 16]> {
         // (has a Main packet, bytes, packets) per set id.
         let mut tally: HashMap<[u8; 16], (bool, u64, u64)> = HashMap::new();
-        for (start, end) in packet_spans(input) {
-            let id: [u8; 16] = input[start + 32..start + 48].try_into().unwrap();
-            let is_main = &input[start + 48..start + 64] == TYPE_MAIN.as_slice();
+        for (id, is_main, len) in packets {
             let e = tally.entry(id).or_insert((false, 0, 0));
             e.0 |= is_main;
-            e.1 = e.1.saturating_add((end - start) as u64);
+            e.1 = e.1.saturating_add(len);
             e.2 += 1;
         }
         let with_main = tally.values().filter(|(m, _, _)| *m).count();
@@ -1694,6 +2265,14 @@ pub fn hex16(d: &[u8; 16]) -> String {
         let _ = write!(s, "{b:02x}");
         s
     })
+}
+
+/// Whether one framed packet (`pkt`, header included) is a Main packet
+/// whose packet MD5 checks out - see [`Par2Set::set_id_of`].
+fn is_verified_main(pkt: &[u8]) -> bool {
+    pkt.len() >= 64
+        && &pkt[48..64] == TYPE_MAIN.as_slice()
+        && <[u8; 16]>::from(Md5::digest(&pkt[32..])) == pkt[16..32]
 }
 
 // The case table, out of line so the production file keeps its whole

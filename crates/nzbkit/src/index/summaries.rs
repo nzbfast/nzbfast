@@ -188,7 +188,21 @@ impl TitleSummary {
     pub(crate) fn recompute(db: &Connection, key: &str) -> rusqlite::Result<Option<Self>> {
         let canon = at(CANON_SQL, "");
         let rank = at(RES_RANK, "");
-        let agg: Option<(i64, i64, i64, bool, i64, i64, String)> = db
+        // `?`, never `.ok()`: an aggregate with no GROUP BY always
+        // returns exactly one row, so the only way to get none is an
+        // ERROR, and reading that as "no qualifying release" made the
+        // drain DELETE a live summary row and clear its dirty mark in one
+        // committed transaction - a wrong wall answer marked fresh (bug
+        // sweep 18 Nov 2026, B066). `n == 0` below is the empty case.
+        let (n, latest, latest_seen, any_complete, max_bytes, best_res, rep_kind): (
+            i64,
+            i64,
+            i64,
+            bool,
+            i64,
+            i64,
+            String,
+        ) = db
             .prepare_cached(&format!(
                 "SELECT COUNT(*), COALESCE(MAX(first_posted),0),
                         COALESCE(MAX(first_seen),0), COALESCE(MAX(complete),0),
@@ -206,12 +220,7 @@ impl TitleSummary {
                     r.get(5)?,
                     r.get(6)?,
                 ))
-            })
-            .ok();
-        let Some((n, latest, latest_seen, any_complete, max_bytes, best_res, rep_kind)) = agg
-        else {
-            return Ok(None);
-        };
+            })?;
         if n == 0 {
             return Ok(None);
         }
@@ -732,9 +741,9 @@ impl Index {
                 // COALESCE keeps a title with no enriched row: an
                 // unknown genre is not evidence, exactly as
                 // `ADULT_GENRE_SQL` below has it.
-                let p = bind(&mut params, Box::new(value.clone()));
+                let p = bind(&mut params, Box::new(super::query::like_escape(value)));
                 wheres.push(format!(
-                    "NOT (COALESCE(t.genres,'') LIKE '%' || {p} || '%')"
+                    "NOT (COALESCE(t.genres,'') LIKE '%' || {p} || '%' ESCAPE '\\')"
                 ));
             }
         }
@@ -742,8 +751,8 @@ impl Index {
             wheres.push("t.checked > 0 AND t.poster != ''".into());
         }
         if let Some(g) = q.genre.as_deref().filter(|g| !g.trim().is_empty()) {
-            let p = bind(&mut params, Box::new(g.trim().to_string()));
-            wheres.push(format!("t.genres LIKE '%' || {p} || '%'"));
+            let p = bind(&mut params, Box::new(super::query::like_escape(g.trim())));
+            wheres.push(format!("t.genres LIKE '%' || {p} || '%' ESCAPE '\\'"));
         }
         // hide_adult is a precondition of eligibility, so the GENRE
         // half is unconditional here; the release-level MARK half is
@@ -933,6 +942,66 @@ mod tests {
                 ],
             )
             .unwrap();
+    }
+
+    /// A recompute that FAILS must abort the drain, not read as "no
+    /// qualifying release": the old `.ok()` turned a step or conversion
+    /// error into `Ok(None)`, and the drain deleted the live summary row
+    /// and cleared its dirty mark in one committed transaction, so the
+    /// wall served a wrong answer as fresh (bug sweep 18 Nov 2026,
+    /// B066). A BLOB `kind` is the deterministic stand-in for an I/O
+    /// error here.
+    #[test]
+    fn a_failing_recompute_keeps_the_row_and_the_dirty_mark() {
+        let (dir, mut ix) = open_ix("recompute-err");
+        put(
+            &ix,
+            (1, "t:x", "tv", 1000, 5_000, "1080p", true, 0, false, ""),
+        );
+        ix.drain_title_dirty(10).unwrap();
+        let rows = |ix: &Index| -> i64 {
+            ix.db
+                .query_row(
+                    "SELECT COUNT(*) FROM title_summaries WHERE title_key='t:x'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(rows(&ix), 1);
+        assert!(ix.summaries_fresh());
+        ix.db
+            // A BLOB: `kind` has TEXT affinity, which would quietly
+            // store an integer as text and convert fine.
+            .execute(
+                "UPDATE releases SET kind = x'00ff' WHERE title_key='t:x'",
+                [],
+            )
+            .unwrap();
+        ix.db
+            .execute(
+                "INSERT OR IGNORE INTO title_dirty(title_key) VALUES('t:x')",
+                [],
+            )
+            .unwrap();
+        assert!(ix.drain_title_dirty(10).is_err());
+        assert_eq!(rows(&ix), 1, "the live summary row was deleted");
+        assert!(
+            !ix.summaries_fresh(),
+            "a failed drain must leave the key dirty"
+        );
+        // Control: a key whose only release stopped qualifying still
+        // drains to a deletion - the `n == 0` path is unchanged.
+        ix.db
+            .execute(
+                "UPDATE releases SET kind = 'tv', junk = 90 WHERE title_key='t:x'",
+                [],
+            )
+            .unwrap();
+        ix.drain_title_dirty(10).unwrap();
+        assert_eq!(rows(&ix), 0);
+        assert!(ix.summaries_fresh());
+        teardown(&dir, ix);
     }
 
     fn put_title(ix: &Index, key: &str, kind: &str, genres: &str, year: i64, enriched: bool) {

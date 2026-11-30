@@ -79,13 +79,52 @@ pub struct PlanPreview {
     pub source_files: u64,
 }
 
-/// Why a plan could not be built at all. Only four things can do it,
-/// and each is a state a pane can be in halfway through being filled -
-/// so the host shows the message and keeps the pane open.
+impl PlanPreview {
+    /// Clamp every integer to what the hosts decode: a byte figure to
+    /// `i64::MAX` (Swift's `Int64`, C#'s `long`), a count to `i32::MAX`,
+    /// and a non-finite percentage to 0. `JobSnapshot::bound_for_wire`'s
+    /// rule, applied by `pf_plan_preview` at the boundary so this crate's
+    /// own tests still see the unclamped plan. A preview of a block size
+    /// past the ceiling saturates at `u64::MAX`, which the Swift decoder
+    /// refused outright and so lost the preview AND its warning
+    /// (19 Nov 2026 sweeps N-APP-04).
+    pub fn bound_for_wire(&mut self) {
+        let big = |n: u64| n.min(i64::MAX as u64);
+        let count = |n: u64| n.min(i32::MAX as u64);
+        let finite = |x: f64| if x.is_finite() { x } else { 0.0 };
+        self.block_size = big(self.block_size);
+        self.block_count = count(self.block_count);
+        self.padding_bytes = big(self.padding_bytes);
+        self.padding_pct = finite(self.padding_pct);
+        self.efficiency_pct = finite(self.efficiency_pct);
+        self.recovery_blocks = count(self.recovery_blocks);
+        self.recovery_percent = finite(self.recovery_percent);
+        self.recovery_bytes = big(self.recovery_bytes);
+        self.total_bytes = big(self.total_bytes);
+        self.source_bytes = big(self.source_bytes);
+        self.source_files = count(self.source_files);
+        for f in &mut self.files {
+            f.size = big(f.size);
+            f.blocks = count(f.blocks);
+            f.efficiency_pct = finite(f.efficiency_pct);
+        }
+    }
+}
+
+/// Why a plan could not be built at all. Each is a state a pane can be in
+/// halfway through being filled - so the host shows the message and keeps
+/// the pane open.
 ///
-/// `missing_source`, `no_sources`, `unsupported_source` and the block
-/// refusal. What a walk merely could not READ is NOT in here: that is
-/// [`LeftOut`], and it is reported rather than refused.
+/// `missing_source`, `no_sources`, `unsupported_source`,
+/// `unprotectable_name` (a NAMED source the set could never find again),
+/// the two block refusals the create's own parser and `run` would make,
+/// `bad_block_size` (a size that is not a positive multiple of 4) and
+/// `block_count_below_files` (an explicit count below the member count),
+/// and `bad_plan`: anything else the CLI's own parser refuses on the line
+/// the run re-parses, in the parser's words (an `-f` past 32768, say),
+/// found by running that parser over the line ([`options_for`]). What a
+/// walk merely could not READ is NOT in here: that is [`LeftOut`], and it
+/// is reported rather than refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanError {
     pub code: &'static str,
@@ -115,15 +154,32 @@ pub struct PlannedMember {
     /// The FileDesc name - a basename, or a path relative to the base.
     pub name: String,
     pub length: u64,
+    /// The user NAMED this file as a source, rather than a walk finding
+    /// it. Decides what a name the set cannot hold costs: a named one is
+    /// refused (the CLI refuses it at exit 3), a walked one is left out
+    /// and counted ([`par2_members`]).
+    pub named: bool,
 }
 
 /// Which files a source expansion leaves out. It is a PAR2 question and
 /// not a general one, which is the whole reason this is a parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceRules {
-    /// par2cmdline's own: no dot-files, and never a `.par2` - the
-    /// reference does not protect the recovery files of any set,
-    /// including the one it is writing.
+    /// The desktop's PAR2 rule, decision D4 of the Mythos sweep (18 Nov
+    /// 2026): a file the user NAMED is protected whatever it is called, a
+    /// dot-file and a `.par2` included; a dot-entry (file OR folder) or a
+    /// `.par2` that a WALK finds is left out, and COUNTED in [`LeftOut`],
+    /// so the preview and the result both say so.
+    ///
+    /// NOT the reference's rule, whatever this used to say. Measured
+    /// against par2cmdline 1.3.0 on 18 Nov 2026 (G-F3, G-N2): a `-R` walk
+    /// takes dot-files and other sets' `.par2` files too. The desktop
+    /// leaves them out because a dropped project folder is mostly version
+    /// control and `.DS_Store` furniture, and a `.par2` beside the sources
+    /// is usually some set's recovery data; it says so rather than dropping
+    /// them quietly, which is what it used to do (and a walked dot-folder's
+    /// file used to fail the whole create at exit 3, G-F1). A named file
+    /// goes in.
     Par2,
     /// Everything the user pointed at. A CHECKSUM file is not a PAR2
     /// set and has no such rule: `md5sum` and `sha256sum` hash what they
@@ -162,11 +218,38 @@ pub struct LeftOut {
     /// Entries that are neither a folder nor an ordinary file: fifos,
     /// sockets, devices.
     pub special: u64,
+    /// Under [`SourceRules::Par2`], dot-entries a walk found and did not
+    /// take: a dot-FILE, or a dot-FOLDER, which is not entered, so it
+    /// counts once however much is under it. In walk order.
+    pub hidden: Vec<PathBuf>,
+    /// Under [`SourceRules::Par2`], `.par2` files a walk found and did
+    /// not take.
+    pub par2: Vec<PathBuf>,
+    /// Entries whose name is not valid Unicode, which no set or manifest
+    /// can record. Left out under either rule, and counted: they used to
+    /// vanish with nothing said.
+    pub unspellable: u64,
 }
 
 impl LeftOut {
+    /// Forget the files a create of `output` writes itself. A re-create
+    /// into its own folder walks over its own index and volumes (and any
+    /// staging leftover of a killed run), and those are not "another set's
+    /// recovery files" or hidden user files to report: the create skips
+    /// them as its own output without a word, as the CLI does.
+    pub fn drop_own_outputs(&mut self, output: &Path) {
+        let own = own_outputs(output);
+        self.hidden.retain(|p| !own(p));
+        self.par2.retain(|p| !own(p));
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.dirs.is_empty() && self.links == 0 && self.special == 0
+        self.dirs.is_empty()
+            && self.links == 0
+            && self.special == 0
+            && self.hidden.is_empty()
+            && self.par2.is_empty()
+            && self.unspellable == 0
     }
 
     /// One line per kind, for a preview's `warnings` and a job's result.
@@ -211,7 +294,50 @@ impl LeftOut {
                 self.special
             ));
         }
+        if !self.hidden.is_empty() {
+            out.push(format!(
+                "{} hidden item(s) (a name starting with a dot) in the folders you chose are \
+                 NOT protected: {}. Add one as its own source to protect it.",
+                self.hidden.len(),
+                first_names(&self.hidden)
+            ));
+        }
+        if !self.par2.is_empty() {
+            out.push(format!(
+                "{} .par2 file(s) in the folders you chose are NOT protected, as another \
+                 set's recovery files: {}. Add one as its own source to protect it.",
+                self.par2.len(),
+                first_names(&self.par2)
+            ));
+        }
+        if self.unspellable > 0 {
+            out.push(format!(
+                "{} file(s) have a name that is not valid Unicode, which a recovery set \
+                 cannot record, and are NOT protected",
+                self.unspellable
+            ));
+        }
         out
+    }
+}
+
+/// Up to three names out of `paths`, by their last component, and how many
+/// more: the name is the whole of the fix, as for the folders above.
+fn first_names(paths: &[PathBuf]) -> String {
+    let named: Vec<String> = paths
+        .iter()
+        .take(3)
+        .map(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.display().to_string())
+        })
+        .collect();
+    let more = paths.len().saturating_sub(named.len());
+    if more > 0 {
+        format!("{}, and {more} more", named.join(", "))
+    } else {
+        named.join(", ")
     }
 }
 
@@ -261,7 +387,7 @@ pub fn expand_sources(
     // its whole path; it means "no base", as it does in `options_for`.
     let base = base.filter(|b| !b.as_os_str().is_empty());
     let mut out: Vec<PlannedMember> = Vec::new();
-    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut seen: std::collections::HashMap<PathBuf, usize> = std::collections::HashMap::new();
     let mut left_out = LeftOut::default();
     for src in sources {
         let meta = std::fs::metadata(&src.path).map_err(|e| {
@@ -269,13 +395,25 @@ pub fn expand_sources(
         })?;
         if meta.is_dir() {
             let mut found = Vec::new();
-            walk(&src.path, src.recursive, &mut found, &mut left_out);
+            walk(&src.path, src.recursive, rules, &mut found, &mut left_out);
             found.sort();
             for p in found {
-                add(&mut out, &mut seen, p, mode, base, rules)?;
+                add(&mut out, &mut seen, p, mode, base, false)?;
             }
         } else if meta.is_file() {
-            add(&mut out, &mut seen, src.path.clone(), mode, base, rules)?;
+            // NAMED, so taken whatever it is called (decision D4): a named
+            // `.env` or `old.par2` is protected, as the reference protects
+            // it. It used to be dropped here with nothing said (G-F3).
+            if src.path.file_name().and_then(|n| n.to_str()).is_none() {
+                return Err(PlanError::new(
+                    "unsupported_source",
+                    format!(
+                        "{}: the name is not valid Unicode, so a recovery set cannot record it",
+                        src.path.display()
+                    ),
+                ));
+            }
+            add(&mut out, &mut seen, src.path.clone(), mode, base, true)?;
         } else {
             // A fifo named as a source is the case that makes this a
             // refusal rather than a skip: `checksum::write_text_watched`
@@ -292,10 +430,20 @@ pub fn expand_sources(
             ));
         }
     }
+    // A file a walk left out that the user ALSO named is a member, and the
+    // count must not call it unprotected.
+    left_out.hidden.retain(|p| !seen.contains_key(&identity(p)));
+    left_out.par2.retain(|p| !seen.contains_key(&identity(p)));
     if out.is_empty() {
+        // Say what the walk left out, when it left something: a folder of
+        // dot-files alone is "nothing to protect" for a reason.
         return Err(PlanError::new(
             "no_sources",
-            "no files to protect: add at least one file or a folder that holds one",
+            match left_out.lines().first() {
+                Some(why) => format!("no files to protect: {why}"),
+                None => "no files to protect: add at least one file or a folder that holds one"
+                    .to_string(),
+            },
         ));
     }
     Ok(Expansion {
@@ -380,7 +528,13 @@ pub fn expand_sources(
 /// `.Spotlight-V100` and `.fseventsd` on a mac volume, so refusing the
 /// create would make "protect this drive" impossible. It goes in
 /// `left` and every caller states it.
-fn walk(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>, left: &mut LeftOut) {
+fn walk(
+    dir: &Path,
+    recursive: bool,
+    rules: SourceRules,
+    out: &mut Vec<PathBuf>,
+    left: &mut LeftOut,
+) {
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(e) => {
@@ -410,35 +564,73 @@ fn walk(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>, left: &mut LeftOut)
         };
         if ft.is_symlink() {
             left.links += 1;
-        } else if ft.is_dir() {
+            continue;
+        }
+        let path = e.path();
+        match walk_rule(&path, rules) {
+            WalkRule::Take => {}
+            WalkRule::Hidden => {
+                left.hidden.push(path);
+                continue;
+            }
+            WalkRule::Par2 if ft.is_file() => {
+                left.par2.push(path);
+                continue;
+            }
+            WalkRule::Par2 => {}
+            WalkRule::Unspellable => {
+                left.unspellable += 1;
+                continue;
+            }
+        }
+        if ft.is_dir() {
             if recursive {
-                walk(&e.path(), recursive, out, left);
+                walk(&path, recursive, rules, out, left);
             }
         } else if ft.is_file() {
-            out.push(e.path());
+            out.push(path);
         } else {
             left.special += 1;
         }
     }
 }
 
-/// The reference skips dot-files and never protects a `.par2`. See
-/// [`SourceRules`] for why this asks which rule is in force rather than
-/// applying that one to everything.
-fn skipped(path: &Path, rules: SourceRules) -> bool {
+/// What a WALK does with one entry it found.
+enum WalkRule {
+    Take,
+    /// A dot-entry under [`SourceRules::Par2`]: not taken, not entered.
+    Hidden,
+    /// A `.par2` name under [`SourceRules::Par2`] (left out when it is a
+    /// file; a FOLDER of that name is an ordinary folder).
+    Par2,
+    /// A name this process cannot spell, under either rule: nothing
+    /// downstream could record it.
+    Unspellable,
+}
+
+/// The desktop's walk rule, [`SourceRules`]'s doc. This used to be asked
+/// of NAMED sources too, under a doc saying "the reference skips
+/// dot-files", which it does not (par2cmdline 1.3.0 protects a named and a
+/// walked `.env` alike, measured 18 Nov 2026); a named source is now never
+/// asked.
+fn walk_rule(path: &Path, rules: SourceRules) -> WalkRule {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        // A name this process cannot even spell is left out under either
-        // rule: nothing downstream could record it.
-        return true;
+        return WalkRule::Unspellable;
     };
     if rules == SourceRules::All {
-        return false;
+        return WalkRule::Take;
     }
-    name.starts_with('.')
-        || path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("par2"))
+    if name.starts_with('.') {
+        WalkRule::Hidden
+    } else if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("par2"))
+    {
+        WalkRule::Par2
+    } else {
+        WalkRule::Take
+    }
 }
 
 /// The key two spellings of ONE file share, so the set cannot carry the
@@ -459,24 +651,63 @@ fn identity(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// Where the create PLACES a member: its folder resolved, and its own
+/// name - `parfast::create::default_basepath_rel`'s rule, and its `-B`
+/// arm's lexical one, which neither follows a leaf symlink. Not
+/// [`identity`], which follows it: a named `link.bin` in the set's folder
+/// pointing outside it was judged by its target and dropped as outside
+/// the folder, where `parfast c` protects it as `link.bin` (19 Nov 2026
+/// parfast sweep F31). `identity` stays the dedup key.
+fn located(path: &Path) -> PathBuf {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    match (std::fs::canonicalize(parent), path.file_name()) {
+        (Ok(dir), Some(name)) => dir.join(name),
+        _ => identity(path),
+    }
+}
+
 fn add(
     out: &mut Vec<PlannedMember>,
-    seen: &mut std::collections::HashSet<PathBuf>,
+    seen: &mut std::collections::HashMap<PathBuf, usize>,
     path: PathBuf,
     mode: PathMode,
     base: Option<&Path>,
-    rules: SourceRules,
+    named: bool,
 ) -> Result<(), PlanError> {
-    if skipped(&path, rules) || !seen.insert(identity(&path)) {
+    // The same file twice is ONE member, and it is NAMED when either
+    // spelling named it, whichever source came first: the order of the
+    // pane's list must not decide whether a name is refused or skipped.
+    let key = identity(&path);
+    if let Some(&at) = seen.get(&key) {
+        out[at].named |= named;
         return Ok(());
     }
+    seen.insert(key, out.len());
     let length = std::fs::metadata(&path)
         .map_err(|e| PlanError::new("missing_source", format!("{}: {e}", path.display())))?
         .len();
     let name = match (mode, base) {
+        // The literal strip first; then both sides RESOLVED, as the
+        // create's `-B` arm now resolves them (`create::resolved_rel`),
+        // because one folder spelt through a symlinked alias on one side
+        // only (`/tmp` -> `/private/tmp`) never stripped, kept the whole
+        // absolute path as the name and was refused `unprotectable_name`
+        // (19 Nov 2026 parfast sweep F31, part 2). The member keeps its
+        // own name ([`located`]), so a symlink member is stored as itself.
         (PathMode::Relative, Some(b)) => path
             .strip_prefix(b)
-            .unwrap_or(&path)
+            .map(Path::to_path_buf)
+            .ok()
+            .or_else(|| {
+                located(&path)
+                    .strip_prefix(identity(b))
+                    .ok()
+                    .map(Path::to_path_buf)
+            })
+            .unwrap_or_else(|| path.clone())
             .to_string_lossy()
             .replace('\\', "/"),
         _ => path
@@ -484,7 +715,12 @@ fn add(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default(),
     };
-    out.push(PlannedMember { path, name, length });
+    out.push(PlannedMember {
+        path,
+        name,
+        length,
+        named,
+    });
     Ok(())
 }
 
@@ -545,7 +781,7 @@ pub fn par2_members(
     };
     if let Some((anchor, explicit)) = &anchor {
         kept.retain(|m| {
-            let inside = identity(&m.path).starts_with(anchor);
+            let inside = located(&m.path).starts_with(anchor);
             if !inside {
                 if *explicit {
                     outside += 1;
@@ -570,7 +806,71 @@ pub fn par2_members(
             m.name = stored_name(&spec.output, base.as_deref(), &m.path);
         }
     }
+    // THE SET'S OWN FILES are not members of it. Only a NAMED `.par2` can
+    // reach here (a walk leaves every `.par2` out), and the create skips
+    // the set's own index and volumes as sources ("Skipping the recovery
+    // set's own file"), so the pane must not list one as protected.
+    let own = own_outputs(&spec.output);
+    let before = kept.len();
+    kept.retain(|m| !own(&m.path));
+    let own_skipped = before - kept.len();
+    // A NAME THE SET CANNOT FIND AGAIN, by the CLI's own test: the create
+    // stores the name and verify looks for it through
+    // `nzbkit::disk::member_out_name` under `NamePolicy::Declared`, and a
+    // name that does not read back as itself (a control or format
+    // character other than a joiner, a path past the depth cap, and on
+    // Windows a trailing dot or space or a device name) is refused when
+    // TYPED and skipped when walked. The desktop hands the CLI every
+    // member as a typed argument, so one such name anywhere in a dropped
+    // folder failed the whole job at exit 3 with the preview showing it
+    // as protected (Mythos sweep 18 Nov 2026, G-F1). So the same test runs
+    // here, with the CLI's two answers: a NAMED one is refused before
+    // anything is written, a walked one is left out and counted.
+    let mut unholdable: Vec<String> = Vec::new();
+    let mut refused: Option<PlanError> = None;
+    kept.retain(|m| {
+        let back = nzbkit::disk::member_out_name(&m.name, nzbkit::disk::NamePolicy::Declared);
+        if back == m.name {
+            return true;
+        }
+        if m.named && refused.is_none() {
+            refused = Some(PlanError::new(
+                "unprotectable_name",
+                format!(
+                    "Cannot protect {}: verify and repair would look for it as {back}, so the \
+                     set could never find it. Rename it or leave it out.",
+                    m.name
+                ),
+            ));
+        }
+        unholdable.push(m.name.clone());
+        false
+    });
+    if let Some(e) = refused {
+        return Err(e);
+    }
     let mut said = Vec::new();
+    if own_skipped > 0 {
+        said.push(format!(
+            "{own_skipped} of the files you named are this recovery set's own files and are \
+             not protected by it"
+        ));
+    }
+    if !unholdable.is_empty() {
+        let shown: Vec<&str> = unholdable.iter().take(3).map(String::as_str).collect();
+        let more = unholdable.len() - shown.len();
+        let tail = if more > 0 {
+            format!(", and {more} more")
+        } else {
+            String::new()
+        };
+        said.push(format!(
+            "{} file(s) in the folders you chose are NOT protected: verify and repair could \
+             never find them again under their names ({}{tail}). Rename them, or leave them out.",
+            unholdable.len(),
+            shown.join(", ")
+        ));
+    }
     if empty > 0 {
         said.push(format!(
             "{empty} empty file(s) are not protected: a PAR2 set has nothing to protect in a \
@@ -600,6 +900,61 @@ pub fn par2_members(
         ));
     }
     Ok((kept, said))
+}
+
+/// Whether `path` is one of the files a create of `output` writes: the
+/// index itself (by identity, as the create judges it), a volume of its
+/// base in its folder under either volume spelling (`vol0+1`, and the
+/// `--std-naming` `vol0-0`), or a STAGING LEFTOVER of either that a killed
+/// run left there: `.<name>.<pid>-<n>.tmp`, or the `~`-cut form a long
+/// name stages under (`.<prefix>~.<pid>-<n>.tmp`). The create skips all of
+/// these as sources, so the pane must too, named or walked.
+///
+/// A COPY of `parfast::create::is_own_output`, which is private to the
+/// CLI crate; the rule is that function's, clause for clause, and the two
+/// must move together. Exporting the CLI's predicate would retire this.
+fn own_outputs(output: &Path) -> impl Fn(&Path) -> bool {
+    let index = identity(output);
+    let dir = identity(
+        output
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    );
+    let base = base_name(output).to_ascii_lowercase();
+    move |path: &Path| {
+        if identity(path) == index {
+            return true;
+        }
+        let in_dir = path.parent().map(identity).is_some_and(|p| p == dir);
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        let lower = name.to_ascii_lowercase();
+        let digits = |x: &str| !x.is_empty() && x.bytes().all(|c| c.is_ascii_digit());
+        let staged_for = lower
+            .strip_prefix('.')
+            .and_then(|r| r.strip_suffix(".tmp"))
+            .and_then(|r| r.rsplit_once('.'))
+            .filter(|(_, run)| {
+                run.split_once('-')
+                    .is_some_and(|(p, n)| digits(p) && digits(n))
+            })
+            .map(|(staged, _)| staged);
+        let looked_at = staged_for.unwrap_or(lower.as_str());
+        let prefix = format!("{base}.vol");
+        let index_name = format!("{base}.par2");
+        let is_volume = looked_at
+            .strip_prefix(&prefix)
+            .and_then(|r| r.strip_suffix(".par2"))
+            .and_then(|r| r.split_once(['+', '-']))
+            .is_some_and(|(a, b)| digits(a) && digits(b));
+        let truncated_own = staged_for
+            .and_then(|s| s.strip_suffix('~'))
+            .filter(|kept| !kept.is_empty())
+            .is_some_and(|kept| index_name.starts_with(kept) || kept.starts_with(&prefix));
+        in_dir && (is_volume || truncated_own || (staged_for.is_some() && looked_at == index_name))
+    }
 }
 
 /// The `parfast::cli::Options` this spec means, and the warnings the
@@ -633,8 +988,11 @@ pub fn options_for(
         par2: Some(spec.output.clone()),
         files: members.iter().map(|m| m.path.clone()).collect(),
         first_block: spec.first_recovery_block,
-        threads: spec.perf.threads,
-        mem_mb: spec.perf.memory_mb,
+        // 0 is UNSET, as `runner::apply_knobs` reads it. Spelt through, it
+        // became `-t0` / `-m0`, which the create's parser refuses at exit 3
+        // (as par2cmdline-turbo does) since the Mythos sweep's M41.
+        threads: spec.perf.threads.filter(|&t| t > 0),
+        mem_mb: spec.perf.memory_mb.filter(|&m| m > 0),
         std_naming: spec.std_naming,
         // The pane's Overwrite tick, inverted: unticked means the
         // engine must refuse a file already under one of the set's
@@ -660,7 +1018,37 @@ pub fn options_for(
         o.comment = Some(spec.comment.clone());
     }
     match spec.block {
+        // A size the create's parser refuses is refused HERE, with the
+        // parser's rule: `-s` must be a positive multiple of 4, and
+        // `parfast::cli` (like the reference) refuses anything else at
+        // exit 3. `create::block_size` rounds it up, so the pane used to
+        // draw a rounded plan and the run, which re-parses the raw `-s`
+        // this spells, then failed `bad_plan` (Mythos sweep 18 Nov 2026,
+        // G-F4).
+        Some(BlockSpec::Size { size }) if size == 0 || !size.is_multiple_of(4) => {
+            return Err(PlanError::new(
+                "bad_block_size",
+                format!(
+                    "a block size of {size} bytes cannot be used: PAR2 needs a block size \
+                     that is a positive multiple of 4"
+                ),
+            ));
+        }
         Some(BlockSpec::Size { size }) => o.block_size = Some(size),
+        // THE DEFAULT COUNT IS A GOAL, NOT A `-b`. Both hosts and the
+        // settings default send `{"count": 2000}`, which is
+        // `parfast::help::DEFAULT_BLOCK_COUNT`, the count the CLI (like
+        // par2cmdline) aims for when NO `-b` is given. Spelt as `-b2000`
+        // it became the explicit switch the CLI refuses below the member
+        // count, so every desktop create over more than 2,000 non-empty
+        // files failed at exit 3 (Mythos sweep 18 Nov 2026, G-F2). So the
+        // default is left off the line, and the create takes it as the
+        // goal it is: the reference's own default sizing, which also
+        // differs from `-b2000`'s search on some multi-file sets (see
+        // `parfast::create::default_block_size`). A host cannot tell "the
+        // default" from "typed 2000", and nor can this, so 2000 always
+        // means the default.
+        Some(BlockSpec::Count { count }) if count == parfast::help::DEFAULT_BLOCK_COUNT => {}
         Some(BlockSpec::Count { count }) => o.block_count = Some(count),
         None => {}
     }
@@ -678,9 +1066,23 @@ pub fn options_for(
                      {rounded}%; use a recovery block count for finer control"
                 ));
             }
-            o.redundancy = Some(parfast::cli::Redundancy::Percent(rounded as u32));
+            // NO RECOVERY IS `-c0`, never `-r0`. The create refuses `-r0`
+            // with no `-c` ("Redundancy and Redundancysize not set.", exit
+            // 3, the reference's own refusal) since the Mythos sweep's M41,
+            // and an index-only set is spelt `-c0`, which it accepts. A
+            // percentage that ROUNDS to zero is the same ask.
+            if rounded == 0.0 {
+                o.recovery_count = Some(0);
+            } else {
+                o.redundancy = Some(parfast::cli::Redundancy::Percent(rounded as u32));
+            }
         }
         Some(RecoverySpec::Count { count }) => o.recovery_count = Some(count),
+        // A zero-byte target is no recovery too, for the same reason: as a
+        // `-rk0` it is refused, and the reference's byte pricing would
+        // otherwise answer ONE block for it (an overhead larger than the
+        // target buys one, `parfast::create::recovery_blocks_for`).
+        Some(RecoverySpec::Size { size: 0 }) => o.recovery_count = Some(0),
         Some(RecoverySpec::Size { size }) => {
             o.redundancy = Some(parfast::cli::Redundancy::TargetBytes(size))
         }
@@ -699,27 +1101,105 @@ pub fn options_for(
             nzbkit::par2gen::MAX_INPUT_SLICES
         ));
     }
-    // A block COUNT below the member count is unreachable at any block size,
-    // because a slice never spans a file boundary and every member needs one.
-    // `create::block_size`'s search runs out and lands on the payload itself -
-    // one slice per member - and said NOTHING about it until 12 Sep 2026, so a
-    // poster who typed 2 over three files got a block size of the whole set
-    // with no explanation of where it came from. The engine still does not
-    // refuse it, correctly: one slice per member is a legal set. It is the
-    // silence that was wrong.
-    if let Some(BlockSpec::Count { count }) = spec.block {
+    // AN EXPLICIT BLOCK COUNT BELOW THE MEMBER COUNT IS REFUSED, because the
+    // create refuses it. A slice never spans a file boundary, so every
+    // non-empty member costs one, and since the first 18 Nov 2026 sweep
+    // (finding 15) `parfast::create::run` answers an explicit `-b` below the
+    // non-empty member count with the reference's own line at exit 3,
+    // writing nothing. This used to be a note over a drawn plan ("the engine
+    // still does not refuse it"), so the pane showed a set the run then
+    // refused (Mythos sweep 18 Nov 2026, G-F2). `members` here are the ones
+    // the create takes, empty files already gone (`par2_members`), which is
+    // exactly the count the create compares with. The DEFAULT count never
+    // reaches this: it is not spelt as `-b` at all (see above).
+    if let Some(count) = o.block_count {
         let files = members.len() as u64;
         if count < files {
-            warnings.push(format!(
-                "a block count of {count} is fewer than the {files} files in the set, \
-                 and a block never spans a file boundary, so the set has {block_count} \
-                 blocks of {block_size} bytes"
+            return Err(PlanError::new(
+                "block_count_below_files",
+                format!(
+                    "a block count of {count} is fewer than the {files} files in the set, and \
+                     every file needs at least one block, so the create would refuse it: ask \
+                     for at least {files} blocks, or use the default"
+                ),
             ));
         }
     }
-    let recovery = parfast::create::recovery_blocks(&o, block_count, block_size);
+    let largest = lengths.iter().copied().max().unwrap_or(0);
+    let recovery = parfast::create::recovery_blocks_for(&o, block_count, block_size, Some(largest));
     apply_scheme(&mut o, spec, block_size, recovery, &mut warnings);
+    settle_target_files(&mut o, block_count, block_size, largest, &mut warnings);
+    // THE CLI'S OWN PARSER, over the line the run re-parses. Every switch
+    // above has a range the parser enforces, and each copy of a range kept
+    // here drifts: `-f` past 32768 is refused by the parser ("Invalid first
+    // block option") while this checked only the exponent end, so the pane
+    // drew a clean plan, the run failed at exit 3, and a two-pass posting
+    // set did so after writing its whole archive (Mythos sweep review). So
+    // the parser is asked, and what it refuses is refused here in its words.
+    let recovery = parfast::create::recovery_blocks_for(&o, block_count, block_size, Some(largest));
+    let args: Vec<String> = std::iter::once("c".to_string())
+        .chain(command_args(&o, members, spec, recovery))
+        .collect();
+    // A recovery COUNT past the ceiling is the one refusal the preview
+    // already states as a warning over a bounded layout (see `preview`),
+    // and it keeps that answer.
+    if let (Err(e), None) = (
+        parfast::cli::parse("parfast", &args),
+        recovery_refusal(recovery),
+    ) {
+        return Err(PlanError::new("bad_plan", e.message));
+    }
     Ok((o, warnings))
+}
+
+/// A byte-target recovery (`-r<k|m|g>`) with a volume COUNT, settled so the
+/// create accepts it.
+///
+/// The create prices a byte target by the reference's accounting, which
+/// charges every recovery FILE the critical packets it repeats
+/// (`parfast::create::recovery_blocks_for`), so the block count a target
+/// buys FALLS as `-n` rises. [`apply_scheme`] judged `-n` against the count
+/// priced at the DEFAULT file count, so a uniform 31 files over a target
+/// that buys 359 blocks at nine files was kept, and the create, pricing 31
+/// files' overhead, got 11 blocks and refused "Too many recovery files
+/// specified" (Mythos sweep 18 Nov 2026, G-F5). So the count is lowered
+/// here until it is no more than the blocks it buys, by the create's own
+/// predicate, and the note says so.
+fn settle_target_files(
+    o: &mut parfast::cli::Options,
+    block_count: u64,
+    block_size: u64,
+    largest: u64,
+    warnings: &mut Vec<String>,
+) {
+    if !matches!(o.redundancy, Some(parfast::cli::Redundancy::TargetBytes(_)))
+        || o.recovery_count.is_some()
+    {
+        return;
+    }
+    let Some(asked) = o.recovery_files else {
+        return;
+    };
+    let buys = |o: &parfast::cli::Options| {
+        parfast::create::recovery_blocks_for(o, block_count, block_size, Some(largest))
+    };
+    let mut n = asked;
+    while n > 1 && u64::from(n) > buys(o) {
+        n -= 1;
+        o.recovery_files = Some(n);
+    }
+    let blocks = buys(o);
+    if blocks == 0 {
+        // Nothing to lay out at any count: no volumes, as `apply_scheme`
+        // answers a zero recovery count.
+        o.recovery_files = None;
+    } else if n != asked {
+        warnings.push(format!(
+            "{asked} recovery files were asked for, and each one repeats the set's critical \
+             packets out of the recovery size, which leaves room for fewer blocks than files; \
+             {n} file(s) holding {blocks} recovery block(s) is the most that size carries"
+        ));
+    }
 }
 
 /// The `-B` a BASENAME-mode create needs, when it needs one, and the
@@ -776,10 +1256,32 @@ fn basename_base(output: &Path, members: &[PlannedMember]) -> Option<(PathBuf, O
         return None;
     }
     if !several {
+        // A cwd-relative member with no folder (`a.bin`) has the parent
+        // `""`, which spelt a bare `-B` and let the parser read the next
+        // argument into it (19 Nov 2026 sweeps N-APP-03). Its folder is
+        // the working directory, spelt ABSOLUTE: the create resolves the
+        // member to an absolute path and holds a lexical `-B.` against it,
+        // so `-B.` refuses `a.bin` as outside its base (checked against
+        // the CLI on the day), where the absolute folder takes it. `.` only
+        // if the working directory cannot be read. And NOT "no base": with
+        // none, the create bases on the set's own folder and leaves `a.bin`
+        // out as outside it.
+        if first.as_os_str().is_empty() {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            return Some((cwd, None));
+        }
         return Some((first, None));
     }
+    // Several cwd-relative folders (`a.bin` beside `sub/b.bin`) meet at
+    // `""`, the working directory, which is a base like any other: it
+    // used to answer "no base", and the create then dropped every member
+    // as outside the set's folder (N-APP-03's sibling). Absolute, for the
+    // reason the single-folder arm gives.
     if common.as_os_str().is_empty() {
-        return None;
+        if members.iter().any(|m| m.path.is_absolute()) {
+            return None;
+        }
+        common = std::env::current_dir().ok()?;
     }
     let note = format!(
         "these files are in more than one folder, so each is stored by its path below {} \
@@ -795,6 +1297,26 @@ fn basename_base(output: &Path, members: &[PlannedMember]) -> Option<(PathBuf, O
 /// which `basename_base` never leaves to happen.
 fn stored_name(output: &Path, base: Option<&Path>, path: &Path) -> String {
     let out_dir = output.parent().unwrap_or(Path::new(""));
+    // `.` is the working directory, which a relative path is already
+    // below: `strip_prefix(".")` refuses `a.bin`, `strip_prefix("")` is it.
+    let base = base.map(|b| {
+        if b == Path::new(".") {
+            Path::new("")
+        } else {
+            b
+        }
+    });
+    // A relative member under an ABSOLUTE base (the working directory
+    // `basename_base` spells for cwd-relative members) is judged as the
+    // create judges it, from the working directory.
+    let resolved;
+    let path = match (base, path.is_relative(), std::env::current_dir()) {
+        (Some(b), true, Ok(cwd)) if b.is_absolute() => {
+            resolved = cwd.join(path);
+            resolved.as_path()
+        }
+        _ => path,
+    };
     match path.strip_prefix(base.unwrap_or(out_dir)) {
         Ok(rel) => rel
             .components()
@@ -907,14 +1429,59 @@ fn apply_scheme(
     }
 }
 
-/// Everything the Create pane shows, for one spec.
+/// Everything the Create pane shows, for one spec, under the DEFAULT
+/// settings (no memory limit). A host's preview goes through
+/// [`preview_under`] with its session's settings; this door is for a
+/// caller with no settings to hand, which in this crate is the tests.
 pub fn preview(spec: &CreateSpec) -> Result<PlanPreview, PlanError> {
-    let Expansion { members, left_out } = expand_sources(
+    preview_under(spec, &crate::settings::Settings::default())
+}
+
+/// The process memory budget, in bytes, a create of `spec` RUNS under in a
+/// session holding `settings`: the job's own limit, else the settings',
+/// else the engine's `MemBudget::auto()`. It is `runner::apply_knobs`'
+/// answer, from the same `runner::memory_limit_bytes`, without
+/// PUBLISHING anything: `MemBudget::with_total` is the total
+/// `MemBudget::from_user_limit` computes, less that funnel's provenance
+/// store and warning, which a preview must not touch while a job runs.
+pub fn job_budget_total(spec: &CreateSpec, settings: &crate::settings::Settings) -> u64 {
+    match crate::runner::memory_limit_bytes(crate::runner::knob(
+        spec.perf.memory_mb,
+        settings.performance.memory_mb,
+    )) {
+        Some(bytes) => nzbkit::mem::MemBudget::with_total(bytes).total,
+        None => nzbkit::mem::MemBudget::auto().total,
+    }
+}
+
+/// Everything the Create pane shows, for one spec, in a session holding
+/// `settings`.
+///
+/// # The volume layout is priced under the JOB'S memory budget
+///
+/// The engine splits a volume whose accumulators would not fit the memory
+/// budget (`par2gen`: THE CAP OUTRANKS THE PLAN), so the files a create
+/// writes depend on the budget it runs under. The plain door reads the
+/// PROCESS budget, and in the desktop session that is whatever the LAST
+/// job published (`runner::apply_knobs` publishes per job and nothing
+/// restores it): a preview of a 512 MB job drawn after an Auto job listed
+/// one `vol0+300` where the run wrote `vol0+256` and `vol256+44` (Mythos
+/// sweep 18 Nov 2026, G-F6). So the layout is asked of
+/// `plan_files_with_comment_under` with [`job_budget_total`].
+pub fn preview_under(
+    spec: &CreateSpec,
+    settings: &crate::settings::Settings,
+) -> Result<PlanPreview, PlanError> {
+    let Expansion {
+        members,
+        mut left_out,
+    } = expand_sources(
         &spec.sources,
         spec.path_mode,
         spec.base_path.as_deref(),
         SourceRules::Par2,
     )?;
+    left_out.drop_own_outputs(&spec.output);
     let (members, dropped) = par2_members(spec, members)?;
     // EVERYTHING the create is told is in here, and nothing is added to
     // it below: `runner::run_create` builds its argv from this same
@@ -931,8 +1498,12 @@ pub fn preview(spec: &CreateSpec) -> Result<PlanPreview, PlanError> {
     warnings.extend(translation_warnings);
     let lengths: Vec<u64> = members.iter().map(|m| m.length).collect();
     let (block_size, block_count, _raised) = grid(&o, &lengths);
-    let recovery = parfast::create::recovery_blocks(&o, block_count, block_size);
     let largest = lengths.iter().copied().max().unwrap_or(0);
+    // `_for` with the largest member, as `parfast::create::run` prices it:
+    // `-l` with a byte target sizes its volume count by that member, and the
+    // plain door priced it as the default scheme, so the pane drew 467
+    // blocks where the run wrote 459 (Mythos sweep 18 Nov 2026, G-F5).
+    let recovery = parfast::create::recovery_blocks_for(&o, block_count, block_size, Some(largest));
     // A RECOVERY COUNT THE CREATE WOULD REFUSE is found HERE, before any
     // volume is laid out, and through the create's own predicate. The
     // pane once laid out 32,769 slices as eighteen confident files with
@@ -964,7 +1535,7 @@ pub fn preview(spec: &CreateSpec) -> Result<PlanPreview, PlanError> {
     // under-report the index and every volume by exactly the packet -
     // the same preview/run disagreement `volume_limit_explicit` records
     // and that this whole crate exists to remove.
-    let planned = nzbkit::par2gen::plan_files_with_comment(
+    let planned = nzbkit::par2gen::plan_files_with_comment_under(
         &members
             .iter()
             .map(|m| (m.name.clone(), m.length))
@@ -974,13 +1545,20 @@ pub fn preview(spec: &CreateSpec) -> Result<PlanPreview, PlanError> {
         layout_recovery(recovery, refused.as_deref()),
         plan,
         Some(spec.comment.as_str()),
+        job_budget_total(spec, settings),
     );
 
-    let source_bytes: u64 = lengths.iter().sum();
+    // SATURATING throughout: the engine already saturates each planned
+    // file's `bytes` at `u64::MAX` for a block size nobody can create, and
+    // an unchecked sum or product over those panicked a debug build (an
+    // `internal` error where the pane wanted the preview and its block
+    // ceiling warning) and wrapped a release one (19 Nov 2026 sweeps
+    // N-APP-04 / F57).
+    let source_bytes: u64 = lengths.iter().fold(0u64, |a, &l| a.saturating_add(l));
     let padded = block_count.saturating_mul(block_size);
     let padding_bytes = padded.saturating_sub(source_bytes);
     let recovery_bytes = recovery.saturating_mul(block_size);
-    let total_bytes: u64 = planned.iter().map(|f| f.bytes).sum();
+    let total_bytes: u64 = planned.iter().fold(0u64, |a, f| a.saturating_add(f.bytes));
 
     // `plan_files` answers in the plan's own naming, which `create_plan`
     // sets to the reference's (`par2gen::VolumeNaming::Reference`), so these
@@ -995,7 +1573,7 @@ pub fn preview(spec: &CreateSpec) -> Result<PlanPreview, PlanError> {
             name: f.name.clone(),
             size: f.bytes,
             blocks: f.blocks as u64,
-            efficiency_pct: pct(f.blocks as u64 * block_size, f.bytes),
+            efficiency_pct: pct((f.blocks as u64).saturating_mul(block_size), f.bytes),
         })
         .collect();
 
@@ -1003,6 +1581,16 @@ pub fn preview(spec: &CreateSpec) -> Result<PlanPreview, PlanError> {
         warnings.push(format!(
             "block count {block_count} exceeds the spec's {}; increase the block size",
             nzbkit::par2gen::MAX_INPUT_SLICES
+        ));
+    }
+    // The engine refuses a block over its ceiling, so say so here rather
+    // than when the queued job fails: 30 GiB in 100 blocks is a 307 MiB
+    // block (Gemini 4 sweep PF-06).
+    if block_size > nzbkit::par2gen::MAX_CREATE_BLOCK_SIZE {
+        warnings.push(format!(
+            "block size {block_size} is over the {} PAR2 allows, so the create will refuse \
+             this set; ask for more blocks",
+            nzbkit::par2gen::MAX_CREATE_BLOCK_SIZE
         ));
     }
     if recovery == 0 {
@@ -1229,6 +1817,14 @@ pub fn command_args(
     if let Some(c) = &o.comment {
         a.push(format!("--comment={c}"));
     }
+    // A set name or member that starts with `-` or `@` is a switch or a
+    // listing to the parser unless the switches are ended first
+    // (N-APP-03). Only then, so every other line - and the copied command
+    // the preview shows - reads as it always did.
+    let looks_like_a_switch = |p: &Path| p.to_string_lossy().starts_with(['-', '@']);
+    if looks_like_a_switch(&spec.output) || members.iter().any(|m| looks_like_a_switch(&m.path)) {
+        a.push("--".to_string());
+    }
     a.push(spec.output.to_string_lossy().into_owned());
     for m in members {
         a.push(m.path.to_string_lossy().into_owned());
@@ -1263,6 +1859,10 @@ pub(crate) fn quote(s: &str) -> String {
 mod tests {
     use super::*;
     use crate::job::Perf;
+
+    /// The Mythos 18 Nov 2026 sweep's planner regressions (G-F2, G-F4,
+    /// G-F5), in a child file so this module's helpers are in scope.
+    mod mythos_18nov;
 
     fn tmp(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
@@ -1315,6 +1915,34 @@ mod tests {
         let p = preview(&spec).expect("preview");
         assert_eq!(p.block_size, 896, "the reference's answer, not 40000/64");
         assert_eq!(p.block_count, 64);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Gemini 4 sweep PF-06: a block over the engine's ceiling is a create
+    /// the engine refuses, and the pane says so before the job is queued.
+    /// A sparse 600 MiB member in two blocks is a 300 MiB block.
+    #[test]
+    fn a_block_over_the_ceiling_is_warned_in_the_preview() {
+        let d = tmp("bigblock");
+        let mut spec = spec_over(&d, &[("a.bin", 4_096)]);
+        std::fs::File::options()
+            .write(true)
+            .open(d.join("a.bin"))
+            .unwrap()
+            .set_len(600 << 20)
+            .unwrap();
+        spec.block = Some(BlockSpec::Count { count: 2 });
+        let p = preview(&spec).expect("preview");
+        assert!(
+            p.block_size > nzbkit::par2gen::MAX_CREATE_BLOCK_SIZE,
+            "{}",
+            p.block_size
+        );
+        assert!(
+            p.warnings.iter().any(|w| w.contains("over the")),
+            "{:?}",
+            p.warnings
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1736,20 +2364,23 @@ mod tests {
             fine.warnings
         );
 
-        // 65_500 + 40 runs past it, so the create would refuse.
+        // 65_500 + 40 runs past it, and since the Mythos sweep's M41 the
+        // CLI's PARSER refuses the switch first: `-f` past 32768 is
+        // "Invalid first block option" at exit 3, so the preview refuses
+        // it in those words (`options_for` runs the parser over the line).
+        // The exponent-end warning stays for a count a percentage or a
+        // size resolves to, which no switch range bounds.
         spec.first_recovery_block = 65_500;
-        let over = preview(&spec).expect("preview");
+        let over = preview(&spec).expect_err("the parser refuses -f65500");
+        assert_eq!(over.code, "bad_plan", "{over:?}");
         assert!(
-            over.warnings
-                .iter()
-                .any(|w| w.contains("65535") && w.contains("refuse")),
-            "{:?}",
-            over.warnings
+            over.message.contains("Invalid first block option"),
+            "{over:?}"
         );
 
-        // The boundary is the engine's, not a restatement: the last legal
-        // set ends exactly at 65535 and says nothing.
-        spec.first_recovery_block = 65_535 - 40;
+        // The highest `-f` the parser takes, with a count that ends well
+        // inside 65535, says nothing.
+        spec.first_recovery_block = 32_768;
         let exact = preview(&spec).expect("preview");
         assert!(
             exact.warnings.iter().all(|w| !w.contains("65535")),
@@ -1908,7 +2539,16 @@ mod tests {
                 size: (ceiling as u64 + 100) << 20,
             });
             let p = preview(&spec).expect("preview");
-            assert_eq!(p.recovery_blocks, ceiling as u64 + 100, "{volumes:?}");
+            // 97 past the ceiling and not 100: a byte target is priced by
+            // the reference's accounting since the 18 Nov parfast sweep's
+            // finding 16 (`parfast::create::recovery_blocks_for`), which
+            // charges every recovery block its 70-byte packet header and
+            // every file 21 bytes a source block, rounding down - so
+            // (ceiling + 100) MiB over a 1 MiB block buys 32,865 blocks,
+            // not 32,868. Measured against par2cmdline 1.3.0 at a scale it
+            // will create (`-s65536 -rk6400` over one 4-byte member):
+            // 99 blocks, where the old divide-and-round-up answered 100.
+            assert_eq!(p.recovery_blocks, ceiling as u64 + 97, "{volumes:?}");
             assert_eq!(p.files.len(), 1, "{volumes:?}");
             assert!(
                 p.warnings.iter().any(|w| w.contains("will refuse")),
@@ -1919,47 +2559,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// A block COUNT below the file count is unreachable at any block
-    /// size, and the pane now says where the number it shows came from.
+    /// An explicit block COUNT below the file count is REFUSED by the
+    /// preview, because the create refuses it ("Block count (2) cannot be
+    /// smaller than the number of files(3).", exit 3, as par2cmdline).
     ///
-    /// A slice never spans a file boundary, so every member needs one and
-    /// the search runs out at the payload itself. The engine does not
-    /// REFUSE it - one slice per member is a legal set - so this is a
-    /// warning and not an error; what was wrong until 12 Sep 2026 was the
-    /// silence, which left a poster who typed 2 over three files looking
-    /// at a block size of the whole set with no explanation.
+    /// It used to be drawn as a plan with a note, under a comment saying
+    /// the engine accepts it; the run then failed (Mythos sweep 18 Nov
+    /// 2026, G-F2). A reachable count is spelt as `-b` exactly as before,
+    /// and the DEFAULT count is not spelt at all: see
+    /// `mythos_18nov::the_default_block_count_is_a_goal_and_not_a_b`.
     #[test]
-    fn a_block_count_no_block_size_can_reach_says_what_it_became() {
+    fn a_block_count_below_the_file_count_is_refused_as_the_create_refuses_it() {
         let d = tmp("unreachable");
         let mut spec = spec_over(
             &d,
             &[("a.bin", 10_000), ("b.bin", 10_000), ("c.bin", 10_000)],
         );
         spec.block = Some(BlockSpec::Count { count: 2 });
-        let p = preview(&spec).expect("preview");
-        assert_eq!(p.block_count, 3, "one slice per member is where it lands");
-        assert_eq!(p.block_size, 30_000);
-        assert!(
-            p.warnings
-                .iter()
-                .any(|w| w.contains("fewer than the 3 files")),
-            "{:?}",
-            p.warnings
-        );
+        let e = preview(&spec).expect_err("a count below the file count is refused");
+        assert_eq!(e.code, "block_count_below_files", "{e:?}");
+        assert!(e.message.contains("fewer than the 3 files"), "{e:?}");
 
-        // A reachable count says nothing.
-        spec.block = Some(BlockSpec::Count { count: 6 });
+        // The boundary: a count equal to the file count is a plan, and it
+        // is spelt on the line the run re-parses.
+        spec.block = Some(BlockSpec::Count { count: 3 });
         let ok = preview(&spec).expect("preview");
-        assert!(
-            ok.warnings.iter().all(|w| !w.contains("fewer than")),
-            "{:?}",
-            ok.warnings
-        );
+        assert_eq!(ok.block_count, 3);
+        assert!(ok.command.split(' ').any(|a| a == "-b3"), "{}", ok.command);
         let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A directory source contributes its files; `recursive` reaches
-    /// the tree; a `.par2` and a dot-file are never members.
+    /// the tree; a `.par2` and a dot-file the WALK finds are not members,
+    /// and are counted in `left_out` (decision D4; a named one is a
+    /// member, `queue::tests::mythos_18nov`). Not the reference's walk,
+    /// which takes both: see `SourceRules::Par2`.
     #[test]
     fn a_directory_source_expands_the_way_the_reference_walks_it() {
         let d = tmp("walk");
@@ -2002,6 +2636,8 @@ mod tests {
         let mut names: Vec<&str> = deep.members.iter().map(|m| m.name.as_str()).collect();
         names.sort_unstable();
         assert_eq!(names, vec!["a.bin", "sub/b.bin"]);
+        assert_eq!(deep.left_out.hidden, vec![d.join(".hidden")]);
+        assert_eq!(deep.left_out.par2, vec![d.join("old.par2")]);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -2047,6 +2683,12 @@ mod tests {
             ],
             links: 2,
             special: 1,
+            hidden: ["/vol/x/.git", "/vol/.env", "/vol/.DS_Store", "/vol/x/.idea"]
+                .iter()
+                .map(PathBuf::from)
+                .collect(),
+            par2: vec![PathBuf::from("/vol/old.par2")],
+            unspellable: 1,
         };
         assert_eq!(
             l.lines(),
@@ -2060,6 +2702,16 @@ mod tests {
                     .to_string(),
                 "1 item(s) are not ordinary files (a pipe, a socket, a device) \
                  and are not protected"
+                    .to_string(),
+                "4 hidden item(s) (a name starting with a dot) in the folders you chose are \
+                 NOT protected: .git, .env, .DS_Store, and 1 more. Add one as its own source \
+                 to protect it."
+                    .to_string(),
+                "1 .par2 file(s) in the folders you chose are NOT protected, as another \
+                 set's recovery files: old.par2. Add one as its own source to protect it."
+                    .to_string(),
+                "1 file(s) have a name that is not valid Unicode, which a recovery set \
+                 cannot record, and are NOT protected"
                     .to_string(),
             ]
         );
@@ -2442,6 +3094,33 @@ mod tests {
         assert_eq!(names, ["sub/a.bin", "sub/b.bin"]);
         let (o, _) = options_for(&spec, &kept).expect("options");
         assert_eq!(o.basepath, None, "no -B: the reference's default");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 19 Nov 2026 parfast sweep F31 part 2: a Relative base spelt
+    /// through a symlinked alias (`/tmp/...`) over members spelt through
+    /// the real path (`/private/tmp/...`). The member is named by its
+    /// place below the base and the preview succeeds, as with the base
+    /// spelt the members' way.
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_base_through_an_alias_names_members_below_it() {
+        let d = tmp("relative-alias");
+        let real = std::fs::canonicalize(&d).unwrap().join("real");
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        let alias = d.join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let mut spec = spec_over(&real.join("sub"), &[("a.bin", 9_000)]);
+        spec.output = real.join("set.par2");
+        spec.path_mode = PathMode::Relative;
+        spec.base_path = Some(alias.clone());
+        let p = preview(&spec).expect("preview");
+        assert_eq!(p.source_files, 1, "{p:?}");
+        assert!(
+            p.command.contains("sub/a.bin") || p.command.contains("a.bin"),
+            "{}",
+            p.command
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 

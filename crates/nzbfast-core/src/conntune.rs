@@ -872,7 +872,9 @@ pub fn line_cap_fleet(config: &Path, anchor_bps: u64, carry_bps: u64) -> usize {
 pub fn line_cap_setting(config: &Path) -> Option<usize> {
     crate::persist::load_json_with_backup(&config.with_file_name("settings.json"))
         .and_then(|v| v.get("line_cap_fleet").and_then(|v| v.as_u64()))
-        .map(|n| n as usize)
+        // Saturating, never truncating (NP-19): `as usize` on a 32-bit
+        // target turned a 2^32 + 1 into a fleet of one.
+        .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
 }
 
 /// `NZBFAST_LINE_CAP` as the two resolvers below see it.
@@ -1214,36 +1216,13 @@ fn bucket_entry(buckets: &mut Vec<Bucket>, idx: u8) -> &mut Bucket {
 /// available. Local on purpose: diurnal provider load follows the
 /// clock the install's traffic follows (same choice as the
 /// scheduler's `local_minute_of_week`).
+///
+/// One copy of the rule, `localtime::local_or_utc_civil` (NP-17). This
+/// carried a second `localtime_r` of its own, which had no Windows arm
+/// (so every Windows install bucketed by UTC) and skipped the `tzset`
+/// the shared one does, so a zone change was never seen.
 pub fn local_hour() -> u8 {
-    #[cfg(unix)]
-    {
-        // `as _` and NOT `as libc::time_t`: that alias is deprecated on
-        // musl and named nowhere in this repo any more. The reasoning,
-        // and why hardcoding a width is wrong in both directions, is at
-        // the twin site in `localtime::local_civil_now`.
-        let t = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as _;
-        // SAFETY: `libc::tm` is a plain C struct of integers and a
-        // pointer, so an all-zero bit pattern is a valid (if meaningless)
-        // value for it - and it is overwritten wholesale below before
-        // anything is read out of it.
-        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-        // SAFETY: localtime_r's contract is that both pointers are valid
-        // and non-overlapping for the call. `&t` and `&mut tm` are live
-        // locals of exactly the expected types, and the exclusive borrow
-        // rules out overlap.
-        if !unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
-            return tm.tm_hour as u8;
-        }
-    }
-    (std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        % 86_400
-        / 3600) as u8
+    crate::localtime::local_or_utc_civil().hour.min(23) as u8
 }
 
 /// Which of the four 6 h buckets a local hour falls in.
@@ -1275,7 +1254,12 @@ pub fn seed_connections(tuned: Option<&Tuned>, bucket: u8, now: u64, configured:
                 return b.target.clamp(1, configured);
             }
         }
-        if t.connections > 0 && !t.suspect {
+        // `knee_applies`, the one predicate for "a job may use this
+        // knee" (NP-17): the bare `connections > 0 && !suspect` let an
+        // EXPIRED knee, or one a shape change had invalidated
+        // (`checked = 0`), seed the controller after every other
+        // surface had stopped applying it.
+        if knee_applies(t, now) {
             return t.connections.clamp(1, configured);
         }
     }

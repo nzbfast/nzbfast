@@ -652,6 +652,19 @@ impl Daemon {
         // `parked`, and one that is RETRIED in the gap is found in the
         // queue below, which wins.
         let parked = self.history_job(failed_id);
+        // A QUEUED row the prefetch sidecar is fetching is running in
+        // everything but its state word, and the switch below would file
+        // it Failed while the prefetch went on writing into its folder
+        // (Gemini 4 sweep 10 Nov 2026, DT-05). Refused like a running
+        // row, and snapshotted before the queue lock, the order
+        // `sidecar_owner` asks for; the one signal after the switch
+        // covers a prefetch that starts in between.
+        if self.sidecar_owner().is_some_and(|(id, _)| id == failed_id) {
+            return Some(
+                "this download is being fetched ahead right now - pause it first, or let it finish"
+                    .into(),
+            );
+        }
         // Both rows, the two mutations and the queue removal under ONE
         // hold, so nothing can promote, delete or pick either half in
         // between. The history push and the durable write happen after
@@ -855,6 +868,12 @@ impl Daemon {
             self.history.lock_ok().push(orig.clone());
         }
         drop(held_writes);
+        if was_queued && self.signal_sidecar_for(failed_id) {
+            info!(
+                target: "queue",
+                "{failed_id}: stopped a prefetch that started while the switch was deciding"
+            );
+        }
         if was_queued {
             // QUEUE -> history, so there is no `park_prewrite` behind
             // this one and no second chance after it: the row was pushed
@@ -868,14 +887,21 @@ impl Daemon {
             // refused append with the rewrite and names the cost when it
             // cannot, and its present-check is the same guard the arm
             // below already takes for the same reason.
-            self.history_publish(&orig, || {
+            let wrote = self.history_publish(&orig, || {
                 format!(
                     "{}: the replaced job's history row did not reach the store - \
-                     after a restart it comes back as a queued job beside the \
-                     alternative that replaced it",
+                     it is carried in the queue store as a finished row until \
+                     history takes it",
                     orig.lock_ok().name
                 )
             });
+            // Neither the append nor the rewrite took it, and the queue
+            // save below drops the only other durable copy - the row left
+            // the queue above. Carry it there as a terminal row instead,
+            // exactly as park does (Gemini 4 sweep 10 Nov 2026, DT-05).
+            if wrote == crate::histstore::HistWrite::Refused {
+                self.hist_owe(&orig);
+            }
         } else {
             // `history_publish`, whose present-check is the same guard
             // `promote_held_alternative` takes for the same reason: a

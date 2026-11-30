@@ -116,6 +116,11 @@ fn corpus_files() -> Vec<(&'static str, Vec<u8>)> {
 }
 
 pub fn run(args: VecArgs) -> anyhow::Result<()> {
+    // DT-30: a zero article size divides by zero in the article cutter.
+    anyhow::ensure!(
+        args.article_size > 0,
+        "--article-size must be at least 1 byte"
+    );
     let key = nzbkit::yencrypt::derive_key(&args.password, &BODY_SALT);
     let ctrl_master = nzbkit::yencrypt::derive_key(&args.password, &CONTROL_SALT);
     let cc = nzbkit::yencrypt::ControlCrypt::new(&ctrl_master);

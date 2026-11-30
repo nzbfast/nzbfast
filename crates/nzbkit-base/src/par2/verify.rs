@@ -19,6 +19,9 @@
 //! `crate::par2::verify_file_streaming` and `crate::par2::fit_ifsc` all
 //! still resolve exactly as they did.
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod windows_storage;
+
 use super::{FileVerify, HASH16K_LEN, Par2File};
 use crate::disk::{Storage, detect_storage};
 use crate::md5fast::{Digest, Md5};
@@ -212,6 +215,127 @@ fn prove_resident_block(
     <[u8; 16]>::from(bmd5.finalize_reset()) == check.md5
 }
 
+/// How many bytes of block `index` the FileDesc DECLARES: `block_size` for
+/// every block but the last, the remainder for a final short one.
+///
+/// THE PARTIAL-BLOCK RULE (M04, decision D3, 18 Nov 2026). Every verifier
+/// in this file credits a block only when the bytes ON DISK cover this
+/// whole declared extent. The zero padding PAR2 mandates is for the part
+/// of a final short block that lies past the DECLARED length; it is never
+/// a stand-in for bytes the declared length says exist and the file no
+/// longer has. Padding those too credited a member cut short inside a run
+/// of zeros with a block it does not hold, so `v` promised a repair whose
+/// readers (`par2repair`'s syndrome feed and its copy of present blocks,
+/// both `read_exact_at` over the declared length) then died with "failed
+/// to fill whole buffer", exit 5. The chain pass (`--slow`,
+/// `par2repair::verify`'s `avail < declared`) already had this rule; this
+/// is the same rule, so `v`, `r` and `--slow` now agree.
+///
+/// MEASURED AGAINST par2cmdline 1.3.0 on both shapes, 18 Nov 2026: an
+/// interior block cut short (5000 random + 5000 zero bytes at `-s4096`,
+/// truncated to 5000) and a truncated FINAL short block (41960 random +
+/// 2000 zero bytes at `-s4096`, truncated by 100). On both, the reference
+/// prints the cut block in its per-file "Found N of M data blocks" line
+/// and then leaves it OUT of "You have N out of M data blocks available"
+/// and of the repair arithmetic (it needs exactly one more recovery block
+/// than an uncut member would). So this rule agrees with the reference on
+/// every verdict and every recovery-block count; the only difference left
+/// is that per-file display line, where parfast now prints the count it
+/// actually credits. The tests in `par2repair/unit_tests/partial_block.rs`
+/// and `crates/parfast/tests/integration/partial_block.rs` record the
+/// reference runs.
+fn declared_block_len(file: &Par2File, block_size: u64, index: usize) -> u64 {
+    let off = (index as u64).saturating_mul(block_size);
+    file.length.saturating_sub(off).min(block_size)
+}
+
+// Each lane hashes one complete message. Group only platforms with a
+// measured SIMD kernel and keep each worker within its 1 MiB buffer.
+const VERIFY_MD5_LANES: usize = if cfg!(all(windows, target_arch = "x86_64")) {
+    8
+} else {
+    4
+};
+
+// One native group of complete blocks. Keep each worker within its existing
+// 1 MiB maximum. A partial block still goes through the padded scalar proof.
+fn verify_group_size(bs: usize) -> usize {
+    if cfg!(any(
+        all(target_arch = "aarch64", target_os = "macos"),
+        all(windows, target_arch = "x86_64")
+    )) && bs <= VERIFY_CHUNK / VERIFY_MD5_LANES
+        && crate::md5fast::multi::multi_available()
+    {
+        VERIFY_MD5_LANES
+    } else {
+        1
+    }
+}
+
+fn prove_resident_group(
+    checks: &[BlockCheck],
+    bytes: &[u8],
+    bs: usize,
+    crc: &mut crc32fast::Hasher,
+) -> [bool; VERIFY_MD5_LANES] {
+    let mut messages: [&[u8]; VERIFY_MD5_LANES] = [&[]; VERIFY_MD5_LANES];
+    let mut indices = [0usize; VERIFY_MD5_LANES];
+    let mut count = 0;
+    for (i, (check, block)) in checks.iter().zip(bytes.chunks_exact(bs)).enumerate() {
+        if check.is_proven() {
+            crc.update(block);
+            let matches = check.crc_matches(crc.clone().finalize());
+            crc.reset();
+            if matches {
+                indices[count] = i;
+                messages[count] = block;
+                count += 1;
+            }
+        }
+    }
+    let mut result = [false; VERIFY_MD5_LANES];
+    for (&index, digest) in indices
+        .iter()
+        .zip(crate::md5fast::multi::md5_many(&messages[..count]))
+    {
+        result[index] = checks[index].md5 == digest;
+    }
+    result
+}
+
+// Screen independent MD5 chains for slices larger than the positioned
+// read window. Keep the existing 1 MiB allocation by splitting it across
+// eight messages. The tradeoff is smaller, interleaved positioned reads.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn prove_wide_group(
+    src: &File,
+    checks: &[BlockCheck],
+    off: u64,
+    bs: usize,
+    buf: &mut [u8],
+) -> std::io::Result<[bool; 8]> {
+    let mut md5 = crate::md5fast::multi::Md5Lanes::new();
+    let mut crc: [_; 8] = std::array::from_fn(|_| crc32fast::Hasher::new());
+    let stripe = buf.len() / 8;
+    for pos in (0..bs).step_by(stripe) {
+        let bytes = (bs - pos).min(stripe);
+        for (lane, slot) in buf.chunks_exact_mut(stripe).enumerate() {
+            let offset = off + (lane * bs + pos) as u64;
+            crate::disk::read_exact_at(src, &mut slot[..bytes], offset)?;
+            crc[lane].update(&slot[..bytes]);
+        }
+        md5.update(std::array::from_fn(|lane| {
+            &buf[lane * stripe..lane * stripe + bytes]
+        }));
+    }
+    let mut result = [false; 8];
+    for (lane, crc) in crc.into_iter().enumerate() {
+        result[lane] =
+            checks[lane].crc_matches(crc.finalize()) && checks[lane].md5 == md5.finalize(lane);
+    }
+    Ok(result)
+}
+
 /// Hash `data` in `block_size` chunks (last chunk zero-padded to `block_size`,
 /// per spec) and compare against `file.blocks`. Returns one flag per expected
 /// block: `true` only when both MD5 and CRC32 match. If `data` is shorter
@@ -255,6 +379,11 @@ pub fn verify_file_blocks(file: &Par2File, block_size: u64, data: &[u8]) -> Vec<
                 return false;
             }
             let end = (start + bs).min(data.len());
+            // Bytes the declaration says exist and `data` lacks are not
+            // padding - see `declared_block_len`.
+            if ((end - start) as u64) < declared_block_len(file, block_size, i) {
+                return false;
+            }
             let chunk: &[u8] = if end - start == bs {
                 &data[start..end]
             } else {
@@ -858,8 +987,12 @@ fn verify_pipeline_lane(
 
     // A short read (including a shrink after metadata()) closes the current
     // block with the PAR2-mandated zero padding, exactly like the serial
-    // streamer. Blocks never reached remain false in the caller's bitmap.
-    if let Some(bidx) = active_block {
+    // streamer - but only where the bytes read cover the block's DECLARED
+    // extent (`declared_block_len`); a block the file was cut short inside
+    // stays false. Blocks never reached remain false in the caller's bitmap.
+    if let Some(bidx) = active_block
+        && filled as u64 >= declared_block_len(file, block_size, bidx)
+    {
         const ZEROS: [u8; 8192] = [0u8; 8192];
         let mut pad = bs - filled;
         while pad > 0 {
@@ -1085,7 +1218,7 @@ pub(crate) fn verify_blocks_path_or_streaming(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn verify_blocks_path_or_streaming_retaining<L, C, F>(
     path: &Path,
     src: &mut File,
@@ -1396,139 +1529,7 @@ fn verify_blocks_path_parallel(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn verify_block_range<S: BlockRetainLane>(
-    _source: &File,
-    file: &Par2File,
-    block_size: u64,
-    disk_len: u64,
-    chunk_buf: usize,
-    first_block: usize,
-    oks: &mut [bool],
-    mut lane_sink: Option<&mut S>,
-) -> std::io::Result<()> {
-    // Unix pread is cursor-independent, so every lane can share the
-    // handle already opened for the whole-file pass. Besides avoiding
-    // repeated open/name lookup, this keeps an atomic path replacement
-    // between passes on the same inode and removes up to 64 live
-    // descriptors.
-    #[cfg(unix)]
-    let src = _source;
-    // Windows FileExt::seek_read moves the handle cursor; independent
-    // lanes therefore still require independent handles there. Reopen
-    // from the pinned source handle, never its pathname, so a replacement
-    // between passes cannot switch the file being diagnosed. This includes
-    // the caller range: one handle per simultaneously active lane.
-    #[cfg(windows)]
-    let owned = crate::disk::reopen_read_handle(_source)?;
-    #[cfg(windows)]
-    let src = &owned;
-    let mut buf = Vec::new();
-    // Reuse the selected implementations as well as their state. In
-    // particular, constructing crc32fast::Hasher repeats its runtime
-    // CPU-feature selection.
-    let mut bmd5 = Md5::new();
-    let mut bcrc = crc32fast::Hasher::new();
-    let mut j = 0usize;
-    while j < oks.len() {
-        let bidx = first_block + j;
-        let check = &file.blocks[bidx];
-        // Positioned workers can omit the read as well as both hashes.
-        // This matters for a short IFSC: its fitted UNPROVEN suffix may
-        // span most of a large member, and every corresponding verdict
-        // is already known to be false.
-        if !check.is_proven() {
-            j += 1;
-            continue;
-        }
-        let off = bidx as u64 * block_size;
-        if off >= disk_len {
-            j += 1;
-            continue;
-        }
-        if buf.is_empty() {
-            // Keep the allocator's zero-page behaviour: a resize from an
-            // empty Vec eagerly dirties the buffer on some allocators,
-            // while `vec![0; n]` can stay demand-zero until positioned
-            // reads populate it.
-            buf = vec![0u8; chunk_buf];
-        }
-        let avail = (disk_len - off).min(block_size);
-
-        // One read holds the whole slice whenever the block is no wider
-        // than the read window, which is every block at or below
-        // `VERIFY_CHUNK` - the shape a dense grid actually has. Its
-        // bytes are then resident and the CRC can gate the MD5 for
-        // free. Wider blocks fall through to the interleaved loop.
-        if avail <= buf.len() as u64 {
-            let take = avail as usize;
-            crate::disk::read_exact_at(src, &mut buf[..take], off)?;
-            let ok = prove_resident_block(
-                check,
-                &buf[..take],
-                block_size - avail,
-                &mut bcrc,
-                &mut bmd5,
-            );
-            if ok && let Some(s) = lane_sink.as_deref_mut() {
-                s.retain_resident(bidx, &buf[..take]);
-            }
-            oks[j] = ok;
-            j += 1;
-            continue;
-        }
-
-        if let Some(s) = lane_sink.as_deref_mut() {
-            s.begin(bidx);
-        }
-        let mut pos = 0u64;
-        while pos < avail {
-            let take = crate::disk::chunk_len(avail - pos, buf.len());
-            if let Err(e) = crate::disk::read_exact_at(src, &mut buf[..take], off + pos) {
-                if let Some(s) = lane_sink.as_deref_mut() {
-                    s.abort();
-                }
-                return Err(e);
-            }
-            if let Some(s) = lane_sink.as_deref_mut() {
-                s.append(&buf[..take]);
-            }
-            bmd5.update(&buf[..take]);
-            bcrc.update(&buf[..take]);
-            pos += take as u64;
-        }
-        if avail < block_size {
-            const ZEROS: [u8; 8192] = [0u8; 8192];
-            let mut pad = block_size - avail;
-            while pad > 0 {
-                let take = crate::disk::chunk_len(pad, ZEROS.len());
-                bmd5.update(&ZEROS[..take]);
-                pad -= take as u64;
-            }
-        }
-        let md5: [u8; 16] = bmd5.finalize_reset().into();
-        let crc = bcrc.clone().finalize();
-        bcrc.reset();
-        let crc = if avail == block_size {
-            crc
-        } else {
-            crate::yenc_simd::crc32_zeros(crc, block_size - avail)
-        };
-        let ok = md5 == check.md5 && crc == check.crc32;
-        if let Some(s) = lane_sink.as_deref_mut() {
-            if ok {
-                s.commit();
-            } else {
-                s.abort();
-            }
-        }
-        oks[j] = ok;
-        j += 1;
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn verify_blocks_path_parallel_retaining<L, C, F>(
     path: &Path,
     _source: &File,
@@ -1634,14 +1635,48 @@ where
     // 5,548 ms. Reading more bytes sequentially beats reading fewer with
     // gaps. It is a cliff and not a gradient - flat from 64 to 256 KiB, then
     // 3.6x at 512 - so a smaller cap would not rescue it either.
-    let chunk_buf = bs.min(VERIFY_CHUNK);
+    let storage = detect_storage(path);
+    // SIMD only groups complete blocks of a dense grid. Keep sparse,
+    // rotational and network reads on their measured one-slice geometry.
+    let dense_local = proven_blocks == file.blocks.len()
+        && !matches!(storage, Storage::Rotational | Storage::Network);
+    let group_size = if dense_local {
+        verify_group_size(bs)
+    } else {
+        1
+    };
+    let chunk_buf = bs.min(VERIFY_CHUNK) * group_size;
     let workers = bounded_verify_workers(threads, proven_blocks, chunk_buf);
     // The fanout is the thing a network client pays for, so it is capped
     // HERE and not inside `bounded_verify_workers`, whose job is the
     // machine's own limits. `detect_storage` memoises on the device id, so
     // this is one `statfs` per device and not one per member.
-    let workers = storage_capped_workers(workers, detect_storage(path));
+    let workers = storage_capped_workers(workers, storage);
     let (per, raw_ranges) = raw_range_geometry(diagnostic_blocks, workers);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let wide_groups = dense_local
+        && bs > VERIFY_CHUNK
+        && bs <= 4 * VERIFY_CHUNK
+        && per >= 8
+        && disk_len / block_size >= 8
+        && crate::md5fast::multi::multi_available()
+        && windows_storage::supports_interleaved_reads(_source);
+    // The 128 KiB AVX2 group already holds eight adjacent slices in a single
+    // buffer before running any checks. Fetch that group in one read on a
+    // local volume that affirmatively reports zero seek penalty.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let resident_read_len = if group_size == 8
+        && bs == 128 << 10
+        && per >= 8
+        && disk_len / block_size >= 8
+        && windows_storage::supports_interleaved_reads(_source)
+    {
+        chunk_buf
+    } else {
+        bs
+    };
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    let resident_read_len = bs;
     let balanced = (proven_blocks < diagnostic_blocks)
         .then(|| balanced_proven_ranges(&file.blocks[..diagnostic_blocks], workers, proven_blocks))
         .flatten();
@@ -1650,6 +1685,166 @@ where
     let mut blocks = vec![false; file.blocks.len()];
     let (caller_blocks, child_blocks) = blocks[..diagnostic_blocks].split_at_mut(first_end);
     let mut child_out: Vec<std::io::Result<()>> = (1..range_count).map(|_| Ok(())).collect();
+    let verify_range = |first_block: usize,
+                        oks: &mut [bool],
+                        mut lane_sink: Option<&mut dyn BlockRetainLane>|
+     -> std::io::Result<()> {
+        // Unix pread is cursor-independent, so every lane can share the
+        // handle already opened for the whole-file pass. Besides avoiding
+        // repeated open/name lookup, this keeps an atomic path replacement
+        // between passes on the same inode and removes up to 64 live
+        // descriptors.
+        #[cfg(unix)]
+        let src = _source;
+        // Windows FileExt::seek_read moves the handle cursor; independent
+        // lanes therefore still require independent handles there. Reopen
+        // from the pinned source handle, never its pathname, so a replacement
+        // between passes cannot switch the file being diagnosed. This includes
+        // the caller range: one handle per simultaneously active lane.
+        #[cfg(windows)]
+        let owned = crate::disk::reopen_read_handle(_source)?;
+        #[cfg(windows)]
+        let src = &owned;
+        let mut buf = Vec::new();
+        // Reuse the selected implementations as well as their state. In
+        // particular, constructing crc32fast::Hasher repeats its runtime
+        // CPU-feature selection.
+        let mut bmd5 = Md5::new();
+        let mut bcrc = crc32fast::Hasher::new();
+        let mut j = 0usize;
+        while j < oks.len() {
+            let bidx = first_block + j;
+            let check = &file.blocks[bidx];
+            // Positioned workers can omit the read as well as both hashes.
+            // This matters for a short IFSC: its fitted UNPROVEN suffix may
+            // span most of a large member, and every corresponding verdict
+            // is already known to be false.
+            if !check.is_proven() {
+                j += 1;
+                continue;
+            }
+            let off = bidx as u64 * block_size;
+            // A block the file ends inside of its DECLARED extent is not
+            // credited, however its bytes would pad (`declared_block_len`);
+            // that also covers a block wholly past EOF.
+            if disk_len.saturating_sub(off).min(block_size)
+                < declared_block_len(file, block_size, bidx).max(1)
+            {
+                j += 1;
+                continue;
+            }
+            if buf.is_empty() {
+                // Keep the allocator's zero-page behaviour: a resize from an
+                // empty Vec eagerly dirties the buffer on some allocators,
+                // while `vec![0; n]` can stay demand-zero until positioned
+                // reads populate it.
+                buf = vec![0u8; chunk_buf];
+            }
+            let avail = (disk_len - off).min(block_size);
+
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if wide_groups && oks.len() - j >= 8 && disk_len - off >= 8 * block_size {
+                let group = prove_wide_group(src, &file.blocks[bidx..bidx + 8], off, bs, &mut buf)?;
+                oks[j..j + 8].copy_from_slice(&group);
+                j += 8;
+                continue;
+            }
+
+            if group_size > 1 && oks.len() - j >= group_size && disk_len - off >= chunk_buf as u64 {
+                for (k, part) in buf.chunks_exact_mut(resident_read_len).enumerate() {
+                    let part_off = off + (k * resident_read_len) as u64;
+                    crate::disk::read_exact_at(src, part, part_off)?;
+                }
+                let group = prove_resident_group(
+                    &file.blocks[bidx..bidx + group_size],
+                    &buf,
+                    bs,
+                    &mut bcrc,
+                );
+                if let Some(s) = lane_sink.as_deref_mut() {
+                    for (k, block) in buf.chunks_exact(bs).take(group_size).enumerate() {
+                        if group[k] {
+                            s.retain_resident(bidx + k, block);
+                        }
+                    }
+                }
+                oks[j..j + group_size].copy_from_slice(&group[..group_size]);
+                j += group_size;
+                continue;
+            }
+
+            // One read holds the whole slice whenever the block is no wider
+            // than the read window, which is every block at or below
+            // `VERIFY_CHUNK` - the shape a dense grid actually has. Its
+            // bytes are then resident and the CRC can gate the MD5 for
+            // free. Wider blocks fall through to the interleaved loop.
+            if avail <= buf.len() as u64 {
+                let take = avail as usize;
+                crate::disk::read_exact_at(src, &mut buf[..take], off)?;
+                let ok = prove_resident_block(
+                    check,
+                    &buf[..take],
+                    block_size - avail,
+                    &mut bcrc,
+                    &mut bmd5,
+                );
+                if ok && let Some(s) = lane_sink.as_deref_mut() {
+                    s.retain_resident(bidx, &buf[..take]);
+                }
+                oks[j] = ok;
+                j += 1;
+                continue;
+            }
+
+            if let Some(s) = lane_sink.as_deref_mut() {
+                s.begin(bidx);
+            }
+            let mut pos = 0u64;
+            while pos < avail {
+                let take = crate::disk::chunk_len(avail - pos, buf.len());
+                if let Err(e) = crate::disk::read_exact_at(src, &mut buf[..take], off + pos) {
+                    if let Some(s) = lane_sink.as_deref_mut() {
+                        s.abort();
+                    }
+                    return Err(e);
+                }
+                if let Some(s) = lane_sink.as_deref_mut() {
+                    s.append(&buf[..take]);
+                }
+                bmd5.update(&buf[..take]);
+                bcrc.update(&buf[..take]);
+                pos += take as u64;
+            }
+            if avail < block_size {
+                const ZEROS: [u8; 8192] = [0u8; 8192];
+                let mut pad = block_size - avail;
+                while pad > 0 {
+                    let take = crate::disk::chunk_len(pad, ZEROS.len());
+                    bmd5.update(&ZEROS[..take]);
+                    pad -= take as u64;
+                }
+            }
+            let md5: [u8; 16] = bmd5.finalize_reset().into();
+            let crc = bcrc.clone().finalize();
+            bcrc.reset();
+            let crc = if avail == block_size {
+                crc
+            } else {
+                crate::yenc_simd::crc32_zeros(crc, block_size - avail)
+            };
+            let ok = md5 == check.md5 && crc == check.crc32;
+            if let Some(s) = lane_sink.as_deref_mut() {
+                if ok {
+                    s.commit();
+                } else {
+                    s.abort();
+                }
+            }
+            oks[j] = ok;
+            j += 1;
+        }
+        Ok(())
+    };
     let caller_out = std::thread::scope(|scope| {
         if let Some(ranges) = balanced.as_ref() {
             let mut remaining = child_blocks;
@@ -1660,17 +1855,13 @@ where
                 let range_start = first_block;
                 first_block = end;
                 let make_child_sink = &make_child_sink;
+                let verify_range = &verify_range;
                 scope.spawn(move || {
                     let mut child_sink = make_child_sink();
-                    *result = verify_block_range(
-                        _source,
-                        file,
-                        block_size,
-                        disk_len,
-                        chunk_buf,
+                    *result = verify_range(
                         range_start,
                         oks,
-                        child_sink.as_mut(),
+                        child_sink.as_mut().map(|s| s as &mut dyn BlockRetainLane),
                     );
                 });
             }
@@ -1681,30 +1872,21 @@ where
                 .enumerate()
             {
                 let make_child_sink = &make_child_sink;
+                let verify_range = &verify_range;
                 scope.spawn(move || {
                     let mut child_sink = make_child_sink();
-                    *result = verify_block_range(
-                        _source,
-                        file,
-                        block_size,
-                        disk_len,
-                        chunk_buf,
+                    *result = verify_range(
                         (child_index + 1) * per,
                         oks,
-                        child_sink.as_mut(),
+                        child_sink.as_mut().map(|s| s as &mut dyn BlockRetainLane),
                     );
                 });
             }
         }
-        verify_block_range(
-            _source,
-            file,
-            block_size,
-            disk_len,
-            chunk_buf,
+        verify_range(
             0,
             caller_blocks,
-            caller_sink,
+            caller_sink.map(|s| s as &mut dyn BlockRetainLane),
         )
     });
     caller_out?;
@@ -1872,6 +2054,7 @@ fn verify_blocks_streaming_retaining<R: Read, L: BlockRetainLane>(
     let mut blocks = Vec::with_capacity(file.blocks.len());
     let mut bmd5 = Md5::new();
     let mut bcrc = crc32fast::Hasher::new();
+    let group_size = verify_group_size(bs);
     let mut filled = 0usize;
     let mut bytes_left = block_size.saturating_mul(diagnostic_blocks as u64);
     while blocks.len() < diagnostic_blocks {
@@ -1891,6 +2074,26 @@ fn verify_blocks_streaming_retaining<R: Read, L: BlockRetainLane>(
         bytes_left -= n as u64;
         let mut p = 0usize;
         while p < n && blocks.len() < diagnostic_blocks {
+            if group_size > 1 && filled == 0 && n - p >= group_size * bs {
+                let end = blocks.len() + group_size;
+                let group = prove_resident_group(
+                    &file.blocks[blocks.len()..end],
+                    &buf[p..p + group_size * bs],
+                    bs,
+                    &mut bcrc,
+                );
+                if let Some(s) = sink.as_deref_mut() {
+                    let first = blocks.len();
+                    for (k, block) in buf[p..p + group_size * bs].chunks_exact(bs).enumerate() {
+                        if group[k] {
+                            s.retain_resident(first + k, block);
+                        }
+                    }
+                }
+                blocks.extend_from_slice(&group[..group_size]);
+                p += group_size * bs;
+                continue;
+            }
             let seg = (bs - filled).min(n - p);
             let bidx = blocks.len();
             let check = &file.blocks[bidx];
@@ -1971,7 +2174,9 @@ fn finish_partial_block_retaining<L: BlockRetainLane>(
         return;
     }
     let check = &file.blocks[blocks.len()];
-    if !check.is_proven() {
+    // Padding stands in only for bytes past the DECLARED length, never
+    // for declared bytes the file has lost (`declared_block_len`).
+    if !check.is_proven() || (filled as u64) < declared_block_len(file, bs as u64, blocks.len()) {
         if let Some(s) = sink {
             s.abort();
         }
@@ -2781,6 +2986,91 @@ mod worker_bound_tests {
         ))
     }
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn wide_group_keeps_checks_and_partial_stripes_in_order() {
+        const BS: usize = (VERIFY_CHUNK / 8) + 68;
+        let mut data: Vec<_> = (0..BS * 9).map(|i| (i ^ (i >> 11)) as u8).collect();
+        let mut file = synth_file(&data, BS);
+        file.blocks[2].md5[0] ^= 3;
+        file.blocks[3].crc32 ^= 1;
+        data[BS * 7 + 5] ^= 42;
+        let path = pipeline_temp_path("wide-ifsc");
+        std::fs::write(&path, &data).unwrap();
+        let f = File::open(&path).unwrap();
+        let actual = prove_wide_group(
+            &f,
+            &file.blocks[1..],
+            BS as u64,
+            BS,
+            &mut vec![0u8; VERIFY_CHUNK],
+        )
+        .unwrap();
+        assert_eq!(actual[..], verify_file_blocks(&file, BS as u64, &data)[1..]);
+        drop(f);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn avx2_ifsc_group_respects_worker_buffer_cap() {
+        let width = if crate::md5fast::multi::multi_available() {
+            8
+        } else {
+            1
+        };
+        assert_eq!(verify_group_size(128 << 10), width);
+        assert_eq!(verify_group_size((128 << 10) + 4), 1);
+    }
+
+    #[test]
+    fn grouped_ifsc_checks_keep_the_checksum_pairs_in_order() {
+        check_positioned_ifsc_groups::<8196>();
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn full_mib_positioned_ifsc_read_matches_per_slice_checks() {
+        check_positioned_ifsc_groups::<{ 128 << 10 }>();
+    }
+
+    fn check_positioned_ifsc_groups<const BS: usize>() {
+        let mut data: Vec<u8> = (0..37 * BS + 79)
+            .map(|i| (i as u8).wrapping_add((i >> 11) as u8))
+            .collect();
+        let mut file = synth_file(&data, BS);
+        file.blocks[3].md5[0] ^= 1; // CRC alone still matches.
+        file.blocks[5].crc32 ^= 1; // MD5 alone still matches.
+        data[BS + 15] ^= 7;
+        let path = pipeline_temp_path(&format!("grouped-ifsc-{BS}"));
+        std::fs::write(&path, &data).unwrap();
+        let source = File::open(&path).unwrap();
+        for sparse in [false, true] {
+            if sparse {
+                file.blocks[2] = BlockCheck::UNPROVEN;
+            }
+            let expected = verify_file_blocks(&file, BS as u64, &data);
+            for first in [0, VERIFY_MD5_LANES] {
+                let end = first + VERIFY_MD5_LANES;
+                let group = prove_resident_group(
+                    &file.blocks[first..end],
+                    &data[first * BS..end * BS],
+                    BS,
+                    &mut crc32fast::Hasher::new(),
+                );
+                assert_eq!(group[..], expected[first..end]);
+            }
+            let positioned =
+                verify_blocks_path_parallel(&path, &source, &file, BS as u64, file.length, 2)
+                    .unwrap();
+            let streamed = verify_blocks_streaming(&file, BS as u64, data.as_slice()).unwrap();
+            assert_eq!(positioned, expected);
+            assert_eq!(streamed, expected);
+        }
+        drop(source);
+        std::fs::remove_file(path).unwrap();
+    }
+
     fn assert_same_verify(want: &FileVerify, got: &FileVerify, case: &str) {
         assert_eq!(got.md5_ok, want.md5_ok, "{case}: whole MD5");
         assert_eq!(got.md5_16k_ok, want.md5_16k_ok, "{case}: head MD5");
@@ -2998,3 +3288,10 @@ mod worker_bound_tests {
         assert_eq!(bounded_pipeline_workers(usize::MAX, 0, VERIFY_CHUNK), 0);
     }
 }
+
+/// Serializes every test that MOVES [`FAST_CHECK`]. The value is one per
+/// process, so under `cargo test`'s single process for the crate two
+/// movers race each other and a mover races every reader. Take it as the
+/// test's FIRST statement so it drops last.
+#[cfg(test)]
+pub(crate) static FAST_CHECK_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());

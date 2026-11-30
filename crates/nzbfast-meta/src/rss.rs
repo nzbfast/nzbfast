@@ -647,6 +647,15 @@ pub struct Judgement {
     /// default outcomes.
     pub why: String,
     pub opts: RuleOpts,
+    /// A rejection that TIME can undo: the deciding term is an age the
+    /// item has not reached yet (`Require: age>2h` on a young item,
+    /// `Reject: age<2h`, or an Accept whose only miss is an `age>`).
+    /// The poller must not mark such an item seen - it would never be
+    /// judged again, and an advertised rule like `Require: age>2h`
+    /// grabbed nothing a 15-minute poller first met young (bug sweep
+    /// 18 Nov 2026, B133). Always false on an accept, and on an
+    /// undated item, which no amount of waiting will date.
+    pub defer: bool,
 }
 
 /// Apply a feed's rule list and say which rule decided.
@@ -669,6 +678,10 @@ fn now_secs() -> i64 {
 pub fn rules_judge_at(rules: &[String], item: &FeedItem, now: i64) -> Judgement {
     let mut has_accept = false;
     let mut accepted: Option<(String, RuleOpts)> = None;
+    // An Accept that missed only because the item is not old enough YET.
+    // `why` stays exactly as it was: the dashboard translates it by
+    // matching these strings, so the deferral rides `defer` alone.
+    let mut accept_pending = false;
     for rule in rules {
         let Some((kind, expr)) = rule.split_once(':') else {
             continue;
@@ -678,19 +691,23 @@ pub fn rules_judge_at(rules: &[String], item: &FeedItem, now: i64) -> Judgement 
         match base.as_str() {
             "require" => {
                 if !hit {
+                    let defer = age_term_will_flip(expr, item, now);
                     return Judgement {
                         accept: false,
                         why: format!("did not satisfy {}", rule.trim()),
                         opts: RuleOpts::default(),
+                        defer,
                     };
                 }
             }
             "reject" => {
                 if hit {
+                    let defer = age_term_will_flip(expr, item, now);
                     return Judgement {
                         accept: false,
                         why: format!("matched {}", rule.trim()),
                         opts: RuleOpts::default(),
+                        defer,
                     };
                 }
             }
@@ -701,6 +718,9 @@ pub fn rules_judge_at(rules: &[String], item: &FeedItem, now: i64) -> Judgement 
                 if hit && accepted.is_none() {
                     accepted = Some((rule.trim().to_string(), opts));
                 }
+                if !hit && age_term_will_flip(expr, item, now) {
+                    accept_pending = true;
+                }
             }
             _ => {}
         }
@@ -710,18 +730,48 @@ pub fn rules_judge_at(rules: &[String], item: &FeedItem, now: i64) -> Judgement 
             accept: true,
             why: format!("matched {why}"),
             opts,
+            defer: false,
         },
         (true, None) => Judgement {
             accept: false,
             why: "no Accept rule matched".into(),
             opts: RuleOpts::default(),
+            defer: accept_pending,
         },
         (false, _) => Judgement {
             accept: true,
             why: "accepted (no Accept rules)".into(),
             opts: RuleOpts::default(),
+            defer: false,
         },
     }
+}
+
+/// Is `term` an age comparison whose answer for this DATED item will
+/// change as it ages? `age>N` that is false now becomes true; `age<N`
+/// that is true now becomes false. The other two directions, every size
+/// and title term, and any age term on an undated item answer the same
+/// forever, so a verdict they decide is final (B133).
+fn age_term_will_flip(term: &str, item: &FeedItem, now: i64) -> bool {
+    let term = term.trim();
+    let Some(posted) = item.pub_date else {
+        return false;
+    };
+    let Some(rest) = term.strip_prefix("age").map(str::trim_start) else {
+        return false;
+    };
+    let (gt, rest) = if let Some(r) = rest.strip_prefix('>') {
+        (true, r)
+    } else if let Some(r) = rest.strip_prefix('<') {
+        (false, r)
+    } else {
+        return false;
+    };
+    let Some(want) = parse_age_secs(rest) else {
+        return false;
+    };
+    let age = now - posted;
+    if gt { age <= want } else { age < want }
 }
 
 // The element / attribute / character-data helpers every wire reader in
@@ -938,21 +988,23 @@ fn parse_atom_entries(xml: &str) -> Vec<FeedItem> {
                     .find(|l| attr(l, "type").is_some_and(|t| t.contains("nzb")))
             })
             .copied();
+        // Some newznab servers serve Atom with an RSS-shaped
+        // <enclosure url="…" length="…"> bolted in. It names the file,
+        // so it ranks AHEAD of an arbitrary first <link> (which is
+        // usually rel="alternate", the details page) and its length is
+        // the size (Gemini4 AIU-19).
+        let enclosure = elem_tags(entry, "enclosure")
+            .into_iter()
+            .find(|t| attr(t, "url").is_some());
         let link = download
-            .or_else(|| links.first().copied())
             .and_then(|l| attr(l, "href"))
-            .map(str::to_string)
-            // Some newznab servers serve Atom with an RSS-shaped
-            // <enclosure url="…"> bolted in; take it rather than lose
-            // the entry.
-            .or_else(|| {
-                let tag = elem_tags(entry, "enclosure").into_iter().next()?;
-                attr(tag, "url").map(str::to_string)
-            })
-            .map(|l| unescape(&l))
+            .or_else(|| enclosure.and_then(|t| attr(t, "url")))
+            .or_else(|| links.first().and_then(|l| attr(l, "href")))
+            .map(unescape)
             .unwrap_or_default();
         let size = download
             .and_then(|l| attr(l, "length"))
+            .or_else(|| enclosure.and_then(|t| attr(t, "length")))
             .and_then(|v| v.parse().ok())
             // An unknown length, as in the RSS half.
             .filter(|s: &u64| *s > 0)
@@ -1613,6 +1665,51 @@ mod tests {
         assert!(!judge(&["Require: age<7d", "Accept: *S01E99*"], &fresh));
     }
 
+    /// A rejection the item's AGE will undo is deferred, not final: the
+    /// poller marks a rejected guid seen for good, so a `Require: age>2h`
+    /// on an item first met an hour old meant it was never grabbed (bug
+    /// sweep 18 Nov 2026, B133). Only the two directions that flip as an
+    /// item ages defer; size, title, the monotonic age directions and
+    /// undated items stay final.
+    #[test]
+    fn a_rejection_its_age_will_undo_is_deferred() {
+        const NOW: i64 = 1_800_000_000;
+        let day = 86_400;
+        let young = dated_item("Show.S01E01.1080p", NOW - 3600);
+        let old = dated_item("Show.S01E02.1080p", NOW - 30 * day);
+        let undated = item("Show.S01E03.1080p", 0);
+        let judge = |rules: &[&str], it: &FeedItem, now: i64| {
+            rules_judge_at(
+                &rules.iter().map(|r| r.to_string()).collect::<Vec<_>>(),
+                it,
+                now,
+            )
+        };
+        for rules in [
+            &["Require: age>2h"][..],
+            &["Reject: age<2h"][..],
+            &["Accept: age>2h"][..],
+        ] {
+            let j = judge(rules, &young, NOW);
+            assert!(!j.accept && j.defer, "{rules:?} on a young item: {j:?}");
+            // ...and three hours later the same item passes.
+            assert!(judge(rules, &young, NOW + 3 * 3600).accept, "{rules:?}");
+        }
+        for (rules, it) in [
+            (&["Reject: age>7d"][..], &old),
+            (&["Require: age<7d"][..], &old),
+            (&["Require: size>200G"][..], &young),
+            (&["Reject: *1080p*"][..], &young),
+            (&["Accept: *S09E09*"][..], &young),
+            (&["Require: age>2h"][..], &undated),
+        ] {
+            let j = judge(rules, it, NOW);
+            assert!(!j.accept && !j.defer, "{rules:?} must stay final: {j:?}");
+        }
+        // The accept itself never defers.
+        assert!(!judge(&["Require: age>2h"], &old, NOW).defer);
+    }
+
     /// An item the feed gave no date for matches NEITHER direction. The
     /// alternative - treating a missing date as the epoch - makes every
     /// undated item infinitely old, so one `Reject: age>30d` would
@@ -1648,6 +1745,22 @@ mod tests {
             <link rel="enclosure" href="http://x/b.nzb" length="0"/>
             <newznab:attr name="size" value="7000000000"/></entry></feed>"#;
         assert_eq!(parse_feed(atom)[0].size, 7_000_000_000);
+    }
+
+    /// Gemini4 AIU-19. An Atom entry with a details-page `<link>` and
+    /// an RSS-shaped `<enclosure url length>` takes the ENCLOSURE as the
+    /// download and its length as the size. NEGATIVE CONTROL, run: rank
+    /// `links.first()` ahead of the enclosure again and the link is the
+    /// details page with size 0.
+    #[test]
+    fn an_atom_enclosure_outranks_the_first_link() {
+        let atom = r#"<feed><entry><title>C</title>
+            <link rel="alternate" href="http://x/details/c"/>
+            <enclosure url="http://x/get/c.nzb" length="123456" type="application/x-nzb"/>
+            </entry></feed>"#;
+        let got = parse_feed(atom);
+        assert_eq!(got[0].link, "http://x/get/c.nzb");
+        assert_eq!(got[0].size, 123_456);
     }
 
     /// The date has to come off the wire, not just out of a constructor:

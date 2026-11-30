@@ -135,6 +135,26 @@ impl Extractor {
                     continue;
                 }
             };
+            // EE-05: the piece's place in its file, CHECKED. A base comes
+            // from header arithmetic (`ArchiveMap::resolve_indexed`, the
+            // arithmetic gate, a direct map), and a header claiming a
+            // near-`u64::MAX` piece put the next one where this add
+            // wrapped - a debug panic, and in release a write over the
+            // file's own head. The map now calls that chain contradictory;
+            // this is the router's own guard for any base that still gets
+            // here, and it leaves the way every other unplaceable span
+            // here does: demote, then write the span through as volume
+            // bytes.
+            let Some(file_off) = base
+                .checked_add(piece_off)
+                .filter(|o| o.checked_add(len).is_some())
+            else {
+                self.fallback_slot_or_group(inner, slot, "inner file offset overflows")?;
+                if matches!(inner.slots[slot].mode, SlotMode::Discard) {
+                    return Ok(());
+                }
+                return self.plain_span(inner, slot, offset, data);
+            };
             // POD fields only - the entry NAME stays in the mapper and the
             // routing lookups borrow it in place (route_dest/crypto_for key
             // by (slot, ei)). Cloning it here cost a String per article
@@ -274,7 +294,7 @@ impl Extractor {
                     match sink.as_mut() {
                         Some((jobs, _)) => jobs.push(WriteJob {
                             writer: w,
-                            file_off: base + piece_off,
+                            file_off,
                             src_start: span_off as usize,
                             len: len as usize,
                             crypto,
@@ -285,12 +305,12 @@ impl Extractor {
                         None => {
                             let part = &data[span_off as usize..(span_off + len) as usize];
                             match &crypto {
-                                Some(cs) if repair => cs.patch(&w, base + piece_off, part)?,
-                                Some(cs) => cs.ingest(&w, base + piece_off, part)?,
+                                Some(cs) if repair => cs.patch(&w, file_off, part)?,
+                                Some(cs) => cs.ingest(&w, file_off, part)?,
                                 // Repair keeps the plain door; see the
                                 // job loop in mod.rs for both halves.
-                                None if repair => w.write_at(base + piece_off, part)?,
-                                None => w.write_article_at(base + piece_off, part)?,
+                                None if repair => w.write_at(file_off, part)?,
+                                None => w.write_article_at(file_off, part)?,
                             }
                             // A drained held span landing in an inner
                             // file: report it, so the article that
@@ -324,7 +344,7 @@ impl Extractor {
                                         // journaled `x.vob` and the
                                         // replay opened the wrong path.
                                         file: out_name_of(&inner.out_dir, &w.path),
-                                        file_off: base + piece_off,
+                                        file_off,
                                         vol_off: offset + span_off,
                                         len,
                                     },
@@ -340,7 +360,7 @@ impl Extractor {
                         Some((_, fwd)) => fwd.push(FwdSpan {
                             name,
                             size: total,
-                            file_off: base + piece_off,
+                            file_off,
                             src_start: span_off as usize,
                             len: len as usize,
                             repair,
@@ -354,7 +374,7 @@ impl Extractor {
                             vol_off: offset + span_off,
                             name,
                             size: total,
-                            file_off: base + piece_off,
+                            file_off,
                             bytes: data[span_off as usize..(span_off + len) as usize].to_vec(),
                             repair,
                             refeed: inner.refeed_active,
@@ -381,7 +401,20 @@ impl Extractor {
                 && !self.page_out_holds(inner)
                 && !self.relieve_by_chase(inner, slot)
             {
-                return self.fallback_slot_or_group(inner, slot, "held-bytes cap");
+                // The same write-through as the two in-loop hold arms
+                // above, which this arm lacked (Mythos B040): the mapped
+                // head of this span is already queued as jobs aimed at
+                // inner writers the demote below abandons, so without it
+                // the volume materialized with a hole where those bytes
+                // belonged. Writing the whole span at its volume offset
+                // is what the materialized volume wants; the queued jobs
+                // then fail off the lock and `write_impl_scratched`'s
+                // re-route duplicates the same bytes, which is harmless.
+                self.fallback_slot_or_group(inner, slot, "held-bytes cap")?;
+                if matches!(inner.slots[slot].mode, SlotMode::Discard) {
+                    return Ok(());
+                }
+                return self.plain_span(inner, slot, offset, data);
             }
         }
         Ok(())
@@ -892,21 +925,46 @@ impl Extractor {
                     article_crc,
                 )?;
             } else {
-                self.chase_span(inner, slot, offset, data)?;
+                self.chase_span(inner, slot, offset, data, repair)?;
             }
+        } else if self.zip_awaits_size(inner, slot, data) {
+            // The zip twin of the 7z park above (18 Nov 2026 sweep, B047):
+            // the zip chase's frontier is sized from the slot's size and
+            // clips every span past it, so a false-low bare claim dropped
+            // the archive's tail unrecorded. Parked and charged exactly
+            // like the 7z head; the write that brings the trust re-sniffs.
+            inner.budget.add(data.len());
+            inner.slots[slot].pre_bytes += data.len();
+            inner.slots[slot]
+                .holds
+                .push((offset, HoldSpan::Ram(data.to_vec())));
+            inner.slots[slot].head_awaits_size = true;
+            return Ok(Sniffed::Parked);
         } else if self.try_attach_zip(inner, slot, data)? {
             // One-pass zip (phase 2): the same claim
             // discipline as 7z - only the FORMAT is
             // known yet; `one-pass` is claimed at
             // successful finish.
             self.shape.note(self.depth, SH_ZIP);
-            self.chase_span(inner, slot, offset, data)?;
+            self.chase_span(inner, slot, offset, data, repair)?;
+        } else if self.tar_awaits_size(inner, slot, data, payload_name) {
+            // The tar twin of the zip park above (N-UNP-07, 19 Nov 2026
+            // Neon sweep): the same closed frontier sized from a claim
+            // the poster may have randomized. Parked and charged the
+            // same way; the write that brings the trust re-sniffs.
+            inner.budget.add(data.len());
+            inner.slots[slot].pre_bytes += data.len();
+            inner.slots[slot]
+                .holds
+                .push((offset, HoldSpan::Ram(data.to_vec())));
+            inner.slots[slot].head_awaits_size = true;
+            return Ok(Sniffed::Parked);
         } else if self.try_attach_tar(inner, slot, data, payload_name)? {
             // TODO 163 item 6, and LAST of the container
             // arms - see `try_attach_tar` for why it can
             // only take what the three above passed on,
             // and why it mints no shape bit.
-            self.chase_span(inner, slot, offset, data)?;
+            self.chase_span(inner, slot, offset, data, repair)?;
         } else if inner.protect_sources {
             // A supposed volume that isn't RAR: writing it
             // out plain would truncate the source file.

@@ -856,3 +856,295 @@ fn is_date_bucket_takes_dates_and_nothing_else() {
         assert!(!is_date_bucket(k), "{k}");
     }
 }
+
+/// AIU-07: the whole-pool burst refuses while a download runs and while
+/// another connection test holds the ladder permit, like the carry probe
+/// and the ladder - it dials every enabled account at once. Both answers
+/// come back before any socket is opened (the test daemon's one server
+/// is `flat.example`, which nothing here may dial).
+#[test]
+fn the_pool_test_refuses_mid_download_and_beside_a_ladder() {
+    let dir = std::env::temp_dir().join(format!("nzbfast-pooltest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let d = crate::testutil::test_daemon(&dir);
+    let cfg_path = dir.join("nzbfast.toml");
+    let ctx = ApiCtx {
+        cfg_path: &cfg_path,
+        host_hdr: "",
+        base: "",
+        ua_hdr: "",
+        bootstrap_apikey: false,
+        via_add_only: false,
+    };
+    let mut req: tiny_http::Request = tiny_http::TestRequest::new().into();
+
+    d.index_jobs_active.store(1, Ordering::Release);
+    let r = m_pooltest(&d, &mut req, &Default::default(), &ctx, &mut None).expect("an answer");
+    assert_eq!(r["downloading"], json!(true), "{r}");
+    d.index_jobs_active.store(0, Ordering::Release);
+
+    let held = crate::daemon::LadderPermit::try_take(&d).expect("the permit is free");
+    let r = m_pooltest(&d, &mut req, &Default::default(), &ctx, &mut None).expect("an answer");
+    drop(held);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(r["status"], json!(false), "{r}");
+    assert!(
+        r["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("a connection test is already running")),
+        "{r}"
+    );
+}
+
+fn indexer(name: &str, url: &str, apikey: &str) -> crate::newznab::IndexerConfig {
+    serde_json::from_value(serde_json::json!({ "name": name, "url": url, "apikey": apikey }))
+        .unwrap()
+}
+
+/// 30 Nov 2026 sweep 54: a blank-key indexer Test borrowed the saved
+/// key by NAME and then called the draft's URL, so editing the URL and
+/// pressing Test sent the old provider's apikey to the new host. The key
+/// is borrowed only while the endpoint is the one it was saved for.
+#[test]
+fn an_indexer_test_lends_the_saved_key_only_to_the_saved_endpoint() {
+    let saved = vec![indexer("idx", "https://old.example/api", "OLDKEY")];
+
+    // The edit the bug was about: same name, a new host, key box blank.
+    let mut moved = indexer("idx", "https://new.example/api", "");
+    let r = borrow_indexer_key(&saved, &mut moved);
+    assert!(
+        r.as_ref()
+            .is_err_and(|e| e.contains("Type the API key again")),
+        "{r:?}"
+    );
+    assert_eq!(moved.apikey, "", "the saved key rode along to a new host");
+
+    // Unchanged endpoint, spelled the other ways `endpoint()` accepts:
+    // that is the saved row being tested, and it still borrows.
+    for url in [
+        "https://old.example/api",
+        "https://old.example",
+        "https://old.example/",
+        " https://old.example/api/ ",
+    ] {
+        let mut same = indexer("idx", url, "");
+        assert_eq!(borrow_indexer_key(&saved, &mut same), Ok(()), "{url}");
+        assert_eq!(same.apikey, "OLDKEY", "{url}");
+    }
+
+    // A key the user typed is theirs to send anywhere.
+    let mut typed = indexer("idx", "https://new.example/api", "NEWKEY");
+    assert_eq!(borrow_indexer_key(&saved, &mut typed), Ok(()));
+    assert_eq!(typed.apikey, "NEWKEY");
+
+    // Nothing saved under that name, or nothing stored to lend: nothing
+    // is borrowed and nothing is refused.
+    let mut fresh = indexer("other", "https://new.example/api", "");
+    assert_eq!(borrow_indexer_key(&saved, &mut fresh), Ok(()));
+    assert_eq!(fresh.apikey, "");
+    let keyless = vec![indexer("idx", "https://old.example/api", "")];
+    let mut moved = indexer("idx", "https://new.example/api", "");
+    assert_eq!(borrow_indexer_key(&keyless, &mut moved), Ok(()));
+}
+
+/// 30 Nov 2026 sweep 54: `normalized_server` kept the stored password
+/// when the box was blank, and a Test or carry dial used to connect with
+/// it wherever the form now pointed. The dial lends the password only to
+/// the saved address (host, port AND TLS); Save follows the Q5 ruling
+/// below, which drops it over a host or port move.
+#[test]
+fn a_server_test_lends_the_saved_password_only_to_the_saved_address() {
+    let stored = serde_json::json!({
+        "host": "news.old.example", "port": 563, "tls": true,
+        "username": "u", "password": "pw", "connections": 8,
+    });
+    let form = |host: &str, port: u64, tls: bool, password: &str| {
+        serde_json::json!({
+            "host": host, "port": port, "tls": tls, "username": "u",
+            "password": password, "connections": 8,
+        })
+    };
+
+    // The saved row, as the row's own Test sends it: borrows.
+    let sc = server_for_a_test_dial(Some(&stored), &form("news.old.example", 563, true, ""))
+        .expect("an unchanged address borrows");
+    assert_eq!(sc.password.as_deref(), Some("pw"));
+    // DNS is case-blind and the form box is trimmed.
+    let sc = server_for_a_test_dial(Some(&stored), &form(" NEWS.Old.Example ", 563, true, ""))
+        .expect("the same host in other letters is the same host");
+    assert_eq!(sc.password.as_deref(), Some("pw"));
+
+    // Any change of destination with the box blank is refused: host,
+    // port, and TLS off (the same password, in cleartext).
+    for (what, f) in [
+        ("host", form("news.new.example", 563, true, "")),
+        ("port", form("news.old.example", 443, true, "")),
+        ("tls", form("news.old.example", 563, false, "")),
+    ] {
+        let r = server_for_a_test_dial(Some(&stored), &f);
+        assert!(
+            r.as_ref()
+                .is_err_and(|e| e.contains("Type the password again")),
+            "{what}: the saved password rode along: {:?}",
+            r.map(|s| s.host)
+        );
+    }
+
+    // A password the user typed goes where they asked.
+    let sc = server_for_a_test_dial(Some(&stored), &form("news.new.example", 563, true, "pw2"))
+        .expect("a typed password is never refused");
+    assert_eq!(sc.host, "news.new.example");
+    assert_eq!(sc.password.as_deref(), Some("pw2"));
+
+    // A saved row that leaves port and TLS to the defaults, tested by a
+    // form that does the same, is still the same address.
+    let bare = serde_json::json!({ "host": "news.old.example", "password": "pw" });
+    let sc = server_for_a_test_dial(
+        Some(&bare),
+        &serde_json::json!({ "host": "news.old.example" }),
+    )
+    .expect("defaults on both sides are the same address");
+    assert_eq!(sc.password.as_deref(), Some("pw"));
+
+    // A new server, or a saved one with no password: nothing to lend.
+    assert!(server_for_a_test_dial(None, &form("news.new.example", 563, true, "")).is_ok());
+    let open = serde_json::json!({ "host": "news.old.example" });
+    assert!(server_for_a_test_dial(Some(&open), &form("news.new.example", 119, false, "")).is_ok());
+
+    // A TLS-only flip is refused by Test above but is NOT a move for
+    // Save (the Q5 ruling names host and port): the merge keeps it.
+    let saved = normalized_server(Some(&stored), &form("news.old.example", 563, false, ""))
+        .expect("host is set");
+    assert_eq!(saved["password"], "pw");
+}
+
+/// Q5, the owner's ruling on sweep item 54's Save half (30 Nov 2026):
+/// a blank password box keeps the stored password only while the
+/// server's host and port are unchanged. Saving a moved server with the
+/// box blank used to write the old provider's password onto the new
+/// host, and every download then sent it there in AUTHINFO. It now
+/// stores none, and `secrets_not_kept` names it so the dashboard asks.
+#[test]
+fn a_saved_server_password_stays_with_its_host_and_port() {
+    let stored = serde_json::json!({
+        "host": "news.old.example", "port": 563, "tls": true,
+        "username": "u", "password": "pw", "connections": 8,
+    });
+    let form = |host: &str, port: u64, password: &str| {
+        serde_json::json!({
+            "host": host, "port": port, "tls": true, "username": "u",
+            "password": password, "connections": 8,
+        })
+    };
+    let save = |f: &Value| {
+        let m = normalized_server(Some(&stored), f).expect("host is set");
+        let gone = secrets_not_kept(Some(&stored), &m);
+        (m, gone)
+    };
+
+    // Unchanged destination (other letters, padding): kept, nothing to ask.
+    for same in ["news.old.example", " NEWS.Old.Example "] {
+        let (m, gone) = save(&form(same, 563, ""));
+        assert_eq!(m["password"], "pw", "{same}");
+        assert!(gone.is_empty(), "{same}: {gone:?}");
+    }
+    // Host or port moved with the box blank: no password stored, and
+    // the answer says which secret has to be typed again.
+    for (what, f) in [
+        ("host", form("news.new.example", 563, "")),
+        ("port", form("news.old.example", 443, "")),
+    ] {
+        let (m, gone) = save(&f);
+        assert!(
+            m.get("password").is_none(),
+            "{what}: the old password was saved onto the moved server"
+        );
+        assert_eq!(gone, vec!["password"], "{what}");
+        // The rest of the edit still lands, user name included.
+        assert_eq!(m["username"], "u", "{what}");
+    }
+    // A typed password goes with the move, and nothing is reported.
+    let (m, gone) = save(&form("news.new.example", 563, "pw2"));
+    assert_eq!(m["host"], "news.new.example");
+    assert!(
+        m["password"]
+            .as_str()
+            .is_some_and(|p| !p.is_empty() && p != "pw")
+    );
+    assert!(gone.is_empty());
+    // A row that leaves the port to the default, saved by a form that
+    // spells the default out, has not moved.
+    let bare = serde_json::json!({ "host": "news.old.example", "password": "pw" });
+    let m = normalized_server(Some(&bare), &form("news.old.example", 563, "")).unwrap();
+    assert_eq!(m["password"], "pw");
+    // A new server, or a moved one that never had a password: nothing
+    // dropped, nothing reported.
+    let m = normalized_server(None, &form("news.new.example", 563, "")).unwrap();
+    assert!(secrets_not_kept(None, &m).is_empty());
+    let open = serde_json::json!({ "host": "news.old.example" });
+    let m = normalized_server(Some(&open), &form("news.new.example", 563, "")).unwrap();
+    assert!(secrets_not_kept(Some(&open), &m).is_empty());
+}
+
+/// Q5, the proxy half: the SOCKS5 / HTTP CONNECT credential is tied to
+/// the PROXY's address, not the news server's. A blank proxy password
+/// box keeps it while the proxy `host:port` is unchanged (a kind switch
+/// on the same address included) and stores none when the proxy moves.
+#[test]
+fn a_saved_proxy_password_stays_with_its_proxy_address() {
+    let stored = serde_json::json!({
+        "host": "news.example", "port": 563, "password": "pw",
+        "socks5": "pu:ppw@proxy.example:1080",
+    });
+    let socks = |addr: &str, pass: &str| {
+        serde_json::json!({
+            "host": "news.example", "port": 563, "password": "",
+            "socks5": addr, "socks5_user": "pu", "socks5_pass": pass,
+        })
+    };
+    let save = |f: &Value| {
+        let m = normalized_server(Some(&stored), f).expect("saves");
+        let gone = secrets_not_kept(Some(&stored), &m);
+        (m, gone)
+    };
+
+    let (m, gone) = save(&socks("PROXY.example:1080", ""));
+    assert_eq!(m["socks5"], "pu:ppw@PROXY.example:1080");
+    assert!(gone.is_empty(), "{gone:?}");
+
+    for moved in ["proxy2.example:1080", "proxy.example:1081"] {
+        let (m, gone) = save(&socks(moved, ""));
+        assert_eq!(
+            m["socks5"],
+            format!("pu:@{moved}"),
+            "{moved}: the proxy password rode to a new proxy"
+        );
+        assert_eq!(gone, vec!["proxy_password"], "{moved}");
+        // The news server's own password is a different destination's.
+        assert_eq!(m["password"], "pw");
+    }
+
+    // A typed proxy password goes with the move.
+    let (m, gone) = save(&socks("proxy2.example:1080", "new"));
+    assert_eq!(m["socks5"], "pu:new@proxy2.example:1080");
+    assert!(gone.is_empty());
+
+    // Switching kind on the same address is the same proxy: kept.
+    let http = serde_json::json!({
+        "host": "news.example", "port": 563, "socks5": "",
+        "http_proxy": "proxy.example:1080", "http_proxy_user": "pu", "http_proxy_pass": "",
+    });
+    let (m, gone) = save(&http);
+    assert_eq!(m["http_proxy"], "pu:ppw@proxy.example:1080");
+    assert!(m.get("socks5").is_none());
+    assert!(gone.is_empty());
+    // ...and to a different address is not.
+    let http_moved = serde_json::json!({
+        "host": "news.example", "port": 563, "socks5": "",
+        "http_proxy": "web.example:3128", "http_proxy_user": "pu", "http_proxy_pass": "",
+    });
+    let (m, gone) = save(&http_moved);
+    assert_eq!(m["http_proxy"], "pu:@web.example:3128");
+    assert_eq!(gone, vec!["proxy_password"]);
+}

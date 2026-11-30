@@ -98,15 +98,21 @@ enum Fmt {
     }
 
     /// `12.4 s`, `3 min 05 s`, `1 h 12 min`.
+    ///
+    /// Clamped at zero and counted in whole Int64 seconds. The clock fields
+    /// saturate (`decodeSaturating` reaches both ends of Int64), and `%d` is a
+    /// 32-bit C int, so `Int64.max` printed as a negative number of hours and
+    /// a negative clock as negative seconds (19 Nov 2026 sweep, N-APP-22).
     static func duration(ms: Int64) -> String {
-        let seconds = Double(ms) / 1000
-        if seconds < 1 { return "\(number(seconds, decimals: 1)) s" }
-        if seconds < 60 { return "\(number(seconds, decimals: 1)) s" }
-        let total = Int(seconds.rounded())
+        let ms = max(0, ms)
+        if ms < 60_000 { return "\(number(Double(ms) / 1000, decimals: 1)) s" }
+        // Rounded to the nearest second, as before, without a trip through a
+        // Double that drops the low digits above 2^53.
+        let total = ms / 1000 + (ms % 1000 >= 500 ? 1 : 0)
         if total < 3600 {
-            return String(format: "%d min %02d s", total / 60, total % 60)
+            return String(format: "%lld min %02lld s", total / 60, total % 60)
         }
-        return String(format: "%d h %02d min", total / 3600, (total % 3600) / 60)
+        return String(format: "%lld h %02lld min", total / 3600, (total % 3600) / 60)
     }
 
     /// A file-system date in the sources table.

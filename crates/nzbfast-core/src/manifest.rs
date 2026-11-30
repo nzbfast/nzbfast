@@ -163,6 +163,10 @@ pub struct Manifest {
     pub(crate) job: String,
     pub(crate) block_size: u64,
     pub files: Vec<Entry>,
+    /// When the settling job began (unix seconds), if the caller knows.
+    /// Not persisted: it only steers [`Manifest::write_reconciled`]'s
+    /// carry-forward - see [`Manifest::set_produced_since`].
+    pub(crate) produced_since: Option<i64>,
 }
 
 /// Per-file verdict from [`Manifest::verify`].
@@ -251,6 +255,7 @@ impl Manifest {
             job: job.to_string(),
             block_size: sets.first().map_or(0, |s| s.block_size),
             files: Vec::new(),
+            produced_since: None,
         };
         let mut seen: std::collections::HashSet<String> = Default::default();
         for set in sets {
@@ -293,7 +298,33 @@ impl Manifest {
             job: job.to_string(),
             block_size: set.block_size,
             files,
+            produced_since: None,
         }
+    }
+
+    /// Tell [`Manifest::write_reconciled`] when the settling job began
+    /// (unix seconds), so it can tell a file THIS job wrote from one an
+    /// earlier job left in a shared folder (NP-07).
+    ///
+    /// Without it, carry-forward matched an earlier entry by name AND
+    /// length, which launders damage both ways round: an earlier
+    /// episode truncated or resized before this job settled missed the
+    /// match, was re-hashed off the corrupt bytes and re-stamped with
+    /// THIS job's provenance (so `verify` called it clean), while a
+    /// same-length repack this job wrote over an earlier file inherited
+    /// the OLD grid. With it, a file whose status last changed before
+    /// `since` is an earlier job's and keeps that job's entry by name
+    /// whatever its length now is (so a resize is convicted as a size
+    /// mismatch), and a file changed since is re-hashed.
+    ///
+    /// The status-change clock (`ctime`) and not the modification time
+    /// on Unix, because extraction tools stamp the ARCHIVED mtime on
+    /// what they write, so a file extracted a minute ago can carry a
+    /// date from years back; nothing can set `ctime` back. Windows has
+    /// no such clock, so there it is the later of creation and
+    /// modification.
+    pub fn set_produced_since(&mut self, unix_secs: Option<i64>) {
+        self.produced_since = unix_secs;
     }
 
     /// Reconcile against what is actually in `dir`, then write.
@@ -433,10 +464,25 @@ impl Manifest {
             }
         }
         for (n, l, p) in unclaimed {
-            if let Some(kept) = prev
-                .as_ref()
-                .and_then(|m| m.files.iter().find(|o| o.name == n && o.len == l))
-            {
+            // NP-07: who wrote this file, when the caller said when it
+            // began. `Some(true)`: an earlier job's, untouched since, so
+            // its earlier entry stands by NAME (a resize is then a size
+            // mismatch for `verify`, not a fresh grid over the damage).
+            // `Some(false)`: this job (or something during it) changed
+            // it, so it is hashed afresh rather than inheriting a grid
+            // that described different bytes. `None`: the old rule.
+            let predates = self
+                .produced_since
+                .map(|since| changed_unix(&p).is_some_and(|t| t < since));
+            if let Some(kept) = prev.as_ref().and_then(|m| {
+                m.files.iter().find(|o| {
+                    o.name == n
+                        && match predates {
+                            Some(earlier) => earlier,
+                            None => o.len == l,
+                        }
+                })
+            }) {
                 self.files.push(kept.clone());
                 continue;
             }
@@ -609,6 +655,7 @@ impl Manifest {
             job,
             block_size,
             files,
+            produced_since: None,
         })
     }
 
@@ -663,7 +710,10 @@ impl Manifest {
 /// cannot be called clean OR damaged.
 fn check_entry(e: &Entry, block_size: u64, path: &Path) -> std::io::Result<FileStatus> {
     const REPORT_BAD_CAP: usize = 64;
-    let bs = block_size as usize;
+    // u64 throughout, never `as usize`: the stride is read from the
+    // manifest on disk, and on a 32-bit target a 4 GiB stride truncated
+    // to zero (or to a small figure) and graded every block wrong.
+    let bs = block_size;
     let mut f = std::fs::File::open(path)?;
     let mut buf = vec![0u8; 1 << 20];
     // `None` when the entry records no whole-file digest: an MD5 of the
@@ -671,7 +721,7 @@ fn check_entry(e: &Entry, block_size: u64, path: &Path) -> std::io::Result<FileS
     // function's own header.
     let mut whole = e.md5.is_some().then(Md5::new);
     let mut bcrc = crc32fast::Hasher::new();
-    let mut filled = 0usize;
+    let mut filled = 0u64;
     let mut bi = 0usize;
     let mut bad: Vec<usize> = Vec::new();
     let note_bad = |i: usize, bad: &mut Vec<usize>| {
@@ -692,9 +742,10 @@ fn check_entry(e: &Entry, block_size: u64, path: &Path) -> std::io::Result<FileS
         if bs > 0 && !e.crc32s.is_empty() {
             let mut p = 0usize;
             while p < n && bi < e.crc32s.len() {
-                let seg = (bs - filled).min(n - p);
+                // Bounded by `n - p`, so the cast back cannot truncate.
+                let seg = (bs - filled).min((n - p) as u64) as usize;
                 bcrc.update(&buf[p..p + seg]);
-                filled += seg;
+                filled += seg as u64;
                 p += seg;
                 if filled == bs {
                     let crc = std::mem::replace(&mut bcrc, crc32fast::Hasher::new()).finalize();
@@ -708,7 +759,7 @@ fn check_entry(e: &Entry, block_size: u64, path: &Path) -> std::io::Result<FileS
         }
     }
     if filled > 0 && bi < e.crc32s.len() {
-        let crc = nzbkit::yenc_simd::crc32_zeros(bcrc.finalize(), (bs - filled) as u64);
+        let crc = nzbkit::yenc_simd::crc32_zeros(bcrc.finalize(), bs - filled);
         if crc != e.crc32s[bi] {
             note_bad(bi, &mut bad);
         }
@@ -730,6 +781,26 @@ fn check_entry(e: &Entry, block_size: u64, path: &Path) -> std::io::Result<FileS
             total_blocks: e.crc32s.len(),
             md5_ok,
         })
+    }
+}
+
+/// When `p`'s status last changed, in unix seconds - see
+/// [`Manifest::set_produced_since`] for why this clock.
+fn changed_unix(p: &Path) -> Option<i64> {
+    let md = std::fs::metadata(p).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some(md.ctime())
+    }
+    #[cfg(not(unix))]
+    {
+        let t = [md.created().ok(), md.modified().ok()]
+            .into_iter()
+            .flatten()
+            .max()?;
+        let s = t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+        i64::try_from(s).ok()
     }
 }
 
@@ -1536,6 +1607,99 @@ mod tests {
         std::fs::write(dir.join("Show.S01E01.mkv"), &rotted).unwrap();
         let report = back.verify(&dir).unwrap();
         assert!(!report.all_ok(), "{report:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// NP-07: carry-forward must not launder damage. Episode one is
+    /// TRUNCATED before episode two settles into the shared folder. With
+    /// the settling job's start known, a file that predates it keeps its
+    /// earlier entry by NAME - so `verify` convicts the resize and the
+    /// heal targets episode one's own post - instead of being re-hashed
+    /// over the damage under episode two's provenance and called clean.
+    #[test]
+    fn an_earlier_episode_resized_before_this_job_is_not_laundered() {
+        let dir = temp_dir("np07-resize");
+        let e1 = body(30000, 21);
+        std::fs::write(dir.join("Show.S01E01.mkv"), &e1).unwrap();
+        let vol1 = body(8192, 22);
+        let mut m1 = Manifest::from_set(
+            &set_over(&[("e01.part1.rar", &vol1)], 4096),
+            "Show.S01E01",
+            "sha-one",
+            true,
+        );
+        m1.write_reconciled(&dir).unwrap();
+        // Damage between the jobs.
+        std::fs::write(dir.join("Show.S01E01.mkv"), &e1[..12000]).unwrap();
+        std::fs::write(dir.join("Show.S01E02.mkv"), body(31000, 23)).unwrap();
+        let mut m2 = Manifest::from_set(
+            &set_over(&[("e02.part1.rar", &body(8192, 24))], 4096),
+            "Show.S01E02",
+            "sha-two",
+            true,
+        );
+        // Everything on disk predates this "job".
+        m2.set_produced_since(Some(i64::MAX));
+        m2.write_reconciled(&dir).unwrap();
+        let back = Manifest::load(&dir).unwrap();
+        let one = back
+            .files
+            .iter()
+            .find(|e| e.name == "Show.S01E01.mkv")
+            .unwrap();
+        assert_eq!(
+            (one.job.as_str(), one.len),
+            ("Show.S01E01", 30000),
+            "episode one keeps its own entry and length"
+        );
+        let report = back.verify(&dir).unwrap();
+        let st = report
+            .files
+            .iter()
+            .find(|(n, _)| n == "Show.S01E01.mkv")
+            .map(|(_, s)| s.clone());
+        assert!(
+            matches!(st, Some(FileStatus::SizeMismatch { .. })),
+            "the resize is convicted, not certified: {st:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// NP-07, the other direction: a same-length file THIS job wrote over
+    /// an earlier one (a repack into the same name) must be hashed afresh
+    /// rather than inherit the old grid, which describes other bytes.
+    #[test]
+    fn a_same_length_repack_by_this_job_is_rehashed() {
+        let dir = temp_dir("np07-repack");
+        let e1 = body(30000, 31);
+        std::fs::write(dir.join("Show.S01E01.mkv"), &e1).unwrap();
+        let mut m1 = Manifest::from_set(
+            &set_over(&[("e01.part1.rar", &body(8192, 32))], 4096),
+            "Show.S01E01",
+            "sha-one",
+            true,
+        );
+        m1.write_reconciled(&dir).unwrap();
+        // The repack: same name, same length, different bytes.
+        std::fs::write(dir.join("Show.S01E01.mkv"), body(30000, 33)).unwrap();
+        let mut m2 = Manifest::from_set(
+            &set_over(&[("e01r.part1.rar", &body(8192, 34))], 4096),
+            "Show.S01E01.REPACK",
+            "sha-repack",
+            true,
+        );
+        // Everything on disk changed since this "job" began.
+        m2.set_produced_since(Some(0));
+        m2.write_reconciled(&dir).unwrap();
+        let back = Manifest::load(&dir).unwrap();
+        let one = back
+            .files
+            .iter()
+            .find(|e| e.name == "Show.S01E01.mkv")
+            .unwrap();
+        assert_eq!(one.job, "Show.S01E01.REPACK");
+        let report = back.verify(&dir).unwrap();
+        assert!(report.all_ok(), "{report:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

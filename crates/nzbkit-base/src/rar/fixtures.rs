@@ -78,6 +78,83 @@ pub fn rar5_volume(pieces: &[(&str, u64, &[u8], bool, bool)]) -> Vec<u8> {
     rar5_volume_inner(&with_crc, None, &[], false)
 }
 
+/// One entry of [`rar5_volume_with_links`].
+pub enum Rar5Piece<'a> {
+    /// A whole stored file, CRC stamped as a real archiver stamps it.
+    File(&'a str, &'a [u8]),
+    /// A RAR5 redirection entry (extra record 0x05) with no data area:
+    /// `(name, redirection type, target, declared unpacked size)`. Type
+    /// 5 is the file copy `rar -oi` writes, 4 the hard link of `-oh`, 1
+    /// to 3 the symlink and junction kinds.
+    Redirect(&'a str, u64, &'a str, u64),
+}
+
+/// A real archiver's file copy: `rar a -m3 -oi:1` (RAR 7.23) over two
+/// identical 30,000-byte files of `x`, `t.txt` and `u.txt`. `t.txt` is a
+/// COMPRESSED member and `u.txt` a file-copy entry naming it, so the
+/// in-stream side meets it through the chase rather than the stored
+/// mapper. 176 bytes; written by the tool, not by hand, so the
+/// redirection record is the format's and not this module's reading of
+/// it.
+pub const RAR5_FILE_COPY_COMPRESSED: [u8; 176] = [
+    0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x01, 0x00, 0xf3, 0xe1, 0x82, 0xeb, 0x0b, 0x01, 0x05, 0x07,
+    0x00, 0x06, 0x01, 0x01, 0x80, 0x80, 0x80, 0x00, 0x45, 0x0b, 0xf9, 0xfe, 0x25, 0x02, 0x03, 0x0b,
+    0xb2, 0x80, 0x00, 0x04, 0xb0, 0xea, 0x01, 0xa4, 0x83, 0x02, 0xfd, 0xb0, 0x65, 0x75, 0x80, 0x03,
+    0x01, 0x05, 0x74, 0x2e, 0x74, 0x78, 0x74, 0x0a, 0x03, 0x13, 0xf3, 0x86, 0x0d, 0x6b, 0x92, 0x6d,
+    0x0c, 0x32, 0xc1, 0xb4, 0x2f, 0x02, 0x3f, 0xd3, 0x16, 0xdc, 0xfe, 0x37, 0xaf, 0x29, 0xbe, 0x04,
+    0x01, 0x20, 0x48, 0x12, 0x04, 0x81, 0x20, 0x48, 0x12, 0x04, 0x81, 0x20, 0x48, 0x12, 0x04, 0x81,
+    0x20, 0x48, 0x12, 0x04, 0x81, 0x20, 0x48, 0x12, 0x04, 0x81, 0x20, 0x48, 0x12, 0x04, 0x81, 0x20,
+    0x48, 0x12, 0xfd, 0x00, 0xf9, 0x50, 0x28, 0x75, 0x2f, 0x02, 0x03, 0x15, 0x80, 0x80, 0x00, 0x04,
+    0xb0, 0xea, 0x01, 0xa4, 0x83, 0x02, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x01, 0x05, 0x75, 0x2e,
+    0x74, 0x78, 0x74, 0x0a, 0x03, 0x13, 0xf3, 0x86, 0x0d, 0x6b, 0x98, 0x82, 0x8d, 0x32, 0x09, 0x05,
+    0x05, 0x00, 0x05, 0x74, 0x2e, 0x74, 0x78, 0x74, 0x1d, 0x77, 0x56, 0x51, 0x03, 0x05, 0x04, 0x00,
+];
+
+/// A single store-mode RAR5 volume of whole files and redirection
+/// entries, in the order given - the shape `rar -oi` and `rar -oh`
+/// write, built here so a test can also name a target no archiver would
+/// (a traversal, a member that is not there).
+pub fn rar5_volume_with_links(pieces: &[Rar5Piece<'_>]) -> Vec<u8> {
+    let mut out = rar5_volume_open(VolNum::None);
+    for piece in pieces {
+        match *piece {
+            Rar5Piece::File(name, data) => {
+                out.extend_from_slice(&rar5_store_file_header(
+                    name,
+                    data.len() as u64,
+                    data.len() as u64,
+                    Some(crc32fast::hash(data)),
+                    false,
+                    false,
+                ));
+                out.extend_from_slice(data);
+            }
+            Rar5Piece::Redirect(name, kind, target, size) => {
+                let mut body = Vec::new();
+                vint(0, &mut body); // file flags: no CRC, not a directory
+                vint(size, &mut body); // unpacked size: the target's
+                vint(0, &mut body); // attributes
+                vint(0, &mut body); // compression info: store
+                vint(0, &mut body); // host os
+                vint(name.len() as u64, &mut body);
+                body.extend_from_slice(name.as_bytes());
+                let mut rec = Vec::new();
+                vint(0x05, &mut rec); // FHEXTRA_REDIR
+                vint(kind, &mut rec);
+                vint(0, &mut rec); // redirection flags
+                vint(target.len() as u64, &mut rec);
+                rec.extend_from_slice(target.as_bytes());
+                let mut extra = Vec::new();
+                vint(rec.len() as u64, &mut extra);
+                extra.extend_from_slice(&rec);
+                out.extend_from_slice(&hdr_v5(2, 0, &body, &extra, 0));
+            }
+        }
+    }
+    out.extend_from_slice(&rar5_end_block(false));
+    out
+}
+
 /// Numbered multi-volume member (RAR5 volume_number, 0-based).
 ///
 /// **Emits NO data CRC**: file flag 0x04 is never set and no checksum

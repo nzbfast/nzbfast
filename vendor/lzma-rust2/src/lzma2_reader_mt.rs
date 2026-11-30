@@ -79,6 +79,53 @@ const fn prealloc_for(decoded_len: u64) -> usize {
     }
 }
 
+/// nzbfast (README-nzbfast.md item 15): the dictionary window a worker
+/// allocates for one work unit.
+///
+/// Every worker builds a fresh `Lzma2Reader` per unit, and its first read
+/// reserves and zero-fills the whole window. At the stream's declared
+/// dictionary that made a unit of ONE byte cost a 64 MiB memset, and a
+/// stream of `01 00 00 xx` chunks - four input bytes each, every one its
+/// own unit because a `0x01` chunk resets the dictionary - pinned every
+/// worker for hours on a few MiB of input.
+///
+/// A unit starts on a dictionary reset and its decode is held to
+/// `decoded_len` (the worker's `Read::take`), so no match inside it can
+/// reach further back than the bytes the unit itself has produced: a
+/// window of `decoded_len` is all it can use. A preset dictionary sits in
+/// the window ahead of the unit's own bytes, so with one the declared size
+/// is kept whole (7z never sets one). `Lzma2Reader::new` floors the result
+/// at `DICT_SIZE_MIN`.
+fn unit_window(dict_size: u32, decoded_len: u64, has_preset: bool) -> u32 {
+    if has_preset {
+        return dict_size;
+    }
+    dict_size.min(u32::try_from(decoded_len).unwrap_or(u32::MAX))
+}
+
+/// nzbfast (README-nzbfast.md item 13): the most a single work unit may
+/// declare it decodes to before the reader stops parallelising.
+///
+/// A worker materialises its whole unit in RAM before the consumer sees
+/// byte 1, and a unit is everything between two dictionary resets, which
+/// a stream sets wherever it likes: a 7-Zip archive written without
+/// multi-threading (or by py7zr) is ONE unit for the whole folder, so a
+/// legitimate 20 GiB member was decoded into a 20 GiB `Vec`, and a few
+/// hundred KB of crafted dependent chunks declared tens of GiB the same
+/// way, past every downstream bomb guard. Past this figure the reader
+/// drains what it already dispatched and decodes the rest of the stream
+/// on the calling thread with an ordinary `Lzma2Reader`, which yields
+/// output as it goes. 7-Zip's own multi-threaded blocks are 4 x the
+/// dictionary (256 MiB at `-mx9`), so they keep the parallel path.
+const WORK_UNIT_DECODED_CAP: u64 = 256 << 20;
+
+/// nzbfast: the serial fallback's reader - the held-back unit's bytes,
+/// then the rest of the input.
+type SerialReader<R> = Lzma2Reader<io::Chain<Cursor<Vec<u8>>, R>>;
+
+/// How much the serial fallback decodes per hand-off to `read`.
+const SERIAL_CHUNK: usize = 1 << 20;
+
 use crate::{
     Lzma2Reader, set_error,
     work_queue::{WorkStealingQueue, WorkerHandle},
@@ -108,11 +155,23 @@ enum State {
     Finished,
     /// A fatal error occurred in either the reader or a worker thread.
     Error,
+    /// nzbfast: a work unit outgrew `WORK_UNIT_DECODED_CAP`; the rest of
+    /// the stream decodes on the calling thread through `serial`.
+    Serial,
 }
 
 /// A multi-threaded LZMA2 decompressor.
 pub struct Lzma2ReaderMt<R: Read> {
-    inner: R,
+    /// nzbfast: an `Option` only so the serial fallback can take it;
+    /// `Some` until then. See `inner()`.
+    inner: Option<R>,
+    /// nzbfast: the oversized unit's compressed bytes so far, waiting for
+    /// the dispatched units ahead of it to drain; then `serial` replays
+    /// them followed by the rest of `inner`.
+    serial_prefix: Option<Vec<u8>>,
+    serial: Option<Box<SerialReader<R>>>,
+    /// nzbfast: `WORK_UNIT_DECODED_CAP`, a field so a test can lower it.
+    unit_cap: u64,
     result_rx: Receiver<ResultUnit>,
     result_tx: SyncSender<ResultUnit>,
     current_work_unit: Vec<u8>,
@@ -126,8 +185,9 @@ pub struct Lzma2ReaderMt<R: Read> {
     next_sequence_to_dispatch: u64,
     next_sequence_to_return: u64,
     /// nzbfast: how many results have come back off the channel, in any
-    /// order. `next_sequence_to_dispatch - results_received` is the number of
-    /// units in flight, which is what the read-ahead is budgeted against.
+    /// order. Diagnostic only since item 15: the read-ahead is budgeted on
+    /// units not yet RETURNED (`in_flight`), because a received unit parked
+    /// out of order still holds its decoded bytes.
     results_received: u64,
     last_sequence_id: Option<u64>,
     out_of_order_chunks: BTreeMap<u64, Vec<u8>>,
@@ -138,9 +198,16 @@ pub struct Lzma2ReaderMt<R: Read> {
     work_queue: WorkStealingQueue<WorkUnit>,
     max_workers: u32,
     /// nzbfast: read-ahead budget, in work units dispatched but not yet
-    /// received. `max_workers + 1` so that a worker finishing has a unit
-    /// already queued rather than waiting for the dispatcher to read one.
+    /// returned to the consumer (`in_flight`). `max_workers + 1` so that a
+    /// worker finishing has a unit already queued rather than waiting for
+    /// the dispatcher to read one.
     dispatch_target: u64,
+    /// Test-only: the most results ever parked out of order at once.
+    #[cfg(test)]
+    max_parked: usize,
+    /// Test-only hooks the workers read (README-nzbfast.md item 15).
+    #[cfg(test)]
+    hooks: Arc<tests::Hooks>,
     dict_size: u32,
     preset_dict: Option<Arc<Vec<u8>>>,
     worker_handles: Vec<thread::JoinHandle<()>>,
@@ -172,10 +239,15 @@ impl<R: Read> Lzma2ReaderMt<R> {
         let preset_dict = preset_dict.map(|s| s.to_vec()).map(Arc::new);
 
         let mut reader = Self {
-            inner,
+            inner: Some(inner),
+            serial_prefix: None,
+            serial: None,
+            unit_cap: WORK_UNIT_DECODED_CAP,
             result_rx,
             result_tx,
-            current_work_unit: Vec::with_capacity(1024 * 1024),
+            // nzbfast (item 17): grown by the first unit, then sized from
+            // the previous one in `send_work_unit`.
+            current_work_unit: Vec::new(),
             current_work_unit_decoded: 0,
             next_sequence_to_dispatch: 0,
             next_sequence_to_return: 0,
@@ -189,6 +261,10 @@ impl<R: Read> Lzma2ReaderMt<R> {
             work_queue,
             max_workers,
             dispatch_target: max_workers.max(1) as u64 + 1,
+            #[cfg(test)]
+            max_parked: 0,
+            #[cfg(test)]
+            hooks: Arc::default(),
             dict_size,
             preset_dict,
             worker_handles: Vec::new(),
@@ -206,6 +282,8 @@ impl<R: Read> Lzma2ReaderMt<R> {
         let error_store = Arc::clone(&self.error_store);
         let preset_dict = self.preset_dict.clone();
         let dict_size = self.dict_size;
+        #[cfg(test)]
+        let hooks = Arc::clone(&self.hooks);
 
         let handle = thread::spawn(move || {
             worker_thread_logic(
@@ -215,6 +293,8 @@ impl<R: Read> Lzma2ReaderMt<R> {
                 preset_dict,
                 shutdown_flag,
                 error_store,
+                #[cfg(test)]
+                hooks,
             );
         });
 
@@ -227,13 +307,37 @@ impl<R: Read> Lzma2ReaderMt<R> {
         self.next_sequence_to_return
     }
 
+    fn inner(&mut self) -> &mut R {
+        self.inner
+            .as_mut()
+            .expect("the inner reader is only taken by the serial fallback, which never dispatches")
+    }
+
+    /// nzbfast: the current unit has declared more than `unit_cap`. Hold
+    /// its bytes back, stop dispatching, and let the units already in
+    /// flight drain in order; `get_next_uncompressed_chunk` then hands the
+    /// rest of the stream to a serial `Lzma2Reader`. The unit starts on a
+    /// dictionary reset (every unit does), so a fresh reader decodes it
+    /// exactly as a worker would.
+    fn begin_serial(&mut self) {
+        self.serial_prefix = Some(core::mem::take(&mut self.current_work_unit));
+        self.current_work_unit_decoded = 0;
+        if self.next_sequence_to_dispatch == 0 {
+            // Nothing ahead of it to drain.
+            self.state = State::Finished;
+        } else {
+            self.last_sequence_id = Some(self.next_sequence_to_dispatch - 1);
+            self.state = State::Draining;
+        }
+    }
+
     /// Reads one LZMA2 chunk from the inner reader and appends it to the current work unit.
     /// If the chunk is an independent block, it dispatches the current work unit.
     ///
     /// Returns `Ok(false)` on clean EOF, `Ok(true)` on success, and `Err` on I/O error.
     fn read_and_dispatch_chunk(&mut self) -> io::Result<bool> {
         let mut control_buf = [0u8; 1];
-        match self.inner.read_exact(&mut control_buf) {
+        match self.inner().read_exact(&mut control_buf) {
             Ok(_) => (),
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
                 // Clean end of stream.
@@ -265,7 +369,7 @@ impl<R: Read> Lzma2ReaderMt<R> {
             // Compressed chunk. Read header to find size.
             let header_len = if control >= 0xC0 { 5 } else { 4 };
             let mut header_buf = [0; 5];
-            self.inner.read_exact(&mut header_buf[..header_len])?;
+            self.inner().read_exact(&mut header_buf[..header_len])?;
             self.current_work_unit
                 .extend_from_slice(&header_buf[..header_len]);
             // nzbfast: the chunk's own declared decoded size. Control bits
@@ -294,7 +398,7 @@ impl<R: Read> Lzma2ReaderMt<R> {
         } else if control == 0x01 || control == 0x02 {
             // Uncompressed chunk.
             let mut size_buf = [0u8; 2];
-            self.inner.read_exact(&mut size_buf)?;
+            self.inner().read_exact(&mut size_buf)?;
             self.current_work_unit.extend_from_slice(&size_buf);
             let size = u16::from_be_bytes(size_buf) as usize + 1;
             // Same rule as the compressed arm above, same reason.
@@ -313,8 +417,27 @@ impl<R: Read> Lzma2ReaderMt<R> {
             let start_len = self.current_work_unit.len();
             self.current_work_unit
                 .resize(start_len + chunk_data_size, 0);
-            self.inner
-                .read_exact(&mut self.current_work_unit[start_len..])?;
+            let inner = self
+                .inner
+                .as_mut()
+                .expect("the inner reader is only taken by the serial fallback");
+            inner.read_exact(&mut self.current_work_unit[start_len..])?;
+        }
+
+        // nzbfast (item 15): the COMPRESSED unit is held to the same cap.
+        // The decoded figure alone let a stream of compressed chunks that
+        // each declare ONE decoded byte while carrying 64 KiB of payload
+        // grow `current_work_unit` to the whole pack stream before anything
+        // was dispatched - 1:1 with the input, outside every memory budget,
+        // ~17 TiB before the decoded cap would trip. An honest unit's
+        // compressed size never exceeds its decoded size by more than chunk
+        // overhead, so this changes nothing for one that fits; the serial
+        // reader decodes in steps and refuses a chunk that does not decode
+        // to what it declares.
+        if self.current_work_unit_decoded > self.unit_cap
+            || self.current_work_unit.len() as u64 > self.unit_cap
+        {
+            self.begin_serial();
         }
 
         Ok(true)
@@ -326,8 +449,16 @@ impl<R: Read> Lzma2ReaderMt<R> {
             return;
         }
 
+        // nzbfast (README-nzbfast.md item 17): the next unit's buffer is
+        // sized from the unit just sent, capped at upstream's 1 MiB. A flat
+        // 1 MiB was one allocation per unit whatever its size, and a stream
+        // of `01 00 00 xx` chunks is a unit every four input bytes - on
+        // musl, where 1 MiB is past the heap bins, an mmap and munmap per
+        // four bytes. An honest stream's units are large and alike, so it
+        // keeps the same reservation it always had.
+        let next_cap = self.current_work_unit.len().min(1024 * 1024);
         let work_unit =
-            core::mem::replace(&mut self.current_work_unit, Vec::with_capacity(1024 * 1024));
+            core::mem::replace(&mut self.current_work_unit, Vec::with_capacity(next_cap));
         let decoded_len = core::mem::take(&mut self.current_work_unit_decoded);
 
         if !self
@@ -358,12 +489,32 @@ impl<R: Read> Lzma2ReaderMt<R> {
         }
     }
 
-    /// nzbfast: work units dispatched but not yet received back, in any
-    /// order. This is the read-ahead budget's unit of account and the bound
-    /// on how many decoded buffers can be alive at once.
+    /// nzbfast: work units dispatched but not yet RETURNED to the consumer -
+    /// queued, decoding, waiting in the channel or parked out of order. This
+    /// is the read-ahead budget's unit of account and so the bound on how
+    /// many decoded buffers can be alive at once (README-nzbfast.md item 15).
+    ///
+    /// It used to subtract results RECEIVED, so a unit that arrived out of
+    /// order and was parked in `out_of_order_chunks` gave its slot back
+    /// while its decoded bytes stayed alive: behind one slow head unit the
+    /// dispatcher kept reading, the fast tail units kept parking, and the
+    /// map grew at the workers' decode rate with no bound at all. Counting
+    /// to the return keeps a parked unit's slot taken until the consumer
+    /// has it. It cannot wedge: whenever anything is in flight the head
+    /// unit is one of those units, and every wait arm returns on any
+    /// result or on `ERROR_CHECK_INTERVAL`.
     fn in_flight(&self) -> u64 {
         self.next_sequence_to_dispatch
-            .saturating_sub(self.results_received)
+            .saturating_sub(self.next_sequence_to_return)
+    }
+
+    /// nzbfast: parks a result that arrived ahead of its turn.
+    fn park(&mut self, seq: u64, result: Vec<u8>) {
+        self.out_of_order_chunks.insert(seq, result);
+        #[cfg(test)]
+        {
+            self.max_parked = self.max_parked.max(self.out_of_order_chunks.len());
+        }
     }
 
     fn get_next_uncompressed_chunk(&mut self) -> io::Result<Option<Vec<u8>>> {
@@ -394,7 +545,7 @@ impl<R: Read> Lzma2ReaderMt<R> {
                                 self.next_sequence_to_return += 1;
                                 return Ok(Some(result));
                             } else {
-                                self.out_of_order_chunks.insert(seq, result);
+                                self.park(seq, result);
                                 continue; // Loop again to check the out_of_order_chunks
                             }
                         }
@@ -488,7 +639,7 @@ impl<R: Read> Lzma2ReaderMt<R> {
                                 self.next_sequence_to_return += 1;
                                 return Ok(Some(result));
                             }
-                            self.out_of_order_chunks.insert(seq, result);
+                            self.park(seq, result);
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             if let Some(err) = self.error_store.lock().unwrap().take() {
@@ -519,7 +670,7 @@ impl<R: Read> Lzma2ReaderMt<R> {
                                     self.next_sequence_to_return += 1;
                                     return Ok(Some(result));
                                 } else {
-                                    self.out_of_order_chunks.insert(seq, result);
+                                    self.park(seq, result);
                                     break;
                                 }
                             }
@@ -538,7 +689,47 @@ impl<R: Read> Lzma2ReaderMt<R> {
                     }
                 }
                 State::Finished => {
+                    if let Some(prefix) = self.serial_prefix.take() {
+                        let inner = self
+                            .inner
+                            .take()
+                            .expect("the serial fallback takes the inner reader once");
+                        self.serial = Some(Box::new(Lzma2Reader::new(
+                            Cursor::new(prefix).chain(inner),
+                            self.dict_size,
+                            self.preset_dict.as_deref().map(|v| v.as_slice()),
+                        )));
+                        // The workers have nothing more to do.
+                        self.work_queue.close();
+                        self.state = State::Serial;
+                        continue;
+                    }
                     return Ok(None);
+                }
+                State::Serial => {
+                    let serial = self
+                        .serial
+                        .as_mut()
+                        .expect("State::Serial always has its reader");
+                    let mut chunk = vec![0u8; SERIAL_CHUNK];
+                    let mut filled = 0;
+                    while filled < chunk.len() {
+                        match serial.read(&mut chunk[filled..]) {
+                            Ok(0) => break,
+                            Ok(n) => filled += n,
+                            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                            Err(error) => {
+                                self.state = State::Error;
+                                return Err(error);
+                            }
+                        }
+                    }
+                    if filled == 0 {
+                        self.state = State::Finished;
+                        return Ok(None);
+                    }
+                    chunk.truncate(filled);
+                    return Ok(Some(chunk));
                 }
                 State::Error => {
                     // The error was already logged, now we just propagate it.
@@ -583,6 +774,7 @@ fn worker_thread_logic(
     preset_dict: Option<Arc<Vec<u8>>>,
     shutdown_flag: Arc<AtomicBool>,
     error_store: Arc<Mutex<Option<io::Error>>>,
+    #[cfg(test)] hooks: Arc<tests::Hooks>,
 ) {
     // nzbfast: the `active_workers` counter upstream maintained here is
     // gone. Nothing reads it any more - the dispatcher budgets on units in
@@ -611,9 +803,14 @@ fn worker_thread_logic(
             panic!("test-only worker panic");
         }
 
+        // nzbfast (item 15): the window this unit can actually use. See
+        // `unit_window`.
+        let window = unit_window(dict_size, decoded_len, preset_dict.is_some());
+        #[cfg(test)]
+        hooks.max_window.fetch_max(window, Ordering::Relaxed);
         let mut reader = Lzma2Reader::new(
             work_unit_data.as_slice(),
-            dict_size,
+            window,
             preset_dict.as_deref().map(|v| v.as_slice()),
         );
 
@@ -666,6 +863,14 @@ fn worker_thread_logic(
                 return;
             }
         };
+
+        #[cfg(test)]
+        if seq == 0 {
+            let ms = hooks.head_delay_ms.load(Ordering::Relaxed);
+            if ms > 0 {
+                thread::sleep(std::time::Duration::from_millis(ms));
+            }
+        }
 
         if result_tx.send((seq, result)).is_err() {
             return;
@@ -836,6 +1041,88 @@ mod tests {
                     want.len()
                 );
             }
+        }
+    }
+
+    fn decode_mt_capped(
+        stream: &[u8],
+        workers: u32,
+        cap: u64,
+        read_size: usize,
+    ) -> (Vec<u8>, bool) {
+        let mut reader = Lzma2ReaderMt::new(stream, DICT, None, workers);
+        reader.unit_cap = cap;
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; read_size];
+        loop {
+            match reader.read(&mut buf).expect("capped MT decode failed") {
+                0 => break,
+                n => out.extend_from_slice(&buf[..n]),
+            }
+        }
+        (out, reader.serial.is_some())
+    }
+
+    /// nzbfast item 13 (VC-09): a work unit declaring more than the cap is
+    /// not materialised by a worker; the reader decodes it on the calling
+    /// thread instead, and the bytes must be exactly the single-threaded
+    /// reader's.
+    #[test]
+    fn an_oversized_work_unit_decodes_serially_and_matches() {
+        for (name, stream) in FIXTURES {
+            let want = decode_st(stream).expect("single-threaded decode failed");
+            for workers in [1u32, 2, 8] {
+                for read_size in [1usize, 4093, 1 << 22] {
+                    let (got, serial) = decode_mt_capped(stream, workers, 4096, read_size);
+                    assert!(serial, "{name}: the capped unit never took the serial path");
+                    assert!(
+                        got == want,
+                        "{name} at {workers} workers, reads of {read_size}: {} bytes, expected {}",
+                        got.len(),
+                        want.len()
+                    );
+                }
+            }
+        }
+    }
+
+    /// The fallback arrives AFTER units already dispatched: those drain in
+    /// order first, and only then does the serial reader take over.
+    #[test]
+    fn units_dispatched_before_an_oversized_one_drain_first() {
+        let (_, small) = FIXTURES
+            .iter()
+            .min_by_key(|(_, s)| decode_st(s).unwrap().len())
+            .unwrap();
+        let (_, large) = FIXTURES
+            .iter()
+            .max_by_key(|(_, s)| decode_st(s).unwrap().len())
+            .unwrap();
+        assert_eq!(small.last(), Some(&0x00), "fixture ends on the end marker");
+        assert!(
+            large[0] >= 0xE0 || large[0] == 0x01,
+            "fixture opens on a reset"
+        );
+        // Two independent blocks: `small` without its end marker, then `large`.
+        let mut stream = small[..small.len() - 1].to_vec();
+        stream.extend_from_slice(large);
+        let small_len = decode_st(small).unwrap().len() as u64;
+        let large_len = decode_st(large).unwrap().len() as u64;
+        assert!(small_len < large_len);
+        let want = decode_st(&stream).unwrap();
+        for workers in [1u32, 2, 8] {
+            let (got, serial) = decode_mt_capped(&stream, workers, small_len, 4093);
+            assert!(serial, "the second unit never took the serial path");
+            assert!(
+                got == want,
+                "at {workers} workers: {} bytes, expected {}",
+                got.len(),
+                want.len()
+            );
+            // And with the cap above both, nothing goes serial.
+            let (got, serial) = decode_mt_capped(&stream, workers, large_len, 4093);
+            assert!(!serial);
+            assert!(got == want);
         }
     }
 
@@ -1167,4 +1454,155 @@ mod tests {
         assert_eq!(workers_for_dict(0, 1 << 20), 1);
         assert_eq!(workers_for_dict(u32::MAX, 4096), 256);
     }
+
+    /// Test-only hooks a reader shares with its workers (item 15).
+    #[derive(Default)]
+    pub(super) struct Hooks {
+        /// A worker sleeps this long before sending unit 0's result.
+        pub(super) head_delay_ms: std::sync::atomic::AtomicU64,
+        /// The largest window any worker asked `Lzma2Reader` for.
+        pub(super) max_window: std::sync::atomic::AtomicU32,
+    }
+
+    /// `units` independent stored units of `len` bytes each (`0x01`
+    /// chunks, so every one is a dictionary reset and its own work unit),
+    /// then the end marker, and the plaintext.
+    fn stored_units(units: usize, len: usize) -> (Vec<u8>, Vec<u8>) {
+        assert!((1..=1 << 16).contains(&len));
+        let mut stream = Vec::new();
+        let mut plain = Vec::new();
+        for u in 0..units {
+            let size = (len - 1) as u16;
+            stream.push(0x01);
+            stream.extend_from_slice(&size.to_be_bytes());
+            for i in 0..len {
+                let b = (u.wrapping_mul(31) ^ i) as u8;
+                stream.push(b);
+                plain.push(b);
+            }
+        }
+        stream.push(0x00);
+        (stream, plain)
+    }
+
+    /// nzbfast item 15 (B176): a result parked out of order keeps its
+    /// read-ahead slot until the consumer takes it. Unit 0 is held back
+    /// 500 ms; before the fix the dispatcher read on behind it and every
+    /// fast tail unit parked, so `max_parked` reached the tail's length.
+    /// NEGATIVE CONTROL, run: with `in_flight` subtracting
+    /// `results_received` again this reports ~200 parked.
+    #[test]
+    fn parked_results_hold_their_read_ahead_slot() {
+        let (stream, plain) = stored_units(201, 1 << 16);
+        let mut reader = Lzma2ReaderMt::new(stream.as_slice(), DICT, None, 4);
+        reader.hooks.head_delay_ms.store(500, Ordering::Relaxed);
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        assert!(out == plain, "{} bytes, expected {}", out.len(), plain.len());
+        assert!(
+            reader.max_parked as u64 <= reader.dispatch_target,
+            "{} results parked at once against a read-ahead of {}",
+            reader.max_parked,
+            reader.dispatch_target
+        );
+    }
+
+    /// nzbfast item 15 (B175): the window follows what the unit can use.
+    #[test]
+    fn the_unit_window_follows_what_the_unit_decodes() {
+        const BIG: u32 = 64 << 20;
+        assert_eq!(unit_window(BIG, 1, false), 1);
+        assert_eq!(unit_window(BIG, 0, false), 0);
+        assert_eq!(unit_window(BIG, 1 << 20, false), 1 << 20);
+        assert_eq!(unit_window(BIG, 1 << 40, false), BIG);
+        assert_eq!(unit_window(BIG, u64::MAX, false), BIG);
+        assert_eq!(unit_window(BIG, 1, true), BIG, "a preset keeps its window");
+    }
+
+    /// ...and the workers ask for it. Four thousand one-byte units under a
+    /// 64 MiB dictionary cost a 64 MiB memset each before the fix.
+    /// NEGATIVE CONTROL, run: with the worker passing `dict_size` again the
+    /// largest window reads 64 MiB.
+    #[test]
+    fn one_byte_units_do_not_allocate_the_declared_dictionary() {
+        const BIG: u32 = 64 << 20;
+        let (stream, plain) = stored_units(4096, 1);
+        let mut want = Vec::new();
+        Lzma2Reader::new(stream.as_slice(), BIG, None)
+            .read_to_end(&mut want)
+            .unwrap();
+        assert!(want == plain);
+        let mut reader = Lzma2ReaderMt::new(stream.as_slice(), BIG, None, 4);
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        assert!(out == plain, "{} bytes, expected {}", out.len(), plain.len());
+        let window = reader.hooks.max_window.load(Ordering::Relaxed);
+        assert!(window <= crate::DICT_SIZE_MIN, "a one-byte unit asked for a {window}-byte window");
+    }
+
+    /// nzbfast item 17 (19 Nov 2026 Neon sweep, N-UNP-28): the
+    /// dispatcher's next unit buffer is sized from the unit it just sent,
+    /// not a flat 1 MiB. A stream of `01 00 00 xx` chunks is a unit every
+    /// four bytes, and the flat reservation was a 1 MiB allocation per
+    /// four input bytes (an mmap and munmap each on musl).
+    /// NEGATIVE CONTROL, run: with `Vec::with_capacity(1024 * 1024)` back
+    /// in `send_work_unit` the capacity reads 1 MiB.
+    #[test]
+    fn tiny_units_do_not_reserve_a_megabyte_each() {
+        let (stream, plain) = stored_units(64, 1);
+        let mut reader = Lzma2ReaderMt::new(stream.as_slice(), DICT, None, 2);
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        assert!(out == plain);
+        let cap = reader.current_work_unit.capacity();
+        assert!(cap < 4096, "the next unit reserved {cap} bytes after a 5-byte unit");
+    }
+
+    /// Counts the bytes taken from the input.
+    struct Counting<'a> {
+        data: &'a [u8],
+        taken: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Read for Counting<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.data.read(buf)?;
+            self.taken.fetch_add(n, Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+
+    /// nzbfast item 15 (B174): a unit that grows only in COMPRESSED bytes -
+    /// chunks declaring one decoded byte each while carrying 64 KiB - is
+    /// held to the cap too. Before the fix the dispatcher read the whole
+    /// pack stream into one unit before dispatching anything.
+    /// NEGATIVE CONTROL, run: without the compressed half of the check the
+    /// whole ~4 MiB is taken.
+    #[test]
+    fn a_unit_growing_only_in_compressed_bytes_is_held_to_the_cap() {
+        const CAP: u64 = 256 << 10;
+        const CHUNK: usize = 5 + (1 << 16);
+        let mut stream = vec![0x01, 0x00, 0x00, b'x'];
+        for _ in 0..64 {
+            stream.extend_from_slice(&[0x80, 0x00, 0x00, 0xFF, 0xFF]);
+            stream.extend(core::iter::repeat_n(0u8, 1 << 16));
+        }
+        let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let src = Counting {
+            data: &stream,
+            taken: Arc::clone(&taken),
+        };
+        let mut reader = Lzma2ReaderMt::new(src, DICT, None, 2);
+        reader.unit_cap = CAP;
+        let mut out = Vec::new();
+        let result = reader.read_to_end(&mut out);
+        let taken = taken.load(Ordering::Relaxed);
+        assert!(result.is_err(), "a crafted stream decoded to {} bytes", out.len());
+        assert!(
+            taken as u64 <= CAP + 3 * CHUNK as u64,
+            "{taken} of {} input bytes taken against a cap of {CAP}",
+            stream.len()
+        );
+    }
+
 }

@@ -1334,9 +1334,18 @@ pub async fn check(
     // Recovery volumes are in the sweep now, so the deficit has to say
     // out loud what it always meant: payload only. Counting a volume
     // here would charge the budget's own absence to the damage it is
-    // supposed to repair.
-    let counts_as_deficit =
-        |fi: usize| nzb.files[fi].kind() != FileKind::Par2Volume && !furniture[fi];
+    // supposed to repair. The `.par2` INDEX is recovery too: a post whose
+    // only loss is its index has its whole payload, and the downloader
+    // excludes par2 slots from its hole census and completes it - so with
+    // no live volumes, counting the index condemned a fully available
+    // release IMPOSSIBLE (sweep 18 Nov 2026 B117). It stays in the sample,
+    // where the probe reads its block size.
+    let counts_as_deficit = |fi: usize| {
+        !matches!(
+            nzb.files[fi].kind(),
+            FileKind::Par2Volume | FileKind::Par2Main
+        ) && !furniture[fi]
+    };
     // Known counts sum; an ordinal-only volume (`.vol-NN.par2`) has real
     // blocks this name cannot size, so it is recorded as UNKNOWN rather
     // than silently added as zero - see `verdict_of`.

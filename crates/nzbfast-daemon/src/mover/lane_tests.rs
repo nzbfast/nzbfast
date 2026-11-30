@@ -702,9 +702,11 @@ fn a_retry_in_the_gap_before_the_fence_is_not_moved_out_from_under() {
     open.wait();
     // The mover has checked the record and has not raised its marker.
     *MOVER_FENCE_BARRIER.lock_ok() = None;
+    // A Completed record: `retry` refuses it (daemon-state-2), so the
+    // deliberate re-download door is the one that races the mover here.
     assert!(
-        d.retry(&id),
-        "nothing fences the record yet, so the retry lands"
+        d.redownload(&id),
+        "nothing fences the record yet, so the re-download lands"
     );
     release.wait();
     let requeue = mover.join().expect("mover thread");
@@ -721,5 +723,116 @@ fn a_retry_in_the_gap_before_the_fence_is_not_moved_out_from_under() {
         !nas.join("Fence.Gap").exists(),
         "a payload landed at the destination for a record that was re-queued"
     );
-    assert_eq!(job.lock_ok().out_dir, src);
+    // A completed record is re-downloaded into a folder of its own, never
+    // over the verified result.
+    assert_ne!(job.lock_ok().out_dir, src);
+}
+
+/// B087 (18 Nov 2026 sweep): two TV-filed episodes share one
+/// `Show/Season 01` folder and both owe a move. The first move carries
+/// the whole folder, the second episode with it. The second's own move
+/// must then record that it already landed - not fail on the vanished
+/// folder, amber the row and publish it as storage-deleted.
+#[test]
+fn a_filed_episode_carried_by_its_siblings_move_is_recorded_as_moved() {
+    let dir = scratch("filed-siblings");
+    let d = test_daemon(&dir);
+    let nas = dir.join("library");
+    std::fs::create_dir_all(&nas).unwrap();
+    *d.move_completed.write_ok() = Some(nas.clone());
+    let season = crate::naming::out_dir(&d)
+        .join("tv")
+        .join("Show")
+        .join("Season 01");
+    std::fs::create_dir_all(&season).unwrap();
+    let ep = |n: u32| -> Arc<Mutex<Job>> {
+        let base = format!("Show - S01E0{n}");
+        std::fs::write(season.join(format!("{base}.mkv")), b"episode").unwrap();
+        let job = Arc::new(Mutex::new(
+            job_from_json(&json!({
+                "nzo_id": format!("SABnzbd_nzo_ep{n}"),
+                "name": format!("Show.S01E0{n}.1080p.WEB-GRP"),
+                "nzb_path": dir.join(format!("ep{n}.nzb")).to_string_lossy(),
+                "out_dir": season.to_string_lossy(),
+                "state": "Completed",
+                "category": "tv",
+                "move_pending": true,
+            }))
+            .unwrap(),
+        ));
+        {
+            let mut g = job.lock_ok();
+            g.tv_sort = true;
+            g.filed = true;
+            // What filing records: the release's own stem names the
+            // episode (`filed_bases` parses it), with no quality suffix.
+            g.filed_suffix = Some(String::new());
+        }
+        d.history.lock_ok().push(job.clone());
+        job
+    };
+    let (e1, e2) = (ep(1), ep(2));
+    assert!(!d.mover_process(&e1));
+    let dest = e1.lock_ok().out_dir.clone();
+    assert!(
+        dest.starts_with(&nas),
+        "the first move landed: {}",
+        dest.display()
+    );
+    assert!(
+        !season.exists(),
+        "fixture: the whole season folder was carried"
+    );
+    assert!(
+        dest.join("Show - S01E02.mkv").is_file(),
+        "fixture: E02 went with it"
+    );
+
+    assert!(!d.mover_process(&e2));
+    let g = e2.lock_ok();
+    assert!(
+        g.move_failed.is_empty(),
+        "E02's move failed: {}",
+        g.move_failed
+    );
+    assert_eq!(g.out_dir, dest, "E02 still names the vanished folder");
+    assert!(!g.move_pending);
+}
+
+/// N-API-01 (19 Nov 2026 Neon sweep), the mover's own backstop: a
+/// write-through job is already at its destination, outside the download
+/// root, so a move would fall back to `category/<folder>` and relocate
+/// the folder it lives in. Even with `move_pending` wrongly raised, the
+/// mover must leave it where it is and clear the flag.
+#[test]
+fn the_mover_never_relocates_a_write_through_job() {
+    let dir = scratch("write-through");
+    let d = test_daemon(&dir);
+    let nas = dir.join("library");
+    let season = nas.join("tv").join("Show").join("Season 01");
+    std::fs::create_dir_all(&season).unwrap();
+    std::fs::write(season.join("Show - S01E01.mkv"), b"e1").unwrap();
+    *d.move_completed.write_ok() = Some(nas.clone());
+    let job = Arc::new(Mutex::new(
+        job_from_json(&json!({
+            "nzo_id": "SABnzbd_nzo_wt",
+            "name": "Show.S01E02.1080p.WEB-GRP",
+            "nzb_path": dir.join("wt.nzb").to_string_lossy(),
+            "out_dir": season.to_string_lossy(),
+            "state": "Completed",
+            "category": "tv",
+            "move_pending": true,
+            "write_through": true,
+        }))
+        .unwrap(),
+    ));
+    d.history.lock_ok().push(job.clone());
+    assert!(!d.mover_process(&job));
+    let g = job.lock_ok();
+    assert_eq!(g.out_dir, season, "a write-through job was relocated");
+    assert!(!g.move_pending, "the stray flag is cleared");
+    assert!(
+        season.join("Show - S01E01.mkv").is_file(),
+        "the shared season folder was carried away"
+    );
 }

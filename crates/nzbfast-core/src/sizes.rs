@@ -80,7 +80,10 @@ fn parse(s: &str, lower_b_is_bits: bool) -> Option<u64> {
     };
     let v: f64 = num.trim().parse().ok()?;
     let bytes = if bits { v * mult / 8.0 } else { v * mult };
-    (v >= 0.0).then_some(bytes as u64)
+    // Finite and in range (NP-19): `inf` and `1e300G` parse as numbers,
+    // and `f64::INFINITY as u64` is u64::MAX - a "size" every consumer
+    // then multiplied or cast into an overflow or a 32-bit truncation.
+    (v >= 0.0 && bytes.is_finite() && bytes <= u64::MAX as f64).then_some(bytes as u64)
 }
 
 #[cfg(test)]
@@ -91,6 +94,18 @@ mod tests {
     /// still megabits. NEGATIVE CONTROL, run: with `parse_byte_size`
     /// passing `true`, `100mb` reads 12,500,000 and the first assert
     /// fails.
+    /// NP-19: `inf`, `nan` and a figure past every unit's range are not
+    /// sizes. `f64::INFINITY as u64` saturates to u64::MAX, which the
+    /// line-cap arithmetic then overflowed (64-bit) or truncated (32-bit).
+    #[test]
+    fn infinity_and_overflowing_figures_are_not_sizes() {
+        for s in ["inf", "infinity", "1e300G", "NaN", "-inf", "1e400"] {
+            assert_eq!(parse_size(s), None, "{s}");
+            assert_eq!(parse_byte_size(s), None, "{s}");
+        }
+        assert!(parse_size("1G").is_some_and(|n| n > 0));
+    }
+
     #[test]
     fn a_file_size_reads_lowercase_b_as_bytes_and_a_rate_as_bits() {
         assert_eq!(parse_byte_size("100mb"), Some(100_000_000));

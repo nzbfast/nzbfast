@@ -53,6 +53,9 @@ pub struct ClientConnection {
     /// declared end. There is then no safe place for the next request to start,
     /// so the connection must close instead of being reused.
     desynced: Arc<AtomicBool>,
+    /// nzbfast patch 15 (see VENDORING.md): a dup of a plain socket, so a
+    /// request's drop-drain can clamp `SO_RCVTIMEO` to its own short bound.
+    drain_socket: Option<Arc<crate::connection::Connection>>,
 }
 
 /// Why a header line could not be read. Separate from `ReadError` because the
@@ -94,10 +97,11 @@ enum ReadError {
 
 impl ClientConnection {
     /// Creates a new `ClientConnection` that takes ownership of the `TcpStream`.
-    pub fn new(
+    pub(crate) fn new(
         write_socket: RefinedTcpStream,
         mut read_socket: RefinedTcpStream,
         limits: Arc<ServerLimits>,
+        drain_socket: Option<Arc<crate::connection::Connection>>,
     ) -> ClientConnection {
         let remote_addr = read_socket.peer_addr();
         let secure = read_socket.secure();
@@ -116,6 +120,7 @@ impl ClientConnection {
             request_deadline: None,
             header_bytes: 0,
             desynced: Arc::new(AtomicBool::new(false)),
+            drain_socket,
         }
     }
 
@@ -193,6 +198,22 @@ impl ClientConnection {
                 });
             }
 
+            // nzbfast patch 19 (see VENDORING.md): a line ends at CRLF and
+            // nowhere else, and holds no control character but HTAB. Upstream
+            // kept a bare LF, a bare CR or a NUL INSIDE the line, where a
+            // front end that splits on bare LF (several do) sees two header
+            // lines and we see one - the same framing disagreement the
+            // smuggling patches close. RFC 9112 2.2 lets a recipient reject a
+            // bare CR, and section 5 forbids CR, LF and NUL in a field value.
+            if prev_byte_was_cr || byte == b'\n' || (byte < 0x20 && byte != b'\t' && byte != b'\r')
+                || byte == 0x7f
+            {
+                return Err(LineError::Io(IoError::new(
+                    ErrorKind::InvalidInput,
+                    "control character in a request line or header",
+                )));
+            }
+
             prev_byte_was_cr = byte == b'\r';
 
             buf.push(byte);
@@ -226,14 +247,28 @@ impl ClientConnection {
         let (method, path, version, headers) = {
             // reading the request line
             let (method, path, version) = {
-                let line = match self.read_next_line(self.limits.max_request_line) {
-                    Ok(line) => line,
-                    Err(LineError::TooLong) => return Err(ReadError::RequestLineTooLong),
-                    Err(LineError::Io(e)) => return Err(ReadError::ReadIoError(e)),
+                // nzbfast patch 19 (see VENDORING.md): RFC 9112 2.2 says a
+                // server SHOULD ignore at least one empty line received before
+                // the request line (old clients send a stray CRLF after a POST
+                // body), so a few are skipped - and the line itself is then
+                // parsed AS RECEIVED. Upstream `.trim()`ed it, which accepted
+                // leading whitespace a front end may read differently.
+                let mut skipped = 0;
+                let line = loop {
+                    let line = match self.read_next_line(self.limits.max_request_line) {
+                        Ok(line) => line,
+                        Err(LineError::TooLong) => return Err(ReadError::RequestLineTooLong),
+                        Err(LineError::Io(e)) => return Err(ReadError::ReadIoError(e)),
+                    };
+                    if line.is_empty() && skipped < 4 {
+                        skipped += 1;
+                        continue;
+                    }
+                    break line;
                 };
 
                 let (method, path, version) = parse_request_line(
-                    line.as_str().trim(), // TODO: remove this conversion
+                    line.as_str(), // TODO: remove this conversion
                 )?;
                 // nzbfast patch 5 (see VENDORING.md): reject an unsupported
                 // HTTP version HERE, before `self.sink.next()` below hands this
@@ -329,6 +364,7 @@ impl ClientConnection {
             Some(crate::request::ConnectionGuards {
                 limits: self.limits.clone(),
                 desynced: self.desynced.clone(),
+                drain_socket: self.drain_socket.clone(),
             }),
         )
         .map_err(|e| {
@@ -469,13 +505,22 @@ impl Iterator for ClientConnection {
             // before a response writer is allocated (patch 5).
 
             // updating the status of the connection
-            let connection_header = rq
+            // nzbfast patch 19 (see VENDORING.md): EVERY Connection header,
+            // as one list (RFC 9110 5.3). Upstream read only the first, so
+            // `Connection: keep-alive` followed by `Connection: close` kept a
+            // connection alive that a front end had closed.
+            let connection_values: Vec<&str> = rq
                 .headers()
                 .iter()
-                .find(|h| h.field.equiv("Connection"))
-                .map(|h| h.value.as_str());
+                .filter(|h| h.field.equiv("Connection"))
+                .map(|h| h.value.as_str())
+                .collect();
 
-            let lowercase = connection_header.map(|h| h.to_ascii_lowercase());
+            let lowercase = if connection_values.is_empty() {
+                None
+            } else {
+                Some(connection_values.join(",").to_ascii_lowercase())
+            };
 
             match lowercase {
                 Some(ref val) if val.contains("close") => self.no_more_requests = true,
@@ -517,6 +562,11 @@ fn parse_request_line(line: &str) -> Result<(Method, String, HTTPVersion), ReadE
     let method = parts.next().and_then(|w| w.parse().ok());
     let path = parts.next().map(ToOwned::to_owned);
     let version = parts.next().and_then(|w| parse_http_version(w).ok());
+    // nzbfast patch 19: exactly three tokens. A fourth was ignored upstream,
+    // so `GET /a HTTP/1.1 junk` was served where a strict front end refuses it.
+    if parts.next().is_some() {
+        return Err(ReadError::WrongRequestLine);
+    }
 
     method
         .and_then(|method| Some((method, path?, version?)))
@@ -535,5 +585,9 @@ mod test {
 
         assert!(super::parse_request_line("GET /hello").is_err());
         assert!(super::parse_request_line("qsd qsd qsd").is_err());
+        // nzbfast patch 19: a fourth token, or a leading space, is refused.
+        assert!(super::parse_request_line("GET /hello HTTP/1.1 junk").is_err());
+        assert!(super::parse_request_line(" GET /hello HTTP/1.1").is_err());
+        assert!(super::parse_request_line("GET  /hello HTTP/1.1").is_err());
     }
 }

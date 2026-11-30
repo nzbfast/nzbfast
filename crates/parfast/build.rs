@@ -27,6 +27,18 @@
 //! correctly inside a worktree (where `.git` is a file, not a directory), and
 //! cover both the detached case (HEAD itself moves) and the on-a-branch case
 //! (HEAD is unchanged text and the ref file moves under it).
+//!
+//! THE SECOND HALF OF THAT TRAP is the `-dirty` suffix, and the ref watches
+//! alone did not cover it (18 Nov parfast sweep finding 20). A tracked source
+//! edit recompiles the crate WITHOUT moving any ref, so cargo reused the
+//! script's old output and the edited binary still claimed the clean commit;
+//! reverting the edit had the mirror problem, a clean binary still saying
+//! `-dirty`. So the script also watches the SOURCE that can reach this binary:
+//! this crate and every path dependency it reaches, found by walking the
+//! manifests rather than listed by hand (so a crate split out tomorrow is
+//! watched the day it lands), plus the git index, which moves on `git add`,
+//! `reset` and checkout. Cargo compares mtimes, so both directions - clean to
+//! dirty and dirty back to clean - rerun the status check.
 
 use std::process::Command;
 
@@ -39,21 +51,122 @@ fn git(args: &[&str]) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
+/// Watch `path` if it is there. Cargo treats a watched path that does not
+/// exist as ALWAYS stale, so a checkout with no `packed-refs` yet (any fresh
+/// clone that has never packed) reran this script, and relinked the binary,
+/// on every build.
+fn watch(path: &str) {
+    if std::path::Path::new(path).exists() {
+        println!("cargo:rerun-if-changed={path}");
+    }
+}
+
 /// Watch the files that move when a commit lands, so the stamp cannot go stale.
 fn watch_git_refs() {
     if let Some(head) = git(&["rev-parse", "--git-path", "HEAD"]) {
-        println!("cargo:rerun-if-changed={head}");
+        watch(&head);
     }
     // On a branch, HEAD's own bytes never change; the ref it names does.
+    //
+    // A PACKED branch has no loose file at build time, and `watch` skips a
+    // path that is not there, so a later `git reset --soft` or `git
+    // update-ref` - which writes a NEW loose file and leaves the pack and
+    // the index alone - reran nothing and the stamp named the old commit
+    // (19 Nov 2026 sweep F46). The nearest existing directory above the
+    // ref is watched instead: cargo scans a watched directory's files, so
+    // the new loose ref appearing in it reruns the script.
     if let Some(refname) = git(&["symbolic-ref", "-q", "HEAD"])
         && let Some(path) = git(&["rev-parse", "--git-path", &refname])
     {
-        println!("cargo:rerun-if-changed={path}");
+        let mut at = std::path::Path::new(&path);
+        while !at.exists() {
+            match at.parent() {
+                Some(up) if !up.as_os_str().is_empty() => at = up,
+                _ => break,
+            }
+        }
+        watch(&at.to_string_lossy());
     }
     // A packed ref has no loose file, so watch the pack too.
     if let Some(packed) = git(&["rev-parse", "--git-path", "packed-refs"]) {
-        println!("cargo:rerun-if-changed={packed}");
+        watch(&packed);
     }
+}
+
+/// Watch every source tree that can change this binary, so the `-dirty`
+/// check reruns on an edit and on its revert. See the module header.
+fn watch_sources() {
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+    if let Some(index) = git(&["rev-parse", "--git-path", "index"]) {
+        watch(&index);
+    }
+    let Ok(here) = std::env::var("CARGO_MANIFEST_DIR") else {
+        return;
+    };
+    // The workspace root's manifest names the `workspace = true` path
+    // dependencies, so it is walked as a seed beside this crate's own.
+    let mut todo: Vec<PathBuf> = vec![PathBuf::from(&here)];
+    if let Some(root) = git(&["rev-parse", "--show-toplevel"]) {
+        let root = PathBuf::from(root);
+        if root.join("Cargo.toml").is_file() {
+            for leaf in ["Cargo.toml", "Cargo.lock"] {
+                watch(&root.join(leaf).to_string_lossy());
+            }
+            todo.extend(path_deps(&root));
+        }
+    }
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    while let Some(dir) = todo.pop() {
+        let Ok(dir) = dir.canonicalize() else {
+            continue;
+        };
+        if !seen.insert(dir.clone()) {
+            continue;
+        }
+        // `src`, the build script and the manifest are what cargo itself
+        // fingerprints for a path crate; `vendor` is where this tree keeps
+        // the C++ a crate compiles (rapidyenc under nzbkit-base), and
+        // `csrc` the C nzbkit-base compiles beside it, which an edit
+        // relinked into this binary under a clean stamp (sweep F46).
+        for leaf in ["src", "build.rs", "Cargo.toml", "vendor", "csrc"] {
+            watch(&dir.join(leaf).to_string_lossy());
+        }
+        todo.extend(path_deps(&dir));
+    }
+}
+
+/// The directories named by `path = "..."` in `dir/Cargo.toml` that are
+/// crates themselves. A line scan, not a TOML parse: over-matching only
+/// watches one directory too many, and a `[[bin]] path` names a file,
+/// which the `Cargo.toml` test drops.
+fn path_deps(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let Ok(text) = std::fs::read_to_string(dir.join("Cargo.toml")) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("");
+        let mut rest = line;
+        while let Some(at) = rest.find("path") {
+            rest = &rest[at + 4..];
+            let after = rest.trim_start();
+            let Some(after) = after.strip_prefix('=') else {
+                continue;
+            };
+            let after = after.trim_start();
+            let Some(after) = after.strip_prefix('"') else {
+                continue;
+            };
+            if let Some(end) = after.find('"') {
+                let cand = dir.join(&after[..end]);
+                if cand.join("Cargo.toml").is_file() {
+                    out.push(cand);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn from_git() -> Option<String> {
@@ -83,6 +196,7 @@ fn from_git() -> Option<String> {
 fn main() {
     println!("cargo:rerun-if-env-changed=NZBFAST_BUILD_COMMIT");
     watch_git_refs();
+    watch_sources();
     let commit = std::env::var("NZBFAST_BUILD_COMMIT")
         .ok()
         .map(|s| s.trim().to_string())

@@ -25,7 +25,11 @@ pub(super) fn apply_setting_tail(
             .parse::<u64>()
             .map_err(|_| format!("{name}: not a number"))
     };
-    let size = || parse_size(v).ok_or_else(|| format!("{name}: bad size (e.g. 4M, 10G, 0 = off)"));
+    // A QUANTITY of bytes, never a rate: a lowercase `b` is BYTES (see the
+    // same closure in settings.rs). Every arm here that takes a size is a
+    // byte quantity, so there is no rate closure; the NUMBER is what saves.
+    let bytes =
+        || parse_byte_size(v).ok_or_else(|| format!("{name}: bad size (e.g. 4M, 10G, 0 = off)"));
     let flag = || v == "1" || v.eq_ignore_ascii_case("true");
     Ok(match name {
         "index_groups" => set_index_groups(d, name, v)?,
@@ -201,7 +205,7 @@ pub(super) fn apply_setting_tail(
         "index_max_bytes" => {
             // SAB-style sizes, same as min_free/quota: "20G", "500M",
             // bare bytes. 0 = unlimited, the default.
-            let n = size()?;
+            let n = bytes()?;
             d.index_max_bytes.store(n, Ordering::Relaxed);
             if n > 0 && d.index_evict.load(Ordering::Relaxed) {
                 d.scan_now.notify_one();
@@ -435,7 +439,7 @@ pub(super) fn apply_setting_tail(
         // resolved figure in force now beside the field
         // (`mem_budget_total`, `s_mem_inforce` in web/dashboard.html).
         "mem_limit" => {
-            let b = size()?; // 0 = automatic sizing
+            let b = bytes()?; // 0 = automatic sizing
             (false, json!(b))
         }
         "port" => set_port(d, name, v)?,
@@ -462,6 +466,9 @@ pub(super) fn apply_setting_tail(
         "move_completed_cats" => set_move_completed_cats(d, name, v)?,
         "write_through_cats" => set_write_through_cats(d, name, v)?,
         "categories" => set_categories(d, name, v)?,
+        // Gated as its table row is: a slim build has no index, so the
+        // name is not a setting there at all (DT-18).
+        #[cfg(feature = "indexer")]
         "index_db" => {
             let p = v.trim();
             if p.is_empty() {

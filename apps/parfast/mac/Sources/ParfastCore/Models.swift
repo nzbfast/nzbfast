@@ -741,11 +741,18 @@ public struct SurveyFile: Codable, Hashable, Identifiable {
     public var blocks_total: Int
     public var found_as: String?
     public var progress: Double?
+    /// The member's 0-based position in the set: the row's identity. Two
+    /// members of one set may share a FileDesc name, so `name` is not a key
+    /// (Gemini 4 sweep PF-14; API.md "A file row's identity is its slot").
+    /// Optional because a mock row, or a row saved before the core sent it,
+    /// carries none - and then the name is all there is.
+    public var slot: Int?
 
-    public var id: String { name }
+    public var id: String { slot.map { "#\($0)" } ?? name }
 
     public init(name: String, size: Int64, status: FileStatus, blocks_ok: Int,
-                blocks_total: Int, found_as: String? = nil, progress: Double? = nil) {
+                blocks_total: Int, found_as: String? = nil, progress: Double? = nil,
+                slot: Int? = nil) {
         self.name = name
         self.size = size
         self.status = status
@@ -753,6 +760,7 @@ public struct SurveyFile: Codable, Hashable, Identifiable {
         self.blocks_total = blocks_total
         self.found_as = found_as
         self.progress = progress
+        self.slot = slot
     }
 }
 
@@ -823,7 +831,10 @@ public struct Survey: Codable, Hashable {
         var out: [BlockState: Int] = [:]
         for run in block_runs where run.count == 2 {
             guard let state = BlockState(rawValue: UInt8(clamping: run[0])) else { continue }
-            out[state, default: 0] += max(run[1], 0)
+            // Saturating: a run's length is wire data, and a checked `+=` traps
+            // (PF-12). The core bounds the strip; this does not trust it to.
+            let (sum, overflow) = out[state, default: 0].addingReportingOverflow(max(run[1], 0))
+            out[state] = overflow ? Int.max : sum
         }
         return out
     }
@@ -852,12 +863,18 @@ public struct ChecksumResult: Codable, Hashable {
     /// while a verify is still running. The screen says so rather than
     /// drawing a blank table.
     public var entries: [ChecksumEntry]?
+    /// How many rows are NOT in `entries`: a verify keeps at most 10,000, every
+    /// non-OK row ahead of any OK one (API.md, 18 Nov 2026). Omitted, so nil, when
+    /// none were. The three counts are always over the whole manifest.
+    public var entries_omitted: Int?
 
-    public init(ok: Int, mismatch: Int, missing: Int, entries: [ChecksumEntry]? = nil) {
+    public init(ok: Int, mismatch: Int, missing: Int, entries: [ChecksumEntry]? = nil,
+                entries_omitted: Int? = nil) {
         self.ok = ok
         self.mismatch = mismatch
         self.missing = missing
         self.entries = entries
+        self.entries_omitted = entries_omitted
     }
 }
 
@@ -992,6 +1009,54 @@ public struct JobSnapshot: Codable, Hashable, Identifiable {
         self.command = command
         self.title = title
     }
+
+    /// The synthesized decoder's rules, field for field, except that the three
+    /// u64 COUNTERS SATURATE at `Int64.max` instead of throwing.
+    ///
+    /// The core sends `elapsed_ms`, `eta_ms` and `rate_bytes_per_s` as u64, and
+    /// the 18 Nov 2026 Mythos sweep (M17) showed a hostile .par2 declaring a
+    /// 2^62-byte member drives the rate to u64::MAX. Swift answers a number that
+    /// does not fit `Int64` with `dataCorrupted`, which failed the whole queue
+    /// snapshot; `AppModel.refresh` then kept the last picture for good, with
+    /// nothing said, and the persisted store brought it back on every launch.
+    /// Bounding the field is the core's half (lane L5); this is the app's, as
+    /// Windows' SaturatingInt64Converter is.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(Int64.self, forKey: .id)
+        kind = try c.decode(JobKind.self, forKey: .kind)
+        state = try c.decode(JobState.self, forKey: .state)
+        phase = try c.decodeIfPresent(JobPhase.self, forKey: .phase)
+        phase_text = try c.decode(String.self, forKey: .phase_text)
+        progress = try c.decode(Double.self, forKey: .progress)
+        // Required, as synthesized: absent or null falls through to the plain
+        // decode, which throws the error the synthesized decoder would have.
+        elapsed_ms = try c.decodeSaturating(forKey: .elapsed_ms) ?? c.decode(Int64.self, forKey: .elapsed_ms)
+        eta_ms = try c.decodeSaturating(forKey: .eta_ms)
+        rate_bytes_per_s = try c.decodeSaturating(forKey: .rate_bytes_per_s)
+        low_priority = try c.decode(Bool.self, forKey: .low_priority)
+        added_at = try c.decode(String.self, forKey: .added_at)
+        log_tail = try c.decode([String].self, forKey: .log_tail)
+        survey = try c.decodeIfPresent(Survey.self, forKey: .survey)
+        result = try c.decodeIfPresent(JobResult.self, forKey: .result)
+        error = try c.decodeIfPresent(CoreError.self, forKey: .error)
+        command = try c.decodeIfPresent(String.self, forKey: .command)
+        title = try c.decodeIfPresent(String.self, forKey: .title)
+    }
+}
+
+extension KeyedDecodingContainer {
+    /// An integer counter read SATURATING: anything past `Int64.max` (a u64, or
+    /// a float) reads as `Int64.max`, a negative float as `Int64.min`; nil when
+    /// the key is absent or null.
+    func decodeSaturating(forKey key: Key) throws -> Int64? {
+        guard contains(key), try !decodeNil(forKey: key) else { return nil }
+        if let exact = try? decode(Int64.self, forKey: key) { return exact }
+        if (try? decode(UInt64.self, forKey: key)) != nil { return .max }
+        let wide = try decode(Double.self, forKey: key)
+        if wide.isNaN { return 0 }
+        return wide >= Double(Int64.max) ? .max : wide <= Double(Int64.min) ? .min : Int64(wide)
+    }
 }
 
 public struct QueueSnapshot: Codable, Hashable {
@@ -1004,6 +1069,9 @@ public struct QueueSnapshot: Codable, Hashable {
     /// able to stop. Clear it with `clearQueuePostAction()`.
     public var post_action_due: Bool
     public var jobs: [JobSnapshot]
+    /// One line per job the decoder had to LEAVE OUT, for the host to say so.
+    /// Not on the wire: it is what this build could not read of the wire.
+    public var unreadableJobs: [String] = []
 
     public init(paused: Bool = false, concurrency: Int = 1,
                 post_action: PostAction = .none, post_action_due: Bool = false,
@@ -1013,6 +1081,70 @@ public struct QueueSnapshot: Codable, Hashable {
         self.post_action = post_action
         self.post_action_due = post_action_due
         self.jobs = jobs
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case paused, concurrency, post_action, post_action_due, jobs
+    }
+
+    /// The queue's own fields as the synthesized decoder read them, and the
+    /// jobs ONE AT A TIME: a job this build cannot decode is left out and named
+    /// in `unreadableJobs`, and every other job still arrives.
+    ///
+    /// It was one synthesized decode of the whole document until the 18 Nov
+    /// 2026 Mythos sweep (M17), so one field of one job that would not decode
+    /// failed the queue, and `AppModel.refresh` froze on its last picture with
+    /// nothing logged. A job is left out WHOLE rather than field by field (the
+    /// Windows app drops only the field): the synthesized job decoder needs
+    /// every non-optional key, so there is no partial job to show.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        paused = try c.decode(Bool.self, forKey: .paused)
+        concurrency = try c.decode(Int.self, forKey: .concurrency)
+        post_action = try c.decode(PostAction.self, forKey: .post_action)
+        post_action_due = try c.decode(Bool.self, forKey: .post_action_due)
+        var list = try c.nestedUnkeyedContainer(forKey: .jobs)
+        var read: [JobSnapshot] = []
+        var unreadable: [String] = []
+        while !list.isAtEnd {
+            let index = list.currentIndex
+            do {
+                read.append(try list.decode(JobSnapshot.self))
+            } catch {
+                // A failed decode does not move an unkeyed container on, so the
+                // element is consumed explicitly or this loop would never end.
+                let id = (try? list.decode(JobIdOnly.self))?.id
+                unreadable.append("job \(id.map(String.init) ?? "#\(index)"): \(Self.describe(error))")
+            }
+        }
+        jobs = read
+        unreadableJobs = unreadable
+    }
+
+    /// Reads only an `id`, if there is one, and consumes the element either way.
+    private struct JobIdOnly: Decodable {
+        let id: Int64?
+        private enum K: String, CodingKey { case id }
+        init(from decoder: Decoder) throws {
+            id = try? decoder.container(keyedBy: K.self).decodeIfPresent(Int64.self, forKey: .id)
+        }
+    }
+
+    private static func describe(_ error: Error) -> String {
+        guard let error = error as? DecodingError else { return error.localizedDescription }
+        let context: DecodingError.Context
+        switch error {
+        case .dataCorrupted(let c), .keyNotFound(_, let c), .typeMismatch(_, let c), .valueNotFound(_, let c):
+            context = c
+        @unknown default:
+            return error.localizedDescription
+        }
+        let path = context.codingPath.map { $0.intValue.map(String.init) ?? $0.stringValue }
+            .joined(separator: ".")
+        if case .keyNotFound(let key, _) = error {
+            return "missing \(path.isEmpty ? key.stringValue : path + "." + key.stringValue)"
+        }
+        return "\(path): \(context.debugDescription)"
     }
 
     public var running: Int { jobs.filter { $0.state == .running }.count }
@@ -1033,6 +1165,19 @@ public struct PreviewFile: Codable, Hashable, Identifiable {
         self.size = size
         self.blocks = blocks
         self.efficiency_pct = efficiency_pct
+    }
+
+    /// Integers read SATURATING, as `JobSnapshot`'s counters are. A plan for an
+    /// absurd block size or recovery can put a u64 past Int64.max on the wire,
+    /// and a strict decode then fails the whole preview with dataCorrupted
+    /// (19 Nov 2026 sweep, N-APP-04). The core bounds these itself now; this is
+    /// the host's half, so an older core cannot take the pane down either.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        size = try c.decodeSaturating(forKey: .size) ?? c.decode(Int64.self, forKey: .size)
+        blocks = Int(try c.decodeSaturating(forKey: .blocks) ?? c.decode(Int64.self, forKey: .blocks))
+        efficiency_pct = try c.decode(Double.self, forKey: .efficiency_pct)
     }
 }
 
@@ -1073,6 +1218,28 @@ public struct PlanPreview: Codable, Hashable {
         self.source_bytes = source_bytes
         self.source_files = source_files
     }
+
+    /// Integers read SATURATING, for the reason `PreviewFile`'s decoder gives.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        func int64(_ key: CodingKeys) throws -> Int64 {
+            try c.decodeSaturating(forKey: key) ?? c.decode(Int64.self, forKey: key)
+        }
+        block_size = try int64(.block_size)
+        block_count = Int(try int64(.block_count))
+        padding_bytes = try int64(.padding_bytes)
+        padding_pct = try c.decode(Double.self, forKey: .padding_pct)
+        efficiency_pct = try c.decode(Double.self, forKey: .efficiency_pct)
+        recovery_blocks = Int(try int64(.recovery_blocks))
+        recovery_percent = try c.decode(Double.self, forKey: .recovery_percent)
+        recovery_bytes = try int64(.recovery_bytes)
+        total_bytes = try int64(.total_bytes)
+        files = try c.decode([PreviewFile].self, forKey: .files)
+        command = try c.decode(String.self, forKey: .command)
+        warnings = try c.decode([String].self, forKey: .warnings)
+        source_bytes = try c.decodeSaturating(forKey: .source_bytes)
+        source_files = try c.decodeSaturating(forKey: .source_files).map { Int($0) }
+    }
 }
 
 /// What this build of the core can do. A UI HIDES any control whose
@@ -1091,14 +1258,19 @@ public struct Capabilities: Codable, Hashable {
     public var low_priority: Bool
     /// ADDED by the core, and TRUE in the engine since 12 Sep 2026: par2gen
     /// writes the spec's comment packet, so the Comment field is live rather
-    /// than hidden. The `false` here is the DECODING default - what an older
-    /// core that does not send the key gets - and never a statement about
-    /// today's engine.
+    /// than hidden. The `false` here is the MEMBERWISE default only, never a
+    /// statement about today's engine, and NOT what a missing key decodes to:
+    /// this type has the synthesized decoder, which ignores initialisers and
+    /// throws on any absent non-optional key, so an older core that does not
+    /// send it fails the whole decode and `AppModel.init` falls back to
+    /// all-false capabilities (18 Nov 2026 Mythos sweep, M62). Unreachable while
+    /// the app and its core ship together.
     public var comment: Bool = false
     /// ADDED by the core, TRUE since 12 Sep 2026: an explicit per-volume
     /// ceiling in blocks or bytes reaches the engine through parfast's own
     /// `--volume-blocks=N`. Against a core that answers false, only
-    /// `limit: "largest_source"` is offered. Decoding default, as above.
+    /// `limit: "largest_source"` is offered. Memberwise default, as above: a
+    /// missing key fails the decode.
     public var volume_limit_explicit: Bool = false
     /// ADDED by the core, ALL THREE TRUE since 12 Sep 2026 - the repair half
     /// first, then the create's in `b33b56199b`. They are not per-job-kind
@@ -1115,8 +1287,9 @@ public struct Capabilities: Codable, Hashable {
     /// NEVER in a host hard-coding the job kind again, which is the thing
     /// `ProgressSheet.canPause` had just stopped doing.
     ///
-    /// Decoding defaults, as above: a core that does not send these is an OLD
-    /// core, and a host must then not promise that Cancel is instant.
+    /// Memberwise defaults, as above. A core that does not send these is an OLD
+    /// core, and a host must then not promise that Cancel is instant; it gets
+    /// that through the failed decode's all-false fallback, not through these.
     public var pause_in_fold: Bool = false
     public var cancel_in_fold: Bool = false
     public var progress_in_fold: Bool = false
@@ -1161,9 +1334,14 @@ public struct Capabilities: Codable, Hashable {
 /// Section 5.6 and `parfast_session::settings`. GROUPED, not flat: the plan
 /// sketched one object and the core landed five groups plus three scalars, so
 /// this follows the core. Defaults are the CORE's (`pf_settings_get` on a
-/// fresh session), and the values here are only what a missing key decodes to
-/// - every group is `#[serde(default)]` on the way in and unknown keys are
-/// ignored, so a host built against an older core is never refused.
+/// fresh session, `CoreClient.settingsDefaults`). The initialisers here are
+/// PLACEHOLDERS for the memberwise init, and they are not the core's (recovery
+/// 10 against 5, among others; see `MockCore.coreDefaults`), which is why Reset
+/// asks the core and never sends them (M58). Nor are they what a missing key
+/// decodes to: the decoders are synthesized, so a missing non-optional key
+/// throws and the whole object fails to decode (M62). The tolerance runs the
+/// other way: every group is `#[serde(default)]` in the core and unknown keys
+/// are ignored there, so the CORE never refuses an object this app sends.
 public struct CoreSettings: Codable, Hashable {
 
     public enum OpenAction: String, LenientRawEnum, CaseIterable {

@@ -462,7 +462,11 @@ pub fn candidate_segments_anchored(
     slack: u64,
     anchor: Option<SegAnchor>,
 ) -> Vec<usize> {
-    let total: u64 = seg_encoded.iter().copied().sum();
+    // Saturating, as `cum` below is (NP-09): these are the donor NZB's
+    // own `bytes=` attributes, untrusted, and a plain `sum` panicked in a
+    // debug or fuzz build - and in release wrapped `total` under the last
+    // `cum`, which the anchor arithmetic then underflowed on.
+    let total = encoded_total(seg_encoded);
     if total == 0 || length == 0 || seg_encoded.is_empty() || want.is_empty() {
         return Vec::new();
     }
@@ -558,6 +562,12 @@ pub fn candidate_segments_anchored(
     out
 }
 
+/// The encoded total of a donor's segments, SATURATING like the `cum`
+/// prefix sums built beside it, so `total == cum[n]` always holds.
+fn encoded_total(seg_encoded: &[u64]) -> u64 {
+    seg_encoded.iter().fold(0u64, |a, &e| a.saturating_add(e))
+}
+
 /// Order a candidate list MOST-LIKELY-FIRST: the segment the blind
 /// estimate puts nearest a hole, then outwards, ties by index.
 ///
@@ -591,7 +601,7 @@ pub fn candidate_segments_anchored(
 /// to ask for is [`candidate_segments`]'s answer and this changes only
 /// the order it is asked in.
 pub fn ask_order(seg_encoded: &[u64], length: u64, want: &[Span], segs: &[usize]) -> Vec<usize> {
-    let total: u64 = seg_encoded.iter().copied().sum();
+    let total = encoded_total(seg_encoded);
     let mut out = segs.to_vec();
     if total == 0 || length == 0 || want.is_empty() {
         return out;

@@ -44,6 +44,29 @@
 //!   shrinking it means making the unit itself smaller, which for a
 //!   commit means checkpointing somewhere other than under the mutex.
 //!
+//! "The first unit" means the first unit of WORK, and a fold's
+//! read-only candidate discovery is not one. Every fold opens with a
+//! discovery SELECT; when that was counted as the first unit, a read
+//! dearer than half the budget left `room()` false before the first
+//! merge, so the call folded nothing and moved no cursor, and every
+//! later slice re-ran the identical read from the identical park - a
+//! permanent livelock at the shipped 1-4 s budgets on a cold index
+//! (19 Nov 2026 sweep N-IDX-01). A discovery read is recorded with
+//! [`FoldPace::scan_end`]: it teaches the worst-unit estimate, so the
+//! units AFTER the first still pay for it, but it never spends the
+//! guarantee. The bound is therefore `budget + discovery + one unit`.
+//!
+//! A ZERO budget is the one exception, and it is deliberate: it admits
+//! no unit of work at all, while the discovery still runs. That is what
+//! lets a test price a fold's fixed cost by timing a zero-budget call
+//! that leaves its fixture untouched (`testutil::probe_fold_cost`). The
+//! daemon never passes zero (`index_fold_secs` has a floor of 1).
+//!
+//! Admitting one unit per call is not by itself forward progress: a
+//! fold that parks its cursor at the window start re-walks the same
+//! refused candidates every call. Each fold therefore also persists a
+//! resume point INSIDE the parked window (`Index::fold_resume_*`).
+//!
 //! # Why a running MAXIMUM and not a mean
 //!
 //! The thing being bounded is a tail. A mean unit cost predicts the
@@ -74,7 +97,8 @@ pub(crate) struct FoldPace {
     budget: Duration,
     /// The dearest unit this call has run.
     worst: Cell<Duration>,
-    /// Units completed. Zero means "nothing measured yet, so run it".
+    /// Units of WORK completed. Zero means "nothing done yet, so run
+    /// it". Discovery reads ([`Self::scan_end`]) do not count.
     units: Cell<u64>,
 }
 
@@ -90,11 +114,12 @@ impl FoldPace {
 
     /// Is there room for one more indivisible unit?
     ///
-    /// True for the first unit whatever the clock says - see the module
-    /// header for why refusing it would stall the fold for good.
+    /// True for the first unit of work whatever the clock says (unless
+    /// the budget is zero) - see the module header for why refusing it
+    /// would stall the fold for good.
     pub(crate) fn room(&self) -> bool {
         if self.units.get() == 0 {
-            return true;
+            return !self.budget.is_zero();
         }
         let room = self.budget.saturating_sub(self.started.elapsed()) >= self.worst.get();
         #[cfg(test)]
@@ -110,13 +135,61 @@ impl FoldPace {
         Instant::now()
     }
 
-    /// Record what the unit started at `at` cost.
+    /// Record what the unit of work started at `at` cost.
     pub(crate) fn unit_end(&self, at: Instant) {
+        self.learn(at);
+        self.units.set(self.units.get() + 1);
+    }
+
+    /// Record what a read-only discovery read started at `at` cost. It
+    /// teaches the worst-unit estimate but does NOT spend the first-unit
+    /// guarantee - see the module header (N-IDX-01).
+    pub(crate) fn scan_end(&self, at: Instant) {
+        #[cfg(test)]
+        std::thread::sleep(SCAN_SLEEP.with(Cell::get));
+        self.learn(at);
+    }
+
+    fn learn(&self, at: Instant) {
         let took = at.elapsed();
         if took > self.worst.get() {
             self.worst.set(took);
         }
-        self.units.set(self.units.get() + 1);
+    }
+}
+
+/// A resume point INSIDE a parked fold window, the other half of
+/// N-IDX-01's forward-progress guarantee.
+///
+/// Each fold parks its cursor at the START of a window (or sub-stride)
+/// it could not finish, because advancing it would orphan the
+/// unvisited remainder. A candidate the fold FOLDED rescans to nothing
+/// next time, but one a gate REFUSED is still there, unchanged - so a
+/// window whose refused prefix costs more than one slice was re-walked
+/// from the top by every slice for ever. The resume point records the
+/// last candidate fully handled, tagged with the window it belongs to
+/// (`"<window start>:<candidate key>"`), and the fold skips everything
+/// at or below it while the cursor is still parked on that window.
+/// Candidates are walked in a deterministic order (stem, or lowest
+/// member id) for exactly this.
+impl super::Index {
+    pub(super) fn fold_resume_get(&self, key: &str, at: i64) -> Option<String> {
+        let v = self.kv_get(key)?;
+        let (tag, rest) = v.split_once(':')?;
+        (tag.parse::<i64>().ok() == Some(at)).then(|| rest.to_string())
+    }
+
+    pub(super) fn fold_resume_set(&self, key: &str, at: i64, after: &str) -> rusqlite::Result<()> {
+        self.kv_set(key, &format!("{at}:{after}"))
+    }
+
+    /// Forget the resume point once its window is finished. Writes only
+    /// when there is one, so a fold that never parked pays nothing.
+    pub(super) fn fold_resume_clear(&self, key: &str) -> rusqlite::Result<()> {
+        if self.kv_get(key).is_some_and(|v| !v.is_empty()) {
+            self.kv_set(key, "")?;
+        }
+        Ok(())
     }
 }
 
@@ -132,6 +205,22 @@ impl FoldPace {
 #[cfg(test)]
 thread_local! {
     static REFUSALS: Cell<u64> = const { Cell::new(0) };
+}
+
+// A test-only floor under every discovery read's cost: [`FoldPace::scan_end`]
+// sleeps this long first, so a fold test can make the read dearer than its
+// budget DETERMINISTICALLY - a sleep only ever lengthens, so a loaded box
+// cannot make the case it builds disappear, and no assertion reads a clock.
+#[cfg(test)]
+thread_local! {
+    static SCAN_SLEEP: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+}
+
+/// Make every discovery read on this thread cost at least `d` until
+/// reset with `Duration::ZERO`.
+#[cfg(test)]
+pub(crate) fn set_scan_sleep(d: Duration) {
+    SCAN_SLEEP.with(|c| c.set(d));
 }
 
 /// Read and clear [`REFUSALS`].
@@ -156,6 +245,33 @@ mod tests {
         // fold never gets past it.
         assert!(!p.room(), "this call is spent");
         assert!(FoldPace::new(Duration::from_millis(10)).room());
+    }
+
+    /// A discovery read dearer than the whole budget must not cost the
+    /// slice its one guaranteed unit of work (N-IDX-01).
+    #[test]
+    fn a_dear_discovery_read_never_spends_the_first_unit() {
+        let p = FoldPace::new(Duration::from_millis(10));
+        let u = p.unit_start();
+        std::thread::sleep(Duration::from_millis(30));
+        p.scan_end(u);
+        assert!(p.room(), "no work done yet, so the first unit runs");
+        let u = p.unit_start();
+        p.unit_end(u);
+        // ...and the read's cost is still learned: the time left cannot
+        // cover a 30 ms worst unit, so the second unit is refused.
+        assert!(!p.room());
+    }
+
+    /// Zero admits no work at all, which is what keeps a zero-budget
+    /// call a free sample of the discovery read.
+    #[test]
+    fn a_zero_budget_admits_no_unit_of_work() {
+        let p = FoldPace::new(Duration::ZERO);
+        assert!(!p.room());
+        let u = p.unit_start();
+        p.scan_end(u);
+        assert!(!p.room());
     }
 
     #[test]

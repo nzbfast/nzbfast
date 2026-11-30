@@ -21,9 +21,11 @@ use super::*;
 /// [`repair_dir_set_surveyed`] for why this exists at all.
 #[derive(Clone, Debug)]
 pub struct MemberSurvey {
-    /// The FileDesc name, exactly as the packet spells it - NOT the
-    /// on-disk path, which sanitizing and collision disambiguation may
-    /// both have moved.
+    /// The member's name as the set declares it - the FileDesc's
+    /// spelling, or on the CLI's doors a settled Unicode Filename
+    /// packet's, as `Par2Set::parse` reads it (`par2repair/names.rs`) -
+    /// NOT the on-disk path, which the door's name policy and collision
+    /// disambiguation may both have moved.
     pub name: String,
     /// Something is at the member's destination path.
     pub exists: bool,
@@ -226,6 +228,18 @@ pub trait SurveyObserver {
     /// the scan found nothing to adopt - and is the usual one.
     /// Defaulted to nothing, like `forecast`.
     fn extra_files_scanned(&mut self, _matches: &[ExtraFileMatch]) {}
+    /// The repair's block arithmetic once adoption and the donor-parity
+    /// harvest are final: `needed` data blocks still missing, `available`
+    /// recovery blocks to rebuild them from. Fired once, immediately
+    /// before [`extra_files_scanned`](Self::extra_files_scanned) and on
+    /// the same path, so a caller printing the reference's verdict from
+    /// that handshake knows whether the engine is about to report a
+    /// shortfall (`available < needed`) and can say "Repair is possible."
+    /// only when it is true. Before this existed `parfast` printed it on
+    /// the strength of "there is a file to scan" and then printed "Repair
+    /// is not possible." after the fold (parfast sweep finding 09,
+    /// 18 Nov 2026). Defaulted to nothing.
+    fn repair_outlook(&mut self, _needed: usize, _available: usize) {}
     /// About to write the first target byte. Only reached after
     /// [`after_survey`](Self::after_survey) returned
     /// [`AfterSurvey::Repair`]; never reached when the repair has
@@ -304,6 +318,7 @@ impl<'r, 'o> AttemptRelay<'r, 'o> {
     const FORECAST: u8 = 2;
     const EXTRA: u8 = 4;
     const WRITE: u8 = 8;
+    const OUTLOOK: u8 = 16;
 
     pub(super) fn new(inner: &'r mut (dyn SurveyObserver + 'o)) -> Self {
         AttemptRelay {
@@ -338,6 +353,11 @@ impl SurveyObserver for AttemptRelay<'_, '_> {
     fn packets_scanned(&mut self, r: &ScanReport) {
         if self.first(Self::PACKETS) {
             self.inner.packets_scanned(r);
+        }
+    }
+    fn repair_outlook(&mut self, needed: usize, available: usize) {
+        if self.first(Self::OUTLOOK) {
+            self.inner.repair_outlook(needed, available);
         }
     }
     fn extra_files_scanned(&mut self, matches: &[ExtraFileMatch]) {
@@ -409,9 +429,61 @@ pub fn repair_dir_set_surveyed(
 /// the reason this entry needs it: the engine spells a stop `NoDamage`,
 /// so an observer-stopped DAMAGED survey looks exactly like a clean set
 /// from outside - and it paid for the retained corpus either way.
+///
+/// No named file: the critical packets settle from the first `.par2` in
+/// sorted order. A caller that has one passes it to
+/// [`repair_dir_set_surveyed_named_as`], as `parfast` does.
+///
+/// THIS IS A CLI DOOR, and every door in this file is: it applies ALL of
+/// the CLI's rules (declared member names, contested names narrowed to
+/// `set_id`, the named-set replay, twin serving - `DirContext::cli`)
+/// whatever `caller` says, because `caller` is only the retention
+/// census's label. A downloader-shaped caller wants the
+/// `repair_dir_set_with_donors*` doors, which apply none of them. On
+/// 18 Nov 2026 only `parfast` and this crate's tests call these.
 pub fn repair_dir_set_surveyed_as(
     dir: &Path,
     set_id: &[u8; 16],
+    donors: &[PathBuf],
+    observe: &mut dyn SurveyObserver,
+    caller: RetentionCaller,
+) -> Result<Option<RepairStatus>, RepairError> {
+    repair_dir_set_surveyed_named_as(dir, set_id, None, donors, observe, caller)
+}
+
+/// The CLI doors' context, from ONE place: every CLI-only rule keys on
+/// `DirContext::cli` (the named-set replay and its seed, twin serving)
+/// and the name policy is set beside it, so no door can grant half of
+/// them. The caller site is a census label and decides nothing.
+fn cli_door_ctx(named: Option<&Path>, donors: &[PathBuf], caller: RetentionCaller) -> DirContext {
+    DirContext {
+        donors: donors.to_vec(),
+        caller,
+        names: crate::disk::NamePolicy::Declared,
+        cli: Some(CliDoor {
+            named: named.map(Path::to_path_buf),
+        }),
+        ..DirContext::default()
+    }
+}
+
+/// What a CLI door knows that the daemon's do not (`DirContext::cli`).
+#[derive(Default, Clone)]
+pub(super) struct CliDoor {
+    /// The `.par2` file the user NAMED. The critical packets settle from
+    /// it FIRST, as `par2::Par2Set::parse_for` (what `v` reads) settles
+    /// them, rather than from whichever `.par2` sorts first in the
+    /// directory - see `SetReplay::for_door`. `None` when not given.
+    pub(super) named: Option<PathBuf>,
+}
+
+/// [`repair_dir_set_surveyed_as`] with the `.par2` file the user NAMED,
+/// which the replay settles the critical packets from first, so `r`
+/// decides the set the way `v` does (`SetReplay::for_door`).
+pub fn repair_dir_set_surveyed_named_as(
+    dir: &Path,
+    set_id: &[u8; 16],
+    named: Option<&Path>,
     donors: &[PathBuf],
     observe: &mut dyn SurveyObserver,
     caller: RetentionCaller,
@@ -436,18 +508,28 @@ pub fn repair_dir_set_surveyed_as(
     // contested - throw the provisional pass away and run the
     // complete-catalog path before the observer is shown anything or a
     // byte is written. `declared` is consumed after the scan anyway
-    // (the spent-donor sweep); only `contested` was ever needed early,
-    // and a directory with two sets claiming one name for different
-    // content is the rare shape that pays the second pass. Neither
-    // protection is weakened: the restart runs the very code that ran
-    // here before, with the very same inputs.
+    // (the spent-donor sweep); only `contested` was ever needed early.
+    //
+    // AND SINCE 18 NOV 2026 THAT RESTART CANNOT FIRE FROM HERE, because
+    // `contested` is settled against THIS set alone (M02, sweep `C-F1`).
+    // A neighbour set in the folder that declared the same name for
+    // other content - a stale `.par2` of a file that has since changed
+    // is enough - diverted this repair to `<name>.dup-<fid>`: the real
+    // file was never verified, "Repair complete." was printed over it
+    // still damaged, and `-p` then deleted the set. The diversion exists
+    // for the daemon, which applies several sets to one folder in turn
+    // (`get::latesets`, on `repair_dir_set_with_donors_scoped_as`, which
+    // keeps it); a CLI repairs the one set its user named, as the
+    // reference does. `declared` stays directory-wide, the safe side.
+    //
+    // DECLARED NAMES (M01, M06): this is a CLI door, so members resolve
+    // by their literal declared name where this platform can hold it
+    // (`disk/membername.rs`) and under the parser's UniFileN spelling.
     let mut cat = PacketCatalog::build_lazy_scoped(dir, PacketScope::Flat)?;
     let ctx = DirContext {
         settle_names_after_scan: true,
-        donors: donors.to_vec(),
         patch_existing: false,
-        caller,
-        ..DirContext::default()
+        ..cli_door_ctx(named, donors, caller)
     };
     // The caller's answer, remembered here rather than smuggled through
     // `RepairStatus`: a new variant would have to be handled by every
@@ -481,6 +563,9 @@ pub fn repair_dir_set_surveyed_as(
             // method added to the trait and not to this list is dead on
             // this entry point, which is the only entry point a
             // par2cmdline-dialect CLI uses. Cost an hour on 17 Sep 2026.
+            fn repair_outlook(&mut self, needed: usize, available: usize) {
+                self.inner.repair_outlook(needed, available);
+            }
             fn extra_files_scanned(&mut self, matches: &[ExtraFileMatch]) {
                 self.inner.extra_files_scanned(matches);
             }
@@ -503,6 +588,49 @@ pub fn repair_dir_set_surveyed_as(
     Ok((!stopped).then_some(status))
 }
 
+/// The CLI's OTHER door: [`repair_dir_set_surveyed_as`]'s name rules
+/// with no observer, over a COMPLETE catalog - what `parfast`'s
+/// resurveying route (`run_resurveying`, taken when the engine's survey
+/// cannot be matched member for member with the CLI's own load) calls.
+///
+/// It is `repair_dir_set_with_donors_scoped_as` at Flat scope with no
+/// patching, narrowed exactly as the surveying door is: only `set_id`
+/// may contest a name (M02), and names resolve under
+/// [`NamePolicy::Declared`](crate::disk::NamePolicy::Declared) with the
+/// parser's UniFileN spelling (M01, M06). Before 18 Nov 2026 that route
+/// reached the daemon's door, `repair_dir_set_with_donors_as`, and so
+/// inherited both of the daemon's rules: a neighbour set's claim moved
+/// the repair to `.dup-`, and `.env` was repaired as `_env`.
+pub fn repair_dir_set_declared_as(
+    dir: &Path,
+    set_id: &[u8; 16],
+    donors: &[PathBuf],
+    caller: RetentionCaller,
+) -> Result<RepairStatus, RepairError> {
+    repair_dir_set_declared_named_as(dir, set_id, None, donors, caller)
+}
+
+/// [`repair_dir_set_declared_as`] with the `.par2` file the user NAMED
+/// (see [`repair_dir_set_surveyed_named_as`]).
+pub fn repair_dir_set_declared_named_as(
+    dir: &Path,
+    set_id: &[u8; 16],
+    named: Option<&Path>,
+    donors: &[PathBuf],
+    caller: RetentionCaller,
+) -> Result<RepairStatus, RepairError> {
+    let mut cat = PacketCatalog::build_scoped(dir, PacketScope::Flat)?;
+    let only = HashSet::from([*set_id]);
+    let (declared, contested) =
+        cat.declared_and_contested(crate::disk::case_insensitive_dir(dir), Some(&only));
+    let ctx = DirContext {
+        contested,
+        declared,
+        ..cli_door_ctx(named, donors, caller)
+    };
+    repair_dir_set(&mut cat, Some(*set_id), &ctx, true, None)
+}
+
 /// Which solve a repair is about to run, which is the whole of what
 /// separates a repair measured in SECONDS from one measured in TENS OF
 /// MINUTES.
@@ -521,6 +649,21 @@ pub enum SolveKind {
     /// box, and about half an hour near the largest m that can be
     /// unstructured at all.
     Unstructured,
+    /// FEWER usable recovery blocks than missing ones, as the survey
+    /// point counts them, and either no more of them than `MAX_REPAIR_DIM`
+    /// or all of them one consecutive run (F56): no solve can run on what
+    /// is in hand, and none that runs after adoption can be long, since it
+    /// solves at most one block per row (or factors over that run).
+    /// Not a slow repair, and never [`RepairForecast::is_long`] -
+    /// the count is taken BEFORE adoption, the in-set harvest and donor
+    /// parity, which on a wholly renamed set turn "every block missing"
+    /// into a rename that takes seconds, and on a genuinely short set the
+    /// repair ends `Unrepairable` without solving anything. Calling it
+    /// the half-hour unstructured solve printed "large repair ahead ...
+    /// expect roughly 363 minute(s)" for both, and with the opt-in
+    /// long-repair deferral on, spent the job's one deferral on a repair
+    /// that would not have run long (18 Nov 2026 Mythos sweep B031).
+    Short,
 }
 
 /// What the repair is about to cost, offered to the caller at the survey
@@ -570,11 +713,22 @@ impl RepairForecast {
 /// ADVISORY, and deliberately so: it re-walks the recovery locations
 /// rather than waiting for the real selection, because the selection
 /// happens after the point a caller can still refuse. It shares the two
-/// things that decide the answer - `slices::slice_fits_block`, the rule
-/// for whether a packet can serve as a block, and
-/// `catalog::select_consecutive_run`, the selector itself - so it cannot
-/// disagree with the repair about WHICH arm will run. Only the traversal
-/// is its own.
+/// things that decide the selection - `slices::slice_fits_block`, the
+/// rule for whether a packet can serve as a block, and
+/// `catalog::select_consecutive_run`, the selector itself - so it picks
+/// the exponents the repair would pick from what is in hand.
+///
+/// IT CAN STILL DISAGREE WITH THE REPAIR, in two known ways, and both
+/// err towards "slower than it is": `missing_blocks` is the count BEFORE
+/// adoption, harvest and donor parity (which can only shrink it), and a
+/// gapped selection that `reconstruct::selection_structured` accepts as
+/// a PROGRESSION still forecasts as [`SolveKind::Unstructured`]. A
+/// selection that is short outright, with no more rows than could ever
+/// make a long solve, is [`SolveKind::Short`], which is never long
+/// (B031); a shortfall with more rows than that keeps the unstructured
+/// forecast, because adoption may yet leave a long solve to run. This comment used to say the forecast "cannot
+/// disagree with the repair about WHICH arm will run"; the progression
+/// arm made that false from the day it was written.
 pub(super) fn forecast(
     rec_locs: &[RecLoc],
     missing_blocks: usize,
@@ -587,6 +741,32 @@ pub(super) fn forecast(
         .collect();
     exps.sort_unstable();
     exps.dedup();
+    // SHORT ONLY WHERE NO LONG SOLVE IS LEFT: whatever adoption, the
+    // harvest and donors later recover, a solve that runs at all solves
+    // at most one block per usable row, so with no more rows than
+    // `MAX_REPAIR_DIM` none can be long. Past that, a shortfall here can
+    // still become a long unstructured solve once adoption shrinks the
+    // missing count (20,000 missing against 15,000 gapped rows, 6,000
+    // adopted: a 14,000-block solve), and it keeps the old forecast.
+    //
+    // AND SHORT WHERE EVERY ROW IS ONE CONSECUTIVE RUN, at any size (F56,
+    // 19 Nov 2026 parfast sweep): whatever adoption leaves, a solve of m
+    // blocks takes m rows of that run, which factors - it cannot become
+    // the long unstructured arm. 10,000 consecutive rows against a
+    // 12,000-block set renamed wholesale tripped the `DeferGate` and
+    // refused an instant rename-only repair.
+    let one_run = exps
+        .first()
+        .zip(exps.last())
+        .is_some_and(|(lo, hi)| (hi - lo) as usize + 1 == exps.len());
+    if exps.len() < missing_blocks && (exps.len() <= MAX_REPAIR_DIM || one_run) {
+        return RepairForecast {
+            missing_blocks,
+            block_size,
+            solve: SolveKind::Short,
+            est_secs: None,
+        };
+    }
     let picked = catalog::select_consecutive_run(&exps, missing_blocks);
     // Consecutive exactly when the span matches the count, the same test
     // `Reconstructor::new` applies to the loaded slices.
@@ -602,7 +782,7 @@ pub(super) fn forecast(
         SolveKind::Unstructured
     };
     let est_secs = match solve {
-        SolveKind::Structured => None,
+        SolveKind::Structured | SolveKind::Short => None,
         SolveKind::Unstructured => {
             let m = missing_blocks as f64;
             Some((67.8 * (m / 10_000.0).powf(2.42)).round().max(1.0) as u64)
@@ -691,7 +871,9 @@ mod tests {
     #[test]
     fn short_slices_do_not_count_toward_a_consecutive_run() {
         let bs = 65536;
-        let mut locs: Vec<RecLoc> = (0..300u32).map(|e| loc(e, bs)).collect();
+        // 400, so the 300 left usable still cover the 250 needed: a set
+        // short outright is `Short` (B031), and this row is about a GAP.
+        let mut locs: Vec<RecLoc> = (0..400u32).map(|e| loc(e, bs)).collect();
         // Cut the middle of the run down to an unusable length.
         for e in 100..200usize {
             locs[e].len = (bs / 2) as u32;
@@ -702,6 +884,25 @@ mod tests {
             SolveKind::Unstructured,
             "a run broken by unusable slices is not a run"
         );
+    }
+
+    /// F56. A shortfall over ONE consecutive run of rows is never long,
+    /// however many rows there are: any later solve takes rows of that
+    /// run and factors. The control keeps the old forecast for a gapped
+    /// shortfall of the same size, which adoption may yet leave long.
+    #[test]
+    fn a_shortfall_over_one_consecutive_run_is_short_at_any_size() {
+        let bs = 64;
+        let run: Vec<RecLoc> = (0..10_000u32).map(|e| loc(e, bs)).collect();
+        let f = forecast(&run, 12_000, bs);
+        assert_eq!(f.solve, SolveKind::Short);
+        assert!(!f.is_long());
+        let gapped: Vec<RecLoc> = (0..10_010u32)
+            .filter(|e| !e.is_multiple_of(1000))
+            .map(|e| loc(e, bs))
+            .collect();
+        let f = forecast(&gapped, 12_000, bs);
+        assert_eq!(f.solve, SolveKind::Unstructured, "control");
     }
 
     /// `is_long` is the warn/inform switch and must turn on BOTH
@@ -723,5 +924,52 @@ mod tests {
             !forecast(&intact, MAX_REPAIR_DIM + 1, bs).is_long(),
             "a structured solve at the same m is seconds, not minutes"
         );
+    }
+
+    /// FEWER usable recovery blocks than missing ones is no solve at all,
+    /// never the half-hour one (18 Nov 2026 Mythos sweep B031): a wholly
+    /// renamed set counts every block missing at the survey point and is
+    /// then renamed in seconds, and a genuinely short set ends
+    /// `Unrepairable` before any solve. Consecutive or gapped, the same.
+    #[test]
+    fn a_shortfall_is_short_and_never_long() {
+        let bs = 65536;
+        let run: Vec<RecLoc> = (0..2_000u32).map(|e| loc(e, bs)).collect();
+        let f = forecast(&run, MAX_REPAIR_DIM + 1_000, bs);
+        assert_eq!(f.solve, SolveKind::Short);
+        assert!(
+            !f.is_long(),
+            "2,000 rows for 9,192 missing is short, not long"
+        );
+        assert_eq!(f.est_secs, None);
+        let gapped: Vec<RecLoc> = (0..4_000u32)
+            .filter(|e| e % 2 == 0)
+            .map(|e| loc(e, bs))
+            .collect();
+        assert!(!forecast(&gapped, 20_000, bs).is_long());
+        // The boundary: exactly enough rows is a solve again.
+        let enough: Vec<RecLoc> = (0..20_000u32)
+            .filter(|e| !e.is_multiple_of(1000))
+            .chain(20_000..20_020)
+            .map(|e| loc(e, bs))
+            .collect();
+        assert_eq!(enough.len(), 20_000);
+        let f = forecast(&enough, 20_000, bs);
+        assert_eq!(
+            f.solve,
+            SolveKind::Unstructured,
+            "a full but gapped selection"
+        );
+        assert!(f.is_long());
+        // A shortfall with MORE rows than a long solve needs is not
+        // `Short`: adoption may shrink the missing count below the rows
+        // and leave that long solve to run, so the warning stays.
+        let many: Vec<RecLoc> = (0..15_000u32)
+            .filter(|e| !e.is_multiple_of(1000))
+            .map(|e| loc(e, bs))
+            .collect();
+        let f = forecast(&many, 20_000, bs);
+        assert_eq!(f.solve, SolveKind::Unstructured);
+        assert!(f.is_long(), "14,985 rows could still drive a long solve");
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "nzbfast"
-version = "1.10.0"
+version = "1.11.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -105,9 +105,11 @@ x509-parser = "0.18"
 # No `ureq` line here since the ureq 3 port (TODO 326). The bin reaches
 # outbound HTTP only through `nzbfast_core::netfetch` - the SSRF guard,
 # the shared agents and `Refusal` - so the direct edge named nothing
-# once `nettools` stopped matching on `ureq::Error` by hand. Feature
-# resolution is unchanged: netfetch's own `ureq = "3"` carries the same
-# default features this line did.
+# once `nettools` stopped matching on `ureq::Error` by hand. Since public
+# PR #137 netfetch's ureq line turns the default features OFF (no ring;
+# aws-lc-rs is named per agent by `netfetch::tls_config`), so a ureq line
+# added back here must do the same or feature unification links ring
+# into the bin again - check `cargo tree -p nzbfast -e normal -i ring`.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.150"
 # Update-manifest binary verification (auto-update): sha256 for payload
@@ -141,7 +143,7 @@ md-5 = "0.10"
 crc32fast = "1.5.0"
 rpassword = "7"
 qrcodegen = "1.8.0"
-notify = "8.2.0"
+notify = "9.0.0"
 # Structured logging. The subscriber writes to the process's own
 # stdout/stderr, which is what logtee tees into the dashboard's log pane -
 # so the viewer keeps working with no plumbing of its own (see logging.rs).
@@ -406,7 +408,7 @@ postfast = { path = "../postfast" }
 # Seed-harvest migration tests open the daemon's closed index directly to
 # model a pre-manifest database. This is the same version/features nzbkit's
 # index tests already compile, so it adds no production dependency.
-rusqlite = { version = "0.41.0", features = ["hooks"] }
+rusqlite = { version = "0.43.0", features = ["hooks"] }
 # TLS daemon tests (§129 2a): rcgen mints the test certificate (end-entity,
 # basicConstraints CA:FALSE by construction - the CaUsedAsEndEntity trap a
 # hand-run `openssl req -x509` falls into), and rustls is the verifying

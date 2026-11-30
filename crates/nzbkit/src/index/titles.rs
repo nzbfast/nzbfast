@@ -541,9 +541,21 @@ impl Index {
     /// after each scan pass; newest first, bounded per call. Returns
     /// how many were seeded.
     pub fn seed_missing_titles(&self, max_age_days: u32, limit: u32) -> rusqlite::Result<u32> {
+        // The name each key is seeded from is the card's own
+        // representative - `pre_title` when one is applied, the stem
+        // otherwise, complete first - and NOT `MAX(stem)`. A release
+        // named out of band (predb, a spot, the byte probe, a posted
+        // NZB) keeps its obfuscated blob as its stem and carries the
+        // name only in `pre_title`, so `MAX(stem)` seeded the blob: the
+        // enricher asked TMDB for a hex string, stamped the row checked
+        // with nothing found, and the card was hidden from the
+        // matched-only wall for good, since the seed is INSERT OR IGNORE
+        // (bug sweep 18 Nov 2026, B059). Picked per key AFTER the LIMIT,
+        // so it costs at most `limit` indexed lookups rather than one per
+        // group the aggregate walks.
         let rows: Vec<(String, String, String)> = {
             let mut stmt = self.db.prepare_cached(
-                "SELECT r.title_key, r.kind, MAX(r.stem)
+                "SELECT r.title_key, r.kind, ''
                  FROM releases r
                  WHERE r.junk < 50 AND r.title_key != ''
                    AND r.kind NOT IN ('software','other','')
@@ -558,9 +570,20 @@ impl Index {
             })?
             .collect::<rusqlite::Result<_>>()?
         };
+        let mut rep = self.db.prepare_cached(
+            "SELECT COALESCE(NULLIF(s.pre_title,''), s.stem) FROM releases s
+              WHERE s.title_key = ?1 AND s.junk < 50
+              ORDER BY s.complete DESC, s.first_posted DESC, s.id DESC LIMIT 1",
+        )?;
         let mut n = 0;
-        for (key, kind, stem) in rows {
-            let p = crate::release::parse_release(&stem);
+        for (key, kind, _) in rows {
+            let Some(name) = rep
+                .query_row([&key], |r| r.get::<_, String>(0))
+                .optional()?
+            else {
+                continue;
+            };
+            let p = crate::release::parse_release(&name);
             self.title_seed(&key, &kind, &p.title, p.year.unwrap_or(0))?;
             n += 1;
         }
@@ -1253,24 +1276,30 @@ impl Index {
         // and listing their own filmography twice is a bug the join
         // produces for free. The roles collapse into one comma-joined
         // list and the character comes from the acting credit.
+        //
+        // The release count is curated by the same predicates as the
+        // EXISTS (Gemini4 AIU-13): counting rule-hidden releases told the
+        // sheet a title had copies the user had asked not to see. Same
+        // `r` alias, so the one rendering and its numbered binds serve
+        // both subqueries.
+        let w = wheres.join(" AND ");
         let sql = format!(
             "SELECT t.key, t.kind, t.title, t.year, t.poster, t.air_date,
                     GROUP_CONCAT(DISTINCT tp.role),
                     MAX(CASE WHEN tp.role='actor' THEN tp.character ELSE '' END),
                     MIN(tp.ord),
-                    (SELECT COUNT(*) FROM releases r2
-                      WHERE r2.title_key = t.key AND r2.junk < 50)
+                    (SELECT COUNT(*) FROM releases r
+                      WHERE r.title_key = t.key AND {w})
                FROM title_people tp JOIN titles t ON t.key = tp.key
               WHERE tp.person_id = ?1
                 AND EXISTS(SELECT 1 FROM releases r
-                            WHERE r.title_key = t.key AND {})
+                            WHERE r.title_key = t.key AND {w})
               GROUP BY t.key
               ORDER BY (COALESCE(NULLIF(t.air_date,''),
                                  NULLIF(CAST(t.year AS TEXT),'0')) IS NULL),
                        COALESCE(NULLIF(t.air_date,''),
                                 NULLIF(CAST(t.year AS TEXT),'0')) DESC,
-                       t.title",
-            wheres.join(" AND ")
+                       t.title"
         );
         let mut stmt = self.db.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| {
@@ -1299,16 +1328,32 @@ impl Index {
         q: &str,
         limit: u32,
     ) -> rusqlite::Result<Vec<PersonHit>> {
+        // NUL out: the FTS5 query is read as a C string, so a NUL cut
+        // the quoted token short and the search errored (Gemini4 AIU-12).
+        let q = q.replace('\0', "");
         let q = q.trim();
         if q.is_empty() {
             return Ok(Vec::new());
         }
-        let credited = "(SELECT COUNT(*) FROM title_people tp
-                          WHERE tp.person_id = p.id
-                            AND EXISTS(SELECT 1 FROM releases r
-                                        WHERE r.title_key = tp.key AND r.junk < 50
-                                          AND r.title_key NOT IN
-                                              (SELECT key FROM wall_hidden)))";
+        // The SAME curation `person_titles` applies (hide rules as well
+        // as per-title hides): a person whose only credits a rule hides
+        // was returned here with n > 0 and then opened onto an empty
+        // sheet (Gemini4 AIU-13). ?1 and ?2 are the query and the limit,
+        // so the curation binds start at ?3.
+        let mut cur: Vec<String> = vec!["r.junk < 50".into()];
+        let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        // Two placeholders' worth of offset: curation numbers its binds
+        // from `params.len() + 1`, and ?1/?2 are taken.
+        params.push(Box::new(0));
+        params.push(Box::new(0));
+        self.curation_wheres("r.", &mut cur, &mut params)?;
+        let credited = format!(
+            "(SELECT COUNT(DISTINCT tp.key) FROM title_people tp
+               WHERE tp.person_id = p.id
+                 AND EXISTS(SELECT 1 FROM releases r
+                             WHERE r.title_key = tp.key AND {}))",
+            cur.join(" AND ")
+        );
         let (sql, param): (String, Box<dyn rusqlite::ToSql>) = if self.people_fts {
             // Quote every token and append * to the last: FTS5 syntax
             // characters in a user's query would otherwise be operators
@@ -1334,14 +1379,16 @@ impl Index {
                 format!(
                     "SELECT p.id, p.name, p.photo, {credited} n
                        FROM people p
-                      WHERE p.name LIKE ?1 AND n > 0
+                      WHERE p.name LIKE ?1 ESCAPE '\\' AND n > 0
                       ORDER BY n DESC, p.name LIMIT ?2"
                 ),
-                Box::new(format!("%{q}%")),
+                Box::new(format!("%{}%", super::query::like_escape(q))),
             )
         };
         let mut stmt = self.db.prepare(&sql)?;
-        let binds: Vec<Box<dyn rusqlite::ToSql>> = vec![param, Box::new(limit as i64)];
+        params[0] = param;
+        params[1] = Box::new(limit as i64);
+        let binds = params;
         let rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), |r| {
             Ok(PersonHit {
                 id: r.get(0)?,
@@ -1436,6 +1483,63 @@ impl Index {
 mod tests {
     use super::*;
     use crate::index::testutil::{entry, teardown};
+
+    /// The background seeder names a key from the card's representative
+    /// (`pre_title` first, complete first), never from `MAX(stem)`: a
+    /// release named out of band keeps its obfuscated blob as its stem,
+    /// and seeding from it sent the enricher after a hex string and left
+    /// the card unmatched for good (bug sweep 18 Nov 2026, B059).
+    #[test]
+    fn seed_missing_titles_seeds_from_the_applied_name_not_the_blob() {
+        let dir =
+            std::env::temp_dir().join(format!("nzbfast-index-seedrep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ix = Index::open(&dir.join("index.db")).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let add = |stem: &str, pre: &str, key: &str, complete: i64, posted: i64| {
+            ix.db
+                .execute(
+                    "INSERT INTO releases(stem, poster, grp, first_posted, first_seen, kind,
+                                          title_key, junk, pre_title, complete)
+                     VALUES(?1, 'p@x', 'alt.test', ?2, ?2, 'tv', ?3, 0, ?4, ?5)",
+                    rusqlite::params![stem, posted, key, pre, complete],
+                )
+                .unwrap();
+        };
+        // Named out of band: only `pre_title` carries the name.
+        add(
+            "kXcNT9BfQ2",
+            "Some.Show.S01E02.1080p.WEB",
+            "t:some show",
+            1,
+            now,
+        );
+        // Mixed: a lowercase blob sorts above the readable stem byte-wise,
+        // so MAX(stem) picked it; the complete readable copy is the card's
+        // representative.
+        add(
+            "Other.Show.S01E01.1080p.WEB",
+            "",
+            "t:other show",
+            1,
+            now - 60,
+        );
+        add("zq9xk2blobv7", "", "t:other show", 0, now - 30);
+        assert_eq!(ix.seed_missing_titles(2, 10).unwrap(), 2);
+        for (key, name) in [
+            ("t:some show", "Some.Show.S01E02.1080p.WEB"),
+            ("t:other show", "Other.Show.S01E01.1080p.WEB"),
+        ] {
+            let row = ix.title_get(key).unwrap().expect("seeded");
+            let want = crate::release::parse_release(name);
+            assert_eq!(row.title, want.title, "{key} seeded from the wrong name");
+        }
+        teardown(&dir, ix);
+    }
 
     /// TODO 26c: the one-off that puts back titles a transient provider
     /// failure blanked, and - just as important - what it must NOT
@@ -1981,6 +2085,35 @@ mod tests {
         assert_eq!(ix.people_search("tom cru", 5).unwrap()[0].n_titles, 1);
         ix.unhide_title(&tg).unwrap();
 
+        // Gemini4 AIU-13: a hide RULE removes a title exactly as a
+        // per-title hide does, so the search hit's count agrees with
+        // the sheet it opens. NEGATIVE CONTROL, run: put back the
+        // wall_hidden-only `credited` and n_titles reads 2.
+        ix.rule_add("word", "maverick", false).unwrap();
+        assert_eq!(ix.person_titles(pid).unwrap().len(), 1);
+        assert_eq!(
+            ix.people_search("tom cru", 5).unwrap()[0].n_titles,
+            1,
+            "a rule-hidden title still counted on the search hit"
+        );
+        // Gemini4 AIU-12: a NUL in a stored rule value, or in a people
+        // query, reached FTS5 as a C string and cut the quoted phrase
+        // short - an FTS syntax error on every curated query.
+        ix.db
+            .execute(
+                "INSERT INTO wall_rules(field, value, added, auto)
+                 VALUES('word', 'zz' || char(0) || 'top', 0, 0)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            found("tom cruise"),
+            1,
+            "a NUL rule broke the curated search"
+        );
+        assert!(ix.people_search("tom\0 cru", 5).is_ok());
+        ix.db.execute("DELETE FROM wall_rules", []).unwrap();
+
         // A DIFFERENT person who happens to share the name must not be
         // absorbed once either side carries a handle.
         ix.title_credits_set(
@@ -2007,6 +2140,32 @@ mod tests {
             "the fork stole a credit"
         );
         assert_eq!(found("tom cruise"), 3);
+
+        // Dual role (actor AND director of one film) is one title, not
+        // two: the search hit's count must agree with the sheet it
+        // opens. NEGATIVE CONTROL, run: with COUNT(*) in `credited`
+        // the hit reads 3 against the sheet's 2.
+        let mut cruise_dir = cruise_wd.clone();
+        cruise_dir.role = "director".into();
+        ix.title_credits_set(&tg, &[cruise_wd.clone(), cruise_dir])
+            .unwrap();
+        let hit = |ix: &Index| {
+            ix.people_search("tom cru", 5)
+                .unwrap()
+                .into_iter()
+                .find(|h| h.id == pid)
+                .map(|h| h.n_titles)
+        };
+        assert_eq!(hit(&ix), Some(2), "dual role counted twice on the hit");
+        assert_eq!(ix.person_titles(pid).unwrap().len(), 2);
+        ix.hide_title(&tg).unwrap();
+        assert_eq!(hit(&ix), Some(1));
+        assert_eq!(ix.person_titles(pid).unwrap().len(), 1);
+        ix.hide_title(&mi).unwrap();
+        assert_eq!(hit(&ix), None, "hidden films still searchable");
+        assert!(ix.person_titles(pid).unwrap().is_empty());
+        ix.unhide_title(&mi).unwrap();
+        ix.unhide_title(&tg).unwrap();
 
         // Re-enrichment replaces the whole set rather than accumulating
         // credits the provider no longer believes in.

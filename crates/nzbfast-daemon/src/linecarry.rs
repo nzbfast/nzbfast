@@ -228,12 +228,22 @@ impl LineCarry {
             return false;
         }
         let now = unix_now();
-        let changed = {
+        let (changed, restamped) = {
             let mut st = self.stored.lock_ok();
             let before = (st.fleet, st.fleet_anchor_bps, st.hold);
             st.fleet = settled;
             st.fleet_anchor_bps = anchor_bps;
-            if hold != st.hold {
+            // A hold past its age is one `recall` no longer hands out, so
+            // a fresh verdict carrying the SAME value was measured again
+            // rather than carried. Until the Gemini 4 sweep (10 Nov
+            // 2026, DT-12) only a different value restarted the clock,
+            // and a line that stepped back to the same hold every day had
+            // that hold expired for good after the first.
+            let remeasured = hold > 0
+                && hold == st.hold
+                && fresh
+                && now.saturating_sub(st.hold_checked) > HOLD_MAX_AGE_SECS;
+            if hold != st.hold || remeasured {
                 st.hold = hold;
                 st.hold_checked = now;
             }
@@ -246,9 +256,12 @@ impl LineCarry {
             if fresh || moved {
                 st.fleet_checked = now;
             }
-            moved
+            (moved, fresh || remeasured)
         };
-        if changed {
+        // A restamped clock is a change to what is on disk too: left
+        // clean, a restart reloaded the old stamp and expired a fleet the
+        // run had just re-verified (DT-12).
+        if changed || restamped {
             self.save.lock_ok().1 = true;
         }
         self.flush_if_due();
@@ -559,6 +572,37 @@ mod tests {
         // A job with no hold clears it.
         assert!(again.observe_fleet(100, 0, TEN_GIG, true));
         assert_eq!(again.recall(TEN_GIG, true), (100, 0));
+    }
+
+    /// DT-12 (Gemini 4 sweep, 10 Nov 2026): a hold past its age is not
+    /// handed out, so a job that steps back to the SAME hold measured it
+    /// again - its clock restarts. And a fresh verdict that moves only the
+    /// clocks still reaches disk.
+    #[test]
+    fn a_hold_measured_again_after_it_expired_is_young_again() {
+        let (dir, lc) = store("remeasure");
+        assert!(lc.observe_fleet(50, 50, TEN_GIG, true));
+        lc.flush();
+        let old = unix_now() - HOLD_MAX_AGE_SECS - 60;
+        {
+            let mut st = lc.stored.lock_ok();
+            st.hold_checked = old;
+            st.fleet_checked = old;
+        }
+        assert_eq!(lc.recall(TEN_GIG, true), (50, 0), "the premise: expired");
+        lc.observe_fleet(50, 50, TEN_GIG, true);
+        assert_eq!(
+            lc.recall(TEN_GIG, true),
+            (50, 50),
+            "a hold measured again stayed expired"
+        );
+        assert!(
+            lc.save.lock_ok().1,
+            "the restamped clocks were not marked dirty"
+        );
+        lc.flush();
+        let again = LineCarry::load(dir.join("linecarry.json"));
+        assert!(again.stored.lock_ok().fleet_checked > old);
     }
 
     /// End to end across a job boundary: the pool's verdict, banked by

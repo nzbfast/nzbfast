@@ -249,6 +249,8 @@ pub fn test_daemon(dir: &Path) -> Arc<Daemon> {
         search_log_buf: Mutex::new(std::collections::HashMap::new()),
         #[cfg(feature = "indexer")]
         search_log_clear_pending: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(feature = "indexer")]
+        search_log_clear_gen: AtomicU64::new(0),
         index_nzbimport: std::sync::atomic::AtomicBool::new(true),
         index_nzbimport_budget: AtomicU64::new(300),
         bench_interval: AtomicU64::new(0),

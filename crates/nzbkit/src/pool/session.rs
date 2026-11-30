@@ -112,14 +112,32 @@ impl Ladder {
     }
 
     /// A session was LOST at `code`: note the end and arm the standard
-    /// redial backoff. The five `continue 'session` arms that follow a
-    /// death (flush, top-up, idle-dead, protocol death, stall) all did
-    /// these three statements verbatim; a rotation WE chose
-    /// (`rotated`) must not, because it has not failed at anything.
+    /// redial backoff. The four `continue 'session` arms that follow a
+    /// death (flush, top-up, protocol death, stall) all did these three
+    /// statements verbatim; a rotation WE chose (`rotated`) must not,
+    /// because it has not failed at anything, and an idle death goes
+    /// through [`Self::lost_idle`].
     pub(super) fn lost(&mut self, cfg: &PoolConfig, code: usize) {
         self.last_end = Some(code);
         self.session_failures += 1;
         self.pending_backoff = Some(session_backoff_delay(cfg, self.session_failures));
+    }
+
+    /// A session died while IDLE (the keepalive probe found it reaped):
+    /// note the end and arm the redial backoff at the CURRENT step - for
+    /// a worker with no real failures that is the immediate first retry,
+    /// so an idle-reaping provider sees its idle workers redial about
+    /// once per `KEEPALIVE_EVERY`, indefinitely - but do not climb
+    /// `session_failures`. That counter retires the worker
+    /// for the run at [`MAX_SESSION_ATTEMPTS`] and only a well-formed
+    /// BODY/STAT answer clears it, which an idle worker by definition
+    /// never reads - so twelve keepalive deaths on a gated-out fill
+    /// server (an idle reaper or NAT under 60 s) retired its whole fleet
+    /// before the first article it was needed for (B005, 18 Nov 2026
+    /// sweep).
+    pub(super) fn lost_idle(&mut self, cfg: &PoolConfig, code: usize) {
+        self.last_end = Some(code);
+        self.pending_backoff = Some(session_backoff_delay(cfg, self.session_failures.max(1)));
     }
 
     /// A ladder already `session_failures` deep with `pending_backoff`
@@ -171,7 +189,13 @@ pub(super) struct SessionState {
     /// refusals are bare, but the session PROVES the misalignment when
     /// it finally reads an id it can check - and at that moment every
     /// refusal in here is evidence collected from a misaligned socket.
-    pub(super) bare_refused: VecDeque<Arc<str>>,
+    ///
+    /// Each id rides with its [`Work::ord`], so the void can skip an
+    /// article that went terminal since this refusal (20 Nov 2026 sweep
+    /// pool-nntp-3): a pass handed to a terminal article is one nothing
+    /// will ever take, and it sat in the capped re-arm map for the rest
+    /// of the run.
+    pub(super) bare_refused: VecDeque<(Arc<str>, u32)>,
     /// §129 3g: whether this session has already read a fence answer.
     /// Only the first one can tell DATE-silence apart from a real
     /// desync, because before it the socket is aligned by construction.
@@ -360,6 +384,9 @@ pub(super) async fn dial_session(
             // A GRANTED session is the only evidence a stated cap has
             // room again, so it alone stands the canary gate down.
             shared.auth[ctx.idx].dial.reopen();
+            // ...and the evidence a connect-outage parker rejoins on
+            // (B006, see `AuthState::granted`).
+            shared.auth[ctx.idx].granted.fetch_add(1, Ordering::AcqRel);
             // The capacity episode (if any) is over: free the probe
             // role for a future episode and wake the parked yielders -
             // a session was just GRANTED, so the cap has room again
@@ -605,7 +632,16 @@ pub(super) async fn dial_session(
                     // Keep at least one worker trying, or a cap that
                     // clears later would leave the server unused for
                     // the rest of the run.
-                    park_or_probe(cfg, ctx, shared, finished, cap_bounces, connect_failures).await
+                    park_or_probe(
+                        cfg,
+                        ctx,
+                        shared,
+                        finished,
+                        cap_bounces,
+                        connect_failures,
+                        false,
+                    )
+                    .await
                 }
             }
         }
@@ -658,8 +694,16 @@ pub(super) async fn dial_session(
                 // the rest park and rejoin on the first successful
                 // connect, and the ~10 min horizon still guarantees a
                 // truthful terminal for a server that is dead for good.
-                return park_or_probe(cfg, ctx, shared, finished, cap_bounces, connect_failures)
-                    .await;
+                return park_or_probe(
+                    cfg,
+                    ctx,
+                    shared,
+                    finished,
+                    cap_bounces,
+                    connect_failures,
+                    true,
+                )
+                .await;
             }
             // The ladder that produced the 29 Aug bursts: a pure
             // function of this worker's own counter, so workers that
@@ -1123,8 +1167,41 @@ pub(super) async fn handle_body(
     // Speed limiter: charge the body and sleep off any debt
     // BEFORE processing continues (async - the runtime
     // thread stays free for other workers' I/O).
+    //
+    // Not once the run is winding down, and not past the moment it
+    // starts to (19 Nov 2026 sweep N-ENG-06): a draining worker owes the
+    // journal the body it already holds, an aborted one owes the
+    // provider a clean QUIT inside `EXIT_GRACE`, and neither is helped by
+    // sleeping off debt for minutes at a low cap - which left every such
+    // worker to `join_fleet`'s abort, its received body unjournaled and
+    // its socket dropped dirty. A stopped reservation refunds its unslept
+    // slice to the limiter, which is shared by every job on the daemon:
+    // left standing, the debt froze the NEXT job at 0 B/s.
     if let Some(rate) = &cfg.rate {
-        rate.throttle(buf.len() as u64).await;
+        let stop = || {
+            shared.draining.load(Ordering::Acquire)
+                || shared.aborted.load(Ordering::Acquire)
+                || *shared.finished.borrow()
+        };
+        if !stop() {
+            // 20 Nov 2026 sweep pool-nntp-2: the body is in hand, so the
+            // in-flight entry - still registered, see
+            // `Shared::note_body_in_hand` - must not age into the tail
+            // fan-out or stale rules while this sleeps, and the sleep
+            // must not reach the article-time sample. Two map visits per
+            // body, and only while a cap is actually set: the daemon
+            // hands every run its limiter, unlimited (0) included, and
+            // that run never sleeps here.
+            let capped = rate.get() > 0;
+            if capped {
+                shared.note_body_in_hand(&w.id);
+            }
+            let slept = Instant::now();
+            rate.throttle_until(buf.len() as u64, stop).await;
+            if capped {
+                shared.credit_limiter_sleep(&w, slept.elapsed());
+            }
+        }
     }
     // M29 oracle: a served body is a labeled "this
     // backbone HAS articles of this age" sample - charged
@@ -1638,7 +1715,7 @@ pub(super) async fn handle_missing(
         // here on its dispatches carry a fence and a dropped response
         // stops being invisible.
         shared.bare_refuser[ctx.idx].store(true, Ordering::Release);
-        bare_refused.push_back(w.id.clone());
+        bare_refused.push_back((w.id.clone(), w.ord));
         if bare_refused.len() > BARE_LEDGER_MAX {
             bare_refused.pop_front();
         }
@@ -1826,7 +1903,9 @@ pub(super) async fn claim_flap_keeper(
     preclaimed: &mut Option<Connection>,
 ) -> bool {
     // Flap breaker: this server's established sessions keep dying
-    // while other servers are healthy. One worker claims the keeper
+    // (counted per episode, `Shared::note_flap`) while another server
+    // has live workers and is not flapping itself (`other_live`). One
+    // worker claims the keeper
     // slot and keeps retrying - the operator's stated contract is
     // "retry, but never at the other downloads' expense" - and the
     // rest of the fleet retires for the run, so their churn (shed
@@ -1958,6 +2037,21 @@ pub(super) async fn pre_dial_gates(
     // connection that has been serving is never walked toward this by a
     // rough patch - only consecutive zero-work failures count.
     if session_failures >= MAX_SESSION_ATTEMPTS {
+        // B004 (18 Nov 2026 sweep): the LAST non-parked worker leaving
+        // this way releases the capacity parkers, exactly as the
+        // permanent-auth and outage-budget exits do. Twelve consecutive
+        // zero-work sessions say this account cannot serve, and the
+        // parkers would meet the same server; left parked they held
+        // `workers_live` above zero, so `seal_run` never ran and the job
+        // ended on the stall watchdog's wedge abort instead of this
+        // truthful terminal. A race where two last workers leave at once
+        // publishes nothing here; the park loop's orphan release covers it.
+        let electorate = parkprobe::electorate(cfg, shared, idx);
+        if electorate.load(Ordering::SeqCst) <= shared.auth[idx].yielded.load(Ordering::SeqCst) + 1
+            && shared.auth[idx].yielded.load(Ordering::SeqCst) > 0
+        {
+            shared.auth[idx].publish_episode(CapEpisode::Dead);
+        }
         return false;
     }
     // TODO 112 live target: a worker without an admission parks here,
@@ -2139,11 +2233,22 @@ async fn session_died_mid_read(
     let cause = if peer_closed { 0 } else { 1 };
     shared.note_session_end(ctx.idx, cause);
     conn.quit().await;
-    if session_bytes > 0 {
+    // B001 (18 Nov 2026 sweep): a 4xx/5xx status line read for the FRONT
+    // article is the server's own answer to that article's command, not
+    // a hangup, so the front article is charged whatever the session did
+    // before it. Keyed on response count alone, an article a provider
+    // answers "500 backend error" every time was requeued UNCHARGED from
+    // any session past its first response - which on a pipelined fleet
+    // is nearly every session - so it cycled one session kill at a time
+    // and tripped the flap breaker on a healthy server.
+    let front_answer = answers_the_front_article(e);
+    if session_bytes > 0 && !front_answer {
         // Flap breaker: an ESTABLISHED session (it served bytes)
         // died - count it where it happens, not at some later
         // redial this worker may never win (a capped provider
         // bounces most re-entries, which hid the churn entirely).
+        // Not for a front-article answer: that session did not flap,
+        // we ended it because one article's answer was unusable.
         shared.note_flap(ctx.idx);
     }
     requeue_or_fail(
@@ -2156,10 +2261,44 @@ async fn session_died_mid_read(
         // string beside the code.
         FailCode::Transport,
         &e.to_string(),
-        session_responses == 0,
+        session_responses == 0 || front_answer,
     )
     .await;
     cause
+}
+
+/// Whether a session-ending error is the server's own per-ARTICLE
+/// answer to the front command (B001): a status line in 4xx/5xx to
+/// BODY/ARTICLE/STAT. Session- and account-level codes are not, and
+/// RFC 3977's second digit says which those are: the whole x8x
+/// authentication / privilege class (480 relogin, and the 481/482
+/// quota or "download limit" answers some providers put there), 412
+/// (no group, the relogin pair), 400 (service going away), 401
+/// (capability), 502 (permission / connection or byte limit - the mock's
+/// `body_error` shape) and 503 (feature unavailable, and the "timeout"
+/// some servers send before closing).
+///
+/// The trade, stated because the review of this fix named it: a
+/// BLANKET backend 5xx (500/501/403 on every BODY) now charges the front
+/// article of every established session too, where before only
+/// zero-response sessions did, so on a single server those articles
+/// reach Failed in about half the wall time. A per-article answer that
+/// is never charged was the worse failure: it cycled one session kill at
+/// a time without bound and clamped a healthy server to one keeper.
+/// An `IdMismatch`, an unparseable line or a hangup is desync or churn,
+/// where the front article really is innocent, and keeps the
+/// response-count rule.
+fn answers_the_front_article(e: &crate::nntp::NntpError) -> bool {
+    let crate::nntp::NntpError::Unexpected { cmd, line } = e else {
+        return false;
+    };
+    if !matches!(cmd.as_str(), "BODY" | "ARTICLE" | "STAT") {
+        return false;
+    }
+    let code: u16 = line.get(..3).and_then(|c| c.parse().ok()).unwrap_or(0);
+    (400..600).contains(&code)
+        && code % 100 / 10 != 8
+        && !matches!(code, 400 | 401 | 412 | 502 | 503)
 }
 
 /// OUR read deadline ended the session, not the peer. Same shape as
@@ -2374,10 +2513,27 @@ async fn idle_turn(
     // per-account connection cap is a dial storm (the "502 connection
     // limit reached" wall behind the 25 Aug 2026 incident).
     if quiet_since.elapsed() >= crate::warmpool::KEEPALIVE_EVERY {
-        let alive = matches!(
-            tokio::time::timeout(crate::warmpool::VALIDATE_TIMEOUT, conn.date()).await,
-            Ok(Ok(_))
-        );
+        // Raced against the run ending, as the warm-claim validate in
+        // `dial_session` and the runlife warm take already are (B008,
+        // 18 Nov 2026 sweep): VALIDATE_TIMEOUT (8 s) outlasts join_fleet's
+        // EXIT_GRACE (5 s), so a probe on a mute socket held a finished
+        // run open for the whole grace and a graceful pause for up to the
+        // full 8 s. Subscribed here, not threaded in: `wait_for` reads the
+        // current value first, so a late subscriber still sees a latch
+        // that has already fired.
+        let mut finished = shared.finished.subscribe();
+        let probe = tokio::select! {
+            r = tokio::time::timeout(crate::warmpool::VALIDATE_TIMEOUT, conn.date()) => Some(r),
+            () = run_over(&mut finished, shared) => None,
+        };
+        let Some(probe) = probe else {
+            // The conn is MID-COMMAND (an unread DATE reply may be queued
+            // on it), so it is dropped - never parked or handed on - and
+            // no session end is tallied: nothing died, the run ended.
+            drop(conn);
+            return IdleTurn::Retire;
+        };
+        let alive = matches!(probe, Ok(Ok(_)));
         if !alive {
             shared.note_session_end(ctx.idx, 0);
             return IdleTurn::Dead;
@@ -2739,6 +2895,28 @@ async fn acquire_conn(
             ladder.connect_failures = 0;
             ladder.ever_connected = true;
             shared.connected[ctx.idx].store(true, Ordering::Relaxed);
+            // NP-02: the elected PROBER (the only worker whose
+            // `cap_bounces` is non-zero) can land here between paced
+            // bounces, when a reserve refill or a sibling parks a session
+            // it takes. Its ladder is over - it has a session - so it
+            // must give the probe role back and wake the parked fleet,
+            // or the role leaks `true` for the rest of the run: the
+            // parkers wait on a Reopened nobody will send, and the next
+            // episode's first fresh worker finds the flag taken with
+            // `bounces == 0` and quits with no prober left.
+            //
+            // Deliberately NOT `dial.reopen()`: a parked session says
+            // nothing about whether the provider would grant a NEW one
+            // (see `DialGate::reopen`), so the rejoining fleet still
+            // meets the armed gate and dials canary-first.
+            ladder.flap_bounces = 0;
+            if std::mem::take(&mut ladder.cap_bounces) > 0
+                && shared.auth[ctx.idx]
+                    .cap_prober
+                    .swap(false, Ordering::AcqRel)
+            {
+                shared.auth[ctx.idx].publish_episode(CapEpisode::Reopened);
+            }
             DialStep::Conn(c)
         }
         None => {
@@ -2746,6 +2924,52 @@ async fn acquire_conn(
                 server, cfg, ctx, shared, connects, reconnects, finished, ladder,
             )
             .await;
+        }
+    }
+}
+
+/// What a worker leaving `session_loop` must hand back, whichever way it
+/// leaves (19 Nov 2026 sweep N-ENG-03). Two shared roles were claimed
+/// by a worker and released by nothing on its way out:
+///
+/// * a flap-keeper slot (`flap_keeper[idx]`). A keeper that bowed out at
+///   the session-attempt ceiling or a mute-suspect exit kept its slot
+///   for the run, so when the last serving worker's session later died
+///   on the still-flapping server it lost `claim_flap_keeper` against a
+///   keeper that no longer existed, and the server was left with none.
+/// * the elected probe role (`cap_prober`). A prober that took a Retry
+///   and then lost the keeper claim at the loop top exited with the
+///   flag still `true`, and the next worker to meet a capacity refusal
+///   with `bounces == 0` found it taken and QUIT - the last worker on
+///   the server, so one transient refusal killed it for the job.
+///
+/// Releasing the probe role here does NOT publish `Reopened`: no session
+/// was granted, and waking every parked yielder at full width into a
+/// capped server is the opposite of what the ladder is for. The orphan
+/// release in `park_or_probe` already wakes one survivor when only
+/// parkers are left. A `Dead` episode keeps the flag: Dead is final, and
+/// clearing it would let a newly admitted worker start a fresh ten-minute
+/// ladder on a server the prober already gave up on.
+pub(super) struct RetireGuard {
+    pub(super) shared: Arc<Shared>,
+    pub(super) idx: usize,
+    pub(super) ladder: Ladder,
+}
+
+impl Drop for RetireGuard {
+    fn drop(&mut self) {
+        let auth = &self.shared.auth[self.idx];
+        if std::mem::take(&mut self.ladder.am_keeper) {
+            let _ = self.shared.flap_keeper[self.idx].fetch_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |k| k.checked_sub(1),
+            );
+        }
+        if std::mem::take(&mut self.ladder.cap_bounces) > 0
+            && !matches!(auth.episode.borrow().0, CapEpisode::Dead)
+        {
+            auth.cap_prober.store(false, Ordering::Release);
         }
     }
 }
@@ -2778,8 +3002,15 @@ pub(super) async fn session_loop(
     mut preclaimed: Option<Connection>,
 ) {
     // Everything that survives a redial. Nine locals and their comments
-    // until 10 Sep 2026; the comments are on the fields now.
-    let mut ladder = Ladder::new();
+    // until 10 Sep 2026; the comments are on the fields now. Owned by the
+    // retire guard so EVERY exit - each `return`, and a `w.abort()` at
+    // `EXIT_GRACE` - hands back what this worker held (N-ENG-03).
+    let mut retire = RetireGuard {
+        shared: shared.clone(),
+        idx: ctx.idx,
+        ladder: Ladder::new(),
+    };
+    let ladder = &mut retire.ladder;
     let mut finished = shared.finished.subscribe();
     let mut promote_gen = shared.promote_gen.subscribe();
 
@@ -2805,7 +3036,7 @@ pub(super) async fn session_loop(
             ctx.idx,
             &mut admit,
             permit,
-            &mut ladder,
+            ladder,
             &mut finished,
             &shared,
         )
@@ -2849,7 +3080,7 @@ pub(super) async fn session_loop(
             &connects,
             &reconnects,
             &mut finished,
-            &mut ladder,
+            ladder,
         )
         .await
         {
@@ -2993,8 +3224,9 @@ pub(super) async fn session_loop(
                         // Nothing to requeue (in-flight is empty) and the
                         // end is already tallied; redial with the standard
                         // backoff so an idle-reaping provider is not dial
-                        // stormed.
-                        ladder.lost(cfg, 0);
+                        // stormed - but never a step toward the
+                        // session-attempt ceiling (B005, `lost_idle`).
+                        ladder.lost_idle(cfg, 0);
                         continue 'session;
                     }
                 }
@@ -3084,7 +3316,7 @@ pub(super) async fn session_loop(
                     handle_probe_hit(ctx, &shared, &mut sess.inflight, buf);
                 }
                 Ok(Ok(true)) => {
-                    match handle_body(cfg, ctx, &shared, &out, buf, &mut sess, &mut ladder).await {
+                    match handle_body(cfg, ctx, &shared, &out, buf, &mut sess, ladder).await {
                         BodyStep::Proceed => {}
                         BodyStep::Recycle => {
                             // Deliberate hangup (slow-session recycle):

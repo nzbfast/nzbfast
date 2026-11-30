@@ -1832,6 +1832,66 @@ fn structural_ceilings_refuse_a_dense_manifest() {
     );
 }
 
+/// B019 (18 Nov 2026 sweep): N6-09 capped files, segments and text
+/// BYTES, but a `<group>` or `<meta>` entry costs far more residency
+/// than its payload bytes charge the text budget, so 16.7 million
+/// one-byte groups in one in-cap body built a ~400 MB vector. Each is
+/// now counted, refused ones and self-closing ones included, and the
+/// counts bind long before the text budget would.
+#[test]
+fn group_and_meta_counts_are_capped_before_the_text_budget() {
+    let segs = "<segments><segment>a@b</segment></segments>";
+    let groups = |n: usize, g: &str| {
+        format!(
+            r#"<file subject="a.rar"><groups>{}</groups>{segs}</file>"#,
+            g.repeat(n)
+        )
+    };
+    for spelling in ["<group>a</group>", "<group>a b</group>", "<group/>"] {
+        let body = groups(limits::MAX_GROUPS_PER_FILE + 1, spelling);
+        assert!(body.len() < limits::MAX_TEXT_BYTES, "the count binds first");
+        let err = Nzb::parse(doc(&body).as_bytes()).expect_err("refused");
+        assert!(
+            matches!(err, NzbError::TooLarge("group count", n) if n == limits::MAX_GROUPS_PER_FILE),
+            "{spelling}: got {err:?}"
+        );
+    }
+    // Control: exactly at the cap parses, and the cap is per FILE.
+    let at = groups(limits::MAX_GROUPS_PER_FILE, "<group>a</group>");
+    let nzb = Nzb::parse(doc(&at.repeat(2)).as_bytes()).expect("at the cap, twice");
+    assert_eq!(nzb.files.len(), 2);
+    assert_eq!(nzb.files[0].groups.len(), limits::MAX_GROUPS_PER_FILE);
+
+    let metas = |n: usize| {
+        format!(
+            r#"<head>{}</head><file subject="a.rar">{segs}</file>"#,
+            r#"<meta type="a">b</meta>"#.repeat(n)
+        )
+    };
+    let err = Nzb::parse(doc(&metas(limits::MAX_META + 1)).as_bytes()).expect_err("refused");
+    assert!(
+        matches!(err, NzbError::TooLarge("meta count", n) if n == limits::MAX_META),
+        "got {err:?}"
+    );
+    let nzb = Nzb::parse(doc(&metas(limits::MAX_META)).as_bytes()).expect("at the cap");
+    assert_eq!(nzb.meta.len(), limits::MAX_META);
+
+    // The DOCUMENT total (review of the first B019 fix): per-file caps
+    // alone let 16,700 files of 1,000 one-byte groups build 16.7 million
+    // Strings under every ceiling. Each kept group now also charges its
+    // String header to the text budget, so enough files of groups at the
+    // per-file cap trip "total text" long before the residency does.
+    let per = limits::MAX_GROUPS_PER_FILE;
+    let files = limits::MAX_TEXT_BYTES / (per * (1 + std::mem::size_of::<String>())) + 2;
+    assert!(files < limits::MAX_FILES, "the text budget must bind first");
+    let body = groups(per, "<group>a</group>").repeat(files);
+    let err = Nzb::parse(doc(&body).as_bytes()).expect_err("refused");
+    assert!(
+        matches!(err, NzbError::TooLarge("total text", n) if n == limits::MAX_TEXT_BYTES),
+        "got {err:?}"
+    );
+}
+
 /// N6-09's per-token half. An over-length message-id or group name
 /// cannot be spelled on the wire at all (RFC 3977 3.1 caps an NNTP
 /// command line at 512 octets), so it takes the same route as a
@@ -2010,4 +2070,25 @@ fn an_overlong_quoted_filename_is_refused_at_the_front_door() {
     assert_eq!(wide.chars().count(), 68);
     assert_eq!(wide.len(), 260);
     assert_eq!(quoted_filename(&format!("\"{wide}\" yEnc (1/1)")), None);
+}
+
+/// The read-back group rule shared by the downloader and postfast's
+/// `--verify` (sweep 18 Nov F12): the first group of the first file
+/// that names one, skipping a file that names none.
+#[test]
+fn first_group_is_the_first_named_group_in_document_order() {
+    let file = |groups: &[&str]| NzbFile {
+        groups: groups.iter().map(|g| g.to_string()).collect(),
+        ..Default::default()
+    };
+    let nzb = Nzb {
+        files: vec![file(&[]), file(&["alt.a", "alt.b"]), file(&["alt.c"])],
+        meta: Vec::new(),
+    };
+    assert_eq!(nzb.first_group(), Some("alt.a"));
+    let none = Nzb {
+        files: vec![file(&[])],
+        meta: Vec::new(),
+    };
+    assert_eq!(none.first_group(), None);
 }

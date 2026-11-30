@@ -351,7 +351,10 @@ fn gfni_rowop_armed() -> bool {
 /// The portable butterfly: the fold kernel for the multiply, a plain
 /// pass for the XOR.
 fn butterfly_two_pass(u: &mut [u16], v: &mut [u16], c: u16, inverse: bool) -> usize {
-    let words = (u.len() * 2 / 32) * 16;
+    // `min`: the safe `butterfly` clamps to the shorter side, and this arm
+    // (armv7, non-AVX2 x86_64, or the fused knob off) sliced `v` at `u`'s
+    // length and panicked on a shorter one (Gemini 4 sweep PF-10).
+    let words = (u.len().min(v.len()) * 2 / 32) * 16;
     let (u, v) = (&mut u[..words], &mut v[..words]);
     if inverse {
         for (d, s) in v.iter_mut().zip(u.iter()) {
@@ -1188,4 +1191,25 @@ unsafe fn scale_gfni(row: &mut [u16], c: u16) -> usize {
         }
     }
     chunks * 16
+}
+
+#[cfg(test)]
+mod pf10_tests {
+    /// Gemini 4 sweep PF-10: the portable butterfly clamps to the SHORTER
+    /// side, as the dispatching `butterfly` does, rather than slicing `v`
+    /// at `u`'s length.
+    #[test]
+    fn the_two_pass_butterfly_takes_a_shorter_v() {
+        let mut u = vec![3u16; 64];
+        let mut v = vec![5u16; 32];
+        let mut u2 = u[..32].to_vec();
+        let mut v2 = v.clone();
+        assert_eq!(super::butterfly_two_pass(&mut u, &mut v, 7, false), 32);
+        assert_eq!(super::butterfly_two_pass(&mut u2, &mut v2, 7, false), 32);
+        assert_eq!((&u[..32], &v[..]), (&u2[..], &v2[..]));
+        assert!(
+            u[32..].iter().all(|&w| w == 3),
+            "past the clamp is untouched"
+        );
+    }
 }

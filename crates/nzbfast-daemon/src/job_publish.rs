@@ -336,6 +336,16 @@ impl Published {
         &self.dir
     }
 
+    /// The directory the replacement downloaded into, which is where a
+    /// successful [`Self::roll_back`] puts it again. A caller that rolls
+    /// back must read this BEFORE the call, since `roll_back` consumes
+    /// the hand-over - and must never take `dir()` for it, which after a
+    /// rollback is the previous result's folder again (18 Nov 2026
+    /// sweep F01).
+    pub(crate) fn from(&self) -> &std::path::Path {
+        &self.from
+    }
+
     /// The replacement is good: drop the previous result and answer the
     /// directory the job lives in.
     pub(crate) fn commit(self) -> PathBuf {

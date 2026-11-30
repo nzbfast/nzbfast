@@ -739,13 +739,15 @@ verificada em segundo plano e o download real começa quando você o abre pela p
 </ul>
 <div class="note"><b>Nota sobre reprodutores</b>VLC, IINA, mpv e Infuse abrem todos as
 URLs <code>/stream</code>. Para conferir de outra máquina, use o endereço LAN da sua máquina no
-lugar de <code>localhost</code>.</div>
+lugar de <code>localhost</code>.
+Com um login do painel definido, um endereço simples digitado à mão não abre: dê ao reprodutor a playlist ou o arquivo de ponteiro que o app entrega, que leva o token do trabalho.</div>
 <div class="note"><b>Nota sobre autenticação</b>Com uma chave de API definida, abrir uma entrada de biblioteca
 estacionada por <code>/stream/&lt;id&gt;</code> exige um token por trabalho
 (<code>?t=…</code>) - os reprodutores não conseguem enviar chaves de API, então a entrega <code>/m3u</code>
 e o ponteiro <code>.strm</code> o incorporam para você; gerá-lo (<code>/m3u</code>)
 exige a chave. O serviço puro de bytes de um download já ativo permanece aberto, e
-instalações sem chave se comportam como antes.</div>
+instalações sem chave se comportam como antes.
+Com um login do painel definido não fica aberto: cada pedido a <code>/stream</code> exige a chave, o token do trabalho ou um navegador com sessão iniciada. As entregas acima já levam o token, incluindo a playlist do que está sendo baixado agora, então os reprodutores continuam funcionando.</div>
 
 <p><b>Verificar uma pasta muito tempo depois.</b> Cada download comprova uma soma
 de verificação para cada ficheiro que traz, e os ficheiros <code>.par2</code> que
@@ -776,7 +778,7 @@ do pool qualquer servidor. Cada servidor tem:</p>
 <div class="tblwrap"><table>
 <tr><th>Campo</th><th>Notas</th></tr>
 <tr><td>Host / porta</td><td>Use a porta SSL <b>563</b>. O TLS não custa nada mensurável - o nzbfast sempre criptografa.</td></tr>
-<tr><td>Usuário / senha</td><td>Armazenados localmente em <code>config.local.json</code>, nunca exibidos de volta ao navegador. Deixar a senha em branco ao editar mantém a armazenada. As senhas ficam <a href="#passwords">ofuscadas em disco, não criptografadas</a>.</td></tr>
+<tr><td>Usuário / senha</td><td>Armazenados localmente em <code>config.local.json</code>, nunca exibidos de volta ao navegador. Deixar a senha em branco ao editar mantém a armazenada, exceto se mudar o host ou a porta: aí ela não é mantida, e você a digita novamente. As senhas ficam <a href="#passwords">ofuscadas em disco, não criptografadas</a>.</td></tr>
 <tr><td>Conexões</td><td>Conexões simultâneas por servidor. Use o <b>Ajuste de conexões</b> (<a href="#performance">§14</a>) para achar o ponto ideal de cada provedor em vez de chutar alto.</td></tr>
 <tr><td>Nível (camada)</td><td>0 = primário; níveis mais altos são servidores de preenchimento, consultados apenas para os artigos que todo nível inferior não tinha. Coloque contas ilimitadas em 0 e contas de bloco em 1+.</td></tr>
 <tr><td>Tamanho do bloco (GB)</td><td>Para contas de bloco (pago por GB): o nzbfast registra o uso acumulado contra isto e para de usar o servidor quando ele se esgota (aviso aos 85%).</td></tr>
@@ -1022,7 +1024,7 @@ está no <a href="#pullsearch">§5</a>.</p>
 <tr><th>Campo</th><th>O que faz</th></tr>
 <tr><td>Nome</td><td>Um rótulo à sua escolha, e a identidade sob a qual os contadores e os limites do dia são guardados. Renomear uma linha começa uma entrada nova, por isso volte a introduzir a chave.</td></tr>
 <tr><td>Endereço de API</td><td>O endereço de API do site. O endereço web normal chega; uma entrada Prowlarr ou NZBHydra2 parece-se com <code>http://host:9696/1/api</code>.</td></tr>
-<tr><td>Chave da API</td><td>Da sua página de conta nesse site. Fica nesta máquina, é enviada só para o site a que pertence, nunca é mostrada outra vez e nunca é escrita no registo. Em branco mantém a guardada.</td></tr>
+<tr><td>Chave da API</td><td>Da sua página de conta nesse site. Fica nesta máquina, é enviada só para o site a que pertence, nunca é mostrada outra vez e nunca é escrita no registo. Em branco mantém a guardada enquanto o endereço ficar no mesmo site; mude-o para outro site e digite a chave novamente.</td></tr>
 <tr><td>Pesquisas por dia</td><td>Quantas pesquisas esta conta pode gastar por dia. 0 = sem limite, e é o valor por omissão.</td></tr>
 <tr><td>Transferências por dia</td><td>Quantas recolhas pode gastar por dia. 0 = sem limite. Ambos os contadores recomeçam à meia-noite UTC.</td></tr>
 <tr><td>ligado, Testar</td><td><b>ligado</b> é o que torna uma linha pesquisável; desmarque para guardar uma conta sem a usar. <b>Testar</b> pergunta ao site o que ele suporta e mostra a resposta, ou o erro, ali mesmo.</td></tr>

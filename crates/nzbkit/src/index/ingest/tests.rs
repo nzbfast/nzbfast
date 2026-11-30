@@ -292,6 +292,139 @@ fn a_ragged_overlap_is_not_a_stacked_session() {
     );
 }
 
+/// THE STORED RESULT MUST NOT DEPEND ON WHERE THE BATCH BOUNDARIES
+/// FELL (bug sweep 30 Nov 2026, lead 8). A window carrying two tracks of
+/// a four-track session cannot prove the session and stores each as
+/// (part n, total 4); a later window carrying all four can, and re-reads
+/// the same articles as (1, 1). The total arm of `contradicts` used to
+/// call that disagreement proof of a second posting and mint generation
+/// rows holding the very articles the first rows already had, so the two
+/// re-read tracks ended in TWO releases each, one stale and incomplete.
+///
+/// All three orders are measured against the single batch: the
+/// under-reporting window first, the proving window first, and one
+/// batch carrying everything.
+#[test]
+fn the_session_reading_is_independent_of_batch_boundaries() {
+    let all: Vec<OverEntry> = (1..=4)
+        .map(|n| {
+            entry(
+                &format!(r#"[{n}/4] "track{n:02}.mp3" yEnc"#),
+                "p@x",
+                &format!("t{n}"),
+                1000,
+            )
+        })
+        .collect();
+    let two: Vec<OverEntry> = all[..2].to_vec();
+
+    // (stem, poster, filename, total_parts, nsegs, segments) per file
+    // row, and the release-level verdicts search reports.
+    type Snapshot = (
+        Vec<(String, String, String, i64, i64, String)>,
+        Vec<(String, bool)>,
+    );
+    let run = |tag: &str, batches: &[&[OverEntry]]| -> Snapshot {
+        let dir =
+            std::env::temp_dir().join(format!("nzbfast-sessbatch-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ix = Index::open(&dir.join("index.db")).unwrap();
+        for b in batches {
+            ix.ingest("alt.test", b, 1000).unwrap();
+        }
+        let mut rows: Vec<(String, String, String, i64, i64, String)> = ix
+            .db
+            .prepare(
+                "SELECT r.stem, r.poster, f.filename, f.total_parts, f.nsegs, f.segments
+                   FROM files f JOIN releases r ON r.id = f.release_id",
+            )
+            .unwrap()
+            .query_map([], |r| {
+                let segs = r.get::<_, SegList>(5)?.0;
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    format!("{segs:?}"),
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        rows.sort();
+        let mut rels: Vec<(String, bool)> = ix
+            .search("", 50)
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.stem, r.complete))
+            .collect();
+        rels.sort();
+        teardown(&dir, ix);
+        (rows, rels)
+    };
+
+    let one = run("one", &[&all]);
+    assert_eq!(one.0.len(), 4, "one batch: {:?}", one.0);
+    assert!(
+        one.0.iter().all(|r| r.3 == 1 && r.4 == 1),
+        "one batch did not demote the session: {:?}",
+        one.0
+    );
+    assert!(
+        one.1.iter().all(|r| r.1),
+        "one batch left a track incomplete: {:?}",
+        one.1
+    );
+
+    let narrow_first = run("narrow", &[&two, &all]);
+    assert_eq!(narrow_first, one, "two tracks first, then all four");
+    let proof_first = run("proof", &[&all, &two]);
+    assert_eq!(proof_first, one, "all four first, then two tracks again");
+}
+
+/// ...and the exemption is exactly one article read twice. A different
+/// message-id under the disagreeing total is still a second posting, a
+/// row already holding two segments has proven the part-counter reading,
+/// and two totals neither of which is 1 are not the session ambiguity.
+#[test]
+fn a_session_reread_needs_the_same_lone_article() {
+    let row = |total: u32, segs: &[(u32, &str)]| ExistingFile {
+        segs: segs
+            .iter()
+            .map(|(n, id)| (*n, id.to_string(), 1000))
+            .collect(),
+        total,
+        bytes: 1000,
+        nsegs: segs.len() as i64,
+    };
+    let one = |n: u32, id: &str| BTreeMap::from([(n, (id.to_string(), 1000u64))]);
+    assert!(is_session_reread(&row(4, &[(2, "<a>")]), 1, &one(1, "<a>")));
+    assert!(is_session_reread(&row(1, &[(1, "<a>")]), 4, &one(2, "a")));
+    assert!(!is_session_reread(
+        &row(4, &[(2, "<a>")]),
+        1,
+        &one(1, "<b>")
+    ));
+    assert!(!is_session_reread(
+        &row(4, &[(1, "<a>"), (2, "<b>")]),
+        1,
+        &one(1, "<a>")
+    ));
+    assert!(!is_session_reread(
+        &row(4, &[(2, "<a>")]),
+        5,
+        &one(2, "<a>")
+    ));
+    assert!(!is_session_reread(
+        &row(1, &[(1, "<a>")]),
+        1,
+        &one(1, "<a>")
+    ));
+}
+
 /// THE FLOOR IS EXACTLY THREE, and a session position is unique.
 /// Three tracks at three positions demote; the same three with two
 /// of them claiming position 1 are not a session and do not.

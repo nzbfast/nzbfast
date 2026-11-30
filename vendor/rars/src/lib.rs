@@ -42,6 +42,32 @@ pub use x86_filter_scan::harness as x86_filter_scan_harness;
 pub use detect::{detect_archive_family, find_archive_start, ArchiveSignature, SFX_SCAN_LIMIT};
 pub use error::{Error, Result};
 pub use features::FeatureSet;
+
+/// Most header blocks one volume's walk may retain (nzbfast-local, sweep
+/// 18 Nov 2026 B159). Every retained block costs the size of the largest
+/// `Block` variant - hundreds of bytes - however few bytes it took on
+/// disk, so a minimal 7-byte RAR 5 block repeated over a 64 MiB file
+/// expanded to gigabytes of heap with no budget in sight. A million
+/// members is far past any real archive and still bounds the table.
+pub(crate) const MAX_VOLUME_BLOCKS: usize = 1 << 20;
+
+/// Most blocks of a type the reader does not know that one volume may
+/// carry. Nothing reads them back, real archives carry a handful, and
+/// they are the cheapest way to buy the amplification above.
+pub(crate) const MAX_UNKNOWN_BLOCKS: usize = 1 << 12;
+
+/// The admission check both families' header walks make before each
+/// block: refuse, never truncate, so a hostile table is an error rather
+/// than a silently shorter listing.
+pub(crate) fn admit_block(retained: usize, unknown: usize) -> Result<()> {
+    if retained >= MAX_VOLUME_BLOCKS {
+        return Err(Error::InvalidHeader("too many RAR headers in one volume"));
+    }
+    if unknown > MAX_UNKNOWN_BLOCKS {
+        return Err(Error::InvalidHeader("too many unknown RAR header blocks"));
+    }
+    Ok(())
+}
 pub use source::{BlockingRangeSource, GrowableBuffer};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -1059,7 +1085,7 @@ impl ArchiveReader {
             }
             _ => {
                 std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0))?;
-                let mut scan = vec![0; len.min(SFX_SCAN_LIMIT as u64) as usize];
+                let mut scan = vec![0; len.min(detect::SFX_SCAN_READ_LEN as u64) as usize];
                 file.read_exact(&mut scan)?;
                 find_archive_start(&scan, SFX_SCAN_LIMIT).ok_or(Error::UnsupportedSignature)?
             }
@@ -6550,6 +6576,24 @@ mod tests {
             "file-backed and memory-backed streaming repairs disagree"
         );
         from_path
+    }
+
+    #[test]
+    fn a_file_whose_signature_starts_at_the_sfx_scan_limit_is_found() {
+        // VC-08: `find_archive_start` accepts a signature STARTING at
+        // `SFX_SCAN_LIMIT`, but the file-backed scan read only that many
+        // bytes, so the signature was cut off and the archive refused.
+        let archive = std::fs::read(rar15_40_fixture("rar250_protect_head_rr5.rar")).unwrap();
+        let mut bytes = vec![0u8; SFX_SCAN_LIMIT];
+        bytes.extend_from_slice(&archive);
+        let path = std::env::temp_dir().join(format!(
+            "rars-sfx-scan-edge-{}.rar",
+            std::process::id()
+        ));
+        std::fs::write(&path, &bytes).unwrap();
+        let read = ArchiveReader::read_path(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(read.is_ok(), "{:?}", read.err());
     }
 
     #[test]

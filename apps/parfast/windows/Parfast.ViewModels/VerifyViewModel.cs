@@ -23,6 +23,20 @@ public sealed class FileRow : Observable
 
     public string Name => _file.Name;
 
+    /// <summary>
+    /// The row's identity: the member's slot when the core sent one, else its
+    /// name. Two members of one set may share a FileDesc name, so the name alone
+    /// is not a key (Gemini 4 sweep PF-14; API.md "A file row's identity is its
+    /// slot").
+    /// </summary>
+    public string Key => KeyOf(_file);
+
+    /// <summary>The survey row this item currently shows.</summary>
+    public SurveyFile Source => _file;
+
+    public static string KeyOf(SurveyFile file) =>
+        file.Slot is int slot ? "#" + slot.ToString(System.Globalization.CultureInfo.InvariantCulture) : file.Name;
+
     public long Size => _file.Size;
 
     public string SizeText => Fmt.Bytes(_file.Size);
@@ -191,7 +205,14 @@ public sealed class VerifyViewModel : Observable
 
     public Verdict Verdict => Survey?.Verdict ?? Verdict.Unknown;
 
-    public bool IsBusy => _job?.IsActive == true;
+    // Any UNFINISHED job, Queued included: a queued verify hid Cancel and left
+    // Verify again enabled, so duplicates stacked up behind a paused queue
+    // (N-APP-15, F37).
+    public bool IsBusy => _job is { IsFinished: false };
+
+    /// <summary>Whether the pill's ring spins: only while the job is actually
+    /// running, not while it is queued or paused (F37).</summary>
+    public bool IsWorking => _job?.State == JobState.Running;
 
     public bool IsRepairJob => _job?.Kind == JobKind.Repair;
 
@@ -241,7 +262,12 @@ public sealed class VerifyViewModel : Observable
         && (Verdict is Verdict.Verifying or Verdict.Unknown
             || (Verdict is Verdict.Failed && job.Kind != JobKind.Repair));
 
-    public string StatusText => EndedUnsettled ? UnsettledText : Verdict switch
+    // An UNFINISHED job is described by its state, as macOS does (VerifyModel
+    // pillText): queued and paused say so, and a running repair says Repairing
+    // rather than the verify's stale "Repairable" verdict, or nothing while its
+    // own survey is still empty (F37).
+    public string StatusText => _job is { IsFinished: false } live ? LiveText(live)
+        : EndedUnsettled ? UnsettledText : Verdict switch
     {
         Verdict.Verifying => Strings.Fill(Strings.VerifyPillVerifying, "percent", Fmt.Percent(Progress)),
         Verdict.Complete => Strings.VerifyPillComplete,
@@ -263,6 +289,14 @@ public sealed class VerifyViewModel : Observable
         _ => string.Empty,
     };
 
+    private string LiveText(JobSnapshot job) => job.State switch
+    {
+        JobState.Queued => Strings.VerifyPillQueued,
+        JobState.Paused => Strings.VerifyPillPaused,
+        _ => Strings.Fill(job.Kind == JobKind.Repair ? Strings.VerifyPillRepairing : Strings.VerifyPillVerifying,
+            "percent", Fmt.Percent(Progress)),
+    };
+
     private static string UnrepairableLeadIn
     {
         get
@@ -282,7 +316,9 @@ public sealed class VerifyViewModel : Observable
         _ => Strings.VerifyPillCancelled,
     };
 
-    public PillTone StatusTone => EndedUnsettled
+    public PillTone StatusTone => _job is { IsFinished: false } live
+        ? (live.State == JobState.Running ? PillTone.Busy : PillTone.Neutral)
+        : EndedUnsettled
         ? (_job!.State == JobState.Failed ? PillTone.Bad : PillTone.Neutral)
         : Verdict switch
     {
@@ -310,20 +346,65 @@ public sealed class VerifyViewModel : Observable
         : MockPlanner.CommandLine(Par2Path, Options.ToOptions(), IsRepairJob, Options.Purge);
 
     /// <summary>Opens a set and starts a verify, which is what a drop or a double click does.</summary>
+    /// <param name="autoRepair">
+    /// Settings' "verify, then repair", read by the caller at the moment of the
+    /// open. It arms THIS open's verify and nothing else: at most once per open,
+    /// the macOS rule (VerifyModel.autoRepairPending).
+    /// </param>
+    /// <remarks>
+    /// It was a property of the pane, written here and at startup and read by
+    /// every Start(repair: false), until the 18 Nov 2026 Mythos sweep (M16). So
+    /// Verify again and Scan another folder each armed an automatic repair too,
+    /// with purge as it stood, and since Settings.Changed never touched the
+    /// property, turning the setting off did not disarm a set already open.
+    /// </remarks>
     public void Open(string par2Path, bool autoRepair)
     {
         Par2Path = par2Path;
-        AutoRepairWhenRepairable = autoRepair;
         _job = null;
         Files.Clear();
+        // Scan-another-folder belongs to the set it was added for: kept, every
+        // later set's verify and repair scanned the old folders, and the page
+        // has no way to remove one (N-APP-16, F38).
+        ExtraDirs.Clear();
         _strips = [];
         Map.Update(null, 0);
         RaiseEverything();
-        Start(repair: false);
+        Start(repair: false, autoRepair);
     }
 
-    /// <summary>Settings: verify only, or verify then repair if repairable.</summary>
-    public bool AutoRepairWhenRepairable { get; set; }
+    /// <summary>
+    /// Follow a CHANGED default into this form, and only a changed one. The shell
+    /// copies the defaults in once at startup and reuses this form for every set,
+    /// so without this a default turned off in Settings was still submitted on the
+    /// next repair (18 Nov 2026 sweep, 02). A default that did not move leaves the
+    /// form's own value alone, so a choice made in the Options popover survives an
+    /// unrelated setting. The same rule as macOS VerifyModel.applyChangedDefaults.
+    /// </summary>
+    public void ApplyChangedDefaults(ParfastSettings before, ParfastSettings after)
+    {
+        if (before.General.PurgeAfterRepair != after.General.PurgeAfterRepair)
+        {
+            Options.Purge = after.General.PurgeAfterRepair;
+        }
+
+        if (before.General.KeepDamagedCopies != after.General.KeepDamagedCopies)
+        {
+            Options.KeepDamaged = after.General.KeepDamagedCopies;
+        }
+
+        if (before.Performance.FastSolver != after.Performance.FastSolver)
+        {
+            Options.FastSolver = after.Performance.FastSolver;
+        }
+
+        if (before.Performance.Threads != after.Performance.Threads)
+        {
+            Options.Threads = after.Performance.Threads;
+        }
+
+        RaiseEverything();
+    }
 
     /// <summary>
     /// The verify job whose repairable verdict should start a repair, or -1.
@@ -338,6 +419,29 @@ public sealed class VerifyViewModel : Observable
     /// once however many states the screen missed.
     /// </remarks>
     private long _autoRepairJob = -1;
+
+    /// <summary>
+    /// "Scan another folder": add <paramref name="dir"/> to the set's search and
+    /// verify again, or do NEITHER when a verify cannot start now. False when
+    /// refused.
+    /// </summary>
+    /// <remarks>
+    /// The page added the folder and then executed Verify again, which does
+    /// nothing while the set's job runs: the click looked like it did nothing,
+    /// and the folder stuck to every later verify of the set unasked (18 Nov 2026
+    /// Mythos sweep, M61).
+    /// </remarks>
+    public bool ScanAnotherFolder(string dir)
+    {
+        if (!VerifyAgainCommand.CanExecute(null))
+        {
+            return false;
+        }
+
+        AddExtraDir(dir);
+        Start(repair: false);
+        return true;
+    }
 
     public void AddExtraDir(string dir)
     {
@@ -384,7 +488,7 @@ public sealed class VerifyViewModel : Observable
         Raise(nameof(Map));
     }
 
-    private void Start(bool repair)
+    private void Start(bool repair, bool autoRepair = false)
     {
         if (Par2Path is null)
         {
@@ -401,7 +505,7 @@ public sealed class VerifyViewModel : Observable
         JobId = _core.Submit(repair
             ? JobSpec.ForRepair(RepairSpec.From(verify, Options.Purge, Options.KeepDamaged))
             : JobSpec.ForVerify(verify));
-        _autoRepairJob = !repair && AutoRepairWhenRepairable && JobId >= 0 ? JobId : -1;
+        _autoRepairJob = !repair && autoRepair && JobId >= 0 ? JobId : -1;
         RaiseEverything();
     }
 
@@ -442,29 +546,28 @@ public sealed class VerifyViewModel : Observable
         // onto some other file's blocks and draw a confident picture of the wrong
         // file, which is the one failure this control must not have.
         _strips = FileStripModel.Build(Map.States, all, _strips);
+        // Keyed by ROW KEY (the slot), never by name: two members may share a
+        // name, and keyed by name the second strip replaced the first and the
+        // table's Sync matched both rows to one item (PF-14).
         var strips = new Dictionary<string, FileStripModel?>(StringComparer.Ordinal);
         for (var i = 0; i < all.Count; i++)
         {
-            strips[all[i].Name] = _strips[i];
+            strips[FileRow.KeyOf(all[i])] = _strips[i];
         }
 
         var incoming = all
             .Where(f => !ShowProblemsOnly || f.NeedsAttention)
             .ToList();
         Files.Sync(
-            incoming.Select(f => new FileRow(f, StripFor(strips, f.Name))).ToList(),
-            row => row.Name,
-            (existing, fresh) => existing.Apply(
-                FindFile(incoming, fresh.Name), StripFor(strips, fresh.Name)));
+            incoming.Select(f => new FileRow(f, StripFor(strips, FileRow.KeyOf(f)))).ToList(),
+            row => row.Key,
+            (existing, fresh) => existing.Apply(fresh.Source, fresh.Strip));
         Raise(nameof(ProblemCount));
     }
 
     private static FileStripModel? StripFor(
-        IReadOnlyDictionary<string, FileStripModel?> strips, string name) =>
-        strips.TryGetValue(name, out var strip) ? strip : null;
-
-    private static SurveyFile FindFile(IReadOnlyList<SurveyFile> files, string name) =>
-        files.FirstOrDefault(f => f.Name == name) ?? new SurveyFile { Name = name };
+        IReadOnlyDictionary<string, FileStripModel?> strips, string key) =>
+        strips.TryGetValue(key, out var strip) ? strip : null;
 
     public int ProblemCount => Survey?.Files.Count(f => f.NeedsAttention) ?? 0;
 
@@ -472,7 +575,7 @@ public sealed class VerifyViewModel : Observable
     {
         RaiseAll(nameof(HasSet), nameof(SetName), nameof(Folder), nameof(FileCountText), nameof(BlockSizeText),
             nameof(SourceBlocksText), nameof(RecoveryBlocksText), nameof(Verdict), nameof(StatusText),
-            nameof(StatusTone), nameof(IsBusy), nameof(IsRepairJob), nameof(Progress), nameof(CanRepair),
+            nameof(StatusTone), nameof(IsBusy), nameof(IsWorking), nameof(IsRepairJob), nameof(Progress), nameof(CanRepair),
             nameof(SummaryText), nameof(Log), nameof(CommandText), nameof(Survey), nameof(Map),
             nameof(Purged), nameof(JobId), nameof(ProblemCount));
         VerifyAgainCommand.Refresh();
