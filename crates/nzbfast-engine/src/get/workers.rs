@@ -200,10 +200,19 @@ pub(super) fn flush_pending_r(
         ..
     } = &mut *st;
     // The materialized-volume oracle, captured ONCE for this pass under
-    // ONE routing-lock acquisition (lazy: a pass that never reaches the
-    // widening arm does not take the lock at all), and the `E`/`K`/`T`
-    // facts drained and written ONCE per pass ahead of the first `D`
-    // record.
+    // ONE routing-lock acquisition. It used to be asked per parked
+    // article, and each ask took that lock - so a sweep over `parked`
+    // (about one entry per member on a many-member stored set) took it a
+    // couple of thousand times in a burst, while holding the `pending_r`
+    // mutex every decode thread queues on at the top of this function.
+    // Round 26 of research/RAR-PERF-AUDIT-2026-09-02.md read that pair as
+    // the two largest waits in the whole profile. Lazy: a pass that never
+    // reaches the widening arm does not take the lock at all.
+    //
+    // The `E`/`K`/`T` facts every `D` record leans on, drained and
+    // written ONCE per pass and before the first `D` of it, so a record
+    // is never orphaned ahead of the facts that restore it. Lazy: a
+    // pass that completes no crypto article touches the sink at all.
     let mut pass = FlushPass {
         late,
         parked_count,
@@ -220,6 +229,9 @@ pub(super) fn flush_pending_r(
             !slot_parked.is_empty()
         });
     } else {
+        // Off-sweep: only slots that just gained placements can have
+        // changed, and re-reading the rest is the O(parked)-per-article
+        // walk this gate exists to remove.
         for sidx in fresh.drain() {
             let remove = if let Some(slot_parked) = parked.get_mut(&sidx) {
                 pass.flush_slot(sidx, slot_parked);
@@ -330,12 +342,36 @@ impl FlushPass<'_> {
                 };
                 // TODO 252 (23 Aug 2026): the placement trail is not the only
                 // way an article's bytes reach a MATERIALIZED volume, so where
-                // it comes up short, ask the volume file itself.
+                // it comes up short, ask the volume file itself. The demote
+                // reconstruction reports every write it makes (`refeed_active`),
+                // but the post-write re-route in `Extractor::write` and the
+                // forward-delivery re-check both land their bytes with the flag
+                // down and surface nothing - and the read-back skips any range
+                // whose pwrite has not landed yet, which is the window those two
+                // exist to close. The article then stayed parked for the life of
+                // the job and refetched on the next run, ~8% of runs of the e2e
+                // resume rig standalone here and ~40% under a loaded suite.
+                // `materialized_span_on_disk` makes the same claim the slot's
+                // `M` line makes, off the writer's own coverage map rather than
+                // off an inference: an unwritten byte anywhere in the span
+                // answers `None` and the article stays parked, which is the safe
+                // direction.
                 let mut on_disk = None;
                 if gap || empty || covered_to < end {
-                    // A crypto span does NOT inherit the widening above it
-                    // (TODO 27.2, 24 Aug 2026): it completes ONLY off its own
-                    // placement trail.
+                    // A crypto span does NOT inherit the widening above it, and
+                    // that is a decision rather than an omission (TODO 27.2, 24
+                    // Aug 2026). `materialized_span_on_disk` vouches for the
+                    // slot's VOLUME file holding these bytes verbatim at their
+                    // final offsets, and its answer composes ONE identity
+                    // fragment naming that volume - which is an `R` claim in
+                    // everything but the letter. Inheriting it would let a span
+                    // whose bytes reached a plaintext-once file complete off a
+                    // volume it may only partly have reached, mixing a copy
+                    // restore with a re-encryption restore over the same range.
+                    // A crypto span therefore completes ONLY off its own
+                    // placement trail, and where the trail comes up short the
+                    // article stays parked and refetches - the safe direction,
+                    // and no worse than what it did before it journaled at all.
                     if crypto {
                         return true; // stays parked
                     }
@@ -349,8 +385,10 @@ impl FlushPass<'_> {
                     frags = vec![(nzbkit::extract::Frag::identity(&name, p.off, p.len), false)];
                     on_disk = Some((name, size));
                 }
-                // Every byte of the span is durably on disk - journal it
-                // exactly like a directly-Placed article.
+                // Every byte of the span is durably on disk (the re-feed writes
+                // ran under the extractor's routing lock, before the placements
+                // were surfaced) - journal it exactly like a directly-Placed
+                // article.
                 if p.par2_main {
                     self.journal.record(&p.id);
                 } else if crypto {
@@ -368,6 +406,16 @@ impl FlushPass<'_> {
                         frags.into_iter().map(|(f, _)| f).collect();
                     let widened = on_disk.is_some();
                     let slot_file = on_disk.or_else(|| self.extractor.slot_file_info(p.sidx));
+                    // A parked article completing AFTER its slot demoted may mix
+                    // identity fragments (the reconstruction's own writes) with
+                    // fragments naming inner files the fallback just deleted -
+                    // and its record lands after the slot's `M` line, past the
+                    // positional rewrite. Same fact, applied at record time: the
+                    // materialized volume holds every one of these bytes at its
+                    // final offset.
+                    // The widened arm above already composed its one fragment
+                    // that way, from the same locked read that established the
+                    // coverage.
                     if !widened
                         && self.extractor.slot_materialized(p.sidx)
                         && let Some((name, _)) = slot_file.as_ref()
@@ -376,9 +424,8 @@ impl FlushPass<'_> {
                             f.rebase_identity(name);
                         }
                     }
-                    self.journal.record_placed(
-                        p.sidx, &p.id, slot_file, &p.name, p.size, &frags, p.crc,
-                    );
+                    self.journal
+                        .record_placed(p.sidx, &p.id, slot_file, &p.name, p.size, &frags, p.crc);
                 }
                 self.slot_done.push((p.off, end));
                 false

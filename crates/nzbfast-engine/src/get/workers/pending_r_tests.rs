@@ -396,7 +396,7 @@ fn bench_flush_pending_r_many_small_stored_members() {
     let mut samples_us = Vec::with_capacity(REPS);
     for rep in 0..REPS {
         let dir = std::env::temp_dir().join(format!(
-            "nzbfast-bench-pending-r-{}-{rep}",
+            "pending-r-flush-bench-{}-{rep}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -449,10 +449,7 @@ fn bench_flush_pending_r_many_small_stored_members() {
                 flush_pending_r(&pending_r, &ex, &journal, false);
             }
         }
-        assert_eq!(
-            pending_r.lock_ok().parked_len(),
-            NUM_SLOTS * ARTS_PER_SLOT
-        );
+        assert_eq!(pending_r.lock_ok().parked_len(), NUM_SLOTS * ARTS_PER_SLOT);
 
         // Phase 2: second half of each article arrives in batches of 10 (1 slot per batch),
         // completing 10 articles per flush call and pruning done ranges.
