@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Privacy - nzbfast</title>
+<meta name="description" content="What nzbfast sends off your computer, where it goes, and how to turn each part off. No telemetry, no analytics, no accounts.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⚡</text></svg>">
+<link rel="stylesheet" href="assets/site.css">
+<style>
+  .tbl{overflow-x:auto;margin:14px 0;border:1px solid var(--line);border-radius:12px}
+  .tbl table{min-width:560px}
+  .lead-guide{color:var(--dim);font-size:16px;max-width:760px;margin:0 0 8px}
+  section p, section li{max-width:760px}
+</style>
+</head>
+<body>
+
+<header><div class="wrap">
+  <a class="logo" href="index.html"><span class="bolt">⚡</span> nzbfast</a>
+  <nav>
+    <a href="index.html" class="home">Home</a>
+    <a href="features.html">Features</a>
+    <a href="indexer.html">Indexer</a>
+    <a href="benchmarks.html">Benchmarks</a>
+    <a href="explained.html">Explained</a>
+    <a href="MANUAL.html">Docs</a>
+    <a href="https://github.com/nzbfast/nzbfast" title="Source repository">GitHub</a>
+    <a class="cta" href="download.html">Download</a>
+  </nav>
+</div></header>
+
+<div class="hero wrap" style="padding-bottom:6px">
+  <h1>Privacy</h1>
+  <p class="lead-guide">nzbfast runs on your own computer or NAS. We do not run a server it reports to, it has no accounts, and it contains no telemetry, analytics or crash reporting of any kind. This page lists everything it can send over the network, where it goes, and the setting that turns it off. It applies to the nzbfast app and its Windows, macOS and Android wrappers, and to parfast.</p>
+</div>
+
+<section>
+  <div class="wrap">
+    <h2>What we collect</h2>
+    <p>Nothing. The nzbfast project receives no data from your installation: no usage statistics, no identifiers, no crash reports and no copy of your settings or history. The only request that reaches a server associated with the project is the update check below, and it goes to GitHub, which hosts our releases. We never see who makes it.</p>
+    <p>Every network request does reveal your IP address to whoever receives it, as with any program that goes online. nzbfast does not add a version number or any identifier of its own to its requests.</p>
+
+    <h2>On by default</h2>
+    <p>A fresh install makes these requests without being set up. Each can be switched off in Settings.</p>
+    <div class="tbl"><table>
+      <thead><tr><th>What</th><th>Sent to</th><th>What is sent</th><th>Turn it off</th></tr></thead>
+      <tbody>
+        <tr><td>Update check</td><td>GitHub (github.com/nzbfast/nzbfast)</td><td>A plain request for the latest release file, about every six hours. Nothing about you or your downloads. nzbfast only shows a notice; it never downloads or installs an update by itself.</td><td>Settings, <i>Check for updates</i></td></tr>
+        <tr><td>Release name lookup</td><td>srrdb (api.srrdb.com) and xREL (api.xrel.to)</td><td>When a download finishes: a checksum of a file inside it (srrdb) and the title and year read from its name (xREL), to recover the name it was posted under. xREL may also receive the text of a search you run from the dashboard, to match it to a film.</td><td>Settings, <i>Ask public databases what a finished download is</i></td></tr>
+        <tr><td>Hidden film identification</td><td>A public Wikidata mirror, and TMDB if you have added a TMDB key</td><td>Only for a finished film whose name was stripped: its year range, running time and language. No title, no file name.</td><td>Settings, <i>Work out what a hidden film is</i></td></tr>
+      </tbody>
+    </table></div>
+
+    <h2>Only once you set it up</h2>
+    <p>These go only to services you choose and configure yourself. Nothing is sent to any of them until you add one.</p>
+    <ul>
+      <li><b>Your Usenet providers.</b> Your login and the articles you download, over TLS unless you turn it off for a server.</li>
+      <li><b>Your indexers and RSS feeds.</b> Your searches, your watchlist titles and your API key, to the indexers you add.</li>
+      <li><b>Notifications.</b> The job name and status (more if you edit the message template) to the services you add, such as Telegram, Pushover, Discord, email, a webhook or your media server.</li>
+      <li><b>Sonarr, Radarr and Plex.</b> Only what each integration needs, to the instances and accounts you connect. Plex sign-in uses Plex's own page; nzbfast never sees your Plex password.</li>
+      <li><b>The built-in indexer and its poster wall</b> (off on a new install). It reads Usenet headers through your own providers, and looks up posters, ratings and episode lists for the titles it finds at public film, TV, music and book databases such as TMDB, TVmaze, Wikidata, Wikipedia, MusicBrainz, OpenLibrary and the IMDb ratings dataset. Those lookups send titles and years, not your download history.</li>
+      <li><b>Links you open.</b> Adding an NZB or a poster by URL fetches that URL. Links in the dashboard to other sites open in your browser.</li>
+    </ul>
+
+    <h2>Kept on your device</h2>
+    <p>Your settings, queue, history, search history, logs and the indexer's database stay in nzbfast's data folder on your machine. They are never uploaded. <i>Create report</i> in the dashboard builds a text report for you to read or copy and sends it nowhere; it removes your home folder path and passwords in URLs, but it does include your providers' host names, so look before you share it. On Windows a crash writes a dump file next to the log, which also stays on your machine.</p>
+    <p>Usenet passwords are stored scrambled rather than as plain text, but that is not encryption: anyone who can read your data folder can recover them, and other keys and tokens are stored as plain text. Protect the folder as you would any file holding passwords.</p>
+
+    <h2>Turning everything off at once</h2>
+    <p>Setting the environment variable <code>NZBFAST_NO_ENRICH=1</code> stops every lookup to a third-party database listed above. Switching off <i>Check for updates</i> as well leaves nzbfast talking only to the providers, indexers and services you have configured.</p>
+
+    <h2>Changes and questions</h2>
+    <p>nzbfast is open source, so every request listed here can be checked in the code at <a href="https://github.com/nzbfast/nzbfast">github.com/nzbfast/nzbfast</a>. If this page changes, the change is in that repository's history. Questions go to the <a href="https://github.com/nzbfast/nzbfast/issues">issue tracker</a>.</p>
+    <p style="color:var(--dim)">Last updated 1 December 2026.</p>
+  </div>
+</section>
+
+<footer><div class="wrap">
+  <div class="cols">
+    <div>⚡ <b>nzbfast</b> - the one-pass Usenet downloader.</div>
+    <div>
+      <a href="index.html">Home</a> ·
+      <a href="features.html">Features</a> ·
+      <a href="indexer.html">Indexer</a> ·
+      <a href="benchmarks.html">Benchmarks</a> ·
+      <a href="explained.html">Explained</a> ·
+      <a href="download.html">Download</a> ·
+      <a href="privacy.html">Privacy</a> ·
+      <a href="https://github.com/nzbfast/nzbfast">GitHub</a>
+    </div>
+  </div>
+</div></footer>
+</body>
+</html>
