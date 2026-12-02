@@ -17951,20 +17951,28 @@ function setSearch(q){
 
 // Essential hides the tuning knobs (data-adv rows). Every card that hides
 // something grows a "+N advanced" button, so the way back is exactly where
-// you noticed the gap.
+// you noticed the gap. Insert it in the shared container of those rows and
+// before any trailing footer .savebar: a foot savebar pulls itself flush to
+// the card's bottom with margin-bottom:-16px and z-index:4, so anything
+// appended after it gets tucked halfway underneath the bar.
 function setEssentialMode(on){
   document.body.classList.toggle('setess', !!on);
   localStorage.nzbfastSetEssential = on?'1':'0';
   setCards().forEach(c=>{
     c.classList.remove('shownadv');
-    const old=c.querySelector(':scope > .setmore'); if(old) old.remove();
-    const n=c.querySelectorAll('.row[data-adv]').length;
-    if(!on || !n) return;
+    const old=c.querySelector('.setmore'); if(old) old.remove();
+    const advs=[...c.querySelectorAll('.row[data-adv]')];
+    if(!on || !advs.length) return;
     const b=document.createElement('button');
     b.type='button'; b.className='setmore';
-    b.textContent='+ '+n+' '+t('set.adv.more','advanced');
+    b.textContent='+ '+advs.length+' '+t('set.adv.more','advanced');
     b.onclick=()=>{ c.classList.add('shownadv'); b.remove(); };
-    c.appendChild(b);
+    const p0=advs[0].parentElement;
+    const host=(p0 && advs.every(r=>r.parentElement===p0)) ? p0 : c;
+    const foot=host.lastElementChild && host.lastElementChild.matches('.savebar:not(.top):not(.mid)')
+      ? host.lastElementChild : null;
+    if(foot) host.insertBefore(b, foot);
+    else host.appendChild(b);
   });
 }
 // esc() for attribute contexts (quotes too).
@@ -19002,7 +19010,7 @@ function landOnRow(id){
   if(card){
     if(card.classList.contains('sghide')) setGoGroup(card.dataset.sg, true);
     if(row.matches('[data-adv]') && !card.classList.contains('shownadv')){
-      const more=card.querySelector(':scope > .setmore');
+      const more=card.querySelector('.setmore');
       if(more) more.click();
     }
   }
