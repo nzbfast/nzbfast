@@ -8,7 +8,7 @@
 # arm64 and amd64 builds both still resolve. Dependabot's `docker`
 # ecosystem moves these forward weekly - if you unpin one, drop its
 # ecosystem entry too, or the pin silently rots.
-FROM rust:1-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94 AS build
+FROM rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS build
 WORKDIR /src
 # Issue #38: a wedged daemon in the official image could not be given a
 # usable backtrace - the release profile strips symbols and the strip
