@@ -574,6 +574,7 @@ impl Daemon {
             identity_name: String::new(),
             identity_imdb: String::new(),
             identity_src: String::new(),
+            arr_title: String::new(),
             auto_retry_at: None,
             auto_retry_why: None,
             pp_params: extras.pp_params,

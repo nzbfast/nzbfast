@@ -310,6 +310,9 @@ pub fn job_json(j: &Job) -> Value {
     if !j.unlock_cause.is_empty() {
         v["unlock_cause"] = json!(j.unlock_cause);
     }
+    if !j.arr_title.is_empty() {
+        v["arr_title"] = json!(j.arr_title);
+    }
     v
 }
 
@@ -618,6 +621,7 @@ pub fn job_from_json(v: &Value) -> Option<Job> {
         identity_name: s("identity_name").unwrap_or_default(),
         identity_imdb: s("identity_imdb").unwrap_or_default(),
         identity_src: s("identity_src").unwrap_or_default(),
+        arr_title: s("arr_title").unwrap_or_default(),
         auto_retry_at: v.get("auto_retry_at").and_then(Value::as_u64),
         auto_retry_why: s("auto_retry_why").filter(|w| !w.is_empty()),
         pp_params: v

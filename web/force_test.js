@@ -5,12 +5,9 @@
 // web/dashboard.html rather than keeping a copy that could drift.
 //
 // What it pins: Force priority runs even while the queue is paused, and
-// the page's job is to SAY so (a "forced" badge on the row, the pause
-// pill naming the jobs it did not stop) and to offer the way out. The
-// helpers decide only which rows count as forced and what the pill's
-// tooltip names; both have to survive the shapes a real queue payload
-// has - a row past the paging window, a row with no display name, an
-// empty or absent `pause_exempt`.
+// the page's job is to SAY so (a "forced" badge on the row) and to offer
+// the way out. The helpers decide which rows count as forced and build
+// the badge and the drawer block.
 const fs = require('fs');
 
 const page = fs.readFileSync(__dirname + '/dashboard.html', 'utf8');
@@ -48,12 +45,10 @@ function calledWith(html, fn) {
   return m ? JSON.parse(m[1]) : undefined;
 }
 const isForced = new Function('return (' + lift('isForced') + ')')();
-const exemptNames = new Function('return (' + lift('exemptNames') + ')')();
-const forcePillTitle = new Function('t', 'exemptNames',
-  'return (' + lift('forcePillTitle') + ')')(t, exemptNames);
 const forcedTip = new Function('t', 'return (' + lift('forcedTip') + ')')(t);
-const forceChip = new Function('t', 'esc', 'escA', 'jsArg', 'isForced', 'forcedTip',
-  'return (' + lift('forceChip') + ')')(t, esc, escA, jsArg, isForced, forcedTip);
+const svgIc = n => `<svg data-ic="${n}"></svg>`;
+const forceChip = new Function('t', 'esc', 'escA', 'jsArg', 'isForced', 'forcedTip', 'svgIc',
+  'return (' + lift('forceChip') + ')')(t, esc, escA, jsArg, isForced, forcedTip, svgIc);
 const forceBlock = new Function('t', 'esc', 'escA', 'jsArg', 'isForced', 'forcedTip',
   'return (' + lift('forceBlock') + ')')(t, esc, escA, jsArg, isForced, forcedTip);
 
@@ -76,44 +71,6 @@ ok(!isForced({ priority: 'Low' }), 'Low is not');
 ok(!isForced({}), 'a row with no priority is not');
 ok(!isForced(undefined), 'no row at all is not, and does not throw');
 ok(!isForced(null), 'null is not, and does not throw');
-
-// ---- exemptNames --------------------------------------------------------
-const rows = [
-  { nzo_id: 'a', filename: 'Show.S01E01.1080p.WEB-GRP' },
-  { nzo_id: 'b', name: 'only-a-name' },
-  { nzo_id: 'c', filename: 'Third.One' },
-  { nzo_id: 'x', filename: 'x'.repeat(200) },
-];
-eq(exemptNames(rows, ['a'], 3, 48), { names: ['Show.S01E01.1080p.WEB-GRP'], more: 0 },
-  'one job, named');
-eq(exemptNames(rows, ['b'], 3, 48), { names: ['only-a-name'], more: 0 },
-  'falls back to name when there is no filename');
-eq(exemptNames(rows, ['a', 'b', 'c'], 2, 48), { names: ['Show.S01E01.1080p.WEB-GRP', 'only-a-name'], more: 1 },
-  'past the cap the rest are counted, not dropped');
-eq(exemptNames(rows, ['zzz'], 3, 48), { names: [], more: 1 },
-  'an id whose row is past the paging window still counts');
-eq(exemptNames(rows, ['a', 'zzz'], 3, 48), { names: ['Show.S01E01.1080p.WEB-GRP'], more: 1 },
-  'named and unnamed mixed');
-eq(exemptNames(rows, [], 3, 48), { names: [], more: 0 }, 'empty list');
-eq(exemptNames(rows, undefined, 3, 48), { names: [], more: 0 }, 'absent list does not throw');
-eq(exemptNames(undefined, ['a'], 3, 48), { names: [], more: 1 }, 'absent rows do not throw');
-const clipped = exemptNames(rows, ['x'], 3, 48).names[0];
-ok(clipped.length === 48 && clipped.endsWith('…'), 'a long name is clipped to the limit with an ellipsis');
-
-// ---- the pill's tooltip -------------------------------------------------
-{
-  const title = forcePillTitle({ slots: rows, pause_exempt: ['a'] });
-  ok(title.includes('Show.S01E01.1080p.WEB-GRP'), 'the tooltip names the job: ' + title);
-  ok(/forced/i.test(title) && /paused/i.test(title), 'and says why: ' + title);
-  ok(/stop forcing/i.test(title), 'and how to stop it: ' + title);
-  const many = forcePillTitle({ slots: rows, pause_exempt: ['a', 'b', 'c'] });
-  ok(many.includes('and 1 more'), 'the overflow is counted: ' + many);
-  // Nothing on this page to name: the generic sentence, not "names: ".
-  const bare = forcePillTitle({ slots: [], pause_exempt: ['zzz'] });
-  ok(!/\{names\}/.test(bare) && bare.length > 20, 'no rows, no placeholder left in the text: ' + bare);
-  const none = forcePillTitle(undefined);
-  ok(none.length > 20 && !/undefined/.test(none), 'no payload at all does not throw or leak: ' + none);
-}
 
 // ---- the badge and the drawer block -------------------------------------
 {

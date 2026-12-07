@@ -400,7 +400,7 @@ fn the_dashboard_turns_an_http_error_into_a_visible_one() {
     assert!(src.contains("async function readJson(r){"));
     // Neither helper may parse a response without going through it.
     for helper in [
-        "async function api(mode, extra, authKey, post){",
+        "async function api(mode, extra, authKey, post, signal){",
         "async function apiPost(mode, body, authKey){",
     ] {
         let body = &src[src.find(helper).expect("helper present")..];

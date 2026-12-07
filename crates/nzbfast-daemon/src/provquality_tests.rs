@@ -126,6 +126,41 @@ fn an_idle_provider_that_refused_us_is_still_recorded() {
 }
 
 #[test]
+fn the_report_names_the_newest_day_a_provider_refused_us() {
+    // The count stays in the window for thirty days after the password
+    // is fixed; the date is what tells the reader it is history.
+    let mut s = Stored::default();
+    let refused = || {
+        let mut h = host("dead.example", 0, 0);
+        h.bytes = 0;
+        h.refused = true;
+        h
+    };
+    s.record(
+        &job(vec![refused()], Outcome::Failed, NOW - 5 * 86_400),
+        NOW - 5 * 86_400,
+    );
+    s.record(
+        &job(vec![refused()], Outcome::Failed, NOW - 2 * 86_400),
+        NOW - 2 * 86_400,
+    );
+    s.record(
+        &job(vec![host("dead.example", 40, 0)], Outcome::Completed, NOW),
+        NOW,
+    );
+    let r = report(&s, NOW);
+    assert_eq!(r.providers[0].refused_jobs, 2);
+    assert_eq!(r.providers[0].refused_last, "2026-08-26");
+    assert_eq!(json_of(&r)["providers"][0]["refused_last"], "2026-08-26");
+    let mut clean = Stored::default();
+    clean.record(
+        &job(vec![host("ok.example", 40, 0)], Outcome::Completed, NOW),
+        NOW,
+    );
+    assert_eq!(report(&clean, NOW).providers[0].refused_last, "");
+}
+
+#[test]
 fn the_window_keeps_thirty_days_and_drops_the_oldest() {
     let mut s = Stored::default();
     for i in 0..40i64 {
@@ -283,6 +318,19 @@ fn a_shortfall_on_one_backbone_is_counted_and_one_on_two_is_not() {
         NOW,
     );
     assert_eq!(s.days["2026-08-28"].jobs.short_no_second, 1);
+}
+
+#[test]
+fn an_auth_refused_failure_is_not_a_single_backbone_shortfall() {
+    let mut s = Stored::default();
+    let mut dead = host("news.newshosting.com", 0, 0);
+    dead.bytes = 0;
+    dead.refused = true;
+    s.record(&job(vec![dead], Outcome::Failed, NOW), NOW);
+    let d = &s.days["2026-08-28"];
+    assert_eq!(d.hosts["news.newshosting.com"].refused_jobs, 1);
+    assert_eq!(d.jobs.failed, 1);
+    assert_eq!(d.jobs.short_no_second, 0);
 }
 
 #[test]
