@@ -750,16 +750,13 @@ pub fn history_page(d: &Daemon, q: &HistQuery, summary: bool) -> (Vec<Value>, us
             sab_history_status(&j)
         };
         all += 1;
-        if pub_failed {
-            failed += 1;
-            if !j.password_required {
-                clearable_failed += 1;
-            }
-        } else {
-            done += 1;
-        }
         if j.password_required {
             locked += 1;
+        } else if pub_failed {
+            failed += 1;
+            clearable_failed += 1;
+        } else {
+            done += 1;
         }
         // `clearable` is what "Clear completed" would sweep, so it has to
         // agree with `plan_history_delete`'s own `value=completed` rule -
@@ -771,8 +768,10 @@ pub fn history_page(d: &Daemon, q: &HistQuery, summary: bool) -> (Vec<Value>, us
             continue;
         }
         match q.bucket.as_deref() {
-            Some("done") if j.state != JobState::Completed || pub_failed => continue,
-            Some("failed") if !pub_failed => continue,
+            Some("done") if j.state != JobState::Completed || pub_failed || j.password_required => {
+                continue;
+            }
+            Some("failed") if !pub_failed || j.password_required => continue,
             Some("locked") if !j.password_required => continue,
             _ => {}
         }
@@ -1105,6 +1104,7 @@ fn history_summary(d: &Daemon, j: &Job) -> Value {
         "media": j.media,
         "archive_shape": j.archive_shape,
         "identity_name": j.identity_name,
+        "arr_title": j.arr_title,
         "downloaded_bytes": j.downloaded_bytes,
         "elapsed_secs": (j.elapsed_secs * 10.0).round() / 10.0,
         // TODO 200: the list row showed download time only, so a job
@@ -1438,6 +1438,7 @@ fn history_row(d: &Daemon, j: &Job, held: &[crate::altcand::HeldSpare]) -> Value
             "identity_name": j.identity_name,
             "identity_imdb": j.identity_imdb,
             "identity_src": j.identity_src,
+            "arr_title": j.arr_title,
             "filed_as": filed_as,
             // The Smart Folder rule that chose its category, same
             // reason: "why is this in Films?" is answerable only by

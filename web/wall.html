@@ -69,7 +69,7 @@ a.pill:focus:not(:focus-visible),button:focus:not(:focus-visible){outline:none}
    inside is worse than any of this is worth. */
 input,textarea{user-select:text;-webkit-user-select:text}
 body{margin:0;background:var(--bg);color:var(--fg);
-  font:14px/1.5 -apple-system,BlinkMacSystemFont,system-ui,Segoe UI,sans-serif;
+  font:var(--fs-md)/1.5 -apple-system,BlinkMacSystemFont,system-ui,Segoe UI,sans-serif;
   -webkit-font-smoothing:antialiased}
 /* §5 2c CJK: <html lang> is stamped by the i18n loader - CJK-only rules,
    Latin locales untouched. Same stacks as the dashboard. */
@@ -144,29 +144,31 @@ body{margin:0;background:var(--bg);color:var(--fg);
    destinations sideways when you navigate between them. At 16px here
    against 19px there the pills landed 16px apart; identical type puts
    them at the same x. The bar has the room (59px tall at rest). */
-.bar h1{font-size:19px;margin:0;font-weight:650;white-space:nowrap}
-.bar h1 a{color:var(--fg);text-decoration:none}
+.bar h1{font-size:18px;margin:0;font-weight:650;letter-spacing:-.02em;white-space:nowrap}
+.bar h1 .logo{color:var(--fg);display:inline-flex;align-items:center;gap:5px}
+.bar h1 .ic{color:var(--acc);fill:currentColor;stroke-width:1.4}
+@media(min-width:641px){.bar h1{padding-inline-end:18px;margin-inline-end:6px;border-inline-end:1px solid var(--line)}}
 .tabs{display:flex;gap:2px;background:var(--surface);border:1px solid var(--line);
   border-radius:var(--radius-sm);padding:3px}
-.tabs button{background:transparent;border:none;color:var(--dim);font-size:12.5px;
-  padding:5px 12px;border-radius:7px;cursor:pointer;font-weight:550}
+.tabs button{background:transparent;border:none;color:var(--dim);font-size:var(--fs-sm);
+  padding:5px 12px;border-radius:var(--radius-sm);cursor:pointer;font-weight:550}
 .tabs button.on{background:var(--surface-2);color:var(--fg)}
 #q{flex:1;min-width:120px;max-width:420px;padding:8px 13px;border-radius:var(--radius-sm);
-  border:1px solid var(--line);background:var(--surface);color:var(--fg);font-size:13.5px;outline:none}
+  border:1px solid var(--line);background:var(--surface);color:var(--fg);font-size:var(--fs-md);outline:none}
 #q:focus{border-color:var(--acc)}
 select{background:var(--surface);color:var(--fg);border:1px solid var(--line);
-  border-radius:var(--radius-sm);padding:7px 9px;font-size:12.5px;cursor:pointer}
-.count{color:var(--dim);font-size:12px;white-space:nowrap}
+  border-radius:var(--radius-sm);padding:7px 9px;font-size:var(--fs-sm);cursor:pointer}
+.count{color:var(--dim);font-size:var(--fs-sm);white-space:nowrap}
 .chip{background:var(--surface);border:1px solid var(--line);color:var(--dim);
-  font-size:11.5px;padding:4px 10px;border-radius:999px;cursor:pointer;white-space:nowrap}
+  font-size:var(--fs-sm);padding:4px 10px;border-radius:var(--radius-pill);cursor:pointer;white-space:nowrap}
 .chip:hover{color:var(--fg);border-color:var(--acc)}
-.bar .dash{color:var(--dim);font-size:12.5px;text-decoration:none;white-space:nowrap}
+.bar .dash{color:var(--dim);font-size:var(--fs-sm);text-decoration:none;white-space:nowrap}
 .bar .dash:hover{color:var(--fg)}
 /* Navigation pills, identical to the dashboard's: same four destinations
    in the same order on both pages, with the current one marked. Before
    this, getting back to the dashboard was a differently-worded link in a
    different place depending on which screen you were on. */
-.bar .pill{font-size:12px;border-radius:99px;
+.bar .pill{font-size:var(--fs-sm);border-radius:var(--radius-pill);
   padding:4px 11px;text-decoration:none;white-space:nowrap;
   transition:color .12s,border-color .12s,background .12s}
 .bar .pill:focus-visible{outline:1px solid var(--acc);outline-offset:2px}
@@ -209,12 +211,12 @@ select{background:var(--surface);color:var(--fg);border:1px solid var(--line);
 /* A count of what is switched on in there. Without it, "Matched only"
    (on by default) silently hides cards from behind a closed panel. */
 .vpbtn .vpn{display:inline-grid;place-items:center;min-width:16px;height:16px;padding:0 4px;
-  border-radius:99px;background:var(--acc);color:#fff;font-size:10px;font-weight:700}
+  border-radius:var(--radius-pill);background:var(--acc);color:#fff;font-size:var(--fs-xs);font-weight:700}
 .vpmenu{position:fixed;z-index:30;
   width:min(330px,92vw);background:var(--surface);border:1px solid var(--line);
   border-radius:var(--radius);box-shadow:0 18px 50px rgba(0,0,0,.45);padding:12px 14px 14px}
 .vpmenu[hidden]{display:none}
-.vphead{display:flex;align-items:center;gap:8px;margin-bottom:11px;font-size:13.5px}
+.vphead{display:flex;align-items:center;gap:8px;margin-bottom:11px;font-size:var(--fs-md)}
 .vphead .grow{flex:1}
 .vpbody{display:flex;flex-direction:column;gap:11px;align-items:stretch}
 .vpbody .tabs{width:100%}
@@ -239,7 +241,7 @@ select{background:var(--surface);color:var(--fg);border:1px solid var(--line);
   /* A bottom sheet, so the panel is reachable one-handed and the bar
      stays short. */
   .vpmenu{inset:auto 0 0 0!important;width:auto;max-height:78vh;overflow-y:auto;
-    border-radius:16px 16px 0 0;
+    border-radius:var(--radius) var(--radius) 0 0;
     padding:14px 16px calc(18px + env(safe-area-inset-bottom,0px));
     box-shadow:0 -14px 44px rgba(0,0,0,.5)}
   .vpback.on{background:rgba(0,0,0,.4)}
@@ -257,7 +259,7 @@ select{background:var(--surface);color:var(--fg);border:1px solid var(--line);
 .wall{--tile:152px;display:grid;
   grid-template-columns:repeat(auto-fill,minmax(var(--tile),1fr));
   gap:18px 14px;padding:20px 22px 60px;max-width:1660px;margin:0 auto}
-.card{cursor:pointer;border-radius:10px;outline:none;content-visibility:auto;
+.card{cursor:pointer;border-radius:var(--radius);outline:none;content-visibility:auto;
   contain-intrinsic-size:var(--tile) calc(var(--tile) * 1.78)}
 /* First-paint skeleton tiles: poster-shaped, quietly pulsing. */
 .skel{aspect-ratio:2/3;border-radius:var(--radius-sm);background:var(--surface-2);
@@ -265,7 +267,7 @@ select{background:var(--surface);color:var(--fg);border:1px solid var(--line);
 @keyframes skelpulse{0%,100%{opacity:.55}50%{opacity:1}}
 @media (prefers-reduced-motion:reduce){.skel{animation:none;opacity:.7}}
 /* Zoom slider, next to the view buttons it fine-tunes. */
-.zoom{display:flex;align-items:center;gap:6px;color:var(--dim);font-size:12px}
+.zoom{display:flex;align-items:center;gap:6px;color:var(--dim);font-size:var(--fs-sm)}
 .zoom input{width:88px;accent-color:var(--acc);cursor:pointer;margin:0}
 .zoom input:focus-visible{outline:1px solid var(--acc);outline-offset:3px}
 .poster{position:relative;aspect-ratio:2/3;border-radius:var(--radius-sm);overflow:hidden;
@@ -276,10 +278,10 @@ select{background:var(--surface);color:var(--fg);border:1px solid var(--line);
 .poster img{width:100%;height:100%;object-fit:cover;display:block}
 .ph{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;
   justify-content:center;text-align:center;padding:12px;gap:6px}
-.ph .t{font-weight:650;font-size:14.5px;line-height:1.25;text-shadow:0 1px 4px rgba(0,0,0,.5)}
-.ph .y{font-size:12px;opacity:.75}
+.ph .t{font-weight:650;font-size:var(--fs-lg);line-height:1.25;text-shadow:0 1px 4px rgba(0,0,0,.5)}
+.ph .y{font-size:var(--fs-sm);opacity:.75}
 .badge{position:absolute;top:7px;inset-inline-start:7px;background:rgba(0,0,0,.62);color:#fff;
-  font-size:10px;font-weight:650;letter-spacing:.03em;padding:2.5px 7px;border-radius:6px;
+  font-size:var(--fs-xs);font-weight:650;letter-spacing:.03em;padding:2.5px 7px;border-radius:var(--radius-sm);
   backdrop-filter:blur(4px)}
 .badge.tv{inset-inline-start:auto;inset-inline-end:7px;background:rgba(77,163,255,.85)}
 .dotrow{position:absolute;bottom:7px;inset-inline-start:7px;display:flex;gap:4px}
@@ -287,7 +289,7 @@ select{background:var(--surface);color:var(--fg);border:1px solid var(--line);
    never collides with the quality/TV badges up top. */
 .hidebtn{position:absolute;bottom:7px;inset-inline-end:7px;display:none;
   align-items:center;justify-content:center;width:24px;height:24px;border-radius:50%;
-  background:rgba(0,0,0,.62);border:none;color:#fff;font-size:12px;cursor:pointer;
+  background:rgba(0,0,0,.62);border:none;color:#fff;font-size:var(--fs-sm);cursor:pointer;
   backdrop-filter:blur(4px)}
 .card:hover .hidebtn,.card:focus-visible .hidebtn{display:flex}
 .hidebtn:hover{background:rgba(236,90,90,.9)}
@@ -315,7 +317,7 @@ select{background:var(--surface);color:var(--fg);border:1px solid var(--line);
 #grpbar{max-width:1660px;margin:0 auto;padding:10px 22px 0;display:none;
   gap:7px;align-items:center;flex-wrap:wrap}
 #grpbar.on{display:flex}
-#grpbar label{font-size:12px;color:var(--dim);font-weight:600;
+#grpbar label{font-size:var(--fs-sm);color:var(--dim);font-weight:600;
   text-transform:uppercase;letter-spacing:.06em}
 /* The menu itself. `dir=ltr` on the options rather than the select, so an
    RTL locale keeps the label on the right and still renders every group
@@ -325,52 +327,52 @@ select{background:var(--surface);color:var(--fg);border:1px solid var(--line);
 #grpbar select.on{border-color:var(--acc);color:var(--acc);font-weight:600}
 #grpbar .chip{background:var(--acc);border-color:var(--acc);color:#fff;
   display:inline-flex;align-items:center;gap:7px}
-.wallhead{grid-column:1/-1;font-size:12px;text-transform:uppercase;
+.wallhead{grid-column:1/-1;font-size:var(--fs-sm);text-transform:uppercase;
   letter-spacing:.08em;color:var(--dim);font-weight:650;padding:10px 2px 0;
   border-bottom:1px solid var(--line);margin-bottom:2px}
 .wallhead:first-child{padding-top:0}
 /* M30: suggest-confirm banner ("hide all German releases?"). */
 #suggest{max-width:1660px;margin:0 auto;padding:10px 22px 0;display:none}
 #suggest .sgin{display:flex;align-items:center;gap:12px;flex-wrap:wrap;
-  background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:10px 16px}
-#suggest .sgtxt{flex:1;min-width:200px;font-size:13px}
+  background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:10px 16px}
+#suggest .sgtxt{flex:1;min-width:200px;font-size:var(--fs-md)}
 #suggest .sgtxt b{color:var(--acc)}
-#suggest .sgtxt .dim{font-size:11.5px}
+#suggest .sgtxt .dim{font-size:var(--fs-sm)}
 /* M31b: "Because you watch …" affinity caption. */
 #affnote{max-width:1660px;margin:0 auto;padding:10px 22px 0;display:none;
-  font-size:12.5px;color:var(--dim)}
+  font-size:var(--fs-sm);color:var(--dim)}
 #affnote b{color:var(--acc);font-weight:600}
 /* M30: rows in the Hidden & filters panel. */
 .hidrow{display:flex;align-items:center;gap:12px;padding:7px 0;border-top:1px solid var(--line)}
-.hidrow img,.hidrow .hph{width:34px;height:50px;object-fit:cover;border-radius:5px;flex:none;background:var(--surface-2)}
-.hidrow .ht{flex:1;min-width:0;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.hidrow .dim{font-size:11.5px}
+.hidrow img,.hidrow .hph{width:34px;height:50px;object-fit:cover;border-radius:var(--radius-sm);flex:none;background:var(--surface-2)}
+.hidrow .ht{flex:1;min-width:0;font-size:var(--fs-md);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hidrow .dim{font-size:var(--fs-sm)}
 .rulechip{display:inline-flex;align-items:center;gap:7px;background:var(--surface-2);
-  border:1px solid var(--line);border-radius:999px;padding:5px 7px 5px 12px;font-size:12px;
+  border:1px solid var(--line);border-radius:var(--radius-pill);padding:5px 7px 5px 12px;font-size:var(--fs-sm);
   margin:0 8px 8px 0}
 .rulechip button{background:transparent;border:none;color:var(--dim);cursor:pointer;
-  font-size:13px;padding:2px 5px}
+  font-size:var(--fs-md);padding:2px 5px}
 .rulechip button:hover{color:var(--bad)}
 .dot{width:7px;height:7px;border-radius:50%;background:var(--ok);box-shadow:0 0 5px rgba(0,0,0,.6)}
 .dot.part{background:var(--warn)}
 /* M30: "you have this" badge (library dupe-key match). */
 .havechip{width:16px;height:16px;border-radius:50%;background:var(--ok);color:#06120b;
-  font-size:10px;font-weight:800;display:flex;align-items:center;justify-content:center;
+  font-size:var(--fs-xs);font-weight:800;display:flex;align-items:center;justify-content:center;
   box-shadow:0 0 5px rgba(0,0,0,.6)}
 .epchip.own{border-color:var(--ok);color:var(--ok)}
 .hv{color:var(--ok);font-weight:700}
-.cap{margin:8px 2px 0;font-size:12.5px;line-height:1.3}
+.cap{margin:8px 2px 0;font-size:var(--fs-sm);line-height:1.3}
 .cap .ttl{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:560}
-.cap .sub{color:var(--dim);font-size:11.5px}
-.empty{grid-column:1/-1;color:var(--dim);text-align:center;padding:80px 0;font-size:14px}
-.empty code{background:var(--surface);padding:2px 7px;border-radius:6px}
+.cap .sub{color:var(--dim);font-size:var(--fs-sm)}
+.empty{grid-column:1/-1;color:var(--dim);text-align:center;padding:80px 0;font-size:var(--fs-md)}
+.empty code{background:var(--surface);padding:2px 7px;border-radius:var(--radius-sm)}
 
 /* ---- Releases surface (24C; grew out of the M25 browse view) ---- */
 #list{max-width:1660px;margin:0 auto;padding:10px 22px 60px}
 .ltools{display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:0 2px 8px;min-height:30px}
 .ltools .lspring{flex:1}
 #selbar{display:flex;align-items:center;gap:8px}
-.lwrap{overflow-x:auto;background:var(--surface);border:1px solid var(--line);border-radius:12px}
+.lwrap{overflow-x:auto;background:var(--surface);border:1px solid var(--line);border-radius:var(--radius)}
 #ltable td.name{max-width:520px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 /* Poster thumbnail on a release/title row (Reddit, u/Zimmster2020: the
    grid had posters and the table did not). It rides INSIDE the name
@@ -384,7 +386,7 @@ select{background:var(--surface);color:var(--fg);border:1px solid var(--line);
    Sized in `em` so it tracks the density presets instead of fighting
    them, and the row grows only when art is actually shown. */
 #ltable .rowart{float:inline-start;width:2.05em;height:3.075em;margin-inline-end:8px;
-  border-radius:3px;object-fit:cover;background:var(--surface-2);
+  border-radius:var(--radius-sm);object-fit:cover;background:var(--surface-2);
   box-shadow:0 1px 4px rgba(0,0,0,.45)}
 #ltable tr.grp .rowart{width:2.7em;height:4.05em}
 /* A broken or evicted image must not leave a grey block sitting where
@@ -407,7 +409,7 @@ select{background:var(--surface);color:var(--fg);border:1px solid var(--line);
    decoded). DrunkenSlug's pattern - extras ride as badges, not columns. */
 #ltable .brow{display:flex;gap:5px;margin-top:2px;overflow:hidden}
 .nbadge{background:var(--surface-2);border:1px solid var(--line);color:var(--dim);
-  font-size:9.5px;font-weight:600;letter-spacing:.02em;padding:1px 6px;border-radius:5px;
+  font-size:var(--fs-xs);font-weight:600;letter-spacing:.02em;padding:1px 6px;border-radius:var(--radius-sm);
   white-space:nowrap;max-width:220px;overflow:hidden;text-overflow:ellipsis}
 /* A correlated-name suggestion: clickable, visibly tentative. */
 .nbadge.sugg{cursor:pointer;border-style:dashed;color:var(--fg);max-width:340px}
@@ -415,16 +417,16 @@ select{background:var(--surface);color:var(--fg);border:1px solid var(--line);
 /* The on-demand namer's affordance is a real button - it does work, and
    a click-only <span> is unreachable from the keyboard - wearing the
    badge's clothes. */
-button.nbadge{font:inherit;font-size:9.5px;font-weight:600;line-height:1.6}
+button.nbadge{font:inherit;font-size:var(--fs-xs);font-weight:600;line-height:1.6}
 button.nbadge[disabled]{opacity:.55;cursor:default}
 /* Group-by-title: one row per title, releases nested under the expander. */
 #ltable .exp{background:transparent;border:none;color:var(--dim);cursor:pointer;
-  font-size:12px;padding:2px 6px;border-radius:6px}
+  font-size:var(--fs-sm);padding:2px 6px;border-radius:var(--radius-sm)}
 #ltable .exp:hover{color:var(--fg)}
 #ltable tr.sub td{background:color-mix(in srgb,var(--surface-2) 55%,var(--surface))}
 #ltable tr.sub td.name{padding-inline-start:30px}
 .catchip{background:var(--surface-2);border:1px solid var(--line);color:var(--dim);
-  font-size:10.5px;font-weight:600;padding:2px 8px;border-radius:999px;white-space:nowrap}
+  font-size:var(--fs-xs);font-weight:600;padding:2px 8px;border-radius:var(--radius-pill);white-space:nowrap}
 .catchip.movie{color:var(--acc);border-color:rgba(77,163,255,.4)}
 /* Not --ok: green means "complete/success" one column to the right of
    this chip, and a category is not a status. */
@@ -437,12 +439,12 @@ button.nbadge[disabled]{opacity:.55;cursor:default}
    catches it, flips at screen edges. Poster + title + overview, all
    served from our own index. */
 #hovpop{position:fixed;z-index:25;display:none;width:290px;pointer-events:none;
-  background:var(--surface);border:1px solid var(--line);border-radius:12px;
+  background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);
   padding:10px;box-shadow:0 14px 44px rgba(0,0,0,.55)}
-#hovpop img{width:100%;max-height:200px;object-fit:cover;border-radius:8px;
+#hovpop img{width:100%;max-height:200px;object-fit:cover;border-radius:var(--radius-sm);
   display:block;margin-bottom:8px;background:var(--surface-2)}
-#hovpop .ht{font-size:13px;line-height:1.35}
-#hovpop .ho{font-size:12px;color:var(--dim);line-height:1.45;margin-top:4px;
+#hovpop .ht{font-size:var(--fs-md);line-height:1.35}
+#hovpop .ho{font-size:var(--fs-sm);color:var(--dim);line-height:1.45;margin-top:4px;
   display:-webkit-box;-webkit-line-clamp:6;-webkit-box-orient:vertical;overflow:hidden}
 
 /* ---- detail overlay ---- */
@@ -455,32 +457,32 @@ button.nbadge[disabled]{opacity:.55;cursor:default}
 #dupeovl.open{display:grid}
 #dupeovl .dlg{max-width:460px;background:var(--surface);border:1px solid var(--line);
   border-radius:var(--radius);padding:20px 22px;box-shadow:0 30px 80px rgba(0,0,0,.7)}
-#dupeovl h3{margin:0 0 8px;font-size:16px}
-#dupeovl p{margin:0 0 16px;color:var(--dim);font-size:13px;line-height:1.5;overflow-wrap:anywhere}
+#dupeovl h3{margin:0 0 8px;font-size:var(--fs-lg)}
+#dupeovl p{margin:0 0 16px;color:var(--dim);font-size:var(--fs-md);line-height:1.5;overflow-wrap:anywhere}
 #dupeovl .acts{display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end}
 /* ---- API-key strip + modal (ported from the dashboard - see the markup
    note there). Above everything else: nothing on a locked wall outranks
    the way in. */
 #keynotice{display:none;padding:8px 16px;border-bottom:1px solid var(--line);
-  font-size:12px;color:var(--dim)}
+  font-size:var(--fs-sm);color:var(--dim)}
 #keynotice.on{display:block}
 #keynotice button{margin-inline-start:6px}
 #keyov{position:fixed;inset:0;z-index:75;display:none;place-items:center;
   background:color-mix(in srgb,#000 55%,transparent);backdrop-filter:blur(2px);padding:16px}
 #keyov.on{display:grid}
-#keymodal{background:var(--surface);border:1px solid var(--line);border-radius:14px;
+#keymodal{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);
   width:min(460px,96vw);box-shadow:0 24px 70px rgba(0,0,0,.5);overflow:hidden}
 .khead{display:flex;align-items:center;gap:8px;padding:14px 16px;border-bottom:1px solid var(--line)}
-.khead b{font-size:15px}
+.khead b{font-size:var(--fs-lg)}
 .keybody{padding:14px 16px;display:flex;flex-direction:column;gap:10px}
-.keybody p{margin:0;color:var(--dim);font-size:13px;line-height:1.5}
+.keybody p{margin:0;color:var(--dim);font-size:var(--fs-md);line-height:1.5}
 .keyrow{display:flex;gap:6px}
 /* The key is an LTR token even in an RTL UI, like a filesystem path. */
-.keyrow>input{flex:1;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;
-  direction:ltr;padding:7px 10px;border-radius:8px;border:1px solid var(--line);
+.keyrow>input{flex:1;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:var(--fs-sm);
+  direction:ltr;padding:7px 10px;border-radius:var(--radius-sm);border:1px solid var(--line);
   background:var(--surface-2);color:var(--fg);outline:none}
 .keyrow>input:focus{border-color:var(--acc)}
-.keyerr{color:var(--bad);font-size:12.5px;min-height:1.2em}
+.keyerr{color:var(--bad);font-size:var(--fs-sm);min-height:1.2em}
 .kfoot{display:flex;align-items:center;gap:10px;justify-content:flex-end;
   padding:12px 16px;border-top:1px solid var(--line)}
 .sheet{max-width:880px;margin:5vh auto 6vh;background:var(--surface);border:1px solid var(--line);
@@ -492,35 +494,35 @@ button.nbadge[disabled]{opacity:.55;cursor:default}
 .hero img{width:100%;height:240px;object-fit:cover;display:block;
   -webkit-mask-image:linear-gradient(#000 55%,transparent);mask-image:linear-gradient(#000 55%,transparent)}
 .hero .x{position:absolute;top:12px;inset-inline-end:14px;background:rgba(0,0,0,.55);border:none;color:#fff;
-  width:32px;height:32px;border-radius:50%;font-size:15px;cursor:pointer}
+  width:32px;height:32px;border-radius:50%;font-size:var(--fs-lg);cursor:pointer}
 .body{display:flex;gap:22px;padding:0 24px 24px;margin-top:-64px;position:relative}
-.body .pst{flex:none;width:150px;aspect-ratio:2/3;border-radius:10px;overflow:hidden;
+.body .pst{flex:none;width:150px;aspect-ratio:2/3;border-radius:var(--radius);overflow:hidden;
   position:relative; /* anchors the absolute .ph placeholder art */
   background:var(--surface-2);box-shadow:0 8px 24px rgba(0,0,0,.6)}
 .body .pst img{width:100%;height:100%;object-fit:cover}
 .info{flex:1;min-width:0;padding-top:70px}
-.info h2{margin:0 0 4px;font-size:22px;letter-spacing:-.01em}
-.info h2 small{color:var(--dim);font-weight:400;font-size:15px}
-.meta{color:var(--dim);font-size:12.5px;margin-bottom:10px}
+.info h2{margin:0 0 4px;font-size:var(--fs-xl);letter-spacing:-.01em}
+.info h2 small{color:var(--dim);font-weight:400;font-size:var(--fs-lg)}
+.meta{color:var(--dim);font-size:var(--fs-sm);margin-bottom:10px}
 .meta .star{color:var(--gold)}
 /* Synopsis: a token, not a fixed light grey. The hardcoded #c6cbd8 was
    readable only because the wall was always dark - on the light theme it
    fell to about 1.6:1. */
-.plot{font-size:13.5px;line-height:1.55;color:var(--fg);opacity:.82;max-height:7.8em;overflow:auto}
+.plot{font-size:var(--fs-md);line-height:1.55;color:var(--fg);opacity:.82;max-height:7.8em;overflow:auto}
 .rels{padding:6px 24px 26px}
-.rels h3{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--dim);margin:12px 0 6px}
+.rels h3{font-size:var(--fs-sm);text-transform:uppercase;letter-spacing:.06em;color:var(--dim);margin:12px 0 6px}
 /* ---- cast and crew, and the person page ---- */
 .castwrap{padding:2px 24px 0}
-.castwrap h3{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--dim);margin:12px 0 8px}
+.castwrap h3{font-size:var(--fs-sm);text-transform:uppercase;letter-spacing:.06em;color:var(--dim);margin:12px 0 8px}
 .castrow{display:flex;gap:10px;overflow-x:auto;padding-bottom:6px;scrollbar-width:thin}
 .person{flex:none;width:92px;background:none;border:none;padding:0;cursor:pointer;text-align:center;color:inherit}
 .person .face{width:72px;height:72px;margin:0 auto 6px;border-radius:50%;overflow:hidden;
   background:var(--surface-2);border:1px solid var(--line);display:flex;align-items:center;
-  justify-content:center;font-weight:700;font-size:20px;color:var(--dim)}
+  justify-content:center;font-weight:700;font-size:var(--fs-xl);color:var(--dim)}
 .person .face img{width:100%;height:100%;object-fit:cover}
-.person b{display:block;font-size:11.5px;font-weight:600;line-height:1.25;
+.person b{display:block;font-size:var(--fs-sm);font-weight:600;line-height:1.25;
   overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
-.person span{display:block;font-size:10.5px;color:var(--dim);line-height:1.25;
+.person span{display:block;font-size:var(--fs-xs);color:var(--dim);line-height:1.25;
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .person:hover .face{border-color:var(--acc)}
 /* The person page reuses the detail sheet, so it inherits its width,
@@ -531,16 +533,16 @@ button.nbadge[disabled]{opacity:.55;cursor:default}
 .pbody{display:flex;gap:22px;padding:14px 24px 8px;align-items:flex-start}
 .pbody .face{flex:none;width:120px;height:120px;border-radius:50%;overflow:hidden;
   background:var(--surface-2);border:1px solid var(--line);display:flex;align-items:center;
-  justify-content:center;font-weight:700;font-size:34px;color:var(--dim)}
+  justify-content:center;font-weight:700;font-size:var(--fs-xxl);color:var(--dim)}
 .pbody .face img{width:100%;height:100%;object-fit:cover}
 .prow{display:flex;flex-wrap:wrap;gap:10px;padding:0 24px 4px}
-.ptile{display:flex;gap:9px;align-items:center;width:250px;padding:7px;border-radius:10px;
+.ptile{display:flex;gap:9px;align-items:center;width:250px;padding:7px;border-radius:var(--radius);
   border:1px solid var(--line);background:var(--surface-2);cursor:pointer;text-align:start;color:inherit}
 .ptile:hover{border-color:var(--acc)}
-.ptile img,.ptile .noimg{flex:none;width:36px;height:54px;border-radius:5px;object-fit:cover;background:var(--surface)}
-.ptile b{display:block;font-size:12.5px;font-weight:600;overflow:hidden;
+.ptile img,.ptile .noimg{flex:none;width:36px;height:54px;border-radius:var(--radius-sm);object-fit:cover;background:var(--surface)}
+.ptile b{display:block;font-size:var(--fs-sm);font-weight:600;overflow:hidden;
   text-overflow:ellipsis;white-space:nowrap}
-.ptile span{display:block;font-size:11px;color:var(--dim);overflow:hidden;
+.ptile span{display:block;font-size:var(--fs-xs);color:var(--dim);overflow:hidden;
   text-overflow:ellipsis;white-space:nowrap}
 .ptile.off{cursor:default;opacity:.85}
 .ptile.off:hover{border-color:var(--line)}
@@ -549,47 +551,47 @@ button.nbadge[disabled]{opacity:.55;cursor:default}
 #peoplebar.show{display:flex}
 @media (max-width:640px){
   .pbody{padding:16px 14px 6px;gap:14px}
-  .pbody .face{width:84px;height:84px;font-size:26px}
+  .pbody .face{width:84px;height:84px;font-size:var(--fs-xxl)}
   .castwrap,.prow{padding-inline:14px}
   .ptile{width:100%}
 }
 /* M23c: per-season episode grid on show pages */
-.epwrap h3{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--dim);margin:14px 0 4px}
+.epwrap h3{font-size:var(--fs-sm);text-transform:uppercase;letter-spacing:.06em;color:var(--dim);margin:14px 0 4px}
 .season{margin:8px 0 12px}
-.shead{font-size:13px;font-weight:600;margin-bottom:7px;display:flex;gap:10px;align-items:center}
-.shead .mini{font-size:11px;padding:3px 9px}
+.shead{font-size:var(--fs-md);font-weight:600;margin-bottom:7px;display:flex;gap:10px;align-items:center}
+.shead .mini{font-size:var(--fs-xs);padding:3px 9px}
 .epchips{display:flex;flex-wrap:wrap;gap:6px}
-.epchip{display:flex;flex-direction:column;align-items:center;gap:1px;padding:5px 10px;border-radius:9px;
-  border:1px solid var(--line);background:var(--surface-2);color:var(--fg);cursor:pointer;font-size:12px;font-weight:600}
-.epchip span{font-size:10px;font-weight:400;color:var(--dim)}
+.epchip{display:flex;flex-direction:column;align-items:center;gap:1px;padding:5px 10px;border-radius:var(--radius-sm);
+  border:1px solid var(--line);background:var(--surface-2);color:var(--fg);cursor:pointer;font-size:var(--fs-sm);font-weight:600}
+.epchip span{font-size:var(--fs-xs);font-weight:400;color:var(--dim)}
 .epchip:hover:not(:disabled){border-color:var(--acc)}
 .epchip:disabled{opacity:.4;cursor:default}
 .epchip.pack{border-style:dashed}
 /* M23d discovery strips */
 #strips{max-width:1660px;margin:0 auto;padding:14px 22px 0}
-.strip h2{font-size:12px;text-transform:uppercase;letter-spacing:.08em;color:var(--dim);margin:6px 0 10px;font-weight:650}
+.strip h2{font-size:var(--fs-sm);text-transform:uppercase;letter-spacing:.08em;color:var(--dim);margin:6px 0 10px;font-weight:650}
 .striprow{display:flex;gap:13px;overflow-x:auto;padding:2px 2px 14px;scrollbar-width:thin}
 .striprow .card{flex:0 0 118px;width:118px;contain-intrinsic-size:118px 220px}
 .striprow .cap .sub{display:none}
-table{width:100%;border-collapse:collapse;font-size:12.5px}
+table{width:100%;border-collapse:collapse;font-size:var(--fs-sm)}
 td,th{padding:7px 8px;text-align:start;border-top:1px solid var(--line);vertical-align:middle}
-th{color:var(--dim);border-top:none;font-size:10.5px;text-transform:uppercase;letter-spacing:.05em}
+th{color:var(--dim);border-top:none;font-size:var(--fs-xs);text-transform:uppercase;letter-spacing:.05em}
 td.mono{font-variant-numeric:tabular-nums}
-.q{background:var(--surface-2);padding:2px 7px;border-radius:6px;font-size:11px;font-weight:600;white-space:nowrap}
+.q{background:var(--surface-2);padding:2px 7px;border-radius:var(--radius-sm);font-size:var(--fs-xs);font-weight:600;white-space:nowrap}
 /* Codec / audio / dynamic-range tags on a release row. Quieter than the
    resolution badge next to them: they qualify it, they don't replace it.
    `.on` marks a tag the user asked for in their quality preference. */
 .tag{display:inline-block;background:var(--surface-2);border:1px solid var(--line);
-  color:var(--dim);font-size:10px;font-weight:600;padding:1px 6px;border-radius:999px;
+  color:var(--dim);font-size:var(--fs-xs);font-weight:600;padding:1px 6px;border-radius:var(--radius-pill);
   white-space:nowrap;margin-inline-start:4px;vertical-align:1px}
 .tag.on{color:var(--acc);border-color:color-mix(in srgb,var(--acc) 45%,transparent);
   background:color-mix(in srgb,var(--acc) 12%,transparent)}
 /* The release best matching the preference, at the top of the list. */
-.pick{color:var(--ok);font-size:10px;font-weight:700;letter-spacing:.03em;
+.pick{color:var(--ok);font-size:var(--fs-xs);font-weight:700;letter-spacing:.03em;
   white-space:nowrap;margin-inline-start:6px}
 .ok{color:var(--ok)}.warn{color:var(--warn)}.dim{color:var(--dim)}
-button.act{background:var(--acc);color:#fff;border:none;border-radius:7px;padding:6px 12px;
-  cursor:pointer;font-size:12px;font-weight:600;margin-inline-start:6px}
+button.act{background:var(--acc);color:#fff;border:none;border-radius:var(--radius-sm);padding:6px 12px;
+  cursor:pointer;font-size:var(--fs-sm);font-weight:600;margin-inline-start:6px}
 button.act.ghost{background:transparent;border:1px solid var(--line);color:var(--fg)}
 /* Table rows: an accent OUTLINE that fills on hover. Twenty-five filled
    primaries per page made every row shout; one visual weight per view. */
@@ -599,29 +601,29 @@ button.act:hover{filter:brightness(1.1)}
 button.act:disabled{opacity:.35;cursor:default;pointer-events:none}
 /* Press acknowledgment (matches the dashboard). */
 button{transition:transform .06s,filter .1s}
-button:active:not(:disabled){transform:scale(.94);filter:brightness(1.35)}
-.clickflash{animation:clickflash .3s ease-out}
-@keyframes clickflash{0%{box-shadow:0 0 0 3px var(--acc);filter:brightness(1.4)}100%{box-shadow:0 0 0 7px rgba(0,0,0,0)}}
+button:active:not(:disabled){transform:scale(.985);filter:brightness(1.05)}
+.clickflash{animation:clickflash .18s ease-out}
+@keyframes clickflash{0%{box-shadow:0 0 0 1px color-mix(in srgb,var(--acc) 35%,transparent);filter:brightness(1.05)}100%{box-shadow:0 0 0 3px transparent}}
 /* ---- fix-match panel (M16) ---- */
 #fixpanel{border-top:1px solid var(--line);margin:14px 24px 0;padding:14px 0 4px}
-#fixpanel h4{margin:0 0 8px;font-size:11.5px;text-transform:uppercase;letter-spacing:.06em;color:var(--dim)}
+#fixpanel h4{margin:0 0 8px;font-size:var(--fs-sm);text-transform:uppercase;letter-spacing:.06em;color:var(--dim)}
 #fixpanel .frow{display:flex;gap:8px;margin:8px 0;flex-wrap:wrap;align-items:center}
 #fixpanel input,#fixpanel textarea{background:var(--surface-2);border:1px solid var(--line);
-  color:var(--fg);border-radius:8px;padding:7px 10px;font-size:12.5px;outline:none}
+  color:var(--fg);border-radius:var(--radius-sm);padding:7px 10px;font-size:var(--fs-sm);outline:none}
 #fixpanel input:focus,#fixpanel textarea:focus{border-color:var(--acc)}
 #fixpanel textarea{width:100%;min-height:52px;resize:vertical;font-family:inherit}
 #fixres{display:flex;flex-direction:column;gap:6px;max-height:300px;overflow-y:auto;margin:8px 0}
 .cand{display:flex;gap:10px;align-items:center;padding:6px 8px;border:1px solid var(--line);
-  border-radius:9px;cursor:pointer;background:var(--surface-2)}
+  border-radius:var(--radius-sm);cursor:pointer;background:var(--surface-2)}
 .cand:hover{border-color:var(--acc)}
-.cand img,.cand .cph{width:38px;height:56px;object-fit:cover;border-radius:5px;flex:none;background:var(--surface)}
-.cand .ct{font-size:12.5px;line-height:1.35;min-width:0}
+.cand img,.cand .cph{width:38px;height:56px;object-fit:cover;border-radius:var(--radius-sm);flex:none;background:var(--surface)}
+.cand .ct{font-size:var(--fs-sm);line-height:1.35;min-width:0}
 /* ---- arrivals (the tip watcher's user-visible half) ----
    The wall must never reflow under the cursor uninvited, so a card that
    lands while you are reading waits behind this pill instead. */
 #newpill{position:fixed;left:50%;top:64px;transform:translateX(-50%) translateY(-70px);
-  background:var(--acc);color:#0d1220;border:none;padding:8px 16px;border-radius:999px;
-  font-size:13px;font-weight:650;cursor:pointer;z-index:25;opacity:0;
+  background:var(--acc);color:#0d1220;border:none;padding:8px 16px;border-radius:var(--radius-pill);
+  font-size:var(--fs-md);font-weight:650;cursor:pointer;z-index:25;opacity:0;
   transition:transform .28s cubic-bezier(.2,.9,.3,1.2),opacity .28s;
   box-shadow:0 6px 24px rgba(0,0,0,.5)}
 #newpill.show{transform:translateX(-50%) translateY(0);opacity:1}
@@ -634,7 +636,7 @@ button:active:not(:disabled){transform:scale(.94);filter:brightness(1.35)}
 .badge.new{background:var(--acc);color:#0d1220;font-weight:700;letter-spacing:.04em}
 #toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%) translateY(80px);
   background:var(--surface-2);border:1px solid var(--line);color:var(--fg);padding:10px 18px;
-  border-radius:10px;font-size:13px;transition:transform .25s ease;z-index:30;
+  border-radius:var(--radius);font-size:var(--fs-md);transition:transform .25s ease;z-index:30;
   box-shadow:0 8px 30px rgba(0,0,0,.55)}
 #toast.show{transform:translateX(-50%) translateY(0)}
 /* A failure looks like one, the same way it does on the dashboard - by
@@ -651,7 +653,7 @@ button:active:not(:disabled){transform:scale(.94);filter:brightness(1.35)}
   .tabs button{min-height:40px;padding:8px 13px}
   #q,select{min-height:44px}
   button.act{min-height:44px;padding:8px 15px}
-  .hero .x{width:44px;height:44px;font-size:18px}
+  .hero .x{width:44px;height:44px;font-size:var(--fs-xl)}
   .bar .dash{padding:10px 4px}
   .cand{min-height:56px}
   #fixpanel input{min-height:44px}
@@ -666,7 +668,7 @@ button:active:not(:disabled){transform:scale(.94);filter:brightness(1.35)}
   /* One row: the mark, the search box, and the way into everything else. */
   .bar{flex-wrap:nowrap;gap:9px;--barpx:12px;--barpy:9px}
   #densctl{display:none}
-  .bar h1{font-size:15px}
+  .bar h1{font-size:var(--fs-lg)}
   .bar h1 a span,.bar h1 a::after{display:none}
   #q{flex:1 1 auto;min-width:0;max-width:none}
   .viewpop{flex:none}
@@ -685,17 +687,17 @@ button:active:not(:disabled){transform:scale(.94);filter:brightness(1.35)}
   .wall{--tile:102px;gap:12px 9px;padding:12px 12px 48px}
   /* Narrow posters: smaller badges; TV moves to the bottom corner so it
      never collides with the quality badge. */
-  .badge{font-size:9px;padding:2px 5px;max-width:calc(100% - 14px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .badge{font-size:var(--fs-xs);padding:2px 5px;max-width:calc(100% - 14px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .badge.tv{top:auto;bottom:7px;max-width:none}
-  .ph .t{font-size:12.5px}
-  .cap{font-size:11.5px}
+  .ph .t{font-size:var(--fs-sm)}
+  .cap{font-size:var(--fs-sm)}
   /* Detail overlay becomes a full-width bottom sheet. */
-  .sheet{margin:16px 0 0;max-width:none;border-radius:16px 16px 0 0;min-height:calc(100vh - 16px)}
+  .sheet{margin:16px 0 0;max-width:none;border-radius:var(--radius) var(--radius) 0 0;min-height:calc(100vh - 16px)}
   .hero img{height:190px}
   .body{flex-direction:column;gap:12px;padding:0 14px 16px;margin-top:-70px}
   .body .pst{width:104px}
   .info{padding-top:6px}
-  .info h2{font-size:19px}
+  .info h2{font-size:var(--fs-xl)}
   #fixpanel{margin:14px 14px 0}
   .rels{padding:6px 14px 26px}
   /* Releases table → stacked rows (block table so nowrap stems clip
@@ -735,7 +737,7 @@ body.nosearch #sortwrap,body.nosearch #more{display:none!important}
    account to search either - a blank page with a search box that can
    never answer is worse than saying so. */
 #noidxnote{max-width:640px;margin:34px auto;padding:0 18px;line-height:1.65;
-  font-size:13.5px;color:var(--dim);text-align:center}
+  font-size:var(--fs-md);color:var(--dim);text-align:center}
 #noidxnote b{color:var(--fg)}
 #noidxnote a{color:var(--acc)}
 /* Window Controls Overlay, the wall's half of what the dashboard got in
@@ -797,6 +799,14 @@ body.nosearch #sortwrap,body.nosearch #more{display:none!important}
   .bar a,.bar button,.bar input,.bar select,.bar label{
     -webkit-app-region:no-drag;app-region:no-drag}
 }
+/* Title Case nav, same as the dashboard header (labels are lowercase in i18n). */
+.nav .pill{text-transform:capitalize}
+/* Destinations are tabs, not pills - same rule as the dashboard header. */
+.bar .nav{gap:4px 20px}
+.bar .nav a.pill{background:none;border:0;border-bottom:2px solid transparent;border-radius:0;
+  padding:5px 4px 4px;color:var(--dim);font-size:var(--fs-md);font-weight:550}
+.bar .nav a.pill:hover{background:none;color:var(--fg);border-bottom-color:var(--line)}
+.bar .nav a.pill.on{background:none;color:var(--fg);border-bottom-color:var(--acc)}
 </style>
 <!-- Your own CSS, from `custom.css` in the config folder - the same file
      the dashboard links, so one stylesheet themes both pages. Last in the
@@ -805,7 +815,7 @@ body.nosearch #sortwrap,body.nosearch #more{display:none!important}
 </head><body>
 
 <div class="bar">
-  <h1><a href="/" data-i18n-title="wall.home.title" title="Downloads and status"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-bolt"/></svg> nzbfast</a></h1>
+  <h1><span class="logo"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-bolt"/></svg> nzbfast</span></h1>
   <!-- The four destinations sit HERE, directly after the logo, and
        that position is the point rather than an accident. They used
        to be the LAST thing in this bar, after the view tabs, the
@@ -816,7 +826,8 @@ body.nosearch #sortwrap,body.nosearch #more{display:none!important}
        screen as you navigated, which is the complaint this answers.
        Keep them second, after the <h1>, on every surface. -->
   <nav class="nav">
-  <a class="pill" href="/" data-i18n-title="hdr.dash.title" title="Downloads and status"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-dash"/></svg> <span data-i18n="hdr.dash">dashboard</span></a>
+  <a class="pill" href="/" data-i18n-title="hdr.dash.title" title="Downloads and status"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-dl"/></svg> <span data-i18n="dash.tab.downloads">Downloads</span></a>
+  <a class="pill" href="/#usage" data-i18n-title="hdr.system.title" title="Data usage, provider quality, setup and benchmark"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-dash"/></svg> <span data-i18n="dash.tab.system">Usage &amp; System</span></a>
   <a class="pill on" href="/wall" data-i18n-title="hdr.wall.title" title="Poster wall"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-wall"/></svg> <span data-i18n="hdr.wall">wall</span></a>
   <a class="pill" href="/#settings" data-i18n-title="hdr.settings.title" title="Settings"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-settings"/></svg> <span data-i18n="hdr.settings">settings</span></a>
   <a class="pill" href="/manual#wall" target="_blank" rel="noopener" data-i18n-title="hdr.manual.title" title="User manual"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-manual"/></svg> <span data-i18n="hdr.manual">manual</span></a>
@@ -997,7 +1008,7 @@ body.nosearch #sortwrap,body.nosearch #more{display:none!important}
     <button class="chip" id="lnext"><span data-i18n="wall.next">next</span> ›</button>
   </div>
 </div>
-<div dir="ltr" style="text-align:center;color:var(--dim);font-size:11px;padding:0 0 28px;line-height:1.7">
+<div dir="ltr" style="text-align:center;color:var(--dim);font-size:var(--fs-xs);padding:0 0 28px;line-height:1.7">
   Metadata &amp; artwork courtesy of <a href="https://www.tvmaze.com" style="color:var(--dim)">TVmaze</a>,
   the iTunes Search API, <a href="https://www.wikidata.org" style="color:var(--dim)">Wikidata</a>,
   <a href="https://en.wikipedia.org" style="color:var(--dim)">Wikipedia</a> (CC&nbsp;BY-SA),
@@ -1787,7 +1798,7 @@ function render(){
       msg=t('wall.empty.unmbusy','The index is busy right now, so it could not say whether Matched only is hiding anything. Wait a moment and try again.');
     } else if(matchedOnly && unmTotal>0){
       msg=`${t('wall.empty.filtered','Everything indexed so far is unmatched, and Matched only hides it.')}`+
-        `<div style="margin-top:14px"><button class="chip" style="padding:7px 14px;font-size:13px" id="emptyUnm">`+
+        `<div style="margin-top:14px"><button class="chip" style="padding:7px 14px;font-size:var(--fs-md)" id="emptyUnm">`+
         `${t('wall.empty.showunm','Show unmatched')}</button></div>`;
     } else if(idxGroups>0 && idxPaused){
       // Groups are chosen and the scanner is standing down: offline,
@@ -1802,7 +1813,7 @@ function render(){
       // (and the newsgroup browser inside them) are two clicks away, so
       // point there instead.
       msg=`${t('wall.empty.none','Nothing indexed yet. Choose which newsgroups to index and the wall fills itself.')}`+
-       `<div style="margin-top:14px"><a class="chip" style="padding:7px 14px;font-size:13px" href="/#settings/indexing">`+
+       `<div style="margin-top:14px"><a class="chip" style="padding:7px 14px;font-size:var(--fs-md)" href="/#settings/indexing">`+
        `${t('wall.empty.cta','Choose newsgroups')}</a></div>`;
     }
     wall.innerHTML=`<div class="empty">${msg}</div>`;
@@ -2788,7 +2799,7 @@ function grpAvail(c){
   return `<span class="${c.complete?'ok':'warn'}">${c.complete?'✓ '+t('wall.complete','complete'):t('wall.partial','partial')}</span>${
     c.verdict==='gone'?` <span style="color:var(--bad)" title="${esc(t('wall.vd.gone','Probably taken down: the availability check keeps missing its parts'))}">✗</span>`
     :c.verdict==='maybe'?` <span style="color:var(--warn)" title="${esc(t('wall.vd.maybe','Availability uncertain on your providers'))}">?</span>`:''
-  }${c.reaped?` <span style="color:var(--bad);font-size:10px;font-weight:700" data-i18n-skip title="${esc(t('wall.reaped','This group is being reaped - fresh posts are already being taken down'))}">${esc(t('wall.reaped.tag','REAPED'))}</span>`:''}`;
+  }${c.reaped?` <span style="color:var(--bad);font-size:var(--fs-xs);font-weight:700" data-i18n-skip title="${esc(t('wall.reaped','This group is being reaped - fresh posts are already being taken down'))}">${esc(t('wall.reaped.tag','REAPED'))}</span>`:''}`;
 }
 function grpRow(c){
   const open=gexp.has(c.key);
@@ -3126,7 +3137,7 @@ function availCell(r){
   return `${healthCell(r)}${
     r.verdict==='gone'?` <span style="color:var(--bad)" title="${esc(t('wall.vd.gone','Probably taken down: the availability check keeps missing its parts'))}">✗</span>`
     :r.verdict==='maybe'?` <span style="color:var(--warn)" title="${esc(t('wall.vd.maybe','Availability uncertain on your providers'))}">?</span>`:''
-  }${r.reaped?` <span style="color:var(--bad);font-size:10px;font-weight:700" data-i18n-skip title="${esc(t('wall.reaped','This group is being reaped - fresh posts are already being taken down'))}">${esc(t('wall.reaped.tag','REAPED'))}</span>`:''}`;
+  }${r.reaped?` <span style="color:var(--bad);font-size:var(--fs-xs);font-weight:700" data-i18n-skip title="${esc(t('wall.reaped','This group is being reaped - fresh posts are already being taken down'))}">${esc(t('wall.reaped.tag','REAPED'))}</span>`:''}`;
 }
 // Under-name badges: only facts the index holds - repair data present,
 // the source newsgroup, a decoded-obfuscation marker.
@@ -3814,14 +3825,14 @@ async function openCard(k){
         <button class="act" onclick="manualSave(false)">${t('wall.fx.save','Save manual details')}</button>
         <button class="act ghost" onclick="manualSave(true)"
                 title="${esc(t('wall.fx.refetch.title','Save the corrected name, wipe the cached metadata and let the enricher look it up fresh under the new name'))}">${t('wall.fx.refetch','Save name &amp; re-fetch')}</button>
-        <span class="dim" style="font-size:11.5px">${t('wall.fx.kept',"Manual details are kept: the enricher won't overwrite them.")}</span>
+        <span class="dim" style="font-size:var(--fs-sm)">${t('wall.fx.kept',"Manual details are kept: the enricher won't overwrite them.")}</span>
       </div>
       <h4 style="margin-top:14px">${t('wall.fx.merge','…or merge this card into another title')}</h4>
       <div class="frow">
         <input id="fx_mq" style="flex:1;min-width:160px" placeholder="${esc(t('wall.fx.mq.ph','Search your wall for the right card…'))}"
                onkeydown="if(event.key==='Enter')mergeSearch(document.getElementById('fx_mgo'))">
         <button class="act" id="fx_mgo" onclick="mergeSearch(this)">${t('wall.fx.search','Search')}</button>
-        <span class="dim" style="font-size:11.5px">${t('wall.fx.merge.hint','Fixes a split card: all releases move over.')}</span>
+        <span class="dim" style="font-size:var(--fs-sm)">${t('wall.fx.merge.hint','Fixes a split card: all releases move over.')}</span>
       </div>
       <div id="mergeres" style="display:flex;flex-direction:column;gap:6px;max-height:240px;overflow-y:auto;margin:8px 0"></div>
       <h4 style="margin-top:14px">${t('wall.fx.art','…or set the artwork yourself')}</h4>
@@ -3831,7 +3842,7 @@ async function openCard(k){
         <button class="act" id="fx_artgo" onclick="artFromUrl(this)">${t('wall.fx.setposter','Set poster')}</button>
         <input type="file" id="fx_artfile" accept="image/*" style="display:none" onchange="artFromFile(this)">
         <button class="act ghost" onclick="document.getElementById('fx_artfile').click()">${t('wall.fx.upload','Upload file…')}</button>
-        <span class="dim" style="font-size:11.5px">${t('wall.fx.artkept','Hand-picked art is kept too.')}</span>
+        <span class="dim" style="font-size:var(--fs-sm)">${t('wall.fx.artkept','Hand-picked art is kept too.')}</span>
       </div>
     </div>
     <div class="castwrap" id="castwrap"></div>
@@ -3854,7 +3865,7 @@ async function openCard(k){
             <button class="act" ${r.complete?'':'disabled'} onclick="grab(${r.id},false)">${t('wall.download','Download')}</button>
           </td>
         </tr>`).join('')}
-      </tbody></table>${rels.length?'':`<div class="dim" style="padding:6px 2px 2px;font-size:12.5px">${t('wall.norel','No releases indexed for this title yet.')}</div>`}</div>
+      </tbody></table>${rels.length?'':`<div class="dim" style="padding:6px 2px 2px;font-size:var(--fs-sm)">${t('wall.norel','No releases indexed for this title yet.')}</div>`}</div>
     <div class="sesswrap" id="sesswrap"></div>`;
   sheetOpen();
   loadCredits(k);
@@ -3899,12 +3910,12 @@ async function openPreCand(id){
   const busy=!!(j&&j.status===false);
   sheet.innerHTML=`<div class="pbody">
     <h3 id="sheetTitle" style="margin:0 0 4px">${t('wall.cand.title','Which release is this?')}</h3>
-    <div class="dim" style="font-size:12.5px;margin-bottom:10px">${t('wall.cand.sub','Pre announcements whose timing and size fit this post, best first. Nothing is renamed on disk either way.')}</div>
+    <div class="dim" style="font-size:var(--fs-sm);margin-bottom:10px">${t('wall.cand.sub','Pre announcements whose timing and size fit this post, best first. Nothing is renamed on disk either way.')}</div>
     ${busy?`<div class="dim" style="padding:8px 0">${t('wall.cand.busy','The index is busy right now. Wait a moment and open this again.')}</div>`:cands.length?cands.map(c=>`
       <div style="display:flex;align-items:center;gap:10px;padding:7px 2px;border-top:1px solid var(--line)">
         <div style="flex:1;min-width:0">
           <div dir="ltr" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(c.name)}</div>
-          <div class="dim" style="font-size:11.5px">${esc(t('wall.cand.meta','{score} points · announced {gap} apart · size ×{ratio}',
+          <div class="dim" style="font-size:var(--fs-sm)">${esc(t('wall.cand.meta','{score} points · announced {gap} apart · size ×{ratio}',
             {score:c.score,gap:candGap(c.delta),ratio:(c.ratio||0).toFixed(2)}))}${c.nuked?` · <span style="color:var(--warn,#e0af68)">${t('wall.cand.nuked','nuked')}</span>`:''}</div>
         </div>
         <button class="act quiet" onclick="preAssign(${id},${c.predb_id})">${t('wall.cand.use','Use this name')}</button>
@@ -4059,7 +4070,7 @@ async function loadSession(k){
              tags:t('wall.sess.link.tags','same session tags'),
              time:t('wall.sess.link.time','posted together')};
   box.innerHTML=`<div class="rels"><h3>${t('wall.sess.title','From the same upload run')}</h3>
-    <div class="dim" style="font-size:12.5px;margin:2px 0 8px">${t('wall.sess.hint','These posts went up in the same run as this title\'s releases, so they are usually more of the same show under scrambled names. Nothing is renamed by this list; downloading one verifies its real name.')}</div>
+    <div class="dim" style="font-size:var(--fs-sm);margin:2px 0 8px">${t('wall.sess.hint','These posts went up in the same run as this title\'s releases, so they are usually more of the same show under scrambled names. Nothing is renamed by this list; downloading one verifies its real name.')}</div>
     <table><thead><tr><th>${t('wall.col.release','Release')}</th><th>${t('wall.col.size','Size')}</th><th>${t('wall.sess.why','Linked by')}</th><th></th><th style="text-align:end"></th></tr></thead>
     <tbody>${sessRows.map(r=>`
       <tr>
@@ -4130,7 +4141,7 @@ async function openPerson(id, backKey){
                  esc(x.character), esc(roleLabel(x.role))].filter(Boolean).join(' · ')}</span>
       </div></button>`;
   const section=(label,rows)=>rows.length
-    ? `<h3 style="font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--dim);margin:14px 24px 8px">${label}</h3>
+    ? `<h3 style="font-size:var(--fs-sm);text-transform:uppercase;letter-spacing:.06em;color:var(--dim);margin:14px 24px 8px">${label}</h3>
        <div class="prow">${rows.map(tile).join('')}</div>` : '';
   sheet.innerHTML=`
     <div class="hero phero">
@@ -4139,7 +4150,7 @@ async function openPerson(id, backKey){
     <div class="pbody">
       <div class="face">${faceHtml(j.name,j.photo)}</div>
       <div style="min-width:0;flex:1">
-        <h2 id="sheetTitle" style="margin:0 0 4px;font-size:22px">${esc(j.name)}</h2>
+        <h2 id="sheetTitle" style="margin:0 0 4px;font-size:var(--fs-xl)">${esc(j.name)}</h2>
         <div class="meta">${tn('wall.person.n',yours.length,'{n} title in your index','{n} titles in your index')}${
           j.born?' · '+esc(j.born):''}</div>
         ${j.bio?`<div class="plot">${esc(j.bio)}</div>`:''}
@@ -4154,7 +4165,7 @@ async function openPerson(id, backKey){
     </div>
     ${section(t('wall.person.films','Films in your index'),group('movie'))}
     ${section(t('wall.person.tv','TV in your index'),group('tv'))}
-    ${yours.length?'':`<div class="prow"><span class="dim" style="font-size:12.5px">${t('wall.person.none','Nothing of theirs is in your index yet.')}</span></div>`}
+    ${yours.length?'':`<div class="prow"><span class="dim" style="font-size:var(--fs-sm)">${t('wall.person.none','Nothing of theirs is in your index yet.')}</span></div>`}
     <div id="filmo" class="prow"></div>`;
   // The paint above replaced the "Loading…" placeholder the dialog was
   // named by, so re-run the naming and say whose page this is.
@@ -4183,7 +4194,7 @@ async function loadFilmography(id, btn){
     // no credits and must not read as "you already have everything":
     // say so and leave the button for a retry.
     if(j.busy){
-      box.innerHTML=`<span class="dim" style="font-size:12.5px">${
+      box.innerHTML=`<span class="dim" style="font-size:var(--fs-sm)">${
         t('wall.cand.busy','The index is busy right now. Wait a moment and open this again.')}</span>`;
       return;
     }
@@ -4193,7 +4204,7 @@ async function loadFilmography(id, btn){
       // answers, and only one of them means the button is done. Wikidata's
       // SPARQL service is rate-limited and refuses calls in normal use, so
       // this is the common case, not a rare one.
-      box.innerHTML=`<span class="dim" style="font-size:12.5px">${
+      box.innerHTML=`<span class="dim" style="font-size:var(--fs-sm)">${
         j.complete===false
           ? t('wall.person.partial','Could not reach the filmography sources just now - try again in a moment.')
           : t('wall.person.allhave','Nothing else found - you already have everything these sources list.')}</span>`;
@@ -4201,7 +4212,7 @@ async function loadFilmography(id, btn){
       btn.style.display='none';
       return;
     }
-    box.innerHTML=`<h3 style="width:100%;font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--dim);margin:14px 0 8px">${
+    box.innerHTML=`<h3 style="width:100%;font-size:var(--fs-sm);text-transform:uppercase;letter-spacing:.06em;color:var(--dim);margin:14px 0 8px">${
         t('wall.person.notyours','Not in your index')}${j.complete===false
           ? ` <span style="text-transform:none;letter-spacing:0">${t('wall.person.someonly','(partial - one source did not answer)')}</span>` : ''}</h3>`+
       rest.map(c=>`<div class="ptile off" title="${esc(c.title)}">
@@ -4551,7 +4562,7 @@ function showSkeleton(seq){
     if(seq!==wseq || !document.querySelector('#wall .skel')) return;
     const n=document.createElement('div');
     n.id='slowNote'; n.className='dim';
-    n.style.cssText='grid-column:1/-1;font-size:12.5px;padding:2px 2px 6px';
+    n.style.cssText='grid-column:1/-1;font-size:var(--fs-sm);padding:2px 2px 6px';
     n.textContent=t('wall.slow','The index is busy - this can take a minute right after a restart.');
     wall.prepend(n);
   }, 8000);
@@ -4628,7 +4639,7 @@ setInterval(()=>{ if(!document.hidden) maybeMore(); }, 2000);
 
 // ---- M30 curation: "Not interested" hides + suggest-confirm rules ----
 let hidCount=0, curSug=null;
-const H4S='margin:18px 0 8px;font-size:11.5px;text-transform:uppercase;letter-spacing:.06em;color:var(--dim)';
+const H4S='margin:18px 0 8px;font-size:var(--fs-sm);text-transform:uppercase;letter-spacing:.06em;color:var(--dim)';
 async function hideKey(k){
   const j=await api('wall_hide',`&value=${encodeURIComponent(k)}`);
   if(!j.status){ toast(t('wall.failed','Failed: {err}',{err:tErr(j.error)||t('wall.unknown','unknown')}), true); return; }
@@ -4790,12 +4801,12 @@ async function openHidden(){
         aria-label="${esc(t('btn.close.title','Close this panel'))}">✕</button></div>
     <div style="padding:0 24px 26px">
       <h2 id="sheetTitle" style="margin:0 0 6px">${t('wall.hid.h','Hidden & filters')}</h2>
-      <div class="dim" style="font-size:12.5px;margin-bottom:8px">${t('wall.hid.sub','Hide a few similar titles and the wall learns: it will suggest a filter you can accept with one click.')}</div>
+      <div class="dim" style="font-size:var(--fs-sm);margin-bottom:8px">${t('wall.hid.sub','Hide a few similar titles and the wall learns: it will suggest a filter you can accept with one click.')}</div>
       <h4 style="${H4S}">${t('wall.rule.h','Active filters')}</h4>
       <div>${rules.map(r=>`<span class="rulechip">${fieldName(r.field)}: <b>${esc(r.value)}</b>
         <button onclick="delRule(${Number(r.id)||0})" title="${esc(t('wall.rule.del','Remove this filter'))}"
           aria-label="${esc(t('wall.rule.del','Remove this filter'))}">✕</button></span>`).join('')
-        ||`<span class="dim" style="font-size:12px">${t('wall.rule.none','No filters yet.')}</span>`}</div>
+        ||`<span class="dim" style="font-size:var(--fs-sm)">${t('wall.rule.none','No filters yet.')}</span>`}</div>
       <div style="display:flex;gap:8px;margin:12px 0 4px;flex-wrap:wrap;align-items:center">
         <select id="nr_field">
           <option value="word">${t('wall.rule.word','Word')}</option>
@@ -4804,7 +4815,7 @@ async function openHidden(){
           <option value="group">${t('wall.rule.group','Group')}</option>
         </select>
         <input id="nr_val" placeholder="${esc(t('wall.rule.ph','e.g. wwe, german, alt.binaries.…'))}"
-          style="flex:1;min-width:160px;background:var(--surface-2);border:1px solid var(--line);color:var(--fg);border-radius:8px;padding:7px 10px;outline:none"
+          style="flex:1;min-width:160px;background:var(--surface-2);border:1px solid var(--line);color:var(--fg);border-radius:var(--radius-sm);padding:7px 10px;outline:none"
           onkeydown="if(event.key==='Enter')addRule()">
         <button class="act" onclick="addRule()">${t('wall.rule.add','Add filter')}</button>
       </div>
@@ -4813,7 +4824,7 @@ async function openHidden(){
         ${h.poster?`<img src="${h.poster}" loading="lazy" decoding="async" alt="">`:`<div class="hph"></div>`}
         <div class="ht">${esc(h.title)} <span class="dim">· ${esc(h.kind)} · ${tn('wall.lcount',h.n||0,'{n} release','{n} releases')}</span></div>
         <button class="act ghost" data-unhide="${esc(h.key)}">${t('wall.unhide','Unhide')}</button>
-      </div>`).join('')||`<div class="dim" style="font-size:12px">${t('wall.hid.none','Nothing hidden.')}</div>`}
+      </div>`).join('')||`<div class="dim" style="font-size:var(--fs-sm)">${t('wall.hid.none','Nothing hidden.')}</div>`}
     </div>`;
   sheetOpen();
 }

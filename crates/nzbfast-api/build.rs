@@ -196,7 +196,8 @@ fn manual_nav(tpl: &str, root: &std::path::Path, lang: &str) -> String {
     let cat = std::fs::read_to_string(&at).unwrap_or_else(|e| panic!("{}: {e}", at.display()));
     let mut out = tpl.to_string();
     for (slot, key) in [
-        ("@DASH@", "hdr.dash"),
+        ("@DASH@", "dash.tab.downloads"),
+        ("@USAGE@", "dash.tab.system"),
         ("@WALL@", "hdr.wall"),
         ("@SETTINGS@", "hdr.settings"),
         ("@MANUAL@", "hdr.manual"),
