@@ -592,8 +592,86 @@ button.qstat-btn:hover,button.qstat-btn:focus-visible{color:var(--fg);background
 /* The two card-header search boxes are pills with a visible caret; the
    square focus ring around the pill is dropped (the caret says it is active). */
 #histSearch:focus-visible,#qSearch:focus-visible{outline:none}
+#dashview[data-dashtab="overview"] #rescard,
+#dashview[data-dashtab="overview"] #provcard,
+#dashview[data-dashtab="overview"] #sysAlert{display:none!important}
+#dashview[data-dashtab="system"] #heroTiles,
+#dashview[data-dashtab="system"] #queueCard,
+#dashview[data-dashtab="system"] #histCard,
+#dashview[data-dashtab="system"] #browseCard,
+#dashview[data-dashtab="system"] #watchCard,
+#dashview[data-dashtab="system"] #layoutTip,
+#dashview[data-dashtab="system"] #layoutBar,
+#dashview[data-dashtab="system"] #hiddenBar{display:none!important}
 /* The layout door lives in the header now, so scope it by page, not by parent. */
 body.tab-system #layoutOpen,body.in-settings #layoutOpen{display:none!important}
+/* Usage & System reads top to bottom whatever order the cards sit in the
+   DOM (both carry a saved Downloads-era position): what is wrong, the
+   providers, then this machine. */
+#dashview[data-dashtab="system"] #sysAlert{order:0}
+#dashview[data-dashtab="system"] #provcard{order:1}
+#dashview[data-dashtab="system"] #rescard{order:2}
+#rescard.is-idle .chartwrap{display:none}
+/* The one fault line: tinted, one sentence and its fix. */
+.sysalert{display:flex;align-items:center;gap:16px;flex-wrap:wrap;padding:10px 14px;border-radius:var(--radius);
+  background:color-mix(in srgb,var(--bad) 9%,transparent);color:var(--bad);font-size:var(--fs-md)}
+.sysalert .sa-txt{display:flex;flex-direction:column;gap:2px;flex:1 1 260px;min-width:0}
+.sysalert .sa-txt b{font-weight:600}
+.sysalert .sa-txt span{color:var(--fg);opacity:.8;font-size:var(--fs-sm)}
+.sysalert button.ghost{margin:0;flex:none}
+.sysalert .sa-x{flex:none;margin:0 -4px 0 0;padding:0;width:26px;height:26px;min-height:0;border:0;border-radius:var(--radius-sm);
+  background:transparent;color:inherit;font-size:18px;line-height:1;cursor:pointer;opacity:.7}
+.sysalert .sa-x:hover,.sysalert .sa-x:focus-visible{opacity:1;background:color-mix(in srgb,var(--bad) 12%,transparent)}
+/* A closable note under the providers: text, then its × at the end. */
+.pqnote{display:flex;align-items:flex-start;gap:10px}
+.pqnote>span{flex:1 1 auto;min-width:0}
+.pqnote .sa-x{flex:none;margin:-3px -4px 0 0;padding:0;width:24px;height:24px;min-height:0;border:0;border-radius:var(--radius-sm);
+  background:transparent;color:var(--dim);font-size:17px;line-height:1;cursor:pointer}
+.pqnote .sa-x:hover,.pqnote .sa-x:focus-visible{color:var(--fg);background:var(--surface-2)}
+/* Usage: three totals, then the fortnight as bars beside them. */
+.usetop{display:flex;align-items:flex-end;gap:12px 40px;flex-wrap:wrap;margin:2px 0 14px}
+.usetot{display:flex;gap:32px;flex:none}
+.usetot .ut{display:flex;flex-direction:column;gap:2px}
+.usetot .k{color:var(--dim);font-size:var(--fs-sm)}
+.usetot .v{font-size:var(--fs-xl);font-weight:600;letter-spacing:-.01em;font-variant-numeric:tabular-nums}
+.usetop .usechart{flex:1 1 280px;height:56px;max-width:560px;margin-inline-start:auto}
+/* Folded detail: provider quality by post age, benchmark history. */
+details.pqmore,details.benchmore{margin-top:10px;font-size:var(--fs-sm)}
+details.pqmore>summary,details.benchmore>summary{cursor:pointer;color:var(--dim);width:max-content;max-width:100%}
+details.pqmore>summary:hover,details.benchmore>summary:hover{color:var(--fg)}
+details.pqmore[open]>summary,details.benchmore[open]>summary{margin-bottom:6px}
+.pqprov{font-size:var(--fs-md);margin-top:8px}
+#qualNotes .pqadv:first-child{margin-top:10px}
+/* System: four readings, label over value. */
+.resstats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px 24px;margin-bottom:10px}
+.resstats>div{display:flex;flex-wrap:wrap;align-items:baseline;column-gap:6px;font-variant-numeric:tabular-nums}
+.resstats .k{flex:1 1 100%;display:flex;align-items:center;gap:6px;color:var(--dim);font-size:var(--fs-sm)}
+.resstats .k i{width:8px;height:8px;border-radius:var(--radius-sm);display:inline-block}
+#rescard.is-idle .resstats .k i{display:none}
+.resstats .v{font-size:var(--fs-xl);font-weight:600;letter-spacing:-.01em;line-height:1.2}
+.resstats .dim{font-size:var(--fs-sm)}
+.resbar{flex:1 1 100%;height:3px;border-radius:var(--radius-pill);background:var(--line);margin-top:6px;max-width:180px;overflow:hidden}
+.resbar>i{display:block;height:100%;border-radius:var(--radius-pill);transition:width .25s ease,background-color .25s ease}
+.benchhd{display:flex;align-items:center;gap:12px;margin:18px 0 6px;padding-top:14px;border-top:1px solid var(--line);font-size:var(--fs-md);font-weight:600}
+.benchhd .h3tools{float:none;margin:0 0 0 auto;font-weight:400}
+.benchlast{font-size:var(--fs-md)}
+.benchlast b{font-weight:600}
+/* Resources & Providers live on Usage & System. On Downloads this bar is
+   their one-line summary and a link there - it used to unfold the two
+   cards in place, which split the provider story across both pages.
+   It is a quiet status line, not a card: a full-width bordered card for
+   one line of numbers outweighed what it said. */
+.sysbar{display:flex;width:100%;align-items:center;gap:8px;max-width:100%;text-align:start;
+  background:none;border:0;border-radius:var(--radius-sm);padding:2px 4px;margin:-2px 0;
+  color:var(--dim);font-size:var(--fs-sm);font-weight:400;cursor:pointer;
+  transition:color .14s ease}
+.sysbar:hover{color:var(--fg);filter:none;background:none}
+button.sysbar:active:not(:disabled){transform:none;filter:none;background:none}
+.sysbar:focus-visible{outline:1px solid var(--acc);outline-offset:1px}
+.sysbar .syschev{flex:none;width:12px;height:12px;color:inherit;opacity:.7}
+[dir=rtl] .sysbar .syschev{transform:scaleX(-1)}
+.sysbar .systitle{white-space:nowrap;font-weight:600}
+.sysbar .syssum{font-size:var(--fs-sm);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;color:inherit;flex:1 1 auto}
 /* §6a resizable charts: the wrapper owns the height (native corner
    grabber via resize:vertical); the canvas just fills it - fit() reads
    clientWidth/Height every frame, so contents rescale for free. */
@@ -766,7 +844,7 @@ body.firstrun #hiddenBar{display:none}
    nothing may be written into the user's saved card layout. And the
    class is removed for good the moment a job exists - TODO §129 4c's
    contract is that telemetry, once shown, is never taken away again. */
-body.nojobs #tiles,body.nojobs #usageCard,body.nojobs #pipecard{display:none}
+body.nojobs #tiles{display:none}
 /* §129 4c. One row shape for both halves: a start route and a settings
    recommendation are the same thing on screen - a title, a line of why,
    and one control - so they share it rather than drifting apart. */
@@ -1006,17 +1084,16 @@ body.dense #dashview .card{overflow:hidden}
    table layout + ellipsis keeps one line per entry, and the name's own
    title attribute already carries the full text. Queue spans all
    columns, so it keeps its natural layout. */
-body.dense #histCard table,body.dense #browseCard table,body.dense #usageCard table{table-layout:fixed;width:100%}
-body.dense #histCard td:not(.hacts),body.dense #browseCard td,body.dense #usageCard td{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+body.dense #histCard table,body.dense #browseCard table{table-layout:fixed;width:100%}
+body.dense #histCard td:not(.hacts),body.dense #browseCard td{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 /* ...but a drawer is a detail panel, not a row. The one-line rule above
    inherits into it, and `white-space:nowrap` beats the `word-break` on
    .histdet dd - so dense clipped the failure Reason at 188px of a
    1450px sentence, with no wrap, no ellipsis and no scroll to reach the
    rest (Gary, 16 Aug: the drawer "bleeding out of bounds"). The row
    summaries still hold their single line; only the panel opens up. */
-body.dense #histCard tr.drawer td,body.dense #browseCard tr.drawer td,body.dense #usageCard tr.drawer td{overflow:visible;text-overflow:clip;white-space:normal}
+body.dense #histCard tr.drawer td,body.dense #browseCard tr.drawer td{overflow:visible;text-overflow:clip;white-space:normal}
 body.dense #idx th:first-child{width:52%}
-body.dense #usageTbl th:first-child{width:40%}
 /* History in a 360px column: the size cell keeps its number and clips
    the timing line under it (the drawer carries both), the button strip
    keeps the width it needs, and the name is what gives way - the same
@@ -1193,24 +1270,46 @@ button.whychip:hover .ic,button.whychip:focus-visible .ic{opacity:1}
    a fresh install can see it. tools/overflow-gate.py R3 catches it statically. */
 #servers{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(320px,100%),1fr));column-gap:26px}
 .srv{display:grid;grid-template-columns:auto auto 1fr;gap:2px 12px;align-items:center;
-  font-size:12.5px;padding:7px 0;border-top:1px solid var(--line)}
+  font-size:var(--fs-sm);padding:7px 0;border-top:1px solid var(--line)}
 .srv .host{grid-column:1/-1}
 /* Every row keeps its top rule - columns then start symmetrically. */
 .srv .host{display:flex;align-items:center;gap:7px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.srv .sw{width:9px;height:9px;border-radius:3px;flex:none}
+.srv .sw{width:9px;height:9px;border-radius:var(--radius-sm);flex:none}
 .srv .rate{font-weight:600;font-variant-numeric:tabular-nums}
 /* §G: a refused provider's own words, under its row. Full width so the
    server's sentence is readable rather than a truncated cell, and never
    a hover-only tooltip - that reached nobody on a touch screen. */
-.srv .srvwhy{grid-column:1/-1;font-size:12px;line-height:1.45;margin:3px 0 1px;
+.srv .srvwhy{grid-column:1/-1;font-size:var(--fs-sm);line-height:1.45;margin:3px 0 1px;
   display:flex;flex-wrap:wrap;gap:4px 8px;overflow-wrap:anywhere}
 .srv .srvwhy a{color:var(--acc)}
 /* Inline after the rate, not on a line of its own: the rate and "using M
    of N" are one sentence about one provider, and the old <br> spent a
    third line of the card on every row. It still wraps naturally in a
    narrow column - the break is now the layout's decision, not a tag. */
-.srv .util{font-size:11px;color:var(--dim);margin-inline-start:6px}
+.srv .util{font-size:var(--fs-xs);color:var(--dim);margin-inline-start:6px}
 .srv .gb{text-align:end;color:var(--dim);font-variant-numeric:tabular-nums}
+.srv .gb small{font-size:var(--fs-xs);opacity:.8}
+
+/* The resources line shares the bottom line of the page with the version. */
+.dashfoot{display:flex;align-items:center;gap:16px}
+.dashfoot #sysBar{flex:0 1 auto;min-width:0}
+.dashfoot .sysbar{width:auto;padding-inline:0}
+.dashfoot .sysbar .syssum{flex:0 1 auto}
+.dashfoot .v{margin-inline-start:auto}
+.dashfoot .v{flex:none}
+#dashview[data-dashtab="system"]~.dashfoot #sysBar{visibility:hidden}
+/* The footer line rides the bottom of the window on a short page; on a long
+   one it simply follows the content. */
+.wrap{min-height:100vh;box-sizing:border-box;display:flex;flex-direction:column}
+#dashview,#settingsview{padding-bottom:18px}
+.wrap>.dashfoot{margin-top:auto;padding-top:10px;border-top:1px solid var(--line)}
+/* The footer is the last thing on the page: no extra 40px under it. */
+.wrap{padding-bottom:8px}
+.wrap>.dashfoot{padding-bottom:0}
+.syssep{display:inline-block;width:14px}
+.dashfoot .sysbar .syschev{opacity:0;transition:opacity .14s ease}
+.dashfoot .sysbar:hover .syschev,.dashfoot .sysbar:focus-visible .syschev{opacity:.85}
+
 /* Hold banner: sentence and its action button share one centred row
    (inline display:none in the markup still hides it; JS clears it to ''). */
 #qspace{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
@@ -1219,6 +1318,8 @@ button.whychip:hover .ic,button.whychip:focus-visible .ic{opacity:1}
    space is part of the footer summary, after RAM. */
 .card h3 #qleft{font-size:var(--fs-md);font-weight:400}
 .card h3 #qleft::before{content:"\00b7";margin-inline-end:.35em}
+.sysfree.warn{color:var(--warn)}
+.sysfree.bad{color:var(--bad);font-weight:550}
 /* Queue: draggable rows + the per-download detail drawer. The drag is
    pointer-driven (no HTML5 DnD ghost): the real row rides under the
    cursor, lifted above its neighbours - a transform makes the tr its
@@ -2922,6 +3023,10 @@ html.macapp .setrail{top:calc(14px + var(--tbh,32px))}
     data-i18n-title="hdr.navmenu" title="Menu" aria-label="Menu"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-list"/></svg></button>
   <nav class="nav">
   <a href="#" class="pill u-td-none" id="navDash" data-i18n-title="hdr.dash.title" title="Downloads and status" onclick="return goDash('overview')"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-dl"/></svg> <span data-i18n="dash.tab.downloads">Downloads</span></a>
+  <!-- Was a second tab bar under the header (Downloads | Usage & System)
+       inside a "Dashboard" pill. One row of destinations now: each of the
+       dashboard's two pages is its own pill, deep-linkable as #usage. -->
+  <a href="#usage" class="pill u-td-none" id="navSystem" data-i18n-title="hdr.system.title" title="Data usage, provider quality, setup and benchmark" onclick="return goDash('system')"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-dash"/></svg> <span data-i18n="dash.tab.system">Usage &amp; System</span></a>
   <!-- Hidden with the indexer off UNLESS third-party indexers are
        configured: /wall is the pull-search surface too, and taking the
        pill away would take the commercial-indexer search with it. The
@@ -2934,41 +3039,6 @@ html.macapp .setrail{top:calc(14px + var(--tbh,32px))}
        install with no login is a button that logs you out of nothing. -->
   <a href="#" class="pill" id="navSignout" style="text-decoration:none;display:none" data-i18n-title="hdr.signout.title" title="Sign this browser out of the dashboard" onclick="return signOut()"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-signout"/></svg> <span data-i18n="hdr.signout">sign out</span></a>
   </nav>
-  <!-- The version, AFTER the nav for the same reason as the two chips
-       below it, and it did not used to be. It is EMPTY in the markup and
-       filled by script on load, so sitting inside the <h1> it widened
-       the logo block by 66px the moment the version arrived and shoved
-       the four destinations sideways on every page load - the exact
-       "the navbar isn't static, it shifts around" complaint the chip
-       comment below cites. It also made the nav start 91px further right
-       here than on the wall, so the same four buttons landed in two
-       different places depending on which page you were on.
-
-       THIS ELEMENT IS HIDDEN IN THE WEBSITE CAPTURES, and that is why
-       `website/SCREENSHOTS.manifest` no longer records a crate version.
-       The four marketing shots used to render it, so every release - a
-       patch touching no pixel included - left all four reading an old
-       number and reddened tools/shot-version-gate.py until somebody
-       re-ran a 30-minute rig. The shoot scripts now inject
-       `#ver{display:none!important}` before navigating, so the captures
-       carry no version at all and only a REAL UI change asks for a new
-       one. That is also why the `beta N` trap is retired: the script at
-       the bottom of this file writes the version AND the beta suffix
-       into this one element, so hiding it takes both, and
-       `packaging/beta-serial.txt` no longer has to be zeroed to shoot.
-
-       WHAT THAT COSTS YOU, the reader, is one line of bookkeeping: if
-       you MATERIALLY change what those four captures show - the header,
-       the card set or its order, the queue drawer, the top of Settings -
-       bump `ui-revision` in `website/SCREENSHOTS.manifest`. That is now
-       the only thing that asks for a re-shoot, and nothing can bump it
-       for you: no gate here can read a PNG, so an unbumped revision is a
-       stale picture nothing will report. The gate's header says so
-       plainly and carries the age warning that is the backstop. -->
-  <span class="v" id="ver" role="button" tabindex="0"
-    data-i18n-title="hdr.ver.title" title="Check for updates" aria-label="Check for updates"
-    onclick="jumpToUpdates()"
-    onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();jumpToUpdates()}"></span>
   <!-- AFTER the nav, and that ordering is the fix for a real complaint
        ("the navbar isn't static, it shifts around", reddit 16 Aug). The
        header is one wrapping flex row, so anything that appears BEFORE
@@ -3194,32 +3264,8 @@ html.macapp .setrail{top:calc(14px + var(--tbh,32px))}
   </div>
 </div>
 
-<div class="card half" id="rescard" style="display:none" data-fixedh="chart">
-  <h3 data-i18n="res.title">Resources</h3>
-  <div class="legend" id="resLegend"></div>
-  <div class="chartwrap" style="height:110px"><canvas id="resChart"></canvas></div>
-</div>
-
-<div class="card" id="provcard" style="display:none">
-  <h3 data-i18n="prov.title">Providers <span class="dim" id="provsum" style="text-transform:none;letter-spacing:0;font-weight:400"></span></h3>
-<!-- No colour key above the chart. Every series has a row below carrying
-     the same swatch and the same host name, so a key here stated the
-     mapping a second time - a tester read the two as different facts and
-     asked which one was authoritative. The rows ARE the key: they are
-     pinned to rowOrder like the chart is, so a row keeps its colour
-     wherever the speed re-sort moves it. -->
-  <div class="chartwrap" id="provChartWrap" style="height:60px;margin-bottom:8px"><canvas id="provChart"></canvas></div>
-<!-- The provider blocks are the growable part: one per configured
-     server, and a refused one grows a .srvwhy paragraph under it. The
-     legend and the chart stay outside the scroller - the chart has its
-     own grip and resizing it is a different gesture. -->
-  <div class="cardscroll"><div id="servers"></div></div>
-  <div class="cardgrip" data-card="provcard" tabindex="0" role="separator" aria-orientation="horizontal"></div>
-</div>
-
 <div class="card" id="queueCard">
   <h3 data-i18n="queue.title">Queue <span class="dim mono" id="qcount"></span>
-<span class="dim mono" id="qfree" style="float:inline-end;text-transform:none;letter-spacing:0;font-weight:400"></span>
 <span class="dim mono" id="qleft"><span id="qleftTxt"></span></span>
 
 <span class="qstats" id="qstats">
@@ -3396,44 +3442,64 @@ html.macapp .setrail{top:calc(14px + var(--tbh,32px))}
   <div class="cardgrip" data-card="watchCard" tabindex="0" role="separator" aria-orientation="horizontal"></div>
 </div>
 
-<div class="card" id="usageCard">
-  <h3 data-i18n="usage.title">Data usage <span class="dim" style="text-transform:none;letter-spacing:0;font-weight:400" data-i18n="usage.sub">· per provider</span></h3>
-  <div class="chartwrap" style="height:64px;margin:2px 0 10px;display:none"><canvas id="usageChart"></canvas></div>
-<!-- One row per provider plus a total, so this card is as tall as the
-     number of accounts you have configured. The chart keeps its own grip
-     and stays out of the scroller. -->
-  <div class="cardscroll"><table id="usageTbl"><thead><tr><th data-i18n="usage.provider">Provider</th><th data-i18n="usage.today">Today</th><th data-i18n="usage.7d">7 days</th><th data-i18n="usage.30d">30 days</th></tr></thead>
-    <tbody><tr><td colspan="4" class="dim" data-i18n="usage.none">no downloads recorded yet</td></tr></tbody></table>
-<!-- Prepaid blocks. The day columns above say what each provider has
-     COST; this says what is left of what you paid for, which is the
-     question a block account is bought to ask and which lived only on
-     the Settings page until stage 2 of the block-account design. Every
-     figure is our own accounting - no provider-reported balance, ever
-     (that design's section 3). Empty and hidden unless a block is
-     configured, which is the normal install. -->
-    <div id="usageBlocks" style="display:none;margin-top:8px"></div>
-<!-- Provider quality: the same providers, judged on what they DELIVERED
-     rather than on what they cost. It sits in this card and not on a
-     page of its own because it is the other half of one question - the
-     rows above say what each account was worth in gigabytes, these say
-     whether the gigabytes arrived - and because a section nobody
-     navigates to is a section nobody reads. Fed by the same
-     mode=usage poll, so it costs no extra request; hidden until the
-     ledger has a finished download in it. -->
-    <div id="usageQuality" style="display:none;margin-top:10px"></div></div>
-  <div class="cardgrip" data-card="usageCard" tabindex="0" role="separator" aria-orientation="horizontal"></div>
+<!-- Usage & System is two sections and, only while something is wrong,
+     one line above them. It was six cards, and one provider appeared in
+     three of them (quality, providers, usage) under three headings, so
+     the page read as a list of facts about the same account with the
+     one fault in it - a refused sign-in - stated twice and a click away
+     from its fix. Now: what is wrong (#sysAlert), then each provider
+     once with what it delivered and cost (#provcard), then this machine
+     and what it can do (#rescard). The "Setup at a glance" strip went:
+     every cell repeated a Settings row, and Settings is one click away. -->
+<div id="sysAlert" class="sysalert" role="status" style="display:none"></div>
+
+<div class="card" id="provcard" style="display:none">
+  <h3 data-i18n="prov.title">Providers <span class="dim u-tt-none_ls-0_fw-400" id="provsum"></span></h3>
+<!-- What the accounts cost: three totals and the last fortnight as bars,
+     side by side. The per-provider split is on each row below (its 30-day
+     figure), so a table of providers by day said everything twice. Fed by
+     the mode=usage poll; hidden until the ledger holds a download. -->
+  <div class="usetop" id="usageTop" style="display:none">
+    <div class="usetot" id="usageTotals"></div>
+    <div class="chartwrap usechart" style="display:none"><canvas id="usageChart"></canvas></div>
+  </div>
+<!-- No colour key above the chart. Every series has a row below carrying
+     the same swatch and the same host name, so the rows ARE the key: they
+     are pinned to rowOrder like the chart is, so a row keeps its colour
+     wherever the speed re-sort moves it. -->
+  <div class="chartwrap" id="provChartWrap" style="height:60px;margin-bottom:8px"><canvas id="provChart"></canvas></div>
+  <div class="cardscroll"><div id="servers"></div></div>
+<!-- Prepaid blocks: what is left of what you paid for, by our own
+     accounting only. Hidden unless a block is configured. -->
+  <div id="usageBlocks" style="display:none;margin-top:8px"></div>
+<!-- The quality ledger's sentences (each already gated by the daemon on
+     how much evidence is behind it), then the per-age miss rates folded
+     away: the strip is eight columns that are mostly 0%, worth a look
+     when chasing retention and noise the rest of the time. -->
+  <div id="qualNotes"></div>
+  <details class="pqmore" id="qualCard" style="display:none">
+    <summary><span data-i18n="pq.title">Provider quality</span> <span class="dim" id="qualWindow"></span></summary>
+    <div id="usageQuality"></div>
+  </details>
+  <div class="cardgrip" data-card="provcard" tabindex="0" role="separator" aria-orientation="horizontal"></div>
 </div>
 
-<div class="card" id="setupCard" data-fixedh="1">
-  <h3 data-i18n="setup.title">Setup <span class="dim" style="text-transform:none;letter-spacing:0;font-weight:400" data-i18n="setup.sub">· at a glance</span><button class="ghost" style="float:inline-end;margin-top:-4px" onclick="return showSettings()" data-i18n="setup.edit">Edit in Settings</button></h3>
-  <div id="setupGrid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px 22px;font-size:13.5px;margin-top:8px"></div>
-</div>
-
-<div class="card" id="benchCard">
-  <h3 data-i18n="bench.title">System benchmark
+<div class="card" id="rescard" data-fixedh="chart">
+  <h3 data-i18n="set.g.system">System</h3>
+<!-- Live readings first; the chart under them appears only once there is
+     traffic to draw (is-idle), since four flat lines say what the four
+     readings already do. Shown only while the stats carry `host`. -->
+  <div id="resBody" style="display:none">
+    <div class="resstats" id="resLegend"></div>
+    <div class="chartwrap" style="height:110px"><canvas id="resChart"></canvas></div>
+  </div>
+<!-- The benchmark answers "how fast could this machine go", so it sits
+     with the machine. Latest result in one line; past runs fold away. -->
+  <div class="benchhd">
+    <span data-i18n="bench.title">System benchmark</span>
     <span class="h3tools">
       <select class="ctl" id="benchSched" data-i18n-title="bench.sched.title" title="run the benchmark automatically when the queue is idle" aria-label="run the benchmark automatically when the queue is idle"
-        onchange="const s=this;api('config',`&name=bench_interval&value=${s.value}`).then(j=>{toast(j.error?tErr(j.error):t('bench.schedSaved','Benchmark schedule saved.'),!!j.error);if(j.error){s.blur();loadBenchHist();}})">
+        onchange="const s=this;api('config',`&name=bench_interval&value=${s.value}`).then(j=>{toast(j.error?tErr(j.error):t('bench.schedSaved','Benchmark schedule saved.'),!!j.error);if(j.error){s.blur();}loadBenchHist();})">
         <option value="0" data-i18n="bench.sched.none">no schedule</option>
         <option value="6" data-i18n="bench.sched.6">every 6 h</option>
         <option value="12" data-i18n="bench.sched.12">every 12 h</option>
@@ -3442,22 +3508,16 @@ html.macapp .setrail{top:calc(14px + var(--tbh,32px))}
         <option value="168" data-i18n="bench.sched.168">weekly</option>
       </select>
       <button class="ghost" onclick="runBench(this)" data-i18n="bench.run">Run</button>
-    </span></h3>
-<!-- Everything below the heading scrolls together: a finished run
-     replaces the blurb with a verdict and three bars, and under that
-     sits up to ten past runs. The schedule control and Run button live
-     in the heading, so they stay reachable at any height. -->
-  <div class="cardscroll">
-  <div id="benchOut" class="dim" style="font-size:13px" data-i18n="bench.blurb">Measures your network, CPU, and disk to report the fastest
+    </span>
+  </div>
+  <div id="benchOut" class="dim u-fs-md" data-i18n="bench.blurb">Measures your network, CPU, and disk to report the fastest
     download speed you can expect - and what to upgrade. Schedule it to run automatically (only while idle) and
     build a history.</div>
   <div id="benchHist"></div>
   <table id="benchTbl" style="margin-top:8px;display:none"><tbody></tbody></table>
-  </div>
-  <div class="cardgrip" data-card="benchCard" tabindex="0" role="separator" aria-orientation="horizontal"></div>
 </div>
 
-<div id="hiddenBar" class="dim" style="display:none;font-size:12.5px;margin:2px 4px"></div>
+<div id="hiddenBar" class="dim" style="display:none;font-size:var(--fs-sm);margin:2px 4px"></div>
 
 </div><!-- /dashview -->
 
@@ -4530,6 +4590,8 @@ html.macapp .setrail{top:calc(14px + var(--tbh,32px))}
   <div class="setsub" data-i18n="set.sub.ui.layout">Layout &amp; customization</div>
   <div class="row"><label data-i18n="set.ui.herohist">Speed distribution bars</label>
     <input type="checkbox" id="ui_herohist" onchange="setHeroHist(this.checked)"></div>
+  <div class="row"><label data-i18n="set.ui.footsys">Show system stats and server in footer</label>
+    <input type="checkbox" id="ui_footsys" onchange="setFootSys(this.checked)"></div>
   <!-- §6b: the card manager. Every operation here already existed -
        hideCard, moveCard - but only ever behind a
        drag handle and two icon buttons that LAYOUT_EDIT switches off on
@@ -4781,6 +4843,18 @@ html.macapp .setrail{top:calc(14px + var(--tbh,32px))}
   </div><!-- /setmain -->
 </div><!-- /setshell -->
 </div><!-- /settingsview -->
+<footer class="dashfoot">
+<div id="sysBar" style="display:none">
+  <button type="button" id="sysToggle" class="sysbar" onclick="goDash('system')" data-i18n-aria="dash.tab.system" aria-label="Usage &amp; System">
+    <span class="systitle" hidden><span data-i18n="res.title">Resources</span> &amp; <span data-i18n="prov.title">Providers</span></span>
+    <span class="syssum dim" id="sysSummary"></span>
+    <svg class="ic syschev" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-chevron-right"/></svg>
+  </button>
+</div>
+<span class="v" id="ver" role="button" tabindex="0"
+  data-i18n-title="hdr.ver.title" title="Check for updates" aria-label="Check for updates"
+  onclick="jumpToUpdates()"
+  onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();jumpToUpdates()}"></span></footer>
 
 </div><div id="tip"></div>
 <div id="drop">
@@ -5521,7 +5595,7 @@ function injectHelp(){
     // dashboard cards → manual anchor
     heroCard:'dashboard', rescard:'dash-resources', pipecard:'dash-pipeline',
     provcard:'dash-providers', queueCard:'dash-queue', browseCard:'dash-browse',
-    watchCard:'automation', histCard:'dash-history', usageCard:'dash-usage',
+    watchCard:'automation', histCard:'dash-history', usageCard:'dash-usage', qualCard:'dash-usage',
     logCard:'performance', benchCard:'perf-benchmark', ladderCard:'perf-tuning',
     divCard:'perf-diversity',
     // settings sections, keyed by their h3's data-i18n title key
@@ -7475,6 +7549,12 @@ let resLive=false, provLive=false;
 let resInfo=null, lastDiskW=null;
 function drawRes(frac=0){
   const H=resInfo; if(!H) return;
+  // Nothing on the wire or the disk in the whole window: the legend
+  // above says CPU / RAM / 0 MB/s already, and four flat lines under it
+  // only take room. The chart comes back with the first real traffic.
+  const rc=document.getElementById('rescard');
+  // Over the last minute, not the whole session: see `moved` in the tick.
+  if(rc) rc.classList.toggle('is-idle', !resHist.net.slice(-60).some(v=>v>0.05) && !resHist.dw.slice(-60).some(v=>v>0.05));
   const ramScale=Math.max(H.rss_budget||0, ...resHist.ram, 1);
   const netScale=Math.max(...resHist.net, 1);
   const dwScale=Math.max(...resHist.dw, 1);
@@ -7484,20 +7564,24 @@ function drawRes(frac=0){
   // hero metric here, so it takes --p0 (the accent family, and the slot a
   // user's custom accent recolours first).
   drawLines(document.getElementById('resChart'),[
-    {data:resHist.cpu, color:css('--p5'), cap:'100%'},
-    {data:resHist.ram.map(v=>100*v/ramScale), color:css('--p1'), cap:fmtBytes(ramScale)},
-    {data:resHist.dw.map(v=>100*v/dwScale), color:css('--p4'), cap:fmtRate(dwScale)},
-    {data:resHist.net.map(v=>100*v/netScale), color:css('--p0'), cap:fmtRate(netScale)},
+    {data:resHist.cpu, color:css('--p5')},
+    {data:resHist.ram.map(v=>100*v/ramScale), color:css('--p1')},
+    {data:resHist.dw.map(v=>100*v/dwScale), color:css('--p4')},
+    {data:resHist.net.map(v=>100*v/netScale), color:css('--p0')},
   ], frac);
-  const freePct=H.disk_total_bytes?100*H.disk_free_bytes/H.disk_total_bytes:100;
-  // No stats at all (disk_stat stubbed, e.g. Windows) must not cry wolf.
-  const dcls=!H.disk_total_bytes?'':(H.disk_free_bytes<25e9||freePct<5)?'bad':(freePct<15?'warn':'');
+  // Four readings, label over value. The swatch is the chart key, so it
+  // only shows while the chart does.
+  const ramPct=H.rss_budget>0?Math.min(100,Math.round(100*(H.rss_bytes||0)/H.rss_budget)):0;
+  const ramBar=H.rss_budget>0?`<span class="resbar" aria-hidden="true"><i style="width:${ramPct}%;background:${ramPct>=90?css('--bad'):ramPct>=75?css('--warn'):css('--p1')}"></i></span>`:'';
+  const stat=(c,k,v,sub,extra='')=>`<div><span class="k"><i aria-hidden="true" style="background:${c}"></i>${k}</span>`+
+    `<span class="v">${v}</span>${sub?` <span class="dim">${sub}</span>`:''}${extra}</div>`;
   setHtml('resLegend',
-    `<span><i aria-hidden="true" style="background:${css('--p5')}"></i>CPU ${(H.cpu_pct||0).toFixed(0)}%</span>`+
-    `<span><i aria-hidden="true" style="background:${css('--p1')}"></i>RAM ${fmtBytes(H.rss_bytes||0)}${H.rss_budget?' / '+fmtBytes(H.rss_budget)+' '+t('res.budget','budget'):''}</span>`+
-    `<span><i aria-hidden="true" style="background:${css('--p4')}"></i>${t('res.diskwrite','Disk write')} ${fmtRate(resHist.dw[resHist.dw.length-1]||0)}</span>`+
-    `<span><i aria-hidden="true" style="background:${css('--p0')}"></i>${t('res.net','Net')} ${fmtRate(resHist.net[resHist.net.length-1]||0)}</span>`+
-    (H.disk_total_bytes?`<span class="${dcls}" style="margin-inline-start:auto">${t('res.free','{n} free on disk',{n:fmtBytes(H.disk_free_bytes||0)})}${dcls?' - '+t('res.lowspace','low space'):''}</span>`:''));
+    stat(css('--p5'),'CPU',`${(H.cpu_pct||0).toFixed(0)}%`,'')+
+    stat(css('--p1'),'RAM',fmtBytes(H.rss_bytes||0),H.rss_budget?'/ '+fmtBytes(H.rss_budget)+' '+t('res.budget','budget'):'',ramBar)+
+    (H.disk_total_bytes?stat(css('--p3'),t('res.diskfree','Disk free'),fmtMB((H.disk_free_bytes||0)/1048576),
+      t('queue.free.of','free of')+' '+fmtMB(H.disk_total_bytes/1048576)):'')+
+    stat(css('--p4'),t('res.diskwrite','Disk write'),fmtRate(resHist.dw[resHist.dw.length-1]||0),`${t('res.peak','peak')} ${fmtRate(dwScale)}`)+
+    stat(css('--p0'),t('res.net','Net'),fmtRate(resHist.net[resHist.net.length-1]||0),`${t('res.peak','peak')} ${fmtRate(netScale)}`));
 }
 
 // Speed histogram: how the session's speed samples distribute across 16
@@ -7606,6 +7690,23 @@ function drawVerifyHealth(slots){
     setHtml('vhsum', unverified>=2 ? unvSum : '');
     return;
   }
+  const totBad=runs.reduce((a,r)=>a+(r.bad_blocks||0),0);
+  const rest=unverified ? ' '+unvSum : '';
+  setHtml('vhsum', (totBad
+    // tn() routes through Intl.PluralRules, so Slavic 'few' (2–4) and
+    // Slovenian 'two' pick the correct catalogue form instead of the
+    // English one/many split the hand-rolled ternary forced.
+    ? '· '+tn('hist.vh.bad', totBad,
+        '{n} bad block across the last {m}', '{n} bad blocks across the last {m}',
+        {m:runs.length})
+    : '· '+t('hist.vh.clean','last {n} downloads verified clean',{n:runs.length}))+rest);
+  // Hide the bar chart when every verified run is clean: a row of 2px green
+  // dashes on a 46px-tall empty canvas says nothing the summary line above it
+  // does not already say.
+  if(totBad===0){
+    cv.parentElement.style.display='none';
+    return;
+  }
   cv.parentElement.style.display='';
   const {ctx,w,h}=fit(cv); ctx.clearRect(0,0,w,h);
   const bw=w/VH_SLOTS, padB=2, max=Math.max(...runs.map(r=>r.bad_blocks||0),1);
@@ -7619,21 +7720,6 @@ function drawVerifyHealth(slots){
     ctx.fillRect(w-(runs.length-i)*bw+1.5, h-padB-bh, Math.max(2,bw-3), bh);
   });
   ctx.globalAlpha=1;
-  const totBad=runs.reduce((a,r)=>a+(r.bad_blocks||0),0);
-  // The count in this sentence is now the number of downloads that were
-  // actually CHECKED, and the downloads nothing could check are named
-  // separately rather than folded in as clean ones. "Last 40 downloads
-  // verified clean" over a run of par2-less posts was a claim no
-  // verifier had ever made.
-  const rest=unverified ? ' '+unvSum : '';
-  setHtml('vhsum', (totBad
-    // tn() routes through Intl.PluralRules, so Slavic 'few' (2–4) and
-    // Slovenian 'two' pick the correct catalogue form instead of the
-    // English one/many split the hand-rolled ternary forced.
-    ? '· '+tn('hist.vh.bad', totBad,
-        '{n} bad block across the last {m}', '{n} bad blocks across the last {m}',
-        {m:runs.length})
-    : '· '+t('hist.vh.clean','last {n} downloads verified clean',{n:runs.length}))+rest);
 }
 
 let ticking=false;
@@ -10775,8 +10861,11 @@ function pipeline(s,mbps,queued,done,failed){
   // with a frozen history sliding under a live glide. Hide it when there
   // is nothing to show, and freeze its phase when a tick skips it.
   resLive = !!s.host;
+  // The card itself stays: it carries the benchmark too, which has
+  // nothing to do with whether this tick reported the host.
+  const rb=document.getElementById('resBody');
   if(s.host){
-    rc.style.display='';
+    if(rb) rb.style.display='';
     const H=s.host; resInfo=H;
     push(resHist.cpu, H.cpu_pct||0);
     push(resHist.ram, H.rss_bytes||0);
@@ -10787,7 +10876,7 @@ function pipeline(s,mbps,queued,done,failed){
     lastDiskW=dwNow;
     push(resHist.net, mbps);
     drawRes();
-  } else rc.style.display='none';
+  } else if(rb) rb.style.display='none';
 
   // The per-stage detail row closes with the download (pipeDetailHtml).
   if(!s.active) pipeCardOn=false;
@@ -10833,7 +10922,16 @@ function pipeline(s,mbps,queued,done,failed){
   // rate series, which would otherwise draw a flat zero forever.
   const anyLive = servers.some(x=>!x.idle);
   provLive = anyLive;
-  document.getElementById('provChartWrap').style.display = anyLive?'':'none';
+  // A connection held open between downloads is not idle to the daemon,
+  // but a chart of it is a flat line at 0 MB/s. Show the chart only once
+  // something in its window has actually moved.
+  // The window is the whole session (it only scrolls once it is full),
+  // so "anything ever moved" kept a finished download's burst on screen
+  // as a dead picture until a reload. The last minute is the test: a
+  // download that ended a minute ago takes the chart with it, and the
+  // next one brings it back.
+  const moved = speedHist.slice(-60).some(v=>v>0.005);
+  document.getElementById('provChartWrap').style.display = anyLive&&moved?'':'none';
   if(servers.length){
     provc.style.display='';
     // Per ROW, never per host - see rowKeys, which carries why.
@@ -10858,7 +10956,8 @@ function pipeline(s,mbps,queued,done,failed){
       push(provHist[k], r);
     });
     const agg=Object.values(rates).reduce((a,b)=>a+b,0);
-    document.getElementById('provsum').textContent=tn('prov.backbones',servers.length,'{n} backbone','{n} backbones')+' · '+fmtRate(agg);
+    document.getElementById('provsum').textContent='· '+tn('prov.backbones',servers.length,'{n} backbone','{n} backbones')+(agg>0.005?' · '+fmtRate(agg):'');
+    updateSysSummary(s.host, servers, srefs, agg);
     drawStacked(document.getElementById('provChart'), rowOrder);
     // Display order: re-sorted by performance every provSortSecs (0 =
     // keep server order). Colors stay pinned to rowOrder (first-seen),
@@ -10933,7 +11032,9 @@ function pipeline(s,mbps,queued,done,failed){
       // Lifetime article completion (reliability ledger), dim; colored
       // only once it drops below the warn/bad thresholds.
       const c=sv.completion_pct;
-      const comp=c!=null?` · <span class="${c<95?'bad':c<98?'warn':''}" title="${escA(t('prov.completion.title','lifetime article completion'))}">${c>=99.95?'100':num(c,1)}%</span>`:'';
+      // Named on the row, not only in the tooltip: a bare "98.7%" beside
+      // "using 50 of 100" read as a share of the connections.
+      const comp=c!=null?` · <span class="${c<95?'bad':c<98?'warn':''}" title="${escA(t('prov.completion.title','lifetime article completion'))}">${esc(t('prov.completion','{pct} complete',{pct:(c>=99.95?'100':num(c,1))+'%'}))}</span>`:'';
       // The two dip causes, on the row of the provider they belong to.
       // Shown only when non-zero: a healthy run must stay quiet, or the
       // numbers become furniture and stop being read. Both were
@@ -10943,7 +11044,7 @@ function pipeline(s,mbps,queued,done,failed){
       // Reported as time, not a count, because the question it answers
       // is "how much of the run went waiting" - and it belongs to the
       // write side, so it must not be coloured like a provider fault.
-      const held=bms>=1000?` · <span class="dim" title="${escA(t('prov.blocked.title','time this provider spent waiting for decode and disk to keep up - the write side, not the network'))}">${t('prov.blocked','{s}s held',{s:num(bms/1000,1)})}</span>`:'';
+      const held=bms>=1000?` · <span class="dim" title="${escA(t('prov.blocked.title','time this provider spent waiting for decode and disk to keep up - the write side, not the network'))}">${t('prov.blocked','{s}s waiting on disk',{s:num(bms/1000,1)})}</span>`:'';
       // Why is a provider idle? 0 conns + it 430'd everything it was asked
       // = it doesn't have this content (not broken). Otherwise it just
       // hasn't been needed for this download yet.
@@ -11017,14 +11118,14 @@ function pipeline(s,mbps,queued,done,failed){
         ? ` · <span class="dim" title="${escA(t('prov.tuned.title','auto-tune measured this provider is fastest at {n} connections, so downloads use {n} rather than the {m} you set: asking a provider for more than it will grant is often several times slower. Turn it off in Settings, under Auto-tune connections.',{n:kn.connections,m:asked}))}">${t('prov.tuned','auto-tuned from {m}',{m:asked})}</span>${tuneAgeChip(kn)}`
         : '';
       return `<div class="srv" data-rk="${escA(k)}" data-host="${escA(sv.host)}">
-        <span class="host" title="${escA(sv.host)}"><span class="sw" aria-hidden="true" style="background:${col}"></span>${esc(sv.host.replace(/^(news|reader)\./,''))}</span>
+        <span class="host" title="${escA(sv.host)}"><span class="sw" aria-hidden="true" style="background:${col}"></span>${esc(provName(sv.host))}</span>
         <span>${sv.idle
-          ? `<span class="util">${t('prov.willuse','up to {n} connections next download',{n:sv.budget})}${tuned}</span>`
-          : `<span class="rate">${fmtRate(r)}</span> <span class="util"><span title="${escA(capped
+          ? `<span class="util" title="${escA(t('prov.willuse.title','The most connections the next download will open on this provider.'))}">${esc(connText(null,sv.budget,cfgN))}</span>${tuned}`
+          : `${r>0.005?`<span class="rate">${fmtRate(r)}</span> `:''}<span class="util"><span title="${escA(capped
             ? t('prov.using.capped.title','{m} connections in use right now. {n} is the most this provider will actually give at once - your account here is set to {c}. The number in use varies during a download.',{m:sv.connected,n:mx,c:cfgN})
             : t('prov.using.title','{m} connections in use right now. {n} is the most your provider account allows, set per server in Settings. The number in use varies during a download.',{m:sv.connected,n:mx}))}">${t('prov.using','using {m} of {n}',{m:sv.connected,n:mx})}</span>${capChip}${comp}${tuned}${stat}${drops}${held}</span>`}</span>
-        <span class="mono dim">${share.toFixed(0)}%</span>
-        <span class="gb">${gb(sv.bytes)} ${unit('GB')}</span>${detail}</div>`;
+        <span class="mono dim">${servers.length>1?share.toFixed(0)+'%':''}</span>
+        ${provUsageCell(sv.host, sv.bytes)}${detail}</div>`;
     }).join(''));
     // FLIP: rows slide from their old spot to the new one (skipped when
     // Movement is off - the reorder still happens, instantly). This is the
@@ -11060,7 +11161,8 @@ function pipeline(s,mbps,queued,done,failed){
     // actually reach for when nothing is downloading (review sweep 6,
     // N5).
     provc.style.display='';
-    document.getElementById('provsum').textContent=t('prov.idle','not downloading right now');
+    document.getElementById('provsum').textContent='· '+t('prov.idle','not downloading right now');
+    updateSysSummary(s.host, servers, srefs, 0);
     setHtml('servers', srefs.map(r=>`<div class="srv" data-host="${escA(r.host)}">
       <span class="host" title="${escA(r.host)}">${esc(r.host.replace(/^(news|reader)\./,''))}</span>
       <span><span class="${r.permanent?'bad':'warn'}">${r.permanent
@@ -11069,8 +11171,20 @@ function pipeline(s,mbps,queued,done,failed){
         ? t('prov.stat.capped.ips','too many addresses')
         : t('prov.stat.capped','at its connection limit')}</span>${
         r.at?` <span class="dim">· ${esc(shortWhen(r.at))}</span>`:''}</span>
-      <span></span><span></span>${refusalDetailHtml(r.host, r.line, r.permanent, !!r.source_ips)}</div>`).join(''));
-  } else provc.style.display='none';
+      <span></span>${provUsageCell(r.host)}${refusalDetailHtml(r.host, r.line, r.permanent, !!r.source_ips)}</div>`).join(''));
+  } else {
+    // Nothing configured is reported live, but the ledger still knows
+    // what each account delivered: the card stays for that, one row per
+    // provider it has seen, rather than going blank with the usage in it.
+    const known=Object.keys(usageByProv);
+    provc.style.display=known.length?'':'none';
+    if(known.length){
+      document.getElementById('provsum').textContent='· '+t('prov.idle','not downloading right now');
+      setHtml('servers', known.map((h,i)=>`<div class="srv" data-host="${escA(h)}">
+        <span class="host"><span class="sw" aria-hidden="true" style="background:${provColor(h,i)}"></span>${esc(h)}</span><span></span><span></span>${provUsageCell(h)}</div>`).join(''));
+    }
+    updateSysSummary(s.host, servers, srefs, 0);
+  }
 }
 
 // §G: one refused provider's own sentence, INLINE - it used to be a
@@ -11930,11 +12044,6 @@ function renderQueue(){
   const qsi=document.getElementById('qSearchWrap')||document.getElementById('qSearch');
   if(qsi) qsi.style.display=(qCount(lastQ)<5&&!qSearch)?'none':'';
   paintPauseHint();
-  const qf=document.getElementById('qfree');
-  if(qf){
-    qf.textContent=lastQ?t('queue.free','{gb} GB free',{gb:freeGB.toFixed(1)}):'';
-    qf.title=t('queue.free.title','Free space on the download disk.');
-  }
   paintQueueFree();
   // The queue-wide forecast comes off the header now. It used to be
   // summed here over every slot, which a PAGE cannot do - and the
@@ -16408,6 +16517,37 @@ async function exportLog(){
 
 // M18b data usage: per-provider GB over today / 7 / 30 days.
 function fmtGB(b){ return b>=1e12 ? num(b/1e12,2)+' '+unit('TB') : b>=1e9 ? num(b/1e9,2)+' '+unit('GB') : num(b/1e6,1)+' '+unit('MB'); }
+// Sizes on Usage & System read to three figures: 172 GB, 1.36 TB. Two
+// decimals on a figure in the hundreds was precision nobody reads.
+function fmtUse(b){
+  const sig=v=>num(v, v>=100?0:v>=10?1:2);
+  return b>=1e12 ? sig(b/1e12)+' '+unit('TB') : b>=1e9 ? sig(b/1e9)+' '+unit('GB') : sig(b/1e6)+' '+unit('MB');
+}
+// Per provider (by provName), what the usage ledger says it delivered:
+// t = today, w = 7 days, m = 30 days. Filled by refreshUsage and read by
+// the provider rows, which are drawn on every tick.
+const usageByProv={};
+// A provider's colour is its live row's swatch, so the usage bars and
+// the rows agree; a host with no live row falls back to its rank.
+function provColor(host, i){
+  const n=provName(host);
+  const k=(typeof rowOrder!=='undefined'?rowOrder:[]).findIndex(r=>provName(rowHost(r))===n);
+  return PC[(k>=0?k:i)%PC.length];
+}
+// The right-hand cell of a provider row: what it delivered in the last
+// 30 days, from the ledger. The session figure the row used to carry
+// moves to the tooltip, and stands in until the first usage poll lands.
+function provUsageCell(host, session){
+  const u=usageByProv[provName(host)];
+  const sessTitle=t('prov.session.title','Data this provider has delivered since nzbfast started');
+  if(!u || !u.m){
+    return session!=null
+      ? `<span class="gb" title="${escA(sessTitle)}">${esc(fmtUse(session))} <small>${esc(t('prov.session','session'))}</small></span>`
+      : '<span></span>';
+  }
+  const tip=session!=null?` title="${escA(sessTitle+': '+fmtUse(session))}"`:'';
+  return `<span class="gb"${tip}>${esc(fmtUse(u.m))} <small>${esc(t('usage.30d','30 days'))}</small></span>`;
+}
 // What is LEFT of each prepaid block, under the day columns.
 //
 // The BAND is the daemon's (`BlockStanding::band_word`) and the 85% mark
@@ -16423,14 +16563,14 @@ function renderBlocks(blocks){
   const rows=(blocks||[]).filter(b=>b && b.block_bytes>0);
   el.style.display=rows.length?'':'none';
   if(!rows.length){ setHtml(el,''); return; }
-  setHtml(el, `<div class="dim" style="font-size:11px;text-transform:uppercase;letter-spacing:.4px;margin-bottom:3px">${esc(t('usage.blocks','Prepaid blocks'))}</div>`+
+  setHtml(el, `<div class="pqtitle">${esc(t('usage.blocks','Prepaid blocks'))}</div>`+
     rows.map(b=>{
       const spent=b.band==='spent', cls=spent?'bad':b.band==='low'?'warn':'dim';
       const used=t('set.srv.blockused','block {used} of {total} GB used',
         {used:num((b.block_used||0)/1e9,1),total:(b.block_bytes/1e9).toFixed(0)});
       const tail=spent?t('set.srv.exhausted','EXHAUSTED, not in the pool')
                       :t('set.srv.blockleft','{left} GB left',{left:num((b.block_left||0)/1e9,1)});
-      return `<div style="font-size:12px;margin-top:2px">${esc(b.host)} <span class="${cls}">· ${esc(used)} - ${esc(tail)}</span>`+
+      return `<div style="font-size:var(--fs-sm);margin-top:2px">${esc(b.host)} <span class="${cls}">· ${esc(used)} - ${esc(tail)}</span>`+
         (b.enabled===false?` <span class="warn">· ${esc(t('set.srv.disabled','disabled'))}</span>`:'')+`</div>`;
     }).join(''));
 }
@@ -16471,46 +16611,152 @@ function ageLabel(key, fallback){
   if(key==='?') return t('pq.age.unknown','undated');
   return AGE_EN[key]?t('pq.age.b'+key, AGE_EN[key]):(fallback||key);
 }
+// The fault the alert line is showing now, so × can remember exactly it.
+let lastAlertSig=null;
+function dismissSysAlert(){
+  if(lastAlertSig) try{ localStorage.sysAlertDismissed=JSON.stringify(lastAlertSig); }catch(_){}
+  const el=document.getElementById('sysAlert');
+  if(el) el.style.display='none';
+}
+// Advice notes under the providers that the user has closed, by key,
+// each with the state it was closed at.
+function noteDismissed(key){
+  try{ return (JSON.parse(localStorage.sysNotesDismissed||'{}'))[key]||null; }catch(_){ return null; }
+}
+function dismissSysNote(btn, key, val){
+  try{
+    const all=JSON.parse(localStorage.sysNotesDismissed||'{}');
+    all[key]=JSON.parse(val);
+    localStorage.sysNotesDismissed=JSON.stringify(all);
+  }catch(_){}
+  const row=btn.closest('.pqadv'); if(row) row.remove();
+}
+function openQualityDetails(){
+  const d=document.getElementById('qualCard');
+  if(!d) return;
+  d.open=true;
+  d.scrollIntoView({behavior:'smooth',block:'nearest'});
+}
 function renderQuality(q){
-  const el=document.getElementById('usageQuality');
-  if(!el) return;
+  const el=document.getElementById('usageQuality'), more=document.getElementById('qualCard');
+  const notes=document.getElementById('qualNotes'), alertEl=document.getElementById('sysAlert');
+  if(!el||!more) return;
   const rows=(q&&q.providers)||[], adv=(q&&q.advice)||[];
   const jobs=(q&&q.jobs)||{};
-  if(!rows.length && !jobs.total){ el.style.display='none'; setHtml(el,''); return; }
-  el.style.display='';
+  if(!rows.length && !jobs.total){
+    more.style.display='none'; setHtml(el,'');
+    if(notes) setHtml(notes,'');
+    if(alertEl){ alertEl.style.display='none'; setHtml(alertEl,''); }
+    return;
+  }
+  more.style.display='';
   const pct=v=>v==null?'-':num(v,v<10?2:1)+'%';
+  const totTried=rows.reduce((a,p)=>a+(p.tried||0),0);
+  const totMissing=rows.reduce((a,p)=>a+(p.missing||0),0);
+  const validRates=rows.map(p=>p.miss_pct).filter(v=>v!=null);
+  const overallMiss=totTried>0?(100*totMissing/totTried):(validRates.length?validRates.reduce((a,b)=>a+b,0)/validRates.length:null);
+  const win=document.getElementById('qualWindow');
+  if(win) win.textContent=t('pq.window','· last {n} days',{n:q.days})+(overallMiss!=null?' · '+t('pq.missrate','{pct} of articles missing',{pct:pct(overallMiss)}):'');
+  // The age ladder as a strip: each bucket's miss rate is a bar scaled
+  // to the worst bucket, so the shape - flat, or climbing with age - is
+  // read before any figure is. A bucket with nothing missing is faded
+  // and says "0%", not "0.00%": seven of those in a row were the noise
+  // that hid the one bucket that mattered.
   const body=rows.map(p=>{
-    const ages=(p.age||[]).filter(a=>a.tried>0).map(a=>
-      `<span style="white-space:nowrap;margin-inline-end:9px">${esc(ageLabel(a.key,a.label))} <span class="mono">${esc(pct(a.miss_pct))}</span></span>`).join('');
+    const seen=(p.age||[]).filter(a=>a.tried>0);
+    const worst=Math.max(0,...seen.map(a=>+a.miss_pct||0));
+    const ages=seen.length?`<div class="pqages">${seen.map(a=>{
+      const v=+a.miss_pct||0, zero=v===0;
+      return `<span class="pqage${zero?' z':''}"><span>${esc(ageLabel(a.key,a.label))}</span>`+
+        `<span class="v">${zero?'0%':esc(pct(v))}</span><i style="width:${worst>0?Math.round(100*v/worst):0}%"></i></span>`;
+    }).join('')}</div>`:'';
     const caps=p.cap_hours?` <span class="warn">· ${esc(tn('pq.caphours',p.cap_hours,
       'connection limit reached in {n} hour','connection limit reached in {n} hours'))}</span>`:'';
-    return `<div style="font-size:12px;margin-top:4px">${esc(p.host)} <span class="dim">· `+
+    return `<div class="pqprov">${esc(provName(p.host))} <span class="dim">· `+
       `${esc(t('pq.missrate','{pct} of articles missing',{pct:pct(p.miss_pct)}))}`+
-      `</span>${caps}<div class="dim" style="font-size:11px;margin-top:1px">${ages||esc(t('pq.noage','no post dates recorded'))}</div></div>`;
+      `</span>${caps}${ages||`<div class="dim" style="font-size:var(--fs-xs);margin-top:1px">${esc(t('pq.noage','no post dates recorded'))}</div>`}</div>`;
   }).join('');
   // Every sentence is spelled at its own `t()` / `tn()` call with its
   // English inline, and never through a helper that takes the key as an
   // argument: `web/i18n/extract.js` scrapes the literal, so a key
   // reached through a variable is one no catalogue ever learns about and
   // one that renders English in all 27 locales with every gate green.
-  const lines=adv.map(a=>{
-    const wrap=x=>`<div class="hint" style="margin-top:4px">${esc(x)}</div>`;
+  // A refusal is the one sentence here that can describe a fault that is
+  // still live, and it is in the window for thirty days after the fix.
+  // So it carries its date, and it is coloured as a fault only while it
+  // is recent (today or yesterday, UTC - the ledger's own day keys).
+  const yest=new Date(Date.now()-86400e3).toISOString().slice(0,10);
+  const refusedLine=(a,x)=>{
+    const row=rows.find(p=>p.host===a.host)||{}, last=row.refused_last||'';
+    const live=last && last>=yest;
+    const when=last?` <span class="dim">${esc(t('pq.adv.refused.last','Last refused on {date}.',
+      {date:new Date(last+'T12:00:00').toLocaleDateString(LOCALE,{day:'numeric',month:'short'})}))}</span>`:'';
+    const open=live?` <a href="#settings/servers" onclick="landOnServer(${jsArg(a.host)});return false">${
+      esc(t('prov.refused.open','Open this server’s settings'))}</a>`:'';
+    // Dismissed as it stood: a refusal on a later day, or on more
+    // downloads, is new and shows again.
+    const seen=noteDismissed('ref:'+a.host);
+    if(seen && seen.day===last && (a.n||0)<=(seen.n||0)) return '';
+    const note=JSON.stringify({day:last,n:a.n||0});
+    const x2=`<button type="button" class="sa-x" onclick="dismissSysNote(this,${jsArg('ref:'+a.host)},${jsArg(note)})" aria-label="${escA(t('dur.dismiss','Dismiss'))}" title="${escA(t('dur.dismiss','Dismiss'))}">×</button>`;
+    return `<div class="hint pqadv pqnote${live?' bad':''}"><span>${esc(x)}${when}${open}</span>${x2}</div>`;
+  };
+  const lineFor=a=>{
+    const wrap=x=>`<div class="hint pqadv">${esc(x)}</div>`;
     switch(a.code){
       case 'miss_high': return wrap(t('pq.adv.misshigh','{host} did not have {pct} of the articles it was asked for. A provider on a different network is what fills a gap like that.',{host:a.host,pct:pct(a.pct)}));
       case 'miss_old': return wrap(t('pq.adv.missold','{host} is much shorter on older posts: {pct} of what it was asked for at {bucket} old was not there. That is its real retention, whatever the plan says.',{host:a.host,pct:pct(a.pct),bucket:ageLabel(a.bucket,a.bucket_label)}));
       case 'capped': return wrap(tn('pq.adv.capped',a.n,'{host} turned down extra connections for {n} hour in this window. Lower its connection count so nothing is wasted asking, or move to a plan that grants more.','{host} turned down extra connections for {n} hours in this window. Lower its connection count so nothing is wasted asking, or move to a plan that grants more.',{host:a.host}));
-      case 'refused': return wrap(tn('pq.adv.refused',a.n,'{host} refused the account outright on {n} download. Check its username and password in Settings.','{host} refused the account outright on {n} downloads. Check its username and password in Settings.',{host:a.host}));
+      case 'refused': return refusedLine(a, tn('pq.adv.refused',a.n,'{host} refused the account outright on {n} download. Check its username and password in Settings.','{host} refused the account outright on {n} downloads. Check its username and password in Settings.',{host:a.host}));
       case 'one_backbone': return wrap(tn('pq.adv.onebackbone',a.n,'{n} download needed repair or failed while every provider you use was on one network. A post that network has dropped is gone from all of them at once, so a second, unrelated provider is what rescues it.','{n} downloads needed repair or failed while every provider you use was on one network. A post that network has dropped is gone from all of them at once, so a second, unrelated provider is what rescues it.'));
       case 'second_earned': return wrap(tn('pq.adv.secondearned',a.n,'On {n} download one of your providers was missing articles and another, on a different network, had them. That is the second account paying for itself.','On {n} downloads one of your providers was missing articles and another, on a different network, had them. That is the second account paying for itself.'));
       default: return '';
     }
-  }).join('');
+  };
   const done=(jobs.completed||0)+(jobs.rescued||0)+(jobs.repaired||0);
   const head=t('pq.jobs','{done} of {total} downloads finished, {repaired} needed repair, {failed} failed',
     {done, total:jobs.total||0, repaired:jobs.repaired||0, failed:jobs.failed||0});
-  setHtml(el, `<div class="dim" style="font-size:11px;text-transform:uppercase;letter-spacing:.4px;margin-bottom:3px">`+
-    `${esc(t('pq.title','Provider quality'))} <span style="text-transform:none;letter-spacing:0">${esc(t('pq.window','· last {n} days',{n:q.days}))}</span></div>`+
-    `<div class="dim" style="font-size:11.5px">${esc(head)}</div>`+body+lines);
+  const failShare=(jobs.total||0)?(jobs.failed||0)/jobs.total:0;
+  // A fault is the one thing on this page that asks for action, so it
+  // is said ONCE, above everything, with its fix as the only button:
+  // the refused sign-in while it is recent (a refusal stays in the
+  // thirty-day window long after the password was fixed, and then it is
+  // a dated note under the providers, not an alarm), or a window where
+  // a tenth of the downloads failed. The "one backbone" advice is
+  // dropped beside a refusal - it blames the network for failures the
+  // login caused.
+  const ref=adv.find(a=>a.code==='refused');
+  const refLast=ref?((rows.find(p=>p.host===ref.host)||{}).refused_last||''):'';
+  const refLive=!!ref && (!refLast || refLast>=yest);
+  const fault=refLive || failShare>=0.1;
+  // Dismissable, but only for the fault as it stood: a refusal on a later
+  // day, or one more failed download, is news and brings the line back.
+  const sig=refLive?{k:'ref',host:ref.host,day:refLast}:{k:'fail',n:jobs.failed||0};
+  let gone=null; try{ gone=JSON.parse(localStorage.sysAlertDismissed||'null'); }catch(_){}
+  const dismissed=!!gone && gone.k===sig.k && (sig.k==='ref'
+    ? gone.host===sig.host && gone.day===sig.day
+    : sig.n<=gone.n);
+  lastAlertSig=sig;
+  if(alertEl){
+    let html='';
+    if(dismissed){
+      // nothing: the user has seen this one
+    } else if(refLive){
+      const lead=tn('pq.head.refused',ref.n,'Sign-in refused on {n} download','Sign-in refused on {n} downloads',{host:ref.host});
+      html=`<div class="sa-txt"><b>${esc(provName(ref.host))} · ${esc(lead)}</b><span>${esc(head)}</span></div>`+
+        `<button class="ghost" onclick="landOnServer(${jsArg(ref.host)})">${esc(t('prov.refused.open','Open this server’s settings'))}</button>`;
+    } else if(fault){
+      const winTxt=q&&q.days?t('pq.window','· last {n} days',{n:q.days}).replace(/^\s*·\s*/,''):'';
+      html=`<div class="sa-txt"><b>${esc(head)}</b>${winTxt?`<span>${esc(winTxt)}</span>`:''}</div>`+
+        `<button class="ghost" onclick="openQualityDetails()">${esc(t('pq.inspect','Inspect provider quality'))}</button>`;
+    }
+    if(html) html+=`<button type="button" class="sa-x" onclick="dismissSysAlert()" aria-label="${escA(t('dur.dismiss','Dismiss'))}" title="${escA(t('dur.dismiss','Dismiss'))}">×</button>`;
+    setHtml(alertEl, html);
+    alertEl.style.display=fault&&!dismissed?'':'none';
+  }
+  if(notes) setHtml(notes, adv.filter(a=>!(refLive&&a.code==='refused') && !(ref&&a.code==='one_backbone')).map(lineFor).join(''));
+  // The outcome line leads the fold unless the alert already says it.
+  setHtml(el, (fault?'':`<div class="pqhead">${esc(head)}</div>`)+body);
 }
 async function refreshUsage(){
   try{
@@ -16534,18 +16780,26 @@ async function refreshUsage(){
       }
     }
     const rows=Object.entries(per).sort((a,b)=>b[1].m-a[1].m);
-    if(rows.length){
-      setHtml(document.querySelector('#usageTbl tbody'), rows.map(([h,p],i)=>
-        `<tr><td><span class="sw" aria-hidden="true" style="display:inline-block;width:9px;height:9px;border-radius:3px;margin-inline-end:7px;background:${PC[i%PC.length]}"></span>${esc(h)}</td><td class="mono">${p.t?fmtGB(p.t):'-'}</td>
-          <td class="mono">${fmtGB(p.w)}</td><td class="mono">${fmtGB(p.m)}</td></tr>`).join('')+
-        `<tr style="font-weight:600"><td>${t('usage.total','total')}</td><td class="mono">${fmtGB(rows.reduce((a,[,p])=>a+p.t,0))}</td>
-          <td class="mono">${fmtGB(rows.reduce((a,[,p])=>a+p.w,0))}</td>
-          <td class="mono">${fmtGB(rows.reduce((a,[,p])=>a+p.m,0))}</td></tr>`);
-      drawUsageBars(days, rows.map(([h])=>h));
-    }
+    // Each provider row reads its own 30-day figure from here.
+    for(const k of Object.keys(usageByProv)) delete usageByProv[k];
+    rows.forEach(([h,p])=>{
+      const o=usageByProv[provName(h)]=usageByProv[provName(h)]||{t:0,w:0,m:0};
+      o.t+=p.t; o.w+=p.w; o.m+=p.m;
+    });
+    const top=document.getElementById('usageTop');
+    if(!rows.length){ if(top) top.style.display='none'; return; }
+    if(top) top.style.display='';
+    const sum=k=>rows.reduce((a,[,p])=>a+p[k],0);
+    setHtml('usageTotals', [[t('usage.today','Today'),sum('t')],[t('usage.7d','7 days'),sum('w')],[t('usage.30d','30 days'),sum('m')]]
+      .map(([k,v])=>`<div class="ut"><span class="k">${esc(k)}</span><span class="v">${v?esc(fmtUse(v)):'-'}</span></div>`).join(''));
+    // The ledger alone is reason to show the card: a tick with no server
+    // reported leaves it hidden until it has rows to draw from here.
+    const pc=document.getElementById('provcard');
+    if(pc && pc.style.display==='none') pc.style.display='';
+    drawUsageBars(days, rows.map(([h])=>h));
   }catch(e){}
 }
-// 14-day stacked bars, one color per provider (matches the table dots).
+// 14-day stacked bars, one color per provider (matches the row swatches).
 //
 // Its data arrives as arguments rather than off a module-level cache like
 // the other charts, so until now NOTHING could redraw it: it is absent
@@ -16559,23 +16813,34 @@ function redrawUsage(){
 function drawUsageBars(days, hosts){
   lastUsageArgs={days, hosts};
   const cv=document.getElementById('usageChart');
-  cv.parentElement.style.display='';
-  const {ctx,w,h}=fit(cv); ctx.clearRect(0,0,w,h);
   const keys=[...Array(14)].map((_,i)=>new Date(Date.now()-(13-i)*86400e3).toISOString().slice(0,10));
   const totals=keys.map(k=>hosts.reduce((a,hn)=>a+((days[k]||{})[hn]||0),0));
+  // Fourteen empty bars say nothing the table does not: no chart then.
+  if(!totals.some(v=>v>0)){ cv.parentElement.style.display='none'; return; }
+  cv.parentElement.style.display='';
+  const {ctx,w,h}=fit(cv); ctx.clearRect(0,0,w,h);
   const max=Math.max(...totals,1), bw=w/14;
+  // Room permitting, every day gets its date and every bar its amount.
+  // Dates on alternate days only made a bar on an unlabelled day look
+  // as if it sat between two labels, and with no axis the bars' heights
+  // were the only reading of how much - the tallest had no figure at all.
+  const roomy=bw>=44, topPad=roomy?13:4;
   ctx.font='8.5px -apple-system,system-ui,sans-serif'; ctx.textAlign='center';
   keys.forEach((k,i)=>{
     let y=h-11;
     hosts.forEach((hn,hi)=>{
       const b=(days[k]||{})[hn]||0; if(!b) return;
-      const bh=Math.max(1,(b/max)*(h-15));
-      ctx.fillStyle=PC[hi%PC.length];
+      const bh=Math.max(1,(b/max)*(h-11-topPad));
+      ctx.fillStyle=provColor(hn,hi);
       ctx.fillRect(i*bw+2, y-bh, Math.max(2,bw-4), bh);
       y-=bh;
     });
     ctx.fillStyle=css('--dim');
-    if(i%2===1) ctx.fillText(k.slice(5).replace('-','/'), i*bw+bw/2, h-2);
+    if(roomy && totals[i]>0){
+      const v=totals[i];
+      ctx.fillText(v>=1e12?num(v/1e12,1)+' '+unit('TB'):v>=1e9?num(v/1e9,v>=100e9?0:1)+' '+unit('GB'):num(v/1e6,0)+' '+unit('MB'), i*bw+bw/2, y-3);
+    }
+    if(roomy||i%2===1) ctx.fillText(k.slice(5).replace('-','/'), i*bw+bw/2, h-2);
   });
   ctx.textAlign='left';
 }
@@ -16920,7 +17185,7 @@ async function runLadder(btn){ await busy(btn,t('busy.testing','Testing…'), as
     const gr=s.granted&&s.granted<s.connections?` <span class="dim">${t('ladder.granted','({n} granted)',{n:s.granted})}</span>`:'';
     return `<tr${rec?' style="font-weight:600"':''}><td>${tn('ladder.conns',s.connections,'{n} connection','{n} connections')}${gr}${rec?' ★':''}</td>
       <td class="mono">${fmtRate(gbpsToMbps(s.gbps))}</td>
-      <td><div class="bar" style="max-width:220px"><i style="width:${peak>0?Math.round(100*s.gbps/peak):0}%"></i></div></td></tr>`;
+      <td><div class="bar u-mw-220px"><i style="width:${peak>0?Math.round(100*s.gbps/peak):0}%"></i></div></td></tr>`;
   }).join('');
   const last=steps[steps.length-1], prev=steps[steps.length-2];
   let extra='';
@@ -16996,9 +17261,9 @@ async function runLadderAll(btn){ await busy(btn,t('busy.testing','Testing…'),
   const ALL=t('ladder.all','ALL TOGETHER'), WAIT=t('ladder.waiting','waiting…');
   tbl.style.display='';
   tbl.querySelector('tbody').innerHTML=
-    `<tr><th style="text-align:start">${t('usage.provider','Provider')}</th><th style="text-align:start">${t('ladder.best','Best conns')}</th><th style="text-align:start">${t('chart.peak.cap','Peak')}</th><th></th></tr>`+
+    `<tr><th class="u-ta-start">${t('usage.provider','Provider')}</th><th class="u-ta-start">${t('ladder.best','Best conns')}</th><th class="u-ta-start">${t('chart.peak.cap','Peak')}</th><th></th></tr>`+
     hosts.map((h,i)=>`<tr id="lad${i}"><td>${esc(h)}</td><td class="dim" colspan="3">${WAIT}</td></tr>`).join('')+
-    `<tr id="ladPool" style="font-weight:600"><td>${ALL}</td><td class="dim" colspan="3">${WAIT}</td></tr>`;
+    `<tr class="u-fw-600" id="ladPool"><td>${ALL}</td><td class="dim" colspan="3">${WAIT}</td></tr>`;
   let peakBest=0, peakHost='';
   window._ladderAll=[];
   for(let i=0;i<hosts.length;i++){
@@ -17026,7 +17291,7 @@ async function runLadderAll(btn){ await busy(btn,t('busy.testing','Testing…'),
     row.innerHTML=`<td>${esc(hosts[i])}</td><td class="mono">${j.recommended}
         <button class="ghost mini" onclick="applyConns(${jsArg(keys[i])},${j.recommended},this,${i})" title="${escA(t('ladder.applyone.title',"Save this as {host}'s connection limit",{host:hosts[i]}))}">${t('ladder.applyone','apply')}</button></td>
       <td class="mono">${fmtRate(peak)}</td>
-      <td><div class="bar" style="max-width:180px"><i style="width:0%"></i></div></td>`;
+      <td><div class="bar u-mw-180px"><i style="width:0%"></i></div></td>`;
   }
   // Scale the bars against the best single server.
   hosts.forEach((h,i)=>{
@@ -17101,6 +17366,7 @@ fillLadderServers();
 // One-shot diagnostics (M15 sysbench + server-diversity detector).
 async function runBench(btn){ await busy(btn,t('busy.running','Running…'), async()=>{
   const o=document.getElementById('benchOut'), tbl=document.getElementById('benchTbl');
+  o.dataset.ran='1'; o.style.display='';
   o.textContent=t('bench.running','Running… measuring network (~8 s), then CPU and disk.');
   const j=await api('sysbench');
   if(j.error){ o.innerHTML=`<span class="bad">${esc(tErr(j.error))}</span>`; return; }
@@ -17116,7 +17382,7 @@ async function runBench(btn){ await busy(btn,t('busy.running','Running…'), asy
   // test - and it was being read as one and compared against SABnzbd's,
   // which pulls from a CDN over HTTP.
   const netNote=j.network_host
-    ? `<div class="dim" style="font-size:12px;margin:-2px 0 6px">${
+    ? `<div class="dim u-fs-sm_m-2px-0-6px">${
         esc(t('bench.net.note','Network is a real Usenet download from {host} over {n} connections - not a line-speed test. Your ISP speed test measures a different thing.',
               {host:j.network_host,n:j.network_conns}))}</div>`
     : '';
@@ -17126,12 +17392,12 @@ async function runBench(btn){ await busy(btn,t('busy.running','Running…'), asy
   // number the LAN is holding down. Composed there (it carries the
   // link's own rates), like the advice line beside it.
   const linkNote=j.network_link
-    ? `<div class="dim" style="font-size:12px;margin:-2px 0 6px">${esc(j.network_link)}</div>`
+    ? `<div class="dim u-fs-sm_m-2px-0-6px">${esc(j.network_link)}</div>`
     : '';
   const mx=Math.max(...rows.map(r=>r[2]),0.01);
   o.innerHTML=`
-    <div style="font-size:21px;font-weight:700;line-height:1.2">${g(j.expected_gbps)}
-      <span class="dim" style="font-size:13px;font-weight:400">${t('bench.expected','expected max download, limited by')} <span class="warn">${esc(t('bench.bn.'+j.bottleneck,j.bottleneck))}</span></span></div>
+    <div style="font-size:var(--fs-xl);font-weight:700;line-height:1.2">${g(j.expected_gbps)}
+      <span class="dim" style="font-size:var(--fs-md);font-weight:400">${t('bench.expected','expected max download, limited by')} <span class="warn">${esc(t('bench.bn.'+j.bottleneck,j.bottleneck))}</span></span></div>
     <div style="margin:8px 0 8px">${rows.map(([k,key,v])=>{
       const lim=key===j.bottleneck;
       const w=Math.max(100*v/mx,2.5);
@@ -17156,11 +17422,23 @@ async function loadBenchHist(){
     if(sel && document.activeElement!==sel) sel.value=String(j.interval||0);
     const h=(j.history||[]).slice(-10).reverse();
     const el=document.getElementById('benchHist');
+    // With past runs the section shows them and drops the how-it-works
+    // blurb; before the first run the blurb is all there is to say.
+    const blurb=document.getElementById('benchOut');
+    if(blurb && !blurb.dataset.ran) blurb.style.display=h.length?'none':'';
     if(!h.length){ el.innerHTML=''; return; }
     const whenFmt=new Intl.DateTimeFormat(LOCALE,{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
-    el.innerHTML=`<div class="dim" style="margin:10px 0 2px">${t('bench.history','History')}${j.interval>0?` · ${t('bench.scheduled','scheduled every {n} h (runs while idle)',{n:j.interval})}`:''}</div>
-      <table><tbody>`+h.map(e=>{
-        const when=whenFmt.format(new Date((e.ts||0)*1000));
+    const whenOf=e=>whenFmt.format(new Date((e.ts||0)*1000));
+    // The latest run is the answer and gets one line. The schedule is the
+    // select beside Run, so it is not spelled out again here. Skipped
+    // right after a manual run, whose fuller verdict is already above.
+    const last=h[0];
+    const lastLine=blurb&&blurb.dataset.ran?'':`<div class="benchlast">${last.error
+      ? `<span class="bad">${esc(tErr(last.error))}</span>`
+      : `<b>${fmtRate(gbpsToMbps(last.expected_gbps))}</b> <span class="dim">${t('bench.expected','expected max download, limited by')}</span> <span class="warn">${esc(t('bench.bn.'+last.bottleneck,last.bottleneck||''))}</span>`
+    }<span class="dim"> · ${esc(whenOf(last))}</span></div>`;
+    el.innerHTML=lastLine+`<details class="benchmore"><summary>${t('bench.history','History')} <span class="dim">· ${esc(tn('bench.history.count',h.length,'{n} run','{n} runs'))}</span></summary><table><tbody>`+h.map(e=>{
+        const when=whenOf(e);
         const src=e.source==='scheduled'?'⏱':'';
         if(e.error) return `<tr><td class="dim mono">${when} ${src}</td><td colspan="2" class="bad">${esc(tErr(e.error))}</td></tr>`;
         // Rows measured on different server sets or connection counts are
@@ -17170,9 +17448,9 @@ async function loadBenchHist(){
         // "different method" marker.
         const cn=e.network_conns?` (${t('bench.hist.conns','{n} conn',{n:e.network_conns})})`:'';
         return `<tr><td class="dim mono">${when} ${src}</td>
-          <td class="mono"><b>${fmtRate(gbpsToMbps(e.expected_gbps))}</b> <span class="warn">${esc(t('bench.bn.'+e.bottleneck,e.bottleneck||''))}</span></td>
-          <td class="dim mono" title="${esc(e.network_host||'')}">net ${num(e.network_gbps||0,2)}${esc(cn)} · cpu ${num(e.compute_gbps||0,0)} · disk ${num(e.disk_gbps||0,0)}</td></tr>`;
-      }).join('')+'</tbody></table>';
+          <td class="mono"><b>${fmtRate(gbpsToMbps(e.expected_gbps))}</b> <span class="warn">${e.bottleneck?'· '+esc(t('bench.bottleneck','bottleneck')+': '+t('bench.bn.'+e.bottleneck,e.bottleneck)):''}</span></td>
+          <td class="dim mono" title="${esc(e.network_host||'')}">net ${fmtRate(gbpsToMbps(e.network_gbps))}${esc(cn)} · cpu ${fmtRate(gbpsToMbps(e.compute_gbps))} · disk ${fmtRate(gbpsToMbps(e.disk_gbps))}</td></tr>`;
+      }).join('')+'</tbody></table></details>';
   }catch(e){}
 }
 loadBenchHist();
@@ -17217,7 +17495,7 @@ async function runDiv(btn,withOff){ await busy(btn,t('busy.analysing','Analyzing
   }
   html+='</tbody></table>';
   if(j.pairs && j.pairs.length){
-    html+=`<div style="margin-top:6px" class="dim">${t('div.overlap','Providers that look like the same network:')}</div><table><tbody>`;
+    html+=`<div class="dim u-mt-6px">${t('div.overlap','Providers that look like the same network:')}</div><table><tbody>`;
     for(const p of j.pairs){
       const cls=p.missing_jaccard>=0.8?'bad':(p.missing_jaccard>=0.4?'warn':'ok');
       html+=`<tr><td>${esc(p.a)} ↔ ${esc(p.b)}</td>
@@ -17226,7 +17504,7 @@ async function runDiv(btn,withOff){ await busy(btn,t('busy.analysing','Analyzing
     }
     html+='</tbody></table>';
   }
-  html+=`<div style="margin-top:8px"><b>${esc(tErr(j.recommendation))}</b></div>`;
+  html+=`<div class="u-mt-8px"><b>${esc(tErr(j.recommendation))}</b></div>`;
   html+=offerOff(off,!!j.included_off);
   o.innerHTML=html;
 }); }
@@ -17236,7 +17514,7 @@ async function runDiv(btn,withOff){ await busy(btn,t('busy.analysing','Analyzing
 // page knows something about the user's servers and does not say it.
 function offerOff(off,included){
   if(!off.length || included) return '';
-  return `<div class="dim" style="margin-top:8px">${
+  return `<div class="dim u-mt-8px">${
     esc(t('div.offnote','Switched off, so not tested: {hosts}.',{hosts:off.join(', ')}))
   } <a href="#" onclick="return divWithOff(this)">${
     esc(t('div.includeoff','Include in the check'))}</a></div>`;
@@ -23100,6 +23378,7 @@ sndSpdUI(); renderSndEvents();
 document.getElementById('ui_notify').checked=notifyOn && typeof Notification!=='undefined' && Notification.permission==='granted';
 document.getElementById('ui_prov_sort').value=provSortSecs();
 document.getElementById('ui_herohist').checked=heroHist();
+document.getElementById('ui_footsys').checked=footSys();
 loadLookControls();
 document.getElementById('ui_addask').checked=adEnabled();
 const ctEl=document.getElementById('ui_cleantitle'); if(ctEl) ctEl.checked=cleanTitleEnabled();
@@ -23251,7 +23530,7 @@ function renderSetupSteps(c){
 // preference system with two doors. Labels come straight from each
 // card's (translated) h3, so a card renamed or added later shows up
 // here by existing, with no second list to keep in sync.
-const LOOK_CARDS=['rescard','provcard','pipecard','usageCard','benchCard','setupCard','watchCard','browseCard'];
+const LOOK_CARDS=['rescard','provcard','watchCard','browseCard'];
 function welcomeLookIds(){
   return LOOK_CARDS.filter(id=>document.getElementById(id))
     // Cards a body class already suppresses (indexer off) stay out of
@@ -23733,7 +24012,17 @@ function applyRoute(){
       else if(sub) { if(!setGoCard(sub)) setGoGroup('start', true); }
       else setGoGroup('start', true);
     } else {
+      // #usage (the manual's Usage & System link): mark the page first so the
+      // right cards paint and setView keeps the address; setDashTab's data
+      // work waits for the end of this script on first load (its later
+      // declarations, LAYOUT_EDIT, are read there).
+      const wantSys=h==='#usage';
+      const dash=document.getElementById('dashview');
+      dash.dataset.dashtab=wantSys?'system':'overview';
+      document.body.classList.toggle('tab-system', wantSys);
       setView('dash');
+      if(initial){ if(wantSys) setTimeout(()=>setDashTab('system')); }
+      else setDashTab(wantSys?'system':'overview');
     }
   } finally { navRouting=false; }
 }
@@ -23795,6 +24084,37 @@ function paintQueueFree(){
       ql.removeAttribute('title');
     }
   }
+  // Free space lives in the footer summary, right after RAM; this only
+  // works out the text, tone and tooltip, then asks the summary to repaint.
+  const H=lastDiskHost;
+  let txt='', cls='', title='';
+  if(H && H.disk_total_bytes){
+    const fb=H.disk_free_bytes||0, pct=100*fb/H.disk_total_bytes;
+    // bad when the disk cannot hold what is still queued (or is under
+    // 25 GB). warn when it could not hold it twice over - room for the
+    // archive and what unpacks out of it - or is under 50 GB. A low
+    // PERCENTAGE alone says nothing: 70 GB free on a big array read
+    // "low space" over a 10 GB queue it holds seven times. The tooltip
+    // still gives the percentage.
+    const leftBytes=(parseFloat(lastQ&&lastQ.mbleft)||0)*1048576;
+    // With nothing queued, nothing is blocked yet: the same low figure is
+    // a heads-up (amber), not a fault (red). The hold banner above the
+    // list is what speaks when space actually stops a download.
+    cls=(fb<25e9||(leftBytes>0&&fb<leftBytes))?'bad':(fb<Math.max(50e9,2*leftBytes)?'warn':'');
+    if(cls==='bad' && !(leftBytes>0)) cls='warn';
+    // GiB, the unit of every size in this card, so "left" and "free"
+    // compare at a glance.
+    const gib=b=>fmtMB(b/1048576);
+    txt=gib(fb)+' '+t('queue.free.sfx','free')+(cls?' · '+t('res.lowspace','low space'):'');
+    title=gib(fb)+' '+t('queue.free.of','free of')+' '+gib(H.disk_total_bytes)+' ('+pct.toFixed(1)+'%)'+(H.disk_path?' '+t('queue.free.on','on')+' '+H.disk_path:'');
+  } else if(lastQ && lastQ.diskspace1!=null){
+    const freeGB=parseFloat(lastQ.diskspace1)||0;
+    cls=freeGB<25?'bad':'';
+    txt=t('queue.free','{gb} GB free',{gb:freeGB.toFixed(1)})+(cls?' · '+t('res.lowspace','low space'):'');
+    title=t('queue.free.title','Free space on the download disk.');
+  }
+  const html=txt?`<span class="sysfree${cls?' '+cls:''}" title="${escA(title)}">${esc(txt)}</span>`:'';
+  if(html!==lastFreeHtml){ lastFreeHtml=html; if(lastSysArgs) updateSysSummary(...lastSysArgs); }
 }
 function renderSpeedEquiv(){
   const el=document.getElementById('speedEquiv');
@@ -24100,6 +24420,7 @@ function applySpeedPos(){
   if(ls && lsDst && ls.parentElement!==lsDst) lsDst.appendChild(ls);
   if(ls && !inBar) ls.title=t('hdr.limit.title','Speed limit');
   syncHeroActive();
+  if(lastSysArgs) updateSysSummary(...lastSysArgs);
   const sel=document.getElementById('s_speedpos');
   if(sel) sel.value=inBar?'bar':'card';
   const btn=document.getElementById('layoutSpeedBtn');
@@ -24143,6 +24464,47 @@ function effectiveServerMax(sv){
   const cfgN=srvMax[sv.host]||sv.budget||0;
   const cap=sv.capped;
   return (cap&&cap.granted_hi>0&&cap.granted_hi<cfgN)?cap.granted_hi:cfgN;
+}
+// Footer CPU / RAM / free-space readout. On by default; browser-local like
+// the other Interface preferences.
+function footSys(){ return localStorage.nzbfastFootSys!=='0'; }
+function setFootSys(on){
+  localStorage.nzbfastFootSys = on?'1':'0';
+  if(lastSysArgs) updateSysSummary(...lastSysArgs);
+}
+function updateSysSummary(H, servers, srefs, agg){
+  lastSysArgs=[H, servers, srefs, agg];
+  const bar=document.getElementById('sysBar'), sum=document.getElementById('sysSummary');
+  if(!bar||!sum) return;
+  if(!footSys()){ bar.style.display='none'; return; }
+  const rc=document.getElementById('rescard'), pc=document.getElementById('provcard');
+  const rHidden=rc&&rc.classList.contains('userhidden'), pHidden=pc&&pc.classList.contains('userhidden');
+  const hasHost=!!H && !rHidden;
+  const hasProv=!!((servers&&servers.length)||(srefs&&srefs.length)) && !pHidden;
+  if(!hasHost && !hasProv){ bar.style.display='none'; return; }
+  bar.style.display='';
+  const parts=[];
+  if(hasHost){
+    parts.push(`CPU ${(H.cpu_pct||0).toFixed(0)}%`);
+    parts.push(`RAM ${fmtBytes(H.rss_bytes||0)}`);
+    if(lastFreeHtml) parts.push(lastFreeHtml);
+  }
+  if(hasProv && servers && servers.length){
+    if(servers.length===1){
+      const sv=servers[0];
+      const host=provName(sv.host);
+      const pct=sv.completion_pct!=null?` · ${esc(t('prov.completion','{pct} complete',{pct:(sv.completion_pct>=99.95?'100':num(sv.completion_pct,1))+'%'}))}`:'';
+      const mx=effectiveServerMax(sv);
+      const detail=connText(sv.idle?0:sv.connected, mx, srvMax[sv.host]||0);
+      parts.push(`${host} (${detail}${pct})`);
+    } else {
+      parts.push(tn('prov.backbones',servers.length,'{n} backbone','{n} backbones')+(agg>0?` ${fmtRate(agg)}`:''));
+    }
+  }
+  if(srefs && srefs.length){
+    parts.push(`<span class="bad">${esc(t('prov.stat.rejected','sign-in rejected'))}</span>`);
+  }
+  setHtml(sum, parts.map((p,i)=>i===0?p:`<span class="syssep"></span>${p}`).join(''));
 }
 function setDashTab(tab){
   const dash=document.getElementById('dashview');
@@ -24522,7 +24884,7 @@ function denseSpan(c){
 // of the code below runs - the default view cannot drift from what
 // shipped. Both live in layoutPrefs, so Reset layout clears them and the
 // appearance export carries them with the card order.
-const DENSE_FULL=['welcomeCard','heroTiles','queueCard','layoutTip','layoutBar','hiddenBar'];
+const DENSE_FULL=['welcomeCard','heroTiles','queueCard','sysBar','layoutTip','layoutBar','hiddenBar'];
 function denseFull(el){ return DENSE_FULL.includes(el.id) || !el.classList.contains('card'); }
 // The saved pins, sanitised per read. A pin whose anchor is hidden stays
 // SAVED (the pack pass ignores it until the anchor returns), but a pin
@@ -25281,10 +25643,18 @@ function moveCard(c, dir){
     {card:cardLabel(c), n:j+1, total:seq.length}));
   return true;
 }
+function placeSysBar(){
+  return;   // the line lives in the page footer now, not among the cards
+  const dash=document.getElementById('dashview'), sysBar=document.getElementById('sysBar'), bar=document.getElementById('hiddenBar');
+  if(!dash||!sysBar) return;
+  const anchor=[...dash.children].find(c=>c.id==='rescard'||c.id==='provcard')||bar;
+  if(anchor) dash.insertBefore(sysBar, anchor);
+}
 function persistOrder(){
   const p=layoutPrefs();
   p.order=movableCards().map(c=>c.id);
   saveLayoutPrefs(p);
+  placeSysBar();
   renderCardMgr();   // a drag and a manager press are the same change
   dismissLayoutTip();
   // §6e: with explicit placement on, moving a card in the DOM changes
@@ -25641,6 +26011,7 @@ function applyCardArrangement(){
   const seq=p.order.filter(id=>byId[id])
     .concat(cards.map(c=>c.id).filter(id=>!p.order.includes(id)));
   seq.forEach(id=>dash.insertBefore(byId[id], bar));
+  placeSysBar();
   for(const c of cards) c.classList.toggle('userhidden', p.hidden.includes(c.id));
   // The hero is outside movableCards (never re-ordered - it stays the
   // headline inside #heroTiles), but a saved hide is applied to it the
