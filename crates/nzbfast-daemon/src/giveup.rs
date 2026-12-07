@@ -977,6 +977,192 @@ impl Daemon {
     }
 }
 
+fn arr_extract_title(a: &ureq::Agent, inst: &ArrInstance, records: &[&Value]) -> Option<String> {
+    if inst.kind != "sonarr" {
+        let rec = records.first()?;
+        let fetched;
+        let movie = match rec.get("movie").filter(|v| v.is_object()) {
+            Some(m) => m,
+            None => {
+                let id = rec.get("movieId").and_then(Value::as_i64)?;
+                fetched = api_get(a, inst, &format!("/api/v3/movie/{id}")).ok()?;
+                &fetched
+            }
+        };
+        let title = movie.get("title").and_then(Value::as_str)?.trim();
+        if title.is_empty() {
+            return None;
+        }
+        let year = movie.get("year").and_then(Value::as_i64).unwrap_or(0);
+        return Some(if year > 0 {
+            format!("{title} ({year})")
+        } else {
+            title.to_string()
+        });
+    }
+    let series_title = records
+        .iter()
+        .find_map(|r| r.get("series")?.get("title")?.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let mut eps: Vec<(i64, i64)> = records
+        .iter()
+        .filter_map(|r| {
+            let ep = r.get("episode")?;
+            let s = ep.get("seasonNumber")?.as_i64()?;
+            let e = ep.get("episodeNumber")?.as_i64()?;
+            (s >= 0 && e >= 0).then_some((s, e))
+        })
+        .collect();
+    eps.sort_unstable();
+    eps.dedup();
+    if eps.is_empty() {
+        return Some(series_title.to_string());
+    }
+    let (s0, e0) = eps[0];
+    if eps.len() == 1 {
+        return Some(format!("{series_title} \u{00b7} S{s0:02}E{e0:02}"));
+    }
+    let (sl, el) = eps[eps.len() - 1];
+    if s0 == sl {
+        Some(format!("{series_title} \u{00b7} S{s0:02}E{e0:02}-E{el:02}"))
+    } else {
+        Some(format!("{series_title} \u{00b7} S{s0:02}E{e0:02}"))
+    }
+}
+
+fn arr_lookup_title(inst: &ArrInstance, nzo_id: &str, check_history: bool) -> Option<String> {
+    let base = inst.url.trim().trim_end_matches('/');
+    if !(base.starts_with("http://") || base.starts_with("https://")) {
+        return None;
+    }
+    let a = agent();
+    let sonarr = inst.kind == "sonarr";
+    let q_path = if sonarr {
+        "/api/v3/queue?page=1&pageSize=1000&includeSeries=true&includeEpisode=true&includeUnknownSeriesItems=true"
+    } else {
+        "/api/v3/queue?page=1&pageSize=1000&includeMovie=true"
+    };
+    if let Ok(q) = api_get(&a, inst, q_path) {
+        let matches: Vec<&Value> = q
+            .get("records")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|r| {
+                r.get("downloadId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|d| d.eq_ignore_ascii_case(nzo_id))
+            })
+            .collect();
+        if !matches.is_empty()
+            && let Some(t) = arr_extract_title(&a, inst, &matches)
+        {
+            return Some(t);
+        }
+    }
+    if !check_history {
+        return None;
+    }
+    let h_path = format!(
+        "/api/v3/history?page=1&pageSize=20&downloadId={}&{}",
+        urlencode(nzo_id),
+        if sonarr {
+            "includeSeries=true&includeEpisode=true"
+        } else {
+            "includeMovie=true"
+        }
+    );
+    let h = api_get(&a, inst, &h_path).ok()?;
+    let matches: Vec<&Value> = h
+        .get("records")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|r| {
+            r.get("downloadId")
+                .and_then(Value::as_str)
+                .is_some_and(|d| d.eq_ignore_ascii_case(nzo_id))
+        })
+        .collect();
+    if matches.is_empty() {
+        return None;
+    }
+    arr_extract_title(&a, inst, &matches)
+}
+
+fn apply_arr_title(d: &Daemon, nzo_id: &str, title: String) {
+    let q_job = d
+        .queue
+        .lock_ok()
+        .iter()
+        .find(|j| j.lock_ok().nzo_id == nzo_id)
+        .cloned();
+    if let Some(job) = q_job {
+        job.lock_ok().arr_title = title;
+        d.save_queue_row(&job);
+        d.queue_rev.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let h_job = d
+        .history
+        .lock_ok()
+        .iter()
+        .find(|j| j.lock_ok().nzo_id == nzo_id)
+        .cloned();
+    if let Some(job) = h_job {
+        job.lock_ok().arr_title = title;
+        d.history_publish_change(&job, "arr title");
+    }
+}
+
+/// Fetch the canonical movie/series title from the configured Radarr/Sonarr
+/// instance that sent `nzo_id`, off the request thread.
+pub fn spawn_arr_title_lookup(daemon: &Arc<Daemon>, nzo_id: &str, origin: &str) {
+    if !is_arr_origin(origin) || std::env::var_os("NZBFAST_NO_ENRICH").is_some() {
+        return;
+    }
+    let want_kind: Option<&str> = match origin {
+        "arr:radarr" => Some("radarr"),
+        "arr:sonarr" => Some("sonarr"),
+        "arr" => None,
+        _ => return,
+    };
+    let instances: Vec<ArrInstance> = daemon
+        .arr_instances
+        .lock_ok()
+        .iter()
+        .filter(|i| {
+            i.enabled
+                && match want_kind {
+                    Some(k) => i.kind == k,
+                    None => matches!(i.kind.as_str(), "radarr" | "sonarr"),
+                }
+        })
+        .cloned()
+        .collect();
+    if instances.is_empty() {
+        return;
+    }
+    let d = Arc::clone(daemon);
+    let nzo_id = nzo_id.to_string();
+    crate::spawn_aux("arr-title", move || {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let mut found = instances
+            .iter()
+            .find_map(|inst| arr_lookup_title(inst, &nzo_id, false));
+        if found.is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(4000));
+            found = instances
+                .iter()
+                .find_map(|inst| arr_lookup_title(inst, &nzo_id, true));
+        }
+        if let Some(title) = found {
+            apply_arr_title(&d, &nzo_id, title);
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1752,5 +1938,42 @@ mod tests {
             "still locally given up by count"
         );
         assert!(st.latch_action(&k), "released latch fires again");
+    }
+
+    #[test]
+    fn arr_extract_title_formats_radarr_and_sonarr_records() {
+        let a = agent();
+        let rad = inst("radarr", "http://127.0.0.1:0".into());
+        let son = inst("sonarr", "http://127.0.0.1:0".into());
+
+        let r_movie = json!({"movie": {"title": "Dune: Part Two", "year": 2024}});
+        assert_eq!(
+            arr_extract_title(&a, &rad, &[&r_movie]).as_deref(),
+            Some("Dune: Part Two (2024)")
+        );
+
+        let r_noyear = json!({"movie": {"title": "Untitled", "year": 0}});
+        assert_eq!(
+            arr_extract_title(&a, &rad, &[&r_noyear]).as_deref(),
+            Some("Untitled")
+        );
+
+        let s_single = json!({
+            "series": {"title": "Severance"},
+            "episode": {"seasonNumber": 2, "episodeNumber": 3}
+        });
+        assert_eq!(
+            arr_extract_title(&a, &son, &[&s_single]).as_deref(),
+            Some("Severance \u{00b7} S02E03")
+        );
+
+        let s_ep4 = json!({
+            "series": {"title": "Severance"},
+            "episode": {"seasonNumber": 2, "episodeNumber": 4}
+        });
+        assert_eq!(
+            arr_extract_title(&a, &son, &[&s_single, &s_ep4]).as_deref(),
+            Some("Severance \u{00b7} S02E03-E04")
+        );
     }
 }

@@ -1002,21 +1002,20 @@ mod tests {
     /// (review sweep 7, M8).
     #[test]
     fn reset_export_and_import_own_every_appearance_key() {
-        // Whatever `setDense` and `setUiCompact` write is appearance.
-        for f in ["setDense", "setUiCompact"] {
-            let body = fn_body(f);
-            for key in ["uiDense", "uiCompact"] {
-                if !body.contains(key) {
-                    continue;
-                }
-                let list = DASHBOARD_HTML
-                    .split("const LOOK_FLAGS = ")
-                    .nth(1)
-                    .and_then(|s| s.split(';').next())
-                    .expect("the appearance flag list");
+        // Whatever `setDense` writes is appearance. `setUiCompact` went
+        // with the compact setting; `uiCompact` stays in LOOK_FLAGS so a
+        // reset or import still clears a value an older page stored.
+        let body = fn_body("setDense");
+        let list = DASHBOARD_HTML
+            .split("const LOOK_FLAGS = ")
+            .nth(1)
+            .and_then(|s| s.split(';').next())
+            .expect("the appearance flag list");
+        for key in ["uiDense", "uiCompact"] {
+            if body.contains(key) {
                 assert!(
                     list.contains(key),
-                    "{f} writes {key}, so reset/export/import must own it"
+                    "setDense writes {key}, so reset/export/import must own it"
                 );
             }
         }

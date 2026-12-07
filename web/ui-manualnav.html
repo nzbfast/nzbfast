@@ -23,7 +23,7 @@
      translation is owed. -->
 <style>
 .appnav{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:12px 0 4px}
-.appnav a{display:inline-flex;align-items:center;gap:6px;font-size:12px;
+.appnav a{text-transform:capitalize;display:inline-flex;align-items:center;gap:6px;font-size:13px;
   color:var(--dim);border:1px solid var(--line);border-radius:99px;
   padding:4px 11px;text-decoration:none;white-space:nowrap}
 .appnav a:hover{color:var(--fg);border-color:var(--acc)}
@@ -38,6 +38,16 @@ html.in-frame .appnav{display:none}
 html.in-frame nav a.brand{pointer-events:none}
 </style>
 <script>
+/* The wall is hidden in the app when indexing is off; the app leaves its
+   verdict in localStorage (same origin) and the manual follows it. */
+document.addEventListener('DOMContentLoaded',function(){
+  try{
+    if(localStorage.getItem('nzbfast.wallNav')==='0'){
+      var w=document.querySelector('.appnav a[href="/wall"]');
+      if(w) w.style.display='none';
+    }
+  }catch(_){}
+});
 try{
   if(window.self!==window.top){
     document.documentElement.classList.add('in-frame');

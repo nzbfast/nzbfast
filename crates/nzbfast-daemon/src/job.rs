@@ -795,6 +795,9 @@ pub struct Job {
     /// says" are different degrees of confidence and the user is
     /// entitled to tell them apart.
     pub identity_src: String,
+    /// Canonical title (`Movie (Year)` or `Show · SxxExx`) fetched from
+    /// the configured Radarr/Sonarr instance that sent the grab.
+    pub arr_title: String,
     /// M32: a first failure with missing articles
     /// schedules ONE automatic retry - propagation lag often fills the
     /// gaps in. Unix seconds when the retry is due; the article journal
@@ -941,6 +944,7 @@ impl Job {
         self.name.to_lowercase().contains(needle)
             || self.category.to_lowercase().contains(needle)
             || self.identity_name.to_lowercase().contains(needle)
+            || self.arr_title.to_lowercase().contains(needle)
             || self
                 .filed_base
                 .as_ref()

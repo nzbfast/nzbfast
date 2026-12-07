@@ -983,6 +983,7 @@ fn slot_json(
         // history row uses.
         "identity_name": j.identity_name,
         "identity_src": j.identity_src,
+        "arr_title": j.arr_title,
         // ...and which Smart Folder rule chose this job's
         // category, so a download that landed somewhere
         // unexpected can say who sent it there. Empty when no
@@ -2316,6 +2317,7 @@ fn jr_append(d: &Arc<Daemon>, params: &[Value], ua_hdr: &str) -> Value {
             if add_to_top {
                 d.save_queue();
             }
+            nzbfast_daemon::giveup::spawn_arr_title_lookup(d, nzo, &api_origin(ua_hdr, "arr"));
         };
         // NZBGet also accepts a URL as the Content and fetches it
         // itself; LunaSea's add-by-URL sends exactly that, with an
