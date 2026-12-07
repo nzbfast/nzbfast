@@ -4856,11 +4856,19 @@ function openHelp(anchor){
   const url=manualUrl(anchor);
   document.getElementById('hdFull').href=url;
   // Same page, new anchor: nudge the hash so it re-scrolls (src assignment
-  // alone won't reload when only the fragment differs). Different page: reload.
-  const cur=f.getAttribute('src')||'';
-  if(cur.split('#')[0]===url.split('#')[0] && f.contentWindow){
+  // alone won't reload when only the fragment differs). Check the live
+  // iframe location pathname rather than the attribute, so if the frame
+  // ever navigated away from /manual, re-opening reloads the manual.
+  let same=false;
+  try{ same = !!(f.contentWindow && f.contentWindow.location.pathname === url.split('#')[0]); }catch(_){}
+  if(same){
     f.contentWindow.location.hash = anchor||'';
-  } else { f.src=url; }
+  } else {
+    try{
+      if(f.contentWindow && f.contentWindow.location) f.contentWindow.location.replace(url);
+      else f.src=url;
+    }catch(_){ f.src=url; }
+  }
   d.classList.add('open'); d.setAttribute('aria-hidden','false');
   document.addEventListener('keydown',helpEsc);
   modalOpen(d.querySelector('.hd-panel'));
