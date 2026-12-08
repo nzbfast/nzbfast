@@ -105,6 +105,7 @@ pub struct PostprocTicket {
 /// waiting tickets) is what keeps a fast line over a slow disk honest -
 /// the worker stops picking new jobs with a stated reason instead of
 /// filling the disk with undone unpacks.
+#[derive(Clone)]
 pub struct PostprocLane {
     pub d: Arc<Daemon>,
     pub width: usize,
@@ -182,7 +183,93 @@ impl PostprocLane {
     /// `Finishing` (the moment it stops being a download) and returns
     /// immediately - unless the inline kill-switch is set, in which
     /// case this awaits the whole tail like the old scheduler did.
+    ///
+    /// A pause-suspended job only needs to release its output handles
+    /// and return to `Queued`: it bypasses `self.slots` and
+    /// `fold_oracle_samples` so two slow repairs/unpacks or a busy index
+    /// cannot strand a paused download in `Finishing`.
     pub async fn submit(&self, t: PostprocTicket) {
+        let (fast_suspended, gen0) = {
+            let j = t.job.lock_ok();
+            (j.suspended && !j.tombstone, Daemon::record_generation(&j))
+        };
+        if fast_suspended {
+            self.submit_suspended_fast(t, gen0).await;
+        } else {
+            self.enqueue_to_lane(t, None).await;
+        }
+    }
+
+    /// Fast requeue path for a pause-suspended job: await `fetch` drain
+    /// off the runner, release output handles, and return the record to
+    /// `Queued` without waiting on `PostprocLane` semaphore permits or
+    /// `fold_oracle_samples`. Falls back to `enqueue_to_lane` if the
+    /// job actually completed (`Ok`) or lost its suspension before
+    /// draining.
+    async fn submit_suspended_fast(&self, mut t: PostprocTicket, gen0: (u32, u64)) {
+        let lane = self.clone();
+        let supervisor = tokio::spawn(async move {
+            let fetch = std::mem::replace(&mut t.fetch, tokio::spawn(async { Ok(()) }));
+            let res = match fetch.await {
+                Ok(r) => r,
+                Err(e) => Err(anyhow::anyhow!("download task panicked: {e}")),
+            };
+            if let Some(ex) = &t.shaper
+                && let Err(e) = ex.release_outputs()
+            {
+                warn!(target: "cleanup", "could not release the output handles: {e}");
+            }
+            let (same_gen, is_suspended_requeue, tail_id) = {
+                let g = t.job.lock_ok();
+                let same = Daemon::same_generation(&g, Some(gen0));
+                (
+                    same,
+                    same && g.suspended && !g.tombstone && res.is_err(),
+                    g.nzo_id.clone(),
+                )
+            };
+            if !same_gen {
+                return;
+            }
+            if is_suspended_requeue {
+                release_requeued_tail(&lane.d, &tail_id);
+                let requeued = {
+                    let mut j = t.job.lock_ok();
+                    if Daemon::same_generation(&j, Some(gen0)) && j.suspended && !j.tombstone {
+                        j.state = JobState::Queued;
+                        j.suspended = false;
+                        j.clear_attempt_verdicts();
+                        j.downloaded_bytes = t.on_disk_bytes;
+                        info!(
+                            target: "pause",
+                            "{} parked back in the queue ({:.2} GB already on disk)",
+                            j.nzo_id,
+                            t.on_disk_bytes as f64 / 1e9
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if requeued {
+                    lane.d.save_queue();
+                    drop(t);
+                    lane.d.note_queue_idle();
+                    return;
+                }
+            }
+            t.fetch = tokio::spawn(async move { res });
+            lane.enqueue_to_lane(t, Some(gen0)).await;
+        });
+        if self.inline {
+            let _ = supervisor.await;
+        }
+    }
+
+    /// Normal lane admission: mark `Finishing`, sample `gen0` (or verify
+    /// `expected_gen`), increment backlog, acquire a slot permit, and
+    /// run `run_tail`.
+    async fn enqueue_to_lane(&self, t: PostprocTicket, expected_gen: Option<(u32, u64)>) {
         // The round of this record's life the whole tail belongs to,
         // sampled under the SAME hold that marks it Finishing - i.e. at
         // the instant the lane takes custody.
@@ -200,6 +287,11 @@ impl PostprocLane {
         // (review sweep 3, H1). The fence was at the wrong end of the wait.
         let gen0 = {
             let mut j = t.job.lock_ok();
+            if let Some(expected) = expected_gen
+                && Daemon::record_generation(&j) != expected
+            {
+                return;
+            }
             j.state = JobState::Finishing;
             // §129 4a: the per-stage transition the schema promises -
             // the download is done, the tail (verify remainder, unlock,
@@ -2220,6 +2312,130 @@ mod tests {
             "the last ticket out owes the edge its parks could not say"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_suspended_job_requeues_without_waiting_on_saturated_postproc_slots() {
+        let dir =
+            std::env::temp_dir().join(format!("nzbfast-lane-suspend-fast-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let d = crate::testutil::test_daemon(&dir);
+        let lane = PostprocLane::new(d.clone());
+
+        // Saturate every PostprocLane slot to simulate busy repairs/unpacks.
+        let mut held = Vec::new();
+        for _ in 0..lane.width {
+            held.push(lane.slots.clone().acquire_owned().await.unwrap());
+        }
+
+        let id = "nzo-fast-suspend-1";
+        let out = crate::naming::out_dir(&d).join("Fast.Suspend");
+        std::fs::create_dir_all(&out).expect("payload dir");
+        let job = Arc::new(Mutex::new(
+            job_from_json(&json!({
+                "nzo_id": id,
+                "name": "Fast.Suspend",
+                "nzb_path": dir.join("fast.nzb").to_string_lossy(),
+                "out_dir": out.to_string_lossy(),
+                "state": "Queued",
+            }))
+            .expect("job"),
+        ));
+        {
+            let mut j = job.lock_ok();
+            j.state = JobState::Downloading;
+            j.suspended = true;
+        }
+        d.queue.lock_ok().push_back(job.clone());
+        d.hub.activity.lock_ok().insert(id.to_string(), "fetching");
+        d.hub
+            .tail_cancel
+            .lock_ok()
+            .insert(id.to_string(), Arc::new(crate::repair::SideCancel::new()));
+
+        let mut ticket = done_ticket(&d, &job);
+        ticket.fetch = tokio::spawn(async { Err(anyhow::anyhow!("paused")) });
+        ticket.on_disk_bytes = 123_456;
+
+        lane.submit(ticket).await;
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while job.lock_ok().state != JobState::Queued && Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        {
+            let j = job.lock_ok();
+            assert_eq!(j.state, JobState::Queued);
+            assert!(!j.suspended);
+            assert_eq!(j.downloaded_bytes, 123_456);
+        }
+        assert_eq!(lane.backlog(), 0);
+        assert!(!d.hub.activity.lock_ok().contains_key(id));
+        assert!(!d.hub.tail_cancel.lock_ok().contains_key(id));
+        assert!(
+            !d.life_since(0)
+                .0
+                .iter()
+                .any(|e| e["kind"] == "job.finishing" && e["nzo_id"] == id),
+            "suspended requeue must not enter Finishing"
+        );
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_suspended_job_that_actually_completed_falls_back_to_the_lane() {
+        let dir = std::env::temp_dir()
+            .join(format!("nzbfast-lane-suspend-ok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let d = crate::testutil::test_daemon(&dir);
+        let lane = PostprocLane::new(d.clone());
+
+        let id = "nzo-fast-suspend-ok";
+        let out = crate::naming::out_dir(&d).join("Fast.Suspend.Ok");
+        std::fs::create_dir_all(&out).expect("payload dir");
+        let job = Arc::new(Mutex::new(
+            job_from_json(&json!({
+                "nzo_id": id,
+                "name": "Fast.Suspend.Ok",
+                "nzb_path": dir.join("fastok.nzb").to_string_lossy(),
+                "out_dir": out.to_string_lossy(),
+                "state": "Queued",
+            }))
+            .expect("job"),
+        ));
+        {
+            let mut j = job.lock_ok();
+            j.state = JobState::Downloading;
+            j.suspended = true;
+        }
+        d.queue.lock_ok().push_back(job.clone());
+
+        let ticket = done_ticket(&d, &job);
+        lane.submit(ticket).await;
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while !d
+            .history
+            .lock_ok()
+            .iter()
+            .any(|h| h.lock_ok().nzo_id == id)
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let hist = d.history.lock_ok();
+        let entry = hist
+            .iter()
+            .find(|h| h.lock_ok().nzo_id == id)
+            .expect("completed suspended job must fall back to the lane and file to history");
+        assert_eq!(entry.lock_ok().state, JobState::Completed);
+        drop(hist);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
