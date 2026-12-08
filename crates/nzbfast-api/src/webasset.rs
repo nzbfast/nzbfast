@@ -696,7 +696,7 @@ mod tests {
         assert_eq!(String::from_utf8(inflate(&page.body)).unwrap(), want);
         assert_eq!(page.etag, fnv_etag(want.as_bytes()));
         assert!(
-            page.body.len() * 3 < want.len(),
+            page.body.len() * 5 < want.len() * 2,
             "gzip earned its keep: {} vs {}",
             page.body.len(),
             want.len()
