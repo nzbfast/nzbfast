@@ -355,7 +355,7 @@ pub(super) const PATHS: &[Setting] = &[
         json!(c.d.write_through_cats.lock_ok().join(", "))
     }),
     rw("categories", |c| json!(c.d.cat_list())),
-    rw("watch", |c| json!(path_str(&c.d.watch_dir.lock_ok()))),
+    rw("watch", |c| json!(path_str(&c.d.watch.dir.lock_ok()))),
     rw("watch_interval_secs", |c| {
         json!(c.d.watch_interval_secs.load(Ordering::Relaxed))
     }),
@@ -363,10 +363,10 @@ pub(super) const PATHS: &[Setting] = &[
     rw("dupe_scope", |c| json!(c.d.dupe_scope.lock_ok().clone())),
     rw("cat_meta", |c| json!(c.d.cat_meta.lock_ok().clone())),
     rw("watch_recursive", |c| {
-        json!(c.d.watch_recursive.load(Ordering::Relaxed))
+        json!(c.d.watch.recursive.load(Ordering::Relaxed))
     }),
     rw("watch_move_rejected", |c| {
-        json!(c.d.watch_move_rejected.load(Ordering::Relaxed))
+        json!(c.d.watch.move_rejected.load(Ordering::Relaxed))
     }),
     rw(
         "delete_to_trash",
@@ -460,9 +460,9 @@ pub(super) const DOWNLOAD: &[Setting] = &[
     rw("server_outage_mins", |c| {
         json!(c.d.server_outage_mins.load(Ordering::Relaxed))
     }),
-    rw("quota", |c| json!(c.d.quota.load(Ordering::Relaxed))),
+    rw("quota", |c| json!(c.d.quota.limit.load(Ordering::Relaxed))),
     rw("quota_period", |c| {
-        json!((c.d.quota_period.load(Ordering::Relaxed) as char).to_string())
+        json!((c.d.quota.period.load(Ordering::Relaxed) as char).to_string())
     }),
     rw("nested_max_depth", |_| {
         json!(nzbkit::extract::nested_depth_cap())
@@ -582,10 +582,10 @@ pub(super) const SPEED: &[Setting] = &[
         json!(c.d.oracle_sample.load(Ordering::Relaxed))
     }),
     rw("bench_interval", |c| {
-        json!(c.d.bench_interval.load(Ordering::Relaxed))
+        json!(c.d.bench.interval.load(Ordering::Relaxed))
     }),
     // Free-form text; only its size reaches the log.
-    rw_opaque("schedule", |c| json!(c.d.schedule_text.lock_ok().clone())),
+    rw_opaque("schedule", |c| json!(c.d.sched.text.lock_ok().clone())),
 ];
 
 /// Auto-rename, and how a finished download is labelled.
@@ -688,20 +688,20 @@ pub(super) const INDEXING: &[Setting] = &[
     // Spotnet: its own switch, not a sub-option of the one above.
     #[cfg(feature = "indexer")]
     rw("spot_enabled", |c| {
-        json!(c.d.spot_enabled.load(Ordering::Relaxed))
+        json!(c.d.spot.enabled.load(Ordering::Relaxed))
     }),
-    rw("spot_groups", |c| json!(c.d.spot_groups.lock_ok().clone())),
+    rw("spot_groups", |c| json!(c.d.spot.groups.lock_ok().clone())),
     rw("spot_backfill", |c| {
-        json!(c.d.spot_backfill.load(Ordering::Relaxed))
+        json!(c.d.spot.backfill.load(Ordering::Relaxed))
     }),
     // TODO 131 item 7 (Spotnet as catalogue breadth): how much of the
     // feed's HISTORY each pass reads below the low-water mark, and how
     // many of those spots the resolver turns into wall cards.
     rw("spot_deepen", |c| {
-        json!(c.d.spot_deepen.load(Ordering::Relaxed))
+        json!(c.d.spot.deepen.load(Ordering::Relaxed))
     }),
     rw("spot_resolve", |c| {
-        json!(c.d.spot_resolve.load(Ordering::Relaxed))
+        json!(c.d.spot.resolve.load(Ordering::Relaxed))
     }),
     rw("library_cats", |c| {
         json!(c.d.library_cats.lock_ok().clone())
@@ -779,10 +779,10 @@ pub(super) const INDEXING: &[Setting] = &[
     // data that never leaves the box; switching it off also clears
     // what was recorded.
     rw("index_search_log", |c| {
-        json!(c.d.index_search_log.load(Ordering::Relaxed))
+        json!(c.d.search_log.enabled.load(Ordering::Relaxed))
     }),
     rw("group_desc_isc", |c| {
-        json!(c.d.group_desc_isc.load(Ordering::Relaxed))
+        json!(c.d.group_cat.desc_isc.load(Ordering::Relaxed))
     }),
     rw("index_max_age_secs", |c| {
         json!(c.d.index_max_age_secs.load(Ordering::Relaxed))
@@ -804,30 +804,30 @@ pub(super) const INDEXING: &[Setting] = &[
     // M34 size cap. Bytes, not a SAB-style string: the UI formats, the
     // API parses.
     rw("index_max_bytes", |c| {
-        json!(c.d.index_max_bytes.load(Ordering::Relaxed))
+        json!(c.d.index_evict.max_bytes.load(Ordering::Relaxed))
     }),
     rw("index_evict", |c| {
-        json!(c.d.index_evict.load(Ordering::Relaxed))
+        json!(c.d.index_evict.enabled.load(Ordering::Relaxed))
     }),
     #[cfg(feature = "indexer")]
     rw("index_evict_order", |c| {
-        json!(c.d.index_evict_order.lock_ok().clone())
+        json!(c.d.index_evict.order.lock_ok().clone())
     }),
     #[cfg(feature = "indexer")]
     rw("index_evict_kinds", |c| {
-        json!(c.d.index_evict_kinds.lock_ok().clone())
+        json!(c.d.index_evict.kinds.lock_ok().clone())
     }),
     #[cfg(feature = "indexer")]
     rw("index_keep_kinds", |c| {
-        json!(c.d.index_keep_kinds.lock_ok().clone())
+        json!(c.d.index_evict.keep_kinds.lock_ok().clone())
     }),
     #[cfg(feature = "indexer")]
     rw("index_evict_scope", |c| {
-        json!(c.d.index_evict_scope.lock_ok().clone())
+        json!(c.d.index_evict.scope.lock_ok().clone())
     }),
     #[cfg(feature = "indexer")]
     rw("index_evict_headroom", |c| {
-        json!(c.d.index_evict_headroom.load(Ordering::Relaxed))
+        json!(c.d.index_evict.headroom.load(Ordering::Relaxed))
     }),
     #[cfg(feature = "indexer")]
     rw("index_gates", |c| {
@@ -1065,11 +1065,11 @@ pub(super) const AUTOMATION: &[Setting] = &[
         json!(c.d.par_cleanup.load(Ordering::Relaxed))
     }),
     rw("watch_keep_nzb", |c| {
-        json!(c.d.watch_keep_nzb.load(Ordering::Relaxed))
+        json!(c.d.watch.keep_nzb.load(Ordering::Relaxed))
     }),
     // TODO 280: the container post.
     rw("refeed_nzb", |c| {
-        json!(c.d.refeed_nzb.load(Ordering::Relaxed))
+        json!(c.d.watch.refeed_nzb.load(Ordering::Relaxed))
     }),
     // §129 3e. Only the switch: the judge's thresholds live in
     // settings.json under `slow_storage`.
@@ -1174,12 +1174,12 @@ pub(super) const AUTOMATION: &[Setting] = &[
 /// The dashboard itself, and update checking.
 pub(super) const INTERFACE: &[Setting] = &[
     rw("update_checks", |c| {
-        json!(c.d.update_checks.load(Ordering::Relaxed))
+        json!(c.d.update.checks.load(Ordering::Relaxed))
     }),
     rw("unit_bits", |c| {
         json!(c.d.unit_bits.load(Ordering::Relaxed))
     }),
-    rw("update_url", |c| json!(c.d.update_url.lock_ok().clone())),
+    rw("update_url", |c| json!(c.d.update.url.lock_ok().clone())),
     rw("ui_locale", |c| json!(c.d.ui_locale.lock_ok().clone())),
     // How loud the log is. Read off the log module rather than off the
     // Daemon: the dial IS the subscriber's filter, and a second copy of
@@ -1608,7 +1608,7 @@ pub fn apply_setting(
         }
         "update_checks" => {
             let on = flag();
-            d.update_checks.store(on, Ordering::Relaxed);
+            d.update.checks.store(on, Ordering::Relaxed);
             (true, json!(on))
         }
         "unit_bits" => {
@@ -1768,7 +1768,7 @@ pub fn apply_setting(
         }
         "quota" => {
             let b = bytes()?;
-            d.quota.store(b, Ordering::Relaxed);
+            d.quota.limit.store(b, Ordering::Relaxed);
             (true, json!(b))
         }
         "quota_period" => set_quota_period(d, name, v)?,

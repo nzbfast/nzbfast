@@ -103,3 +103,28 @@ pub fn watch_fail_kind(msg: &str) -> &'static str {
 pub fn watch_fail_ingested(kind: &str) -> bool {
     matches!(kind, "queued" | "done" | "unsaved" | "kept")
 }
+
+/// Watch-folder settings and rejected-file tracking, lifted out of
+/// [`Daemon`] behind `Daemon::watch`.
+pub struct WatchFolderState {
+    pub dir: std::sync::Mutex<Option<std::path::PathBuf>>,
+    pub keep_nzb: std::sync::atomic::AtomicBool,
+    pub recursive: std::sync::atomic::AtomicBool,
+    pub move_rejected: std::sync::atomic::AtomicBool,
+    pub failed:
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, (u64, u64, String, String)>>,
+    pub refeed_nzb: std::sync::atomic::AtomicBool,
+}
+
+impl WatchFolderState {
+    pub fn new(dir: Option<std::path::PathBuf>) -> Self {
+        Self {
+            dir: std::sync::Mutex::new(dir),
+            keep_nzb: std::sync::atomic::AtomicBool::new(false),
+            recursive: std::sync::atomic::AtomicBool::new(false),
+            move_rejected: std::sync::atomic::AtomicBool::new(false),
+            failed: std::sync::Mutex::new(std::collections::HashMap::new()),
+            refeed_nzb: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}

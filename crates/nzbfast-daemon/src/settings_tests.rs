@@ -270,17 +270,17 @@ fn set_index_nzbimport_budget_validates_and_stores() {
 #[test]
 fn set_bench_interval_validates_and_stores() {
     let (_t, d) = daemon_in("bench");
-    d.bench_interval.store(3, Ordering::Relaxed);
+    d.bench.interval.store(3, Ordering::Relaxed);
     let e = set_bench_interval(&d, "bench_interval", "x").unwrap_err();
     assert!(e.contains("not a number"), "{e}");
     let e = set_bench_interval(&d, "bench_interval", "721").unwrap_err();
     assert!(e.contains("0-720"), "{e}");
-    assert_eq!(d.bench_interval.load(Ordering::Relaxed), 3);
+    assert_eq!(d.bench.interval.load(Ordering::Relaxed), 3);
     assert_eq!(
         set_bench_interval(&d, "bench_interval", "12").unwrap(),
         (true, json!(12))
     );
-    assert_eq!(d.bench_interval.load(Ordering::Relaxed), 12);
+    assert_eq!(d.bench.interval.load(Ordering::Relaxed), 12);
 }
 
 #[test]
@@ -324,10 +324,10 @@ fn set_out_umask_octal_range_and_empty_clear() {
 #[test]
 fn set_spot_backfill_rejects_and_clamps() {
     let (_t, d) = daemon_in("spotbf");
-    d.spot_backfill.store(5_000, Ordering::Relaxed);
+    d.spot.backfill.store(5_000, Ordering::Relaxed);
     let e = set_spot_backfill(&d, "spot_backfill", "x").unwrap_err();
     assert!(e.contains("expected a number"), "{e}");
-    assert_eq!(d.spot_backfill.load(Ordering::Relaxed), 5_000);
+    assert_eq!(d.spot.backfill.load(Ordering::Relaxed), 5_000);
     assert_eq!(
         set_spot_backfill(&d, "spot_backfill", "10").unwrap(),
         (true, json!(1_000))
@@ -340,7 +340,7 @@ fn set_spot_backfill_rejects_and_clamps() {
         set_spot_backfill(&d, "spot_backfill", "50000").unwrap(),
         (true, json!(50_000))
     );
-    assert_eq!(d.spot_backfill.load(Ordering::Relaxed), 50_000);
+    assert_eq!(d.spot.backfill.load(Ordering::Relaxed), 50_000);
 }
 
 /// The two halves of the catalogue-breadth rung, and the asymmetry
@@ -363,8 +363,8 @@ fn the_spot_depth_settings_take_zero_and_cap_apart() {
         assert!(e.contains("expected a number"), "{name}: {e}");
         assert_eq!(set(&d, name, "0").unwrap(), (true, json!(0)), "{name} off");
     }
-    assert_eq!(d.spot_deepen.load(Ordering::Relaxed), 0);
-    assert_eq!(d.spot_resolve.load(Ordering::Relaxed), 0);
+    assert_eq!(d.spot.deepen.load(Ordering::Relaxed), 0);
+    assert_eq!(d.spot.resolve.load(Ordering::Relaxed), 0);
 
     assert_eq!(
         set_spot_deepen(&d, "spot_deepen", "99999999").unwrap(),
@@ -380,7 +380,7 @@ fn the_spot_depth_settings_take_zero_and_cap_apart() {
         set_spot_deepen(&d, "spot_deepen", "20000").unwrap(),
         (true, json!(20_000))
     );
-    assert_eq!(d.spot_deepen.load(Ordering::Relaxed), 20_000);
+    assert_eq!(d.spot.deepen.load(Ordering::Relaxed), 20_000);
 }
 
 // ---- word-list validators -----------------------------------------------
@@ -416,26 +416,26 @@ fn set_verify_mode_moves_the_flag_pair() {
 #[test]
 fn set_quota_period_accepts_both_cases() {
     let (_t, d) = daemon_in("quotap");
-    d.quota_period.store(b'd', Ordering::Relaxed);
+    d.quota.period.store(b'd', Ordering::Relaxed);
     let e = set_quota_period(&d, "quota_period", "y").unwrap_err();
     assert!(e.contains("d, w or m"), "{e}");
-    assert_eq!(d.quota_period.load(Ordering::Relaxed), b'd');
+    assert_eq!(d.quota.period.load(Ordering::Relaxed), b'd');
     // §129 2g: weekly joined the menu.
     assert_eq!(
         set_quota_period(&d, "quota_period", "W").unwrap(),
         (true, json!("w"))
     );
-    assert_eq!(d.quota_period.load(Ordering::Relaxed), b'w');
+    assert_eq!(d.quota.period.load(Ordering::Relaxed), b'w');
     assert_eq!(
         set_quota_period(&d, "quota_period", "M").unwrap(),
         (true, json!("m"))
     );
-    assert_eq!(d.quota_period.load(Ordering::Relaxed), b'm');
+    assert_eq!(d.quota.period.load(Ordering::Relaxed), b'm');
     assert_eq!(
         set_quota_period(&d, "quota_period", "d").unwrap(),
         (true, json!("d"))
     );
-    assert_eq!(d.quota_period.load(Ordering::Relaxed), b'd');
+    assert_eq!(d.quota.period.load(Ordering::Relaxed), b'd');
 }
 
 #[test]
@@ -469,21 +469,21 @@ fn set_failure_link_word_list() {
 #[test]
 fn set_update_url_requires_http_or_empty() {
     let (_t, d) = daemon_in("updurl");
-    *d.update_url.lock_ok() = "https://known.invalid/u.json".to_string();
+    *d.update.url.lock_ok() = "https://known.invalid/u.json".to_string();
     let e = set_update_url(&d, "update_url", "ftp://mirror").unwrap_err();
     assert!(e.contains("http(s)"), "{e}");
-    assert_eq!(*d.update_url.lock_ok(), "https://known.invalid/u.json");
+    assert_eq!(*d.update.url.lock_ok(), "https://known.invalid/u.json");
     assert_eq!(
         set_update_url(&d, "update_url", "https://example.invalid/m.json").unwrap(),
         (true, json!("https://example.invalid/m.json"))
     );
-    assert_eq!(*d.update_url.lock_ok(), "https://example.invalid/m.json");
+    assert_eq!(*d.update.url.lock_ok(), "https://example.invalid/m.json");
     // Empty disables checks and is allowed.
     assert_eq!(
         set_update_url(&d, "update_url", "").unwrap(),
         (true, json!(""))
     );
-    assert_eq!(*d.update_url.lock_ok(), "");
+    assert_eq!(*d.update.url.lock_ok(), "");
 }
 
 #[test]
@@ -644,15 +644,15 @@ fn restored_settings_meet_the_setters_rules() {
 #[test]
 fn set_index_evict_order_membership() {
     let (_t, d) = daemon_in("evictord");
-    *d.index_evict_order.lock_ok() = "ladder".to_string();
+    *d.index_evict.order.lock_ok() = "ladder".to_string();
     let e = set_index_evict_order(&d, "index_evict_order", "sideways").unwrap_err();
     assert!(e.contains("index_evict_order"), "{e}");
-    assert_eq!(*d.index_evict_order.lock_ok(), "ladder");
+    assert_eq!(*d.index_evict.order.lock_ok(), "ladder");
     assert_eq!(
         set_index_evict_order(&d, "index_evict_order", "Oldest").unwrap(),
         (true, json!("oldest"))
     );
-    assert_eq!(*d.index_evict_order.lock_ok(), "oldest");
+    assert_eq!(*d.index_evict.order.lock_ok(), "oldest");
 }
 
 #[cfg(feature = "indexer")]
@@ -667,7 +667,7 @@ fn set_index_evict_kinds_validates_and_dedups() {
         set_index_evict_kinds(&d, "index_evict_kinds", "Movie, tv, movie").unwrap(),
         (true, json!(["movie", "tv"]))
     );
-    assert_eq!(*d.index_evict_kinds.lock_ok(), vec!["movie", "tv"]);
+    assert_eq!(*d.index_evict.kinds.lock_ok(), vec!["movie", "tv"]);
 }
 
 #[cfg(feature = "indexer")]
@@ -677,35 +677,35 @@ fn set_index_keep_kinds_validates_and_dedups() {
     let e = set_index_keep_kinds(&d, "index_keep_kinds", "tv,ju nk").unwrap_err();
     assert!(e.contains("index_keep_kinds"), "{e}");
     assert!(
-        d.index_keep_kinds.lock_ok().is_empty(),
+        d.index_evict.keep_kinds.lock_ok().is_empty(),
         "refused = unstored"
     );
     assert_eq!(
         set_index_keep_kinds(&d, "index_keep_kinds", "TV, movie, tv").unwrap(),
         (true, json!(["tv", "movie"]))
     );
-    assert_eq!(*d.index_keep_kinds.lock_ok(), vec!["tv", "movie"]);
+    assert_eq!(*d.index_evict.keep_kinds.lock_ok(), vec!["tv", "movie"]);
     // Clearing the exemption is spelling it empty.
     assert_eq!(
         set_index_keep_kinds(&d, "index_keep_kinds", "").unwrap(),
         (true, json!([] as [&str; 0]))
     );
-    assert!(d.index_keep_kinds.lock_ok().is_empty());
+    assert!(d.index_evict.keep_kinds.lock_ok().is_empty());
 }
 
 #[cfg(feature = "indexer")]
 #[test]
 fn set_index_evict_scope_membership() {
     let (_t, d) = daemon_in("evictscope");
-    *d.index_evict_scope.lock_ok() = "all".to_string();
+    *d.index_evict.scope.lock_ok() = "all".to_string();
     let e = set_index_evict_scope(&d, "index_evict_scope", "sideways").unwrap_err();
     assert!(e.contains("index_evict_scope"), "{e}");
-    assert_eq!(*d.index_evict_scope.lock_ok(), "all");
+    assert_eq!(*d.index_evict.scope.lock_ok(), "all");
     assert_eq!(
         set_index_evict_scope(&d, "index_evict_scope", "Junk_Incomplete").unwrap(),
         (true, json!("junk_incomplete"))
     );
-    assert_eq!(*d.index_evict_scope.lock_ok(), "junk_incomplete");
+    assert_eq!(*d.index_evict.scope.lock_ok(), "junk_incomplete");
     // "" is a hand-edited file's spelling of the default; stored canonical.
     assert_eq!(
         set_index_evict_scope(&d, "index_evict_scope", "").unwrap(),
@@ -720,7 +720,7 @@ fn set_index_evict_headroom_range() {
     let e = set_index_evict_headroom(&d, "index_evict_headroom", "60").unwrap_err();
     assert!(e.contains("at most 50"), "{e}");
     assert_eq!(
-        d.index_evict_headroom.load(Ordering::Relaxed),
+        d.index_evict.headroom.load(Ordering::Relaxed),
         10,
         "refused = unstored, the seeded default stands"
     );
@@ -733,10 +733,10 @@ fn set_index_evict_headroom_range() {
         set_index_evict_headroom(&d, "index_evict_headroom", "25").unwrap(),
         (true, json!(25))
     );
-    assert_eq!(d.index_evict_headroom.load(Ordering::Relaxed), 25);
+    assert_eq!(d.index_evict.headroom.load(Ordering::Relaxed), 25);
     // And the policy the engine sees carries all three new controls.
-    *d.index_keep_kinds.lock_ok() = vec!["tv".into()];
-    *d.index_evict_scope.lock_ok() = "junk_incomplete".to_string();
+    *d.index_evict.keep_kinds.lock_ok() = vec!["tv".into()];
+    *d.index_evict.scope.lock_ok() = "junk_incomplete".to_string();
     let p = d.evict_policy();
     assert_eq!(p.headroom_pct, Some(25));
     assert_eq!(p.keep_kinds, vec!["tv"]);
@@ -1334,7 +1334,7 @@ fn preview_takes_three_modes_and_falls_back_to_the_default() {
     // The live value is untouched by the refusal.
     assert_eq!(preview_mode(&d), "metadata-only");
     // A settings.json somebody edited by hand.
-    *d.preview.lock_ok() = "yes please".to_string();
+    *d.preview.mode.lock_ok() = "yes please".to_string();
     assert_eq!(preview_mode(&d), PREVIEW_DEFAULT);
 }
 
@@ -1443,7 +1443,7 @@ fn byte_settings_read_lowercase_b_as_bytes() {
         assert_eq!(saved, json!(want), "{name} = {:?}", typed.to_uppercase());
     }
     assert_eq!(d.min_free.load(Ordering::Relaxed), 10_000_000_000);
-    assert_eq!(d.quota.load(Ordering::Relaxed), 100_000_000_000);
+    assert_eq!(d.quota.limit.load(Ordering::Relaxed), 100_000_000_000);
 }
 
 /// The two RATES keep the line-speed convention: `900Mb` is megabits.

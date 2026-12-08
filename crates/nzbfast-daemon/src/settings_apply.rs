@@ -131,7 +131,7 @@ pub(super) fn apply_setting_tail(
         }
         "group_desc_isc" => {
             let on = v == "1" || v.eq_ignore_ascii_case("true");
-            d.group_desc_isc.store(on, Ordering::Relaxed);
+            d.group_cat.desc_isc.store(on, Ordering::Relaxed);
             (true, json!(on))
         }
         "index_retention" => {
@@ -206,8 +206,8 @@ pub(super) fn apply_setting_tail(
             // SAB-style sizes, same as min_free/quota: "20G", "500M",
             // bare bytes. 0 = unlimited, the default.
             let n = bytes()?;
-            d.index_max_bytes.store(n, Ordering::Relaxed);
-            if n > 0 && d.index_evict.load(Ordering::Relaxed) {
+            d.index_evict.max_bytes.store(n, Ordering::Relaxed);
+            if n > 0 && d.index_evict.enabled.load(Ordering::Relaxed) {
                 d.scan_now.notify_one();
             }
             (true, json!(n))
@@ -224,7 +224,7 @@ pub(super) fn apply_setting_tail(
         "index_evict_headroom" => set_index_evict_headroom(d, name, v)?,
         "index_evict" => {
             let applied = set_index_evict(d, name, v)?;
-            if d.index_evict.load(Ordering::Relaxed) {
+            if d.index_evict.enabled.load(Ordering::Relaxed) {
                 d.scan_now.notify_one();
             }
             applied
@@ -336,13 +336,13 @@ pub(super) fn apply_setting_tail(
         "refeed_nzb" => {
             // Live: read once per completed job, so nothing to re-arm.
             let on = flag();
-            d.refeed_nzb.store(on, Ordering::Relaxed);
+            d.watch.refeed_nzb.store(on, Ordering::Relaxed);
             (true, json!(on))
         }
         "watch_keep_nzb" => {
             // Live: the watch loop reads it per pickup.
             let on = flag();
-            d.watch_keep_nzb.store(on, Ordering::Relaxed);
+            d.watch.keep_nzb.store(on, Ordering::Relaxed);
             (true, json!(on))
         }
         "slow_storage_pause" => set_slow_storage_pause(d, flag()),
@@ -350,7 +350,7 @@ pub(super) fn apply_setting_tail(
             // Live: read per pass; the fs watcher re-arms itself when
             // the mode it is armed with stops matching.
             let on = flag();
-            d.watch_recursive.store(on, Ordering::Relaxed);
+            d.watch.recursive.store(on, Ordering::Relaxed);
             d.watch_scan_now.notify_one();
             (true, json!(on))
         }
@@ -392,7 +392,7 @@ pub(super) fn apply_setting_tail(
         "watch_move_rejected" => {
             // Live: read at the moment a file is rejected.
             let on = flag();
-            d.watch_move_rejected.store(on, Ordering::Relaxed);
+            d.watch.move_rejected.store(on, Ordering::Relaxed);
             (true, json!(on))
         }
         "fast_par" => set_fast_par(d, name, v)?,

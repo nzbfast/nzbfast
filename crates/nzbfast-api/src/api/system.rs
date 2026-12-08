@@ -223,7 +223,7 @@ fn m_open_dir(
         let target: Option<PathBuf> = match key {
             "out_dir" => Some(crate::naming::out_dir(d).clone()),
             "move_completed" => d.move_completed.read_ok().clone(),
-            "watch" => d.watch_dir.lock_ok().clone(),
+            "watch" => d.watch.dir.lock_ok().clone(),
             // The chain's FIRST link names the scripts folder - the
             // same one `nzbop_options` reports as NZBOP_ScriptDir.
             "script" => d.scripts.lock_ok().first().and_then(|p| parent_of(p)),
@@ -1091,7 +1091,7 @@ fn m_sysbench(
                 json!({"status": false, "error": e})
             }
             Ok(v) => {
-                d.bench_last.store(now, Ordering::Relaxed);
+                d.bench.last.store(now, Ordering::Relaxed);
                 d.bench_append(json!({
                     "ts": now, "source": "manual",
                     // See the scheduled twin in tasks.rs: history rows are
@@ -1330,8 +1330,8 @@ pub(crate) fn dispatch(
         // Scheduled-benchmark history (manual + scheduled runs).
         "bench_history" => json!({
             "history": d.bench_history(),
-            "interval": d.bench_interval.load(Ordering::Relaxed),
-            "last": d.bench_last.load(Ordering::Relaxed),
+            "interval": d.bench.interval.load(Ordering::Relaxed),
+            "last": d.bench.last.load(Ordering::Relaxed),
         }),
         _ => return None,
     })

@@ -90,6 +90,7 @@ fn a_history_owed_delete_keeps_its_nzb_out_of_the_kept_notice() {
     d.park_gen(job.clone(), None);
 
     let note = d
+        .undo
         .delete_kept
         .lock_ok()
         .front()

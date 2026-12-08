@@ -774,7 +774,7 @@ pub(super) fn engage(d: &Arc<Daemon>, ev: &Evidence, path: &Path, probe: &Probe)
     // is the probe's call now, not a clock's.
     // The source first, for the reason `timed_pause` gives: the flag's
     // writer announces the edge and reads it on the way out (DT-14).
-    *d.pause_source.lock_ok() = "storage";
+    *d.pause.source.lock_ok() = "storage";
     crate::set_paused_cancel_timer(d, true);
     bump(d);
     // Graceful: in-flight articles finish and journal, so the resume
@@ -831,7 +831,7 @@ pub fn release(d: &Arc<Daemon>, why: &str) {
         // Back to the neutral default, so a later pause taken by a path
         // that sets no source (the offline transition, the shutdown
         // wind-down) cannot inherit "storage" and be mistaken for ours.
-        *d.pause_source.lock_ok() = "user";
+        *d.pause.source.lock_ok() = "user";
         // Direct write, so the edge is owed by hand. AFTER the source
         // is reset and with the lock dropped: the announce reads it.
         crate::announce_pause(d);
@@ -892,7 +892,7 @@ pub fn heal(d: &Arc<Daemon>, probe: &Probe) -> bool {
 fn still_ours(d: &Daemon) -> bool {
     d.paused.load(Ordering::Relaxed)
         && !d.paused_by_offline.load(Ordering::Relaxed)
-        && *d.pause_source.lock_ok() == "storage"
+        && *d.pause.source.lock_ok() == "storage"
 }
 
 /// The affected volume: the running job's own output directory when

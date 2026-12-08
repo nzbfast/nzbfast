@@ -79,7 +79,7 @@ impl Daemon {
     /// indexer, so its result count would make the miss rate lie.
     #[cfg(feature = "indexer")]
     pub fn note_search(&self, surface: &'static str, q: &str, kind: &str, hits: usize) {
-        if !self.index_search_log.load(Ordering::Relaxed) || !self.index_db_wanted() {
+        if !self.search_log.enabled.load(Ordering::Relaxed) || !self.index_db_wanted() {
             return;
         }
         let q = nzbkit::index::norm_query(q);
@@ -93,7 +93,7 @@ impl Daemon {
             q,
             kind: kind.to_string(),
         };
-        let mut buf = self.search_log_buf.lock_ok();
+        let mut buf = self.search_log.buf.lock_ok();
         if buf.len() >= SEARCH_LOG_BUFFER && !buf.contains_key(&key) {
             return;
         }
@@ -120,10 +120,10 @@ impl Daemon {
         // the Clear button, or recording switched off - and writing them
         // after it, or putting them back on a failed write, resurrected
         // exactly what the user asked to forget (DT-16).
-        let gen0 = self.search_log_clear_gen.load(Ordering::Acquire);
+        let gen0 = self.search_log.clear_gen.load(Ordering::Acquire);
         let still_wanted = || {
-            self.search_log_clear_gen.load(Ordering::Acquire) == gen0
-                && self.index_search_log.load(Ordering::Relaxed)
+            self.search_log.clear_gen.load(Ordering::Acquire) == gen0
+                && self.search_log.enabled.load(Ordering::Relaxed)
         };
         let batch = self.take_search_log_batch();
         if batch.is_empty() {
@@ -172,7 +172,7 @@ impl Daemon {
     #[cfg(feature = "indexer")]
     fn take_search_log_batch(&self) -> Vec<nzbkit::index::SearchRecord> {
         let pending: Vec<(SearchLogKey, SearchLogPending)> =
-            self.search_log_buf.lock_ok().drain().collect();
+            self.search_log.buf.lock_ok().drain().collect();
         let longer: Vec<(&'static str, &str)> = pending
             .iter()
             .map(|(k, _)| (k.surface, k.q.as_str()))
@@ -200,7 +200,7 @@ impl Daemon {
     /// Merge a failed flush's batch back into the buffer.
     #[cfg(feature = "indexer")]
     fn return_search_log_batch(&self, batch: Vec<nzbkit::index::SearchRecord>) {
-        let mut buf = self.search_log_buf.lock_ok();
+        let mut buf = self.search_log.buf.lock_ok();
         for r in batch {
             if buf.len() >= SEARCH_LOG_BUFFER {
                 break;
@@ -250,8 +250,8 @@ impl Daemon {
     /// already empty.
     #[cfg(feature = "indexer")]
     pub fn clear_search_log(&self) -> Result<usize, IndexBusy> {
-        self.search_log_clear_gen.fetch_add(1, Ordering::AcqRel);
-        self.search_log_buf.lock_ok().clear();
+        self.search_log.clear_gen.fetch_add(1, Ordering::AcqRel);
+        self.search_log.buf.lock_ok().clear();
         Ok(self
             .index_write_checked(|ix| ix.search_log_clear().ok())?
             .unwrap_or(0))
@@ -271,7 +271,7 @@ impl Daemon {
     #[cfg(feature = "indexer")]
     pub fn clear_search_log_deferred(&self) {
         if self.clear_search_log().is_err() {
-            self.search_log_clear_pending.store(true, Ordering::Relaxed);
+            self.search_log.clear_pending.store(true, Ordering::Relaxed);
         }
     }
 
@@ -284,9 +284,9 @@ impl Daemon {
     /// owes the user, so it goes first regardless.
     #[cfg(feature = "indexer")]
     pub fn search_log_tick(&self) -> usize {
-        if self.search_log_clear_pending.swap(false, Ordering::Relaxed) {
-            self.search_log_clear_gen.fetch_add(1, Ordering::AcqRel);
-            self.search_log_buf.lock_ok().clear();
+        if self.search_log.clear_pending.swap(false, Ordering::Relaxed) {
+            self.search_log.clear_gen.fetch_add(1, Ordering::AcqRel);
+            self.search_log.buf.lock_ok().clear();
             // with_index_mut, not index_write_checked: this is the
             // writer's own blocking thread, so parking on the mutex is
             // exactly what it is for. The bounded wait exists to keep
@@ -299,7 +299,7 @@ impl Daemon {
                 // the latch back rather than forgetting the promise: an
                 // index that is off has no table to hold anything, and
                 // one switched back on gets the clear then.
-                self.search_log_clear_pending.store(true, Ordering::Relaxed);
+                self.search_log.clear_pending.store(true, Ordering::Relaxed);
             }
         }
         self.flush_search_log()
@@ -369,7 +369,7 @@ mod tests {
             t.join().unwrap();
 
             // And it did the job: buffered, normalized, counted empty.
-            let buf = d.search_log_buf.lock_ok();
+            let buf = d.search_log.buf.lock_ok();
             let e = buf
                 .get(&SearchLogKey {
                     surface: "wall",
@@ -398,7 +398,7 @@ mod tests {
             d.note_search("newznab", "kill", "movie", 0);
 
             assert_eq!(d.flush_search_log(), 3);
-            assert!(d.search_log_buf.lock_ok().is_empty());
+            assert!(d.search_log.buf.lock_ok().is_empty());
 
             let rows = d
                 .with_index(|ix| ix.search_misses(0, 0, None, 50).ok())
@@ -451,7 +451,7 @@ mod tests {
                 rows.iter().all(|m| m.q != "forget me"),
                 "a cleared search was written back by the flush it raced"
             );
-            assert!(d.search_log_buf.lock_ok().is_empty());
+            assert!(d.search_log.buf.lock_ok().is_empty());
         });
     }
 
@@ -464,10 +464,11 @@ mod tests {
             d.flush_search_log();
             d.note_search("wall", "pending", "", 0);
 
-            d.index_search_log.store(false, Ordering::Relaxed);
+            d.search_log.enabled.store(false, Ordering::Relaxed);
             d.note_search("wall", "after the switch", "", 0);
             assert!(
-                !d.search_log_buf
+                !d.search_log
+                    .buf
                     .lock_ok()
                     .keys()
                     .any(|k| k.q == "after the switch"),
@@ -476,7 +477,7 @@ mod tests {
 
             assert_eq!(d.clear_search_log(), Ok(1));
             assert!(
-                d.search_log_buf.lock_ok().is_empty(),
+                d.search_log.buf.lock_ok().is_empty(),
                 "the buffer kept a search"
             );
             assert!(
@@ -497,11 +498,11 @@ mod tests {
             // Both switches off: with_index refuses, and must not
             // create the database file either.
             d.index_enabled.store(false, Ordering::Relaxed);
-            d.spot_enabled.store(false, Ordering::Relaxed);
+            d.spot.enabled.store(false, Ordering::Relaxed);
             assert_eq!(d.flush_search_log(), 0);
             assert!(!d.index_db.exists(), "a flush created the index database");
 
-            let buf = d.search_log_buf.lock_ok();
+            let buf = d.search_log.buf.lock_ok();
             let e = buf
                 .get(&SearchLogKey {
                     surface: "wall",
@@ -536,12 +537,12 @@ mod tests {
 
             // The index is off, so this tick cannot honour the latch -
             // and must not pretend it did.
-            d.search_log_clear_pending.store(true, Ordering::Relaxed);
+            d.search_log.clear_pending.store(true, Ordering::Relaxed);
             d.index_enabled.store(false, Ordering::Relaxed);
-            d.spot_enabled.store(false, Ordering::Relaxed);
+            d.spot.enabled.store(false, Ordering::Relaxed);
             d.search_log_tick();
             assert!(
-                d.search_log_clear_pending.load(Ordering::Relaxed),
+                d.search_log.clear_pending.load(Ordering::Relaxed),
                 "the tick consumed a clear it could not run"
             );
 
@@ -549,7 +550,7 @@ mod tests {
             d.index_enabled.store(true, Ordering::Relaxed);
             d.search_log_tick();
             assert!(
-                !d.search_log_clear_pending.load(Ordering::Relaxed),
+                !d.search_log.clear_pending.load(Ordering::Relaxed),
                 "a clear that landed must not stay latched"
             );
             assert!(

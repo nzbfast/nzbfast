@@ -42,7 +42,7 @@ fn with_daemon(name: &str, f: impl FnOnce(&Arc<Daemon>)) {
 /// Spot on, groups off - what a Spot-only install IS.
 fn spot_only(d: &Arc<Daemon>) {
     d.index_enabled.store(false, Ordering::Relaxed);
-    d.spot_enabled.store(true, Ordering::Relaxed);
+    d.spot.enabled.store(true, Ordering::Relaxed);
     assert!(d.index_groups.lock_ok().is_empty());
 }
 
@@ -130,12 +130,12 @@ fn the_picker_gate_still_stands_down_for_the_things_that_matter() {
         assert!(d.db_maintenance_ok());
 
         // Nothing wants the database at all.
-        d.spot_enabled.store(false, Ordering::Relaxed);
+        d.spot.enabled.store(false, Ordering::Relaxed);
         assert!(
             !d.db_maintenance_ok(),
             "no source, no database, nothing to index for"
         );
-        d.spot_enabled.store(true, Ordering::Relaxed);
+        d.spot.enabled.store(true, Ordering::Relaxed);
 
         // A download owns the machine.
         d.index_jobs_active.fetch_add(1, Ordering::AcqRel);
@@ -152,7 +152,7 @@ fn the_picker_gate_still_stands_down_for_the_things_that_matter() {
         d.index_paused.store(false, Ordering::Relaxed);
 
         // And a group-only install is unchanged.
-        d.spot_enabled.store(false, Ordering::Relaxed);
+        d.spot.enabled.store(false, Ordering::Relaxed);
         d.index_enabled.store(true, Ordering::Relaxed);
         assert!(d.db_maintenance_ok());
         assert!(d.index_maintenance_ok());

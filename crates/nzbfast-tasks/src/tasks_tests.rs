@@ -1364,7 +1364,7 @@ async fn a_reclassify_waits_for_the_maintenance_gate() {
     let dir = tdir("reclass-gate");
     let d = super::super::testutil::test_daemon(&dir);
     d.index_enabled.store(false, Ordering::Relaxed);
-    d.spot_enabled.store(false, Ordering::Relaxed);
+    d.spot.enabled.store(false, Ordering::Relaxed);
     assert!(!d.db_maintenance_ok(), "the premise: the index is off");
     d.reclassify_pending.store(true, Ordering::Relaxed);
     let db = dir.join("gated-index.sqlite");

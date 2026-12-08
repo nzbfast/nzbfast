@@ -157,7 +157,7 @@ pub fn restore_job_settings(
     if let Some(m) = saved.get("preview").and_then(Value::as_str)
         && PREVIEW_MODES.contains(&m)
     {
-        *daemon.preview.lock_ok() = m.to_string();
+        *daemon.preview.mode.lock_ok() = m.to_string();
     }
     // TODO 101: the mode is read by the unpack ladder through
     // `eatvol`, so mirror it whether it was saved or defaulted -
@@ -207,16 +207,16 @@ pub fn restore_job_settings(
             .set_tune(crate::slowstore::Tune::from_settings(v));
     }
     if let Some(on) = saved.get("watch_keep_nzb").and_then(Value::as_bool) {
-        daemon.watch_keep_nzb.store(on, Ordering::Relaxed);
+        daemon.watch.keep_nzb.store(on, Ordering::Relaxed);
     }
     if let Some(on) = saved.get("refeed_nzb").and_then(Value::as_bool) {
-        daemon.refeed_nzb.store(on, Ordering::Relaxed);
+        daemon.watch.refeed_nzb.store(on, Ordering::Relaxed);
     }
     if let Some(on) = saved.get("watch_recursive").and_then(Value::as_bool) {
-        daemon.watch_recursive.store(on, Ordering::Relaxed);
+        daemon.watch.recursive.store(on, Ordering::Relaxed);
     }
     if let Some(on) = saved.get("watch_move_rejected").and_then(Value::as_bool) {
-        daemon.watch_move_rejected.store(on, Ordering::Relaxed);
+        daemon.watch.move_rejected.store(on, Ordering::Relaxed);
     }
     if let Some(v) = saved.get("cat_meta") {
         match saved_map_entries::<crate::daemon::CatMeta>(v) {
@@ -399,7 +399,7 @@ pub fn restore_job_settings(
         // retry offer is an array of 4-arrays, and it names folders
         // still sitting on the user's disk. See `kept_notes_from_json`.
         match kept_notes_from_json(&v) {
-            Some(k) => *daemon.delete_kept.lock_ok() = k,
+            Some(k) => *daemon.undo.delete_kept.lock_ok() = k,
             None => warn!(target: "queue", "ignoring {}", kept_path.display()),
         }
     }
@@ -410,7 +410,7 @@ pub fn restore_job_settings(
     let marks_path = daemon.spool.join("deleted-recent.json");
     if let Some(v) = crate::persist::load_json_with_backup(&marks_path) {
         match serde_json::from_value(v) {
-            Ok(m) => *daemon.deleted_recent.lock_ok() = m,
+            Ok(m) => *daemon.undo.deleted_recent.lock_ok() = m,
             Err(e) => warn!(target: "queue", "ignoring {}: {e}", marks_path.display()),
         }
     }
@@ -620,7 +620,7 @@ pub fn restore_ui_and_index_settings(daemon: &Arc<Daemon>, saved: &serde_json::M
     // NOTE: a saved `auto_update` from pre-1.0.5 is deliberately
     // IGNORED - self-update was removed in 1.0.5 (notify-only).
     if let Some(v) = saved.get("update_checks").and_then(Value::as_bool) {
-        daemon.update_checks.store(v, Ordering::Relaxed);
+        daemon.update.checks.store(v, Ordering::Relaxed);
     }
     // The anti-rollback ratchet, now ENFORCED. Restored as-is, and the
     // permissive direction of a hand edit is a feature rather than an
@@ -632,14 +632,14 @@ pub fn restore_ui_and_index_settings(daemon: &Arc<Daemon>, saved: &serde_json::M
     // Raising it by hand only makes this install fussier. Nothing to
     // validate or clamp either way.
     if let Some(v) = saved.get("update_serial_seen").and_then(Value::as_u64) {
-        daemon.update_serial_seen.store(v, Ordering::Relaxed);
+        daemon.update.serial_seen.store(v, Ordering::Relaxed);
     }
     if let Some(v) = saved.get("unit_bits").and_then(Value::as_bool) {
         daemon.unit_bits.store(v, Ordering::Relaxed);
     }
     // Saved empty string is meaningful: the user disabled update checks.
     if let Some(v) = saved.get("update_url").and_then(Value::as_str) {
-        *daemon.update_url.lock_ok() = v.to_string();
+        *daemon.update.url.lock_ok() = v.to_string();
     }
     if let Some(v) = saved.get("index_scan_par").and_then(Value::as_u64) {
         daemon
@@ -816,7 +816,7 @@ pub fn restore_ui_and_index_settings(daemon: &Arc<Daemon>, saved: &serde_json::M
     // restart is worse than not having one, so this restore is the
     // load-bearing third of the three lists.
     if let Some(v) = saved.get("index_search_log").and_then(Value::as_bool) {
-        daemon.index_search_log.store(v, Ordering::Relaxed);
+        daemon.search_log.enabled.store(v, Ordering::Relaxed);
         // TODO 166: the switch's clear is DEFERRED when the index is
         // busy, so a daemon stopped inside that window would come back
         // with the rows still there and nothing left to retry - the one
@@ -827,7 +827,8 @@ pub fn restore_ui_and_index_settings(daemon: &Arc<Daemon>, saved: &serde_json::M
         #[cfg(feature = "indexer")]
         if !v {
             daemon
-                .search_log_clear_pending
+                .search_log
+                .clear_pending
                 .store(true, Ordering::Relaxed);
         }
     }
@@ -909,7 +910,7 @@ pub fn restore_ui_and_index_settings(daemon: &Arc<Daemon>, saved: &serde_json::M
     // threshold's note above gives: a hand-edited value never meets the
     // setter, and the scheduler's `hrs * 3600` overflows on a big one.
     if let Some(v) = saved.get("bench_interval").and_then(Value::as_u64) {
-        daemon.bench_interval.store(v.min(720), Ordering::Relaxed);
+        daemon.bench.interval.store(v.min(720), Ordering::Relaxed);
     }
 }
 
@@ -1761,7 +1762,7 @@ mod watchlist_seed_tests {
         let d = crate::testutil::test_daemon(&dir);
         let saved = json!({"bench_interval": u64::MAX});
         restore_ui_and_index_settings(&d, saved.as_object().unwrap());
-        assert_eq!(d.bench_interval.load(Ordering::Relaxed), 720);
+        assert_eq!(d.bench.interval.load(Ordering::Relaxed), 720);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

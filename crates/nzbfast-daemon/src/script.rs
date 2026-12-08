@@ -73,7 +73,7 @@ fn script_writable(d: &Daemon, extra: &[&std::path::Path]) -> Vec<PathBuf> {
             .iter()
             .map(|(_, p)| p.clone()),
     );
-    if let Some(w) = d.watch_dir.lock_ok().clone() {
+    if let Some(w) = d.watch.dir.lock_ok().clone() {
         out.push(w);
     }
     out.retain(|p| !p.as_os_str().is_empty());

@@ -509,7 +509,7 @@ pub(crate) fn release_requeued_tail(d: &Daemon, id: &str) {
 /// under the same lock the write takes, so there is no window
 /// between the test and the clear.
 pub(super) fn clear_postproc_hold(d: &Daemon) {
-    let mut h = d.queue_hold.lock_ok();
+    let mut h = d.pause.queue_hold.lock_ok();
     if h.as_ref().is_some_and(|(kind, _, _)| kind == "postproc") {
         *h = None;
     }
@@ -1641,30 +1641,41 @@ mod tests {
     #[test]
     fn clear_postproc_hold_takes_only_its_own_kind() {
         with_daemon("hold", |d| {
-            *d.queue_hold.lock_ok() = Some(("postproc".into(), 4.0, 4.0));
+            *d.pause.queue_hold.lock_ok() = Some(("postproc".into(), 4.0, 4.0));
             clear_postproc_hold(d);
-            assert!(d.queue_hold.lock_ok().is_none(), "its own hold clears");
+            assert!(
+                d.pause.queue_hold.lock_ok().is_none(),
+                "its own hold clears"
+            );
 
-            *d.queue_hold.lock_ok() = Some(("disk".into(), 1.5, 20.0));
+            *d.pause.queue_hold.lock_ok() = Some(("disk".into(), 1.5, 20.0));
             clear_postproc_hold(d);
             assert_eq!(
-                d.queue_hold.lock_ok().as_ref().map(|(k, ..)| k.clone()),
+                d.pause
+                    .queue_hold
+                    .lock_ok()
+                    .as_ref()
+                    .map(|(k, ..)| k.clone()),
                 Some("disk".to_string()),
                 "a min-free hold raised while a tail finished must survive"
             );
 
-            *d.queue_hold.lock_ok() = Some(("quota".into(), 50.0, 50.0));
+            *d.pause.queue_hold.lock_ok() = Some(("quota".into(), 50.0, 50.0));
             clear_postproc_hold(d);
             assert_eq!(
-                d.queue_hold.lock_ok().as_ref().map(|(k, ..)| k.clone()),
+                d.pause
+                    .queue_hold
+                    .lock_ok()
+                    .as_ref()
+                    .map(|(k, ..)| k.clone()),
                 Some("quota".to_string()),
                 "so must a quota hold"
             );
 
             // Nothing held: still a no-op, never a panic.
-            *d.queue_hold.lock_ok() = None;
+            *d.pause.queue_hold.lock_ok() = None;
             clear_postproc_hold(d);
-            assert!(d.queue_hold.lock_ok().is_none());
+            assert!(d.pause.queue_hold.lock_ok().is_none());
         });
     }
 

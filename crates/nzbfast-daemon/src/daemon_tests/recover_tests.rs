@@ -161,7 +161,7 @@ fn recovery_leaves_named_files_and_removes_spare_copies() {
         // A kept-files notice holding a spool file of its own.
         let note_nzb = d.spool.join("SABnzbd_nzo_nzbfast900-Deleted.Release.nzb");
         std::fs::write(&note_nzb, one_file_nzb("nine")).expect("write");
-        d.delete_kept.lock_ok().push_back(KeptNote {
+        d.undo.delete_kept.lock_ok().push_back(KeptNote {
             name: "Deleted.Release".into(),
             path: "/tmp/deleted".into(),
             why: "test".into(),

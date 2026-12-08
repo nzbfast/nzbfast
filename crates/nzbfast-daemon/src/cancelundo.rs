@@ -324,7 +324,7 @@ impl Daemon {
             rows,
         };
         {
-            let mut b = self.cancel_undo.lock_ok();
+            let mut b = self.undo.cancel.lock_ok();
             b.push_back(batch);
             // Expiry first, then the row ceiling - an expired batch
             // evicted here is one the ceiling does not have to spend an
@@ -348,7 +348,7 @@ impl Daemon {
         let now = job::unix_now();
         let mut dropped: Vec<PathBuf> = Vec::new();
         {
-            let mut b = self.cancel_undo.lock_ok();
+            let mut b = self.undo.cancel.lock_ok();
             while b
                 .front()
                 .is_some_and(|x| now.saturating_sub(x.at) >= CANCEL_UNDO_SECS as i64)
@@ -384,7 +384,7 @@ impl Daemon {
     /// cancelled since, which is worse than either answer.
     pub fn take_cancel_undo(&self, token: &str) -> Option<UndoBatch> {
         self.sweep_cancel_undo();
-        let mut b = self.cancel_undo.lock_ok();
+        let mut b = self.undo.cancel.lock_ok();
         let i = b.iter().position(|x| x.token == token)?;
         b.remove(i)
     }
@@ -643,4 +643,18 @@ impl Daemon {
             );
         }
     }
+}
+
+/// Recent-deletion and undo grace-window buffers, lifted out of [`Daemon`]
+/// behind `Daemon::undo`.
+#[derive(Default)]
+pub struct UndoState {
+    /// Deletes whose record went but whose files did not.
+    pub delete_kept: Mutex<VecDeque<crate::job::KeptNote>>,
+    /// Releases the user has deleted lately (read by duplicate check).
+    pub deleted_recent: Mutex<VecDeque<crate::dupe::DeleteMark>>,
+    /// Cancelled queue rows still inside their undo grace window.
+    pub cancel: Mutex<VecDeque<UndoBatch>>,
+    /// Deleted history rows still inside their undo grace window.
+    pub hist: Mutex<VecDeque<crate::histundo::HistUndoBatch>>,
 }

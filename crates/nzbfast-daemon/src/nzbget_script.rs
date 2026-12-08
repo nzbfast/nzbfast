@@ -608,7 +608,7 @@ impl Daemon {
             // than handed DestDir under a second name.
             ("InterDir", String::new()),
             ("TempDir", path(Some(std::env::temp_dir()))),
-            ("NzbDir", path(self.watch_dir.lock_ok().clone())),
+            ("NzbDir", path(self.watch.dir.lock_ok().clone())),
             ("ScriptDir", path(script_dir)),
             ("WebDir", String::new()),
             ("LockFile", String::new()),

@@ -1161,7 +1161,7 @@ pub fn spawn_auto_connections(daemon: &Arc<Daemon>, config: &std::path::Path) {
             // and every background probe after it stopped at rung 0 and
             // backed off six hours, until a restart (Gemini 4 sweep
             // 10 Nov 2026, DT-22). The manual path clears it the same way.
-            d.ladder_cancel.store(false, Ordering::Release);
+            d.ladder.cancel.store(false, Ordering::Release);
             // Last look before up to four minutes of real provider
             // traffic on a runtime this run may be about to lose. A
             // ladder that outlives its own daemon is billed to the
@@ -1212,7 +1212,7 @@ pub fn spawn_auto_connections(daemon: &Arc<Daemon>, config: &std::path::Path) {
                         let billed = billed.clone();
                         move |phase, at, steps| {
                             billed.store(steps.iter().map(|s| s.bytes).sum(), Ordering::Relaxed);
-                            *dd.ladder_live.lock_ok() = Some(crate::daemon::LadderLive {
+                            *dd.ladder.live.lock_ok() = Some(crate::daemon::LadderLive {
                                 host: host.clone(),
                                 phase: phase.into(),
                                 at,
@@ -1236,13 +1236,13 @@ pub fn spawn_auto_connections(daemon: &Arc<Daemon>, config: &std::path::Path) {
                             }
                             // Cancel stops whichever ladder is running,
                             // and the permit means that is exactly one.
-                            !dd.ladder_cancel.load(Ordering::Acquire)
+                            !dd.ladder.cancel.load(Ordering::Acquire)
                         }
                     }),
                 )
                 .await
             });
-            if let Some(l) = d.ladder_live.lock_ok().as_mut() {
+            if let Some(l) = d.ladder.live.lock_ok().as_mut() {
                 l.done = true;
             }
             match res {

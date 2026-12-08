@@ -1894,7 +1894,8 @@ pub(super) async fn finalize_completed_gen(
         // enqueue), so it goes to the pool rather than onto this tail's
         // worker; a panic in it must not cost the job its history row.
         // A payload refused above (TODO 358 item 13) is a failure too.
-        if d.refeed_nzb.load(Ordering::Relaxed) && job.lock_ok().state == JobState::Completed {
+        if d.watch.refeed_nzb.load(Ordering::Relaxed) && job.lock_ok().state == JobState::Completed
+        {
             let (d5, j5) = (d.clone(), job.clone());
             if let Err(e) =
                 tokio::task::spawn_blocking(move || crate::refeed::refeed_completed(&d5, &j5, gen0))

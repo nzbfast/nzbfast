@@ -405,17 +405,17 @@ impl Daemon {
     /// default rather than refusing to run.
     #[cfg(feature = "indexer")]
     pub(crate) fn evict_policy(&self) -> nzbkit::index::EvictPolicy {
-        let order_s = self.index_evict_order.lock_ok().clone();
-        let scope_s = self.index_evict_scope.lock_ok().clone();
+        let order_s = self.index_evict.order.lock_ok().clone();
+        let scope_s = self.index_evict.scope.lock_ok().clone();
         nzbkit::index::EvictPolicy {
             order: parse_evict_order(&order_s).unwrap_or(nzbkit::index::EvictOrder::Ladder),
-            kinds: self.index_evict_kinds.lock_ok().clone(),
-            keep_kinds: self.index_keep_kinds.lock_ok().clone(),
+            kinds: self.index_evict.kinds.lock_ok().clone(),
+            keep_kinds: self.index_evict.keep_kinds.lock_ok().clone(),
             scope: parse_evict_scope(&scope_s).unwrap_or_default(),
             // Always explicit: the setting defaults to the engine's own
             // 10 and the setter clamps to 0..=50, so the min here only
             // guards a hand-edited settings.json.
-            headroom_pct: Some(self.index_evict_headroom.load(Ordering::Relaxed).min(50) as u32),
+            headroom_pct: Some(self.index_evict.headroom.load(Ordering::Relaxed).min(50) as u32),
         }
     }
 
@@ -767,7 +767,9 @@ impl Daemon {
             rep.blocked = more.blocked;
         }
         if rep.needs_compact {
-            self.compact_pending.store(true, Ordering::Relaxed);
+            self.index_evict
+                .compact_pending
+                .store(true, Ordering::Relaxed);
         }
         // The one choke point for eviction: `evict_pass` delegates here
         // and both admin doors reach it, so the ledger is charged once,
@@ -854,10 +856,10 @@ impl Daemon {
     /// cheap to call after every pass.
     #[cfg(feature = "indexer")]
     pub fn evict_pass(&self) -> EvictOutcome {
-        if !self.index_evict.load(Ordering::Relaxed) {
+        if !self.index_evict.enabled.load(Ordering::Relaxed) {
             return EvictOutcome::Nothing;
         }
-        let cap = self.index_max_bytes.load(Ordering::Relaxed);
+        let cap = self.index_evict.max_bytes.load(Ordering::Relaxed);
         if cap == 0 {
             return EvictOutcome::Nothing;
         }
@@ -2332,4 +2334,37 @@ fn debug_read_budget_spent() -> bool {
     // "not armed" sentinel.
     DEBUG_READ_BUDGET.store(0, Ordering::Relaxed);
     true
+}
+
+/// Search-miss logging state (§131 D3), lifted out of [`Daemon`] behind
+/// `Daemon::search_log`.
+pub struct SearchLogState {
+    /// Live setting `index_search_log` (ON by default). Switching it off
+    /// also clears the table.
+    pub enabled: std::sync::atomic::AtomicBool,
+    /// Searches waiting to be written, merged in memory so interactive
+    /// read-only queries never queue behind the index writer.
+    #[cfg(feature = "indexer")]
+    pub buf: Mutex<std::collections::HashMap<SearchLogKey, SearchLogPending>>,
+    /// Deferred clear waiting for `search_log_tick` on the writer thread.
+    #[cfg(feature = "indexer")]
+    pub clear_pending: std::sync::atomic::AtomicBool,
+    /// Bumped by every clear so in-flight flush batches before the clear
+    /// are discarded rather than re-inserted.
+    #[cfg(feature = "indexer")]
+    pub clear_gen: AtomicU64,
+}
+
+impl Default for SearchLogState {
+    fn default() -> Self {
+        Self {
+            enabled: std::sync::atomic::AtomicBool::new(true),
+            #[cfg(feature = "indexer")]
+            buf: Mutex::new(std::collections::HashMap::new()),
+            #[cfg(feature = "indexer")]
+            clear_pending: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "indexer")]
+            clear_gen: AtomicU64::new(0),
+        }
+    }
 }

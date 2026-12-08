@@ -1254,7 +1254,7 @@ mod tests {
             // worker must not mistake its assertion row for complete exact
             // evidence and skip reacquiring the still-retained NZB.
             d.index_enabled.store(false, Ordering::Relaxed);
-            d.spot_enabled.store(false, Ordering::Relaxed);
+            d.spot.enabled.store(false, Ordering::Relaxed);
             d.close_index();
             let db = rusqlite::Connection::open(&d.index_db).unwrap();
             db.execute(
@@ -1647,7 +1647,7 @@ mod tests {
     #[test]
     fn commercial_inbox_survives_an_off_index_and_replays_after_enable() {
         with_daemon("commercial-off", |d| {
-            d.spot_enabled.store(false, Ordering::Relaxed);
+            d.spot.enabled.store(false, Ordering::Relaxed);
             let ids = ["commercial1@x", "commercial2@x", "commercial3@x"];
             let xml = nzb(&[("payload.bin", &ids)]);
             let name = "Commercial.Show.S01E01.1080p-GRP";
@@ -1711,7 +1711,7 @@ mod tests {
             // worker must preserve the raw evidence but remove this item from
             // the live lexicographic queue so it cannot starve later work.
             d.index_enabled.store(false, Ordering::Relaxed);
-            d.spot_enabled.store(false, Ordering::Relaxed);
+            d.spot.enabled.store(false, Ordering::Relaxed);
             d.close_index();
             let db = rusqlite::Connection::open(&d.index_db).unwrap();
             db.execute(
@@ -1795,7 +1795,7 @@ mod tests {
             assert_eq!(tick(d, &mut HarvestState::new(d.index_era())).stored, 1);
 
             d.index_enabled.store(false, Ordering::Relaxed);
-            d.spot_enabled.store(false, Ordering::Relaxed);
+            d.spot.enabled.store(false, Ordering::Relaxed);
             d.close_index();
             let db = rusqlite::Connection::open(&d.index_db).unwrap();
             db.execute(
@@ -1869,7 +1869,7 @@ mod tests {
             assert_eq!(tick(d, &mut HarvestState::new(d.index_era())).stored, 1);
 
             d.index_enabled.store(false, Ordering::Relaxed);
-            d.spot_enabled.store(false, Ordering::Relaxed);
+            d.spot.enabled.store(false, Ordering::Relaxed);
             d.close_index();
             let db = rusqlite::Connection::open(&d.index_db).unwrap();
             assert_eq!(
@@ -2317,7 +2317,7 @@ mod tests {
             assert_eq!(inventory(d).assertions, 1);
 
             d.index_enabled.store(false, Ordering::Relaxed);
-            d.spot_enabled.store(false, Ordering::Relaxed);
+            d.spot.enabled.store(false, Ordering::Relaxed);
             d.close_index();
             for suffix in ["", "-wal", "-shm"] {
                 let path = PathBuf::from(format!("{}{suffix}", d.index_db.display()));
@@ -2414,7 +2414,7 @@ mod tests {
         // indexer ON but paused it must still name the gate.
         with_daemon("idle-off", |d| {
             d.index_enabled.store(false, Ordering::Relaxed);
-            d.spot_enabled.store(false, Ordering::Relaxed);
+            d.spot.enabled.store(false, Ordering::Relaxed);
             let mut state = HarvestState::new(d.index_era());
             let report = tick(d, &mut state);
             assert!(report.blocked, "{report:?}");

@@ -122,7 +122,7 @@ fn m_index_stats(
         // quotes live_bytes as what it will become.
         let file_bytes = std::fs::metadata(&d.index_db).map(|m| m.len()).unwrap_or(0);
         let ledger = d.index_ledger_snapshot();
-        let cap = d.index_max_bytes.load(Ordering::Relaxed);
+        let cap = d.index_evict.max_bytes.load(Ordering::Relaxed);
         json!({
             // The master switch, separate from `paused`: the
             // dashboard hides the whole indexer half of the
@@ -146,20 +146,20 @@ fn m_index_stats(
             // the daemon can never disagree about whether the
             // index is over its limit.
             "over_cap": cap > 0 && live_bytes > cap,
-            "index_evict": d.index_evict.load(Ordering::Relaxed),
-            "index_evict_order": d.index_evict_order.lock_ok().clone(),
-            "index_evict_kinds": d.index_evict_kinds.lock_ok().clone(),
-            "index_keep_kinds": d.index_keep_kinds.lock_ok().clone(),
-            "index_evict_scope": d.index_evict_scope.lock_ok().clone(),
-            "index_evict_headroom": d.index_evict_headroom.load(Ordering::Relaxed),
-            "compact_pending": d.compact_pending.load(Ordering::Relaxed),
+            "index_evict": d.index_evict.enabled.load(Ordering::Relaxed),
+            "index_evict_order": d.index_evict.order.lock_ok().clone(),
+            "index_evict_kinds": d.index_evict.kinds.lock_ok().clone(),
+            "index_keep_kinds": d.index_evict.keep_kinds.lock_ok().clone(),
+            "index_evict_scope": d.index_evict.scope.lock_ok().clone(),
+            "index_evict_headroom": d.index_evict.headroom.load(Ordering::Relaxed),
+            "compact_pending": d.index_evict.compact_pending.load(Ordering::Relaxed),
             // Truth-audit I: the hourly trim, narrated. The manual
             // button reports exactly what it removed; the automatic
             // pass doing the same work said nothing at all, so a
             // shrinking index had no explanation anywhere in the UI.
             // Null until this daemon run has actually trimmed
             // something.
-            "last_auto_trim": d.last_auto_trim.lock_ok().map(|(at, removed)| json!({
+            "last_auto_trim": d.index_evict.last_auto_trim.lock_ok().map(|(at, removed)| json!({
                 "at": at, "removed": removed,
             })),
             // The two facts the space readout was designed around and
@@ -475,7 +475,7 @@ fn m_search_misses(
             .with_index_read(|ix| ix.search_log_summary(since, thin).ok())
             .unwrap_or_default();
         json!({
-            "enabled": d.index_search_log.load(Ordering::Relaxed),
+            "enabled": d.search_log.enabled.load(Ordering::Relaxed),
             "index_enabled": d.index_enabled.load(Ordering::Relaxed),
             "window_days": days,
             "thin": thin,
@@ -1038,7 +1038,9 @@ fn m_index_compact(
                 info!(target: "index", "compacted - {} MB reclaimed", freed / (1 << 20));
                 // An explicit compact answers whatever a prune
                 // deferred, so the idle loop has nothing left to do.
-                d.compact_pending.store(false, Ordering::Relaxed);
+                d.index_evict
+                    .compact_pending
+                    .store(false, Ordering::Relaxed);
             } else {
                 warn!(target: "index", "manual compact failed");
             }
@@ -1077,7 +1079,7 @@ fn m_index_shrink_to(
                         "target_bytes": target, "reached": true,
                         "blocked": false,
                         "compact_pending":
-                            d.compact_pending.load(Ordering::Relaxed),
+                            d.index_evict.compact_pending.load(Ordering::Relaxed),
                     })
                 } else {
                     match d.evict_to(target) {
@@ -1107,7 +1109,7 @@ fn m_index_shrink_to(
                                 "blocked": rep.blocked,
                                 "protected_keys": n_prot,
                                 "compact_pending":
-                                    d.compact_pending.load(Ordering::Relaxed),
+                                    d.index_evict.compact_pending.load(Ordering::Relaxed),
                                 // Protection is absolute: we
                                 // stop short rather than take
                                 // a watchlisted, queued,
@@ -1143,7 +1145,7 @@ fn m_index_evict_preview(
                         "error": "pass value=<size>, e.g. value=20G"}));
                 }
             },
-            None => d.index_max_bytes.load(Ordering::Relaxed),
+            None => d.index_evict.max_bytes.load(Ordering::Relaxed),
         };
         if target == 0 {
             json!({"status": false,
@@ -1180,15 +1182,15 @@ fn m_index_evict_now(
     _api_body: &mut Option<Vec<u8>>,
 ) -> Option<Value> {
     Some({
-        if !d.index_evict.load(Ordering::Relaxed) {
+        if !d.index_evict.enabled.load(Ordering::Relaxed) {
             json!({"status": false,
                                "error": "automatic eviction is off - turn on index_evict, \
                                          or use index_shrink_to with an explicit size"})
-        } else if d.index_max_bytes.load(Ordering::Relaxed) == 0 {
+        } else if d.index_evict.max_bytes.load(Ordering::Relaxed) == 0 {
             json!({"status": false,
                                "error": "index_max_bytes is 0 (unlimited) - set a cap first"})
         } else {
-            let cap = d.index_max_bytes.load(Ordering::Relaxed);
+            let cap = d.index_evict.max_bytes.load(Ordering::Relaxed);
             // index-lock-gate: TODO 166 - an explicit admin eviction, and
             // these two readouts are part of the same action, reporting on
             // work that blocks anyway.
@@ -1204,7 +1206,7 @@ fn m_index_evict_now(
                     "index_max_bytes": cap, "reached": live <= cap,
                     "blocked": false,
                     "compact_pending":
-                        d.compact_pending.load(Ordering::Relaxed),
+                        d.index_evict.compact_pending.load(Ordering::Relaxed),
                 }),
                 EvictOutcome::Unavailable => {
                     json!({"status": false, "error": "index unavailable"})
@@ -1225,7 +1227,7 @@ fn m_index_evict_now(
                         "blocked": rep.blocked,
                         "protected_keys": n_prot,
                         "compact_pending":
-                            d.compact_pending.load(Ordering::Relaxed),
+                            d.index_evict.compact_pending.load(Ordering::Relaxed),
                         "error": (!reached)
                             .then(|| shrink_shortfall_reason(n_prot)),
                     })
@@ -1244,8 +1246,8 @@ fn m_groups(
 ) -> Option<Value> {
     Some({
         let get = |k: &str| params.get(k).map(String::as_str).unwrap_or("");
-        let cat = d.group_catalog.lock_ok().clone();
-        let err = d.group_fetch_err.lock_ok().clone();
+        let cat = d.group_cat.catalog.lock_ok().clone();
+        let err = d.group_cat.fetch_err.lock_ok().clone();
         match cat {
             None => {
                 // Only auto-kick while there's no error to
@@ -1256,7 +1258,7 @@ fn m_groups(
                 }
                 json!({
                     "status": true,
-                    "fetching": d.group_fetching.load(Ordering::Relaxed),
+                    "fetching": d.group_cat.fetching.load(Ordering::Relaxed),
                     "fetched_at": 0, "total": 0, "count": 0,
                     "groups": [], "error": err,
                 })
@@ -1264,7 +1266,7 @@ fn m_groups(
             Some(cat) => {
                 let subscribed: std::collections::HashSet<String> =
                     d.index_groups.lock_ok().iter().cloned().collect();
-                let stats = d.group_stats.lock_ok().clone();
+                let stats = d.group_cat.stats.lock_ok().clone();
                 let q = crate::groups::Query {
                     q: get("q"),
                     new_only: get("new") == "1",
@@ -1292,7 +1294,7 @@ fn m_groups(
                 let new_total = cat.groups.iter().filter(|g| is_new(g.first_seen)).count();
                 json!({
                     "status": true,
-                    "fetching": d.group_fetching.load(Ordering::Relaxed),
+                    "fetching": d.group_cat.fetching.load(Ordering::Relaxed),
                     "fetched_at": cat.fetched_at,
                     "total": total,
                     "count": cat.groups.len(),
@@ -1334,7 +1336,7 @@ fn m_interests(
 ) -> Option<Value> {
     Some({
         let chosen = crate::interests::parse(&d.index_interests.lock_ok().clone());
-        let cat = d.group_catalog.lock_ok().clone();
+        let cat = d.group_cat.catalog.lock_ok().clone();
         let carried: Option<std::collections::HashSet<&str>> = cat
             .as_ref()
             .map(|c| c.groups.iter().map(|g| g.name.as_str()).collect());
@@ -1372,7 +1374,7 @@ fn m_groups_add_matching(
 ) -> Option<Value> {
     Some({
         let get = |k: &str| params.get(k).map(String::as_str).unwrap_or("");
-        let catalog = d.group_catalog.lock_ok().clone();
+        let catalog = d.group_cat.catalog.lock_ok().clone();
         // Same `sub=1` ("Only groups I scan") restriction the
         // list itself applies - the dashboard builds both
         // requests from one query string, so ignoring it here
@@ -1385,7 +1387,7 @@ fn m_groups_add_matching(
         // still-active filters narrow the rows on screen, so
         // omitting them here would again make the button act
         // on a wider set than the user was looking at.
-        let stats = d.group_stats.lock_ok().clone();
+        let stats = d.group_cat.stats.lock_ok().clone();
         let q = crate::groups::Query {
             q: get("q"),
             new_only: get("new") == "1",
@@ -1457,7 +1459,7 @@ fn m_group_sample(
 ) -> Option<Value> {
     Some({
         let name = params.get("group").cloned().unwrap_or_default();
-        let catalog = d.group_catalog.lock_ok().clone();
+        let catalog = d.group_cat.catalog.lock_ok().clone();
         // Only groups the server actually carries: `name` is
         // user input that becomes an NNTP GROUP command, and
         // the catalogue is the allowlist.
@@ -1470,8 +1472,8 @@ fn m_group_sample(
             Some(posts) => {
                 let force = params.get("refresh").map(String::as_str) == Some("1");
                 let now = epoch_secs() as i64;
-                let cached = d.group_stats.lock_ok().get(&name).cloned();
-                let stale = force || d.group_stats.lock_ok().is_stale(&name, now);
+                let cached = d.group_cat.stats.lock_ok().get(&name).cloned();
+                let stale = force || d.group_cat.stats.lock_ok().is_stale(&name, now);
                 if stale {
                     // Handle dropped on purpose: the task detaches and
                     // writes the cache itself. A click must not park an
@@ -1479,7 +1481,7 @@ fn m_group_sample(
                     // background pass is the caller that awaits.
                     let _ = kick_group_sample(d, ctx.cfg_path.to_path_buf(), name.clone(), posts);
                 }
-                let sampling = d.group_sampling.lock_ok().contains(&name);
+                let sampling = d.group_cat.sampling.lock_ok().contains(&name);
                 match cached {
                     Some(s) => json!({
                         "status": true, "sampling": sampling,
@@ -2479,7 +2481,7 @@ pub(crate) fn dispatch(
         // and picking it by contents.
         "group_sample" => return m_group_sample(d, _req, params, ctx, _api_body),
         "groups_refresh" => {
-            *d.group_fetch_err.lock_ok() = None;
+            *d.group_cat.fetch_err.lock_ok() = None;
             let started = kick_group_fetch(d, ctx.cfg_path.to_path_buf());
             json!({"status": true, "started": started})
         }
@@ -2552,7 +2554,7 @@ mod add_matching_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let d = test_daemon(&dir);
-        *d.group_catalog.lock_ok() = Some(Arc::new(crate::groups::Catalog {
+        *d.group_cat.catalog.lock_ok() = Some(Arc::new(crate::groups::Catalog {
             fetched_at: 1,
             groups: vec![crate::groups::CatGroup {
                 name: "alt.binaries.testers".into(),

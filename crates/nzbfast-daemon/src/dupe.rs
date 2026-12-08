@@ -522,7 +522,7 @@ impl Daemon {
         }
         {
             let now = unix_now();
-            let mut m = self.deleted_recent.lock_ok();
+            let mut m = self.undo.deleted_recent.lock_ok();
             m.retain(|d| now - d.at < DELETE_MARK_SECS);
             for name in names {
                 let exact = exact_dupe_key(name);
@@ -554,7 +554,8 @@ impl Daemon {
     pub fn deleted_recently(&self, stem: &str) -> Option<String> {
         let (exact, smart) = (exact_dupe_key(stem), dupe_key(stem));
         let now = unix_now();
-        self.deleted_recent
+        self.undo
+            .deleted_recent
             .lock_ok()
             .iter()
             .find(|d| now - d.at < DELETE_MARK_SECS && mark_meets(d, &exact, &smart))
@@ -571,7 +572,7 @@ impl Daemon {
     pub fn clear_delete_mark(&self, stem: &str) {
         let (exact, smart) = (exact_dupe_key(stem), dupe_key(stem));
         let spent = {
-            let mut m = self.deleted_recent.lock_ok();
+            let mut m = self.undo.deleted_recent.lock_ok();
             let before = m.len();
             m.retain(|d| !mark_meets(d, &exact, &smart));
             m.len() < before
@@ -597,7 +598,7 @@ impl Daemon {
     /// caller of `note_releases_deleted`.
     pub fn save_deleted_recent(&self) {
         let path = self.spool.join("deleted-recent.json");
-        let m = self.deleted_recent.lock_ok();
+        let m = self.undo.deleted_recent.lock_ok();
         if let Ok(text) = serde_json::to_string_pretty(&*m) {
             let _ = crate::persist::write_atomic(&path, text.as_bytes());
         }

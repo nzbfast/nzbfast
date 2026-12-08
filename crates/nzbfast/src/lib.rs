@@ -69,8 +69,6 @@ pub(crate) use nzbfast_core::import_sab;
 // to nzbfast-core at step 2 and carries that note at its own
 // declaration.
 pub(crate) use nzbfast_engine::get;
-#[cfg(feature = "indexer")]
-pub(crate) use nzbfast_meta::groupstats;
 // TODO 151 (issue #36): external list sources for the watchlist.
 // Which interface carries our traffic and how fast it is. Hoisted out of
 // serve/ by TODO 276 item 3 so the CLI sysbench can ask without the daemon.

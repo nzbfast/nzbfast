@@ -99,7 +99,7 @@ pub fn spawn_index_compact(daemon: &Arc<Daemon>, index_pass_gate: &Arc<tokio::sy
             // raised and runs if the indexer comes back; to get the
             // space back instead, the off state offers to delete the
             // database outright.
-            if !d.compact_pending.load(Ordering::Relaxed) || d.indexer_off() {
+            if !d.index_evict.compact_pending.load(Ordering::Relaxed) || d.indexer_off() {
                 continue;
             }
             let Ok(_index_pass) = index_pass_gate.try_lock() else {
@@ -166,7 +166,9 @@ pub fn spawn_index_compact(daemon: &Arc<Daemon>, index_pass_gate: &Arc<tokio::sy
             // Clear the flag BEFORE the rewrite: if a prune lands
             // while this runs it re-raises it and we come back,
             // whereas clearing afterwards would swallow that request.
-            d.compact_pending.store(false, Ordering::Relaxed);
+            d.index_evict
+                .compact_pending
+                .store(false, Ordering::Relaxed);
             let d2 = d.clone();
             let path = db.clone();
             // The verdict above answers "is a download running?" a
@@ -248,7 +250,9 @@ pub fn spawn_index_compact(daemon: &Arc<Daemon>, index_pass_gate: &Arc<tokio::sy
                         before.saturating_sub(after) as f64 / (1u64 << 20) as f64
                     );
                 } else {
-                    d2.compact_pending.store(true, Ordering::Relaxed);
+                    d2.index_evict
+                        .compact_pending
+                        .store(true, Ordering::Relaxed);
                 }
                 ok
             })
@@ -329,14 +333,14 @@ async fn chunked_compact(d: &Arc<Daemon>, db: &std::path::Path) {
     })
     .await;
     let Ok((ran, stood_down, chunks, freed)) = outcome else {
-        d.compact_pending.store(true, Ordering::Relaxed);
+        d.index_evict.compact_pending.store(true, Ordering::Relaxed);
         return;
     };
     if !ran {
         // Re-raise the sticky flag or "will retry" is a lie: nothing
         // else raises it until some future eviction happens to, and an
         // index that stays under its cap never evicts again.
-        d.compact_pending.store(true, Ordering::Relaxed);
+        d.index_evict.compact_pending.store(true, Ordering::Relaxed);
         warn!(target: "index", "compact failed - will retry when idle");
         return;
     }
@@ -350,7 +354,7 @@ async fn chunked_compact(d: &Arc<Daemon>, db: &std::path::Path) {
         // chunks that did run are committed and the file is already
         // shorter. Say so, or the next line the user reads implies the
         // work was wasted.
-        d.compact_pending.store(true, Ordering::Relaxed);
+        d.index_evict.compact_pending.store(true, Ordering::Relaxed);
         info!(
             target: "index",
             "compact stood down for a download after {chunks} chunks - {mb:.0} MB \

@@ -101,7 +101,7 @@ impl Daemon {
         if self.offline.load(Ordering::Relaxed) {
             return Some("offline");
         }
-        if !self.spot_enabled.load(Ordering::Relaxed) {
+        if !self.spot.enabled.load(Ordering::Relaxed) {
             return Some("off");
         }
         if self.index_paused.load(Ordering::Relaxed) {
@@ -190,7 +190,7 @@ impl Daemon {
         if self.exiting.load(Ordering::Relaxed) {
             return false;
         }
-        self.index_enabled.load(Ordering::Relaxed) || self.spot_enabled.load(Ordering::Relaxed)
+        self.index_enabled.load(Ordering::Relaxed) || self.spot.enabled.load(Ordering::Relaxed)
     }
 
     pub fn begin_index_job(self: &Arc<Self>) -> IndexJobGuard {

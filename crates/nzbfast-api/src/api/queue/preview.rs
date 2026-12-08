@@ -98,7 +98,8 @@ fn preview_reply(d: &Arc<Daemon>, cfg: &std::path::Path, bytes: Vec<u8>) -> Valu
     // A fresh cached verdict answers even while a download runs - it
     // cost its round trips when it was made.
     if let Some(h) = d
-        .preview_cache
+        .preview
+        .cache
         .lock_ok()
         .iter()
         .find(|(k, at, _)| *k == key && now - at < crate::health::RECHECK_AFTER_SECS)
@@ -106,13 +107,14 @@ fn preview_reply(d: &Arc<Daemon>, cfg: &std::path::Path, bytes: Vec<u8>) -> Valu
     {
         return json!({"status": true, "checked": true, "cached": true, "health": h});
     }
-    if d.preview_busy
+    if d.preview
+        .busy
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
         return json!({"status": true, "checked": false, "reason": "busy"});
     }
-    let _busy = BusyGuard(&d.preview_busy);
+    let _busy = BusyGuard(&d.preview.busy);
     // Same block_on + hard-timeout pattern as server_test: the worker
     // is a spawn_blocking thread, so a runtime handle is in scope.
     let r = tokio::runtime::Handle::current().block_on(async {
@@ -129,7 +131,7 @@ fn preview_reply(d: &Arc<Daemon>, cfg: &std::path::Path, bytes: Vec<u8>) -> Valu
         Ok(Err(reason)) => json!({"status": true, "checked": false, "reason": reason}),
         Ok(Ok(h)) => {
             let hj = crate::health::health_json(&h);
-            let mut c = d.preview_cache.lock_ok();
+            let mut c = d.preview.cache.lock_ok();
             c.retain(|(k, _, _)| *k != key);
             if c.len() >= PREVIEW_CACHE_CAP {
                 c.remove(0);

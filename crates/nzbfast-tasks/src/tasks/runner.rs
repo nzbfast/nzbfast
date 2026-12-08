@@ -141,7 +141,7 @@ impl ServerProbe {
 /// banner the bump exists to draw is then never drawn at all. Storing
 /// first makes the revision a promise the state has already kept.
 fn publish_hold(d: &Arc<Daemon>, kind: &str, a: f64, b: f64, fresh: bool) {
-    *d.queue_hold.lock_ok() = Some((kind.into(), a, b));
+    *d.pause.queue_hold.lock_ok() = Some((kind.into(), a, b));
     if fresh {
         d.queue_rev.fetch_add(1, Ordering::Relaxed);
     }
@@ -189,8 +189,8 @@ pub(super) async fn download_guards(
     // need be so the reset also lands on disk for a quota that
     // is currently off but has spend recorded (re-enabling
     // must not resurrect it).
-    if d.quota_reset.swap(false, Ordering::Relaxed) {
-        let period = d.quota_period.load(Ordering::Relaxed) as char;
+    if d.quota.reset.swap(false, Ordering::Relaxed) {
+        let period = d.quota.period.load(Ordering::Relaxed) as char;
         let mut led = ledger
             .take()
             .unwrap_or_else(|| QuotaLedger::open(&d.spool, period));
@@ -336,7 +336,7 @@ pub(super) async fn download_guards(
     }
     if guard_reason.as_deref() == Some("postproc") {
         *guard_reason = None;
-        *d.queue_hold.lock_ok() = None;
+        *d.pause.queue_hold.lock_ok() = None;
         d.note_event("clear", "post-processing caught up - downloads resume");
     }
     // TODO §154: nothing to dial. With no enabled server the
@@ -391,7 +391,7 @@ pub(super) async fn download_guards(
     }
     if guard_reason.as_deref() == Some("noservers") {
         *guard_reason = None;
-        *d.queue_hold.lock_ok() = None;
+        *d.pause.queue_hold.lock_ok() = None;
         d.note_event(
             "clear",
             match servers {
@@ -442,8 +442,8 @@ pub(super) async fn download_guards(
     // last free/spent figures frozen in it) stayed up until the user
     // unpaused, and over a Force job downloading at full speed.
     let mut quota_held = false;
-    let quota = d.quota.load(Ordering::Relaxed);
-    let period = d.quota_period.load(Ordering::Relaxed) as char;
+    let quota = d.quota.limit.load(Ordering::Relaxed);
+    let period = d.quota.period.load(Ordering::Relaxed) as char;
     if quota > 0 || ledger.is_some() {
         // (Re)open on first use or a live period change; keep
         // billing an open ledger even if the cap is lifted so
@@ -455,7 +455,7 @@ pub(super) async fn download_guards(
     // Publish what the period has cost so far, whether or not a
     // cap is set: the facade's `left_quota` needs the running
     // total, not just the exhausted case (L5).
-    d.quota_spent.store(
+    d.quota.spent.store(
         ledger.as_mut().map(|l| l.spent()).unwrap_or(0),
         Ordering::Relaxed,
     );
@@ -513,7 +513,7 @@ pub(super) async fn download_guards(
         );
     }
     if guard_reason.is_none() {
-        let mut h = d.queue_hold.lock_ok();
+        let mut h = d.pause.queue_hold.lock_ok();
         if h.is_some() {
             *h = None;
             // The clear edge of the disk and quota holds. It needs the
@@ -640,9 +640,10 @@ pub(super) fn reset_hub_for_job(
     // for the main job unless a period quota is configured -
     // same reasoning as the sidecar guard: opportunistic
     // fetches must not race a metered budget.
-    d.hub
-        .spec_prefetch
-        .store(d.quota.load(Ordering::Relaxed) == 0, Ordering::Relaxed);
+    d.hub.spec_prefetch.store(
+        d.quota.limit.load(Ordering::Relaxed) == 0,
+        Ordering::Relaxed,
+    );
     *d.active_stream.lock_ok() = Some(nzo_id.to_string());
     // Queue-row sub-line: fetching, from here until the pipeline
     // itself advances the token at its section transitions.
@@ -1057,7 +1058,10 @@ mod guard_tests {
         .await;
         assert_eq!(verdict, None, "the held guard was released by a slow probe");
         assert_eq!(reason.as_deref(), Some("disk"));
-        assert!(d.queue_hold.lock_ok().is_some(), "the banner came down");
+        assert!(
+            d.pause.queue_hold.lock_ok().is_some(),
+            "the banner came down"
+        );
         assert!(parked.is_some(), "the slow probe is kept, not stacked");
         if let Some(p) = parked {
             p.handle.abort();
@@ -1136,7 +1140,7 @@ mod guard_tests {
         assert_eq!(verdict, Some(true), "a paused queue still picks Force only");
         assert_eq!(reason, None, "the lifted disk guard must clear");
         assert!(
-            d.queue_hold.lock_ok().is_none(),
+            d.pause.queue_hold.lock_ok().is_none(),
             "the disk banner must come down while paused"
         );
         let _ = std::fs::remove_dir_all(&dir);

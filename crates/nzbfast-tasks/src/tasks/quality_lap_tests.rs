@@ -51,7 +51,7 @@ fn with_daemon(name: &str, f: impl FnOnce(&Arc<Daemon>)) {
 /// scan loop makes.
 fn spot_only(d: &Arc<Daemon>) {
     d.index_enabled.store(false, Ordering::Relaxed);
-    d.spot_enabled.store(true, Ordering::Relaxed);
+    d.spot.enabled.store(true, Ordering::Relaxed);
 }
 
 /// The four shapes the 2 Sep classifier fixes move, and three controls

@@ -1,5 +1,23 @@
 use super::*;
 
+/// Realtime preview mode and probe cache state, lifted out of [`Daemon`]
+/// behind `Daemon::preview`.
+pub struct PreviewState {
+    pub mode: Mutex<String>,
+    pub cache: Mutex<Vec<(u64, i64, Value)>>,
+    pub busy: std::sync::atomic::AtomicBool,
+}
+
+impl Default for PreviewState {
+    fn default() -> Self {
+        Self {
+            mode: Mutex::new(PREVIEW_DEFAULT.to_string()),
+            cache: Mutex::new(Vec::new()),
+            busy: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
 /// The library pointer a media server indexes: a one-line .strm whose URL
 /// plays (and on first play, downloads) the job.
 ///
@@ -750,7 +768,7 @@ pub const PREVIEW_DEFAULT: &str = "metadata-only";
 /// default rather than as "off", so a hand-edited settings.json cannot
 /// silently disable a feature the user never turned off.
 pub fn preview_mode(d: &Daemon) -> String {
-    let m = d.preview.lock_ok().clone();
+    let m = d.preview.mode.lock_ok().clone();
     if PREVIEW_MODES.contains(&m.as_str()) {
         m
     } else {

@@ -304,8 +304,8 @@ pub fn spawn_watch_folder(daemon: &Arc<Daemon>) {
         // or a subfolder drop would sit until the polling backstop.
         let mut watched: Option<(PathBuf, bool)> = None;
         loop {
-            let dir = d.watch_dir.lock_ok().clone();
-            let recursive = d.watch_recursive.load(Ordering::Relaxed);
+            let dir = d.watch.dir.lock_ok().clone();
+            let recursive = d.watch.recursive.load(Ordering::Relaxed);
             let want = dir.clone().map(|p| (p, recursive));
             // (Re)arm the filesystem watch when the configured folder
             // changes. Failure is not fatal and not even noteworthy on
@@ -485,7 +485,8 @@ async fn watch_pass(
                 // SMB/NFS share as often as not (30 Nov 2026 sweep
                 // item 17). Same signature, same answer: re-saving the
                 // file is still the user's retry.
-                if d.watch_failed
+                if d.watch
+                    .failed
                     .lock_ok()
                     .get(&p)
                     .is_some_and(|(t, l, _, _)| (*t, *l) == sig)
@@ -698,7 +699,7 @@ async fn watch_pass(
                             // report), so the durable marker is
                             // the seen-set instead of the
                             // deletion. Read live, per pickup.
-                            if d.watch_keep_nzb.load(Ordering::Relaxed) {
+                            if d.watch.keep_nzb.load(Ordering::Relaxed) {
                                 watch_seen.insert(p.clone(), (sig.0, sig.1, sha.clone()));
                                 save_watch_seen(seen_path, watch_seen);
                                 d.watch_failed_remove(&p);
@@ -736,7 +737,7 @@ async fn watch_pass(
                             // leave-in-place, which is also
                             // the off behaviour.
                             let mut fp = p.clone();
-                            if d.watch_move_rejected.load(Ordering::Relaxed) {
+                            if d.watch.move_rejected.load(Ordering::Relaxed) {
                                 match quarantine_rejected(&dir, &p, &err.to_string()) {
                                     Ok(newp) => {
                                         info!(
@@ -1042,7 +1043,7 @@ mod tests {
             "watch_seen.json was saved on a pass that could see nothing"
         );
         assert!(
-            d.watch_failed.lock_ok().contains_key(&failed),
+            d.watch.failed.lock_ok().contains_key(&failed),
             "an unlistable root emptied the failed list"
         );
 
@@ -1065,7 +1066,7 @@ mod tests {
             "a file deleted from a listable folder was kept in the seen set"
         );
         assert!(
-            !d.watch_failed.lock_ok().contains_key(&failed),
+            !d.watch.failed.lock_ok().contains_key(&failed),
             "a file deleted from a listable folder was kept in the failed list"
         );
         let _ = std::fs::remove_dir_all(&base);
@@ -1126,7 +1127,7 @@ mod tests {
             )
             .await;
         }
-        let reason = |p: &std::path::Path| d.watch_failed.lock_ok().get(p).map(|v| v.2.clone());
+        let reason = |p: &std::path::Path| d.watch.failed.lock_ok().get(p).map(|v| v.2.clone());
         assert_eq!(
             reason(&failed).as_deref(),
             Some("rejected"),

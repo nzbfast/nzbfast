@@ -106,7 +106,7 @@ pub(super) fn set_update_url(
         if !t.is_empty() && !(t.starts_with("http://") || t.starts_with("https://")) {
             return Err("update_url: must be http(s), or empty to disable checks".into());
         }
-        *d.update_url.lock_ok() = t.to_string();
+        *d.update.url.lock_ok() = t.to_string();
         (true, json!(t))
     })
 }
@@ -332,7 +332,7 @@ pub(super) fn set_bench_interval(
         if h > 720 {
             return Err("bench_interval: 0-720 hours".into());
         }
-        d.bench_interval.store(h, Ordering::Relaxed);
+        d.bench.interval.store(h, Ordering::Relaxed);
         (true, json!(h))
     })
 }
@@ -533,7 +533,7 @@ pub(super) fn set_quota_period(
             "m" | "M" => b'm',
             _ => return Err("quota_period must be d, w or m".into()),
         };
-        d.quota_period.store(p, Ordering::Relaxed);
+        d.quota.period.store(p, Ordering::Relaxed);
         (true, json!((p as char).to_string()))
     })
 }
@@ -548,7 +548,7 @@ pub(super) fn set_watch(
         if !p.is_empty() {
             let _ = std::fs::create_dir_all(p);
         }
-        *d.watch_dir.lock_ok() = (!p.is_empty()).then(|| PathBuf::from(p));
+        *d.watch.dir.lock_ok() = (!p.is_empty()).then(|| PathBuf::from(p));
         (true, json!(p))
     })
 }
@@ -561,8 +561,8 @@ pub(super) fn set_schedule(
     Ok({
         let text = v.trim().to_string();
         if text.is_empty() {
-            d.schedule.lock_ok().clear();
-            d.schedule_text.lock_ok().clear();
+            d.sched.entries.lock_ok().clear();
+            d.sched.text.lock_ok().clear();
         } else {
             let entries = parse_schedule(&text).map_err(|e| e.to_string())?;
             // Re-evaluate the week immediately, exactly like startup:
@@ -584,8 +584,8 @@ pub(super) fn set_schedule(
             if let Some(l) = limit {
                 d.set_speed_ceiling_from(l, "schedule");
             }
-            *d.schedule.lock_ok() = entries;
-            *d.schedule_text.lock_ok() = text.clone();
+            *d.sched.entries.lock_ok() = entries;
+            *d.sched.text.lock_ok() = text.clone();
         }
         (true, json!(text))
     })
@@ -1218,7 +1218,7 @@ pub(super) fn set_preview(
         if !PREVIEW_MODES.contains(&m.as_str()) {
             return Err("preview must be off, metadata-only or full".into());
         }
-        *d.preview.lock_ok() = m.clone();
+        *d.preview.mode.lock_ok() = m.clone();
         (true, json!(m))
     })
 }

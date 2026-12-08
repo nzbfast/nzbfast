@@ -278,7 +278,7 @@ impl Daemon {
             HIST_UNDO_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
         let n = rows.len();
-        self.hist_undo.lock_ok().push_back(HistUndoBatch {
+        self.undo.hist.lock_ok().push_back(HistUndoBatch {
             token: token.clone(),
             at: job::unix_now(),
             rows,
@@ -296,7 +296,7 @@ impl Daemon {
         let now = job::unix_now();
         let mut dropped: Vec<PathBuf> = Vec::new();
         {
-            let mut b = self.hist_undo.lock_ok();
+            let mut b = self.undo.hist.lock_ok();
             while b
                 .front()
                 .is_some_and(|x| now.saturating_sub(x.at) >= CANCEL_UNDO_SECS as i64)
@@ -325,7 +325,7 @@ impl Daemon {
     /// honoured.
     pub fn take_hist_undo(&self, token: &str) -> Option<HistUndoBatch> {
         self.sweep_hist_undo();
-        let mut b = self.hist_undo.lock_ok();
+        let mut b = self.undo.hist.lock_ok();
         let i = b.iter().position(|x| x.token == token)?;
         b.remove(i)
     }

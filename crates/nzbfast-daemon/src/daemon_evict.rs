@@ -277,3 +277,47 @@ pub fn parse_scoreboard_cats(s: &str) -> std::result::Result<Vec<String>, String
     }
     Ok(out)
 }
+
+/// M34 index size cap and eviction settings/runtime state, lifted out of
+/// [`Daemon`] behind `Daemon::index_evict`.
+pub struct IndexEvictState {
+    pub max_bytes: std::sync::atomic::AtomicU64,
+    pub enabled: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "indexer")]
+    pub order: std::sync::Mutex<String>,
+    #[cfg(feature = "indexer")]
+    pub kinds: std::sync::Mutex<Vec<String>>,
+    #[cfg(feature = "indexer")]
+    pub keep_kinds: std::sync::Mutex<Vec<String>>,
+    #[cfg(feature = "indexer")]
+    pub scope: std::sync::Mutex<String>,
+    #[cfg(feature = "indexer")]
+    pub headroom: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "indexer")]
+    pub compact_pending: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "indexer")]
+    pub last_auto_trim: std::sync::Mutex<Option<(i64, u64)>>,
+}
+
+impl IndexEvictState {
+    pub fn seed(settings_path: &std::path::Path) -> Self {
+        Self {
+            max_bytes: crate::settings_restore::seed_index_max_bytes(settings_path),
+            enabled: crate::settings_restore::seed_index_evict(settings_path),
+            #[cfg(feature = "indexer")]
+            order: crate::settings_restore::seed_index_evict_order(settings_path),
+            #[cfg(feature = "indexer")]
+            kinds: crate::settings_restore::seed_index_evict_kinds(settings_path),
+            #[cfg(feature = "indexer")]
+            keep_kinds: crate::settings_restore::seed_index_keep_kinds(settings_path),
+            #[cfg(feature = "indexer")]
+            scope: crate::settings_restore::seed_index_evict_scope(settings_path),
+            #[cfg(feature = "indexer")]
+            headroom: crate::settings_restore::seed_index_evict_headroom(settings_path),
+            #[cfg(feature = "indexer")]
+            compact_pending: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "indexer")]
+            last_auto_trim: std::sync::Mutex::new(None),
+        }
+    }
+}

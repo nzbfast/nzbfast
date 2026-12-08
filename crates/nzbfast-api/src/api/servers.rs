@@ -2013,7 +2013,7 @@ fn m_connladder(
                     return Some(json!({"status": false,
                             "error": "a connection test is already running - wait for it to finish, then try again"}));
                 };
-                d.ladder_cancel.store(false, Ordering::Release);
+                d.ladder.cancel.store(false, Ordering::Release);
                 tokio::runtime::Handle::current().block_on(async {
                     // Real-content articles from the user's own
                     // downloads, STAT-verified on this provider (design
@@ -2125,7 +2125,7 @@ fn m_connladder(
                                         // climb's bytes can be recorded
                                         // from.
                                         bill.total(steps.iter().map(|s| s.bytes).sum());
-                                        *dd.ladder_live.lock_ok() =
+                                        *dd.ladder.live.lock_ok() =
                                             Some(crate::daemon::LadderLive {
                                                 host: host.clone(),
                                                 phase: phase.into(),
@@ -2144,7 +2144,7 @@ fn m_connladder(
                                             hit_cb.store(true, Ordering::Release);
                                             return false;
                                         }
-                                        !dd.ladder_cancel.load(Ordering::Acquire)
+                                        !dd.ladder.cancel.load(Ordering::Acquire)
                                     },
                                 )
                                 .await
@@ -2154,7 +2154,7 @@ fn m_connladder(
                     .await
                     {
                         Err(_) => {
-                            if let Some(l) = d.ladder_live.lock_ok().as_mut() {
+                            if let Some(l) = d.ladder.live.lock_ok().as_mut() {
                                 l.done = true;
                             }
                             // Billed before the refusal, as both arms
@@ -2174,7 +2174,7 @@ fn m_connladder(
                             // re-measure below, which publishes its
                             // own phases and would otherwise leave a
                             // finished run looking live.
-                            if let Some(l) = d.ladder_live.lock_ok().as_mut() {
+                            if let Some(l) = d.ladder.live.lock_ok().as_mut() {
                                 l.done = true;
                             }
                             // Bail BEFORE the re-measure - two minutes
@@ -2319,7 +2319,7 @@ fn m_connladder(
                                     // reading one off would record a
                                     // cap from wherever they happened
                                     // to lose patience.
-                                    let cancelled = d.ladder_cancel.load(Ordering::Acquire);
+                                    let cancelled = d.ladder.cancel.load(Ordering::Acquire);
                                     if fixed.is_none() && !cancelled {
                                         let suspect = crate::conntune::is_suspect(
                                             best,
@@ -2615,10 +2615,10 @@ pub(crate) fn dispatch(
         // Stop a ladder in flight. Returns at once - the prober notices
         // at its next rung boundary, which is within a rung (5-10 s).
         "connladder_cancel" => {
-            d.ladder_cancel.store(true, Ordering::Release);
-            json!({"status": true, "running": d.ladder_busy.load(Ordering::Acquire)})
+            d.ladder.cancel.store(true, Ordering::Release);
+            json!({"status": true, "running": d.ladder.busy.load(Ordering::Acquire)})
         }
-        "connladder_live" => match d.ladder_live.lock_ok().clone() {
+        "connladder_live" => match d.ladder.live.lock_ok().clone() {
             None => json!({"status": true, "running": false}),
             Some(l) => json!({
                 "status": true,

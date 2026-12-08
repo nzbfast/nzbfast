@@ -7,6 +7,70 @@
 
 use super::*;
 
+/// Spot discovery settings and state, lifted out of [`Daemon`] behind
+/// `Daemon::spot`.
+pub struct SpotState {
+    pub enabled: std::sync::atomic::AtomicBool,
+    pub groups: Mutex<Vec<String>>,
+    pub backfill: AtomicU64,
+    pub deepen: AtomicU64,
+    pub resolve: AtomicU64,
+}
+
+impl SpotState {
+    /// Seed spot settings from `settings_path`, defaulting `enabled` to
+    /// `index_enabled` when unset.
+    pub fn seed(settings_path: &Path, index_enabled: bool) -> Self {
+        Self {
+            enabled: crate::settings_restore::seed_spot_enabled(settings_path, index_enabled),
+            groups: crate::settings_restore::seed_spot_groups(settings_path),
+            backfill: crate::settings_restore::seed_spot_backfill(settings_path),
+            deepen: crate::settings_restore::seed_spot_deepen(settings_path),
+            resolve: crate::settings_restore::seed_spot_resolve(settings_path),
+        }
+    }
+}
+
+/// Newsgroup discovery catalogue and group-sampling state, lifted out of
+/// [`Daemon`] behind `Daemon::group_cat`.
+pub struct GroupCatalogState {
+    /// Primary server's LIST ACTIVE + LIST NEWSGROUPS catalogue cache.
+    #[cfg(feature = "indexer")]
+    pub catalog: Mutex<Option<Arc<crate::groups::Catalog>>>,
+    /// True while a catalogue fetch is in flight (single-flight guard).
+    #[cfg(feature = "indexer")]
+    pub fetching: std::sync::atomic::AtomicBool,
+    /// Last catalogue-fetch failure, surfaced in the browser UI.
+    #[cfg(feature = "indexer")]
+    pub fetch_err: Mutex<Option<String>>,
+    /// Sampled per-group profiles (size, freshness, rate, content mix).
+    #[cfg(feature = "indexer")]
+    pub stats: Mutex<Arc<crate::groupstats::StatsCache>>,
+    /// Groups with an on-demand sample currently in flight.
+    #[cfg(feature = "indexer")]
+    pub sampling: Mutex<std::collections::HashSet<String>>,
+    /// Opt-in: also fetch newsgroup descriptions from ISC (off by default).
+    pub desc_isc: std::sync::atomic::AtomicBool,
+}
+
+impl GroupCatalogState {
+    pub fn new(desc_isc: bool) -> Self {
+        Self {
+            #[cfg(feature = "indexer")]
+            catalog: Mutex::new(None),
+            #[cfg(feature = "indexer")]
+            fetching: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "indexer")]
+            fetch_err: Mutex::new(None),
+            #[cfg(feature = "indexer")]
+            stats: Mutex::new(Arc::new(crate::groupstats::StatsCache::default())),
+            #[cfg(feature = "indexer")]
+            sampling: Mutex::new(std::collections::HashSet::new()),
+            desc_isc: std::sync::atomic::AtomicBool::new(desc_isc),
+        }
+    }
+}
+
 /// Where ISC publishes the community's newsgroup descriptions: about
 /// 45,000 of them, refreshed hourly, one `group<TAB>description` per line.
 #[cfg(feature = "indexer")]
@@ -227,7 +291,7 @@ pub fn kick_group_sample(
     posts: u64,
 ) -> Option<tokio::task::JoinHandle<bool>> {
     {
-        let mut inflight = d.group_sampling.lock_ok();
+        let mut inflight = d.group_cat.sampling.lock_ok();
         if !inflight.insert(group.clone()) {
             return None;
         }
@@ -249,7 +313,7 @@ pub fn kick_group_sample(
         match res {
             Ok(stats) => {
                 let next = {
-                    let cur = d.group_stats.lock_ok().clone();
+                    let cur = d.group_cat.stats.lock_ok().clone();
                     let mut m = (*cur).clone();
                     m.map.insert(group.clone(), stats);
                     Arc::new(m)
@@ -257,16 +321,16 @@ pub fn kick_group_sample(
                 if let Err(e) = next.save(&d.groupstats_cache_path()) {
                     info!(target: "groups", "sample cache write failed: {e}");
                 }
-                *d.group_stats.lock_ok() = next;
+                *d.group_cat.stats.lock_ok() = next;
             }
             Err(e) => {
                 info!(target: "groups", "sample of {group} failed: {e}");
                 let limit = is_conn_limit_err(&e);
-                d.group_sampling.lock_ok().remove(&group);
+                d.group_cat.sampling.lock_ok().remove(&group);
                 return limit;
             }
         }
-        d.group_sampling.lock_ok().remove(&group);
+        d.group_cat.sampling.lock_ok().remove(&group);
         false
     }))
 }
@@ -459,7 +523,7 @@ pub async fn sample_top_groups(d: &Arc<Daemon>, config: &Path, burst: bool) -> u
     if !burst && d.started_at.lock_ok().is_some() {
         return 0; // downloading: the pool owns the connections
     }
-    let Some(cat) = d.group_catalog.lock_ok().clone() else {
+    let Some(cat) = d.group_cat.catalog.lock_ok().clone() else {
         return 0;
     };
     let now = epoch_secs() as i64;
@@ -498,7 +562,7 @@ pub async fn sample_top_groups(d: &Arc<Daemon>, config: &Path, burst: bool) -> u
         if downloading && !burst {
             return done;
         }
-        if !d.group_stats.lock_ok().is_stale(&name, now) {
+        if !d.group_cat.stats.lock_ok().is_stale(&name, now) {
             continue;
         }
         let Some(sample) = kick_group_sample(d, config.to_path_buf(), name, posts) else {
@@ -601,7 +665,7 @@ pub fn apply_interests(d: &Arc<Daemon>) {
     // Removal needs no catalogue - the names are known either way - but
     // ADDING does, so a still-catalogue-less daemon takes the removal now
     // and leaves the marker for the fetch to finish.
-    let cat = d.group_catalog.lock_ok().clone();
+    let cat = d.group_cat.catalog.lock_ok().clone();
     if cat.is_none() && !keys.is_empty() {
         if !stale.is_empty() {
             let have = d.index_groups.lock_ok().clone();
@@ -702,11 +766,11 @@ pub(super) fn interests_need_catalogue(
 pub(super) fn fetch_catalogue_for_interests(d: &Arc<Daemon>) {
     let want = d.index_interests.lock_ok().clone();
     let need = interests_need_catalogue(
-        d.group_catalog.lock_ok().is_some(),
+        d.group_cat.catalog.lock_ok().is_some(),
         &want,
         !d.indexer_off(),
         d.offline.load(Ordering::Relaxed),
-        d.group_fetch_err.lock_ok().is_some(),
+        d.group_cat.fetch_err.lock_ok().is_some(),
     );
     if need && kick_group_fetch(d, d.cfg_path.clone()) {
         info!(
@@ -720,13 +784,13 @@ pub(super) fn fetch_catalogue_for_interests(d: &Arc<Daemon>) {
 /// (single-flight). Returns whether THIS call started it.
 #[cfg(feature = "indexer")]
 pub fn kick_group_fetch(d: &Arc<Daemon>, config: PathBuf) -> bool {
-    if d.group_fetching.swap(true, Ordering::SeqCst) {
+    if d.group_cat.fetching.swap(true, Ordering::SeqCst) {
         return false;
     }
     let d = d.clone();
     tokio::spawn(async move {
-        let prev = d.group_catalog.lock_ok().clone();
-        let isc = d.group_desc_isc.load(Ordering::Relaxed);
+        let prev = d.group_cat.catalog.lock_ok().clone();
+        let isc = d.group_cat.desc_isc.load(Ordering::Relaxed);
         match fetch_group_catalog(&config, prev.as_deref(), isc).await {
             Ok(cat) => {
                 if let Err(e) = cat.save(&d.groups_cache_path()) {
@@ -744,8 +808,8 @@ pub fn kick_group_fetch(d: &Arc<Daemon>, config: PathBuf) -> bool {
                     cat.groups.iter().filter(|g| !g.desc.is_empty()).count(),
                     new_count,
                 );
-                *d.group_fetch_err.lock_ok() = None;
-                *d.group_catalog.lock_ok() = Some(Arc::new(cat));
+                *d.group_cat.fetch_err.lock_ok() = None;
+                *d.group_cat.catalog.lock_ok() = Some(Arc::new(cat));
                 // First run orders these the other way round: the user
                 // picks interests in the wizard, before this daemon has
                 // ever seen a group list. This is where that choice
@@ -754,10 +818,10 @@ pub fn kick_group_fetch(d: &Arc<Daemon>, config: PathBuf) -> bool {
             }
             Err(e) => {
                 info!(target: "groups", "catalogue fetch failed: {e}");
-                *d.group_fetch_err.lock_ok() = Some(e);
+                *d.group_cat.fetch_err.lock_ok() = Some(e);
             }
         }
-        d.group_fetching.store(false, Ordering::SeqCst);
+        d.group_cat.fetching.store(false, Ordering::SeqCst);
     });
     true
 }
@@ -981,7 +1045,7 @@ mod sampler_stays_sequential {
         // one-second spacing again.
         let names = ["alt.binaries.one", "alt.binaries.two"];
         *d.index_groups.lock_ok() = names.iter().map(|n| n.to_string()).collect();
-        *d.group_catalog.lock_ok() = Some(std::sync::Arc::new(crate::groups::Catalog {
+        *d.group_cat.catalog.lock_ok() = Some(std::sync::Arc::new(crate::groups::Catalog {
             fetched_at: 0,
             groups: names.iter().map(|n| group(n)).collect(),
         }));
@@ -1002,7 +1066,7 @@ mod sampler_stays_sequential {
         // Too many connections" for another ten seconds. A pass that has
         // returned must own nothing on the wire.
         assert!(
-            d.group_sampling.lock_ok().is_empty(),
+            d.group_cat.sampling.lock_ok().is_empty(),
             "sample_top_groups returned with samples still in flight"
         );
     }

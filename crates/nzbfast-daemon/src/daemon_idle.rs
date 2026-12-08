@@ -91,7 +91,7 @@ impl Daemon {
         // offline-owned pause has no deadline to keep: going offline
         // cleared it, and every later timed pause revokes the claim.
         {
-            let mut until = self.pause_until.lock_ok();
+            let mut until = self.pause.until.lock_ok();
             let (paused, by_offline) = offline_pause_transition(
                 want_offline,
                 self.paused.load(Ordering::Relaxed),
@@ -105,7 +105,7 @@ impl Daemon {
         }
         // Outside the lock: the worker wakes, reads no deadline, and
         // retires rather than sleeping out the rest of a cancelled pause.
-        self.pause_wake.notify_all();
+        self.pause.wake.notify_all();
         // The offline transition writes the flag under the `pause_until`
         // lock itself (the whole point of that block), so it owes the
         // edge by hand once the lock is gone. Idempotent, so the arms
@@ -355,7 +355,7 @@ mod tests {
         let d = crate::testutil::test_daemon(&dir);
         let deadline = Instant::now() + Duration::from_secs(3_600);
         d.paused.store(true, Ordering::Relaxed);
-        *d.pause_until.lock_ok() = Some(deadline);
+        *d.pause.until.lock_ok() = Some(deadline);
 
         d.set_offline(true);
         assert!(d.paused.load(Ordering::Relaxed));
@@ -364,25 +364,25 @@ mod tests {
             "a pause already standing is not offline's to claim"
         );
         assert_eq!(
-            *d.pause_until.lock_ok(),
+            *d.pause.until.lock_ok(),
             Some(deadline),
             "going offline dropped a deadline it did not own"
         );
         d.set_offline(false);
         assert!(d.paused.load(Ordering::Relaxed), "still the user's pause");
         assert_eq!(
-            *d.pause_until.lock_ok(),
+            *d.pause.until.lock_ok(),
             Some(deadline),
             "the timed pause became indefinite across the outage"
         );
 
         // Control: a pause offline DID claim still resumes and leaves no
         // deadline behind.
-        *d.pause_until.lock_ok() = None;
+        *d.pause.until.lock_ok() = None;
         d.paused.store(false, Ordering::Relaxed);
         d.set_offline(true);
         assert!(d.paused_by_offline.load(Ordering::Relaxed));
-        assert!(d.pause_until.lock_ok().is_none());
+        assert!(d.pause.until.lock_ok().is_none());
         d.set_offline(false);
         assert!(!d.paused.load(Ordering::Relaxed));
         let _ = std::fs::remove_dir_all(&dir);
