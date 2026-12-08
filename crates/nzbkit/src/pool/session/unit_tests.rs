@@ -3287,3 +3287,51 @@ async fn a_body_sleeping_off_rate_debt_is_not_raced() {
          ~600 ms wire time"
     );
 }
+
+#[tokio::test]
+async fn a_ramping_worker_retires_promptly_on_graceful_drain() {
+    tokio::time::pause();
+    let cfg = PoolConfig {
+        ramp_delay: Duration::from_secs(30),
+        ..Default::default()
+    };
+    let sc = server("s");
+    let servers = vec![(sc.clone(), cfg.clone())];
+    let (sh, _) = Shared::new(fresh(&["<a@x>"]), &servers);
+    let ctx = ctx_for(&servers, 0);
+    let (tx, _rx) = mpsc::channel(4);
+    let connects = Arc::new(AtomicU64::new(0));
+    let reconnects = Arc::new(AtomicU64::new(0));
+
+    // Reserve slot 0 so slot 1 sleeps the full 30 s ramp_delay.
+    let _ = dial_pace(&sh, 0, cfg.ramp_delay);
+    let t0 = tokio::time::Instant::now();
+    let sh2 = sh.clone();
+    let drainer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        sh2.draining.store(true, Ordering::Release);
+    });
+
+    worker(
+        &sc,
+        &cfg,
+        ctx,
+        sh.clone(),
+        tx,
+        connects.clone(),
+        reconnects,
+        WorkerLife::birth(&sh, 0),
+        1,
+    )
+    .await;
+    drainer.await.expect("drainer");
+
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "ramping worker slept {:?} instead of retiring on graceful drain",
+        t0.elapsed()
+    );
+    assert_eq!(connects.load(Ordering::Relaxed), 0);
+    assert_eq!(sh.workers_live.load(Ordering::Acquire), 0);
+    tokio::time::resume();
+}

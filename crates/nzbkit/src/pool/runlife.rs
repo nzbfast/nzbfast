@@ -440,9 +440,10 @@ pub(super) async fn worker(
         },
         _ => None,
     };
-    // The ramp sleep must yield to abort/finish: at 100 connections ×
-    // 150 ms a still-ramping worker would otherwise outlive an aborted
-    // run by up to 15 s.
+    // The ramp sleep must yield to abort/finish AND graceful drain: at
+    // 100 connections × 150 ms a still-ramping worker would otherwise
+    // outlive an aborted or paused run by up to 15 s (holding a pause
+    // until hard-abort escalation).
     //
     // The wait is RESERVED from the server's pacer at the moment of
     // admission, not `ramp_delay x slot` (8 Nov 2026). The two agree for
@@ -458,7 +459,7 @@ pub(super) async fn worker(
             let ramp = dial_pace(&shared, ctx.idx, cfg.ramp_delay);
             tokio::select! {
                 _ = tokio::time::sleep(ramp) => true,
-                _ = fin.wait_for(|f| *f) => false,
+                _ = run_over(&mut fin, &shared) => false,
             }
         });
     if ramped {
