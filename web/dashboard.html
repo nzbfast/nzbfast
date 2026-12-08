@@ -5495,6 +5495,7 @@ function ensureKey(failedKey){
 function keyFinish(ok){
   modalClose(document.getElementById('keymodal'));
   document.getElementById('keyov').classList.remove('on');
+  if (ok) liveRetryAt = 0;
   const r = keyResolve; keyResolve = null; keyPrompt = null;
   if (r) r(ok);
 }
@@ -7298,14 +7299,15 @@ async function liveStart(){
     const res=await fetch(`/api?mode=dashboard${extra}`,
       {headers:authHeaders(key,false), signal:me.ctl.signal});
     if(!res.ok || !(res.headers.get('Content-Type')||'').startsWith('text/event-stream')){
-      liveRetryAt=Date.now()+60000;
+      if(res.status!==401 && res.status!==403) liveRetryAt=Date.now()+60000;
     }else{
       const reader=res.body.pipeThrough(new TextDecoderStream()).getReader();
       let buf='';
       while(live===me){
         const {value,done}=await reader.read();
         if(done) break;
-        buf+=value;
+        buf=(buf+value).replace(/\r\n/g,'\n');
+        if(buf.length>4*1024*1024) break;
         let end;
         while(live===me && (end=buf.indexOf('\n\n'))>=0){
           const frame=buf.slice(0,end);

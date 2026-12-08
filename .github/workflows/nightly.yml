@@ -3382,7 +3382,7 @@ jobs:
       - name: clippy on x86_64-musl (the only musl lint in the repo)
         run: |
           set -euo pipefail
-          cargo-zigbuild clippy -p nzbkit-base -p nzbkit -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine \
+          cargo-zigbuild clippy -p nzbkit-base -p nzbkit -p nzbfast-http -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine \
             -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbfast -p postfast -p parfast -p nzbtray -p nzbfast-ffi --locked \
             --all-targets --no-deps \
             --features nzbkit/heavy-tests,nzbfast/heavy-tests \

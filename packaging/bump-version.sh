@@ -135,7 +135,7 @@ lock_update() {
 }
 
 if command -v cargo >/dev/null 2>&1; then
-    lock_update Cargo.lock -p nzbfast -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbtray -p parfast
+    lock_update Cargo.lock -p nzbfast -p nzbfast-http -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbtray -p parfast
     # And the DETACHED workspace's own lock, which the line above cannot
     # reach: `[patch]` and package resolution both apply from a workspace
     # ROOT, and apps/parfast has one of its own. Every cargo line for that

@@ -187,6 +187,7 @@ pub struct Response<R> {
     pub(crate) reader: R,
     pub(crate) length: Option<usize>,
     pub(crate) in_memory: bool,
+    pub(crate) close: bool,
 }
 
 impl<R: Read> Response<R> {
@@ -205,6 +206,7 @@ impl<R: Read> Response<R> {
             reader,
             length,
             in_memory: false,
+            close: false,
         };
         for h in headers {
             resp.add_header(h);
@@ -213,16 +215,23 @@ impl<R: Read> Response<R> {
     }
 
     /// Framing and connection headers are the server's to write and are
-    /// dropped here; `Content-Length` sets the body length; a second
+    /// dropped here (`Connection: close` is remembered so HTTP/1 closes
+    /// after replying); `Content-Length` sets the body length; a second
     /// `Content-Type` replaces the first.
     pub fn add_header(&mut self, header: impl Into<Header>) {
         let header = header.into();
         let f = &header.field;
-        if f.equiv("Connection")
-            || f.equiv("Trailer")
-            || f.equiv("Transfer-Encoding")
-            || f.equiv("Upgrade")
-        {
+        if f.equiv("Connection") {
+            if header
+                .value
+                .split(',')
+                .any(|t| t.trim().eq_ignore_ascii_case("close"))
+            {
+                self.close = true;
+            }
+            return;
+        }
+        if f.equiv("Trailer") || f.equiv("Transfer-Encoding") || f.equiv("Upgrade") {
             return;
         }
         if f.equiv("Content-Length") {
@@ -286,6 +295,7 @@ impl Response<Cursor<Vec<u8>>> {
             reader: Cursor::new(data),
             length,
             in_memory: true,
+            close: false,
         }
     }
 
@@ -308,6 +318,7 @@ impl Response<std::io::Empty> {
             reader: std::io::empty(),
             length: Some(0),
             in_memory: true,
+            close: false,
         }
     }
 }

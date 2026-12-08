@@ -2,7 +2,7 @@
 
 use std::io::{self, Cursor, Read};
 use std::net::SocketAddr;
-use std::sync::{Arc, mpsc as std_mpsc};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -11,11 +11,6 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 use crate::body::OutBody;
 use crate::types::{Header, HttpVersion, Method, Response};
-
-/// How long `respond` waits for the connection to take an in-memory body.
-/// It is taken at once in practice; waiting means a caller that exits right
-/// after answering (shutdown) does not outrun its own reply.
-const HANDOVER_WAIT: Duration = Duration::from_secs(1);
 
 /// The route back to the connection.
 pub(crate) struct Reply {
@@ -90,9 +85,10 @@ impl Request {
             return Ok(());
         };
         let head_only = self.method == Method::Head;
+        let is_h2 = self.version == HttpVersion(2, 0);
         // The request body is done with: let it start draining.
         drop(std::mem::replace(&mut self.body, Box::new(io::empty())));
-        match send(reply, response, head_only) {
+        match send(reply, response, head_only, is_h2) {
             // The client left. There is nothing for a handler to do.
             Err(e)
                 if matches!(
@@ -122,9 +118,24 @@ impl Request {
         let Some(reply) = self.reply.take() else {
             return false;
         };
+        if self.method == Method::Head {
+            let mut head = http::Response::new(OutBody::empty());
+            copy_headers(&headers, head.headers_mut());
+            return reply.head.send(head).is_ok();
+        }
         let Ok(permit) = reply.events.clone().try_acquire_owned() else {
             self.reply = Some(reply);
-            let busy = Response::from_string("too many event streams").with_status_code(503);
+            let mut busy = Response::from_string("too many event streams").with_status_code(503);
+            for h in headers {
+                if h.field
+                    .as_str()
+                    .get(..15)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("access-control-"))
+                    || h.field.equiv("Vary")
+                {
+                    busy.add_header(h);
+                }
+            }
             let _ = self.respond(busy);
             return false;
         };
@@ -197,13 +208,19 @@ fn copy_headers(from: &[Header], to: &mut http::HeaderMap) {
     }
 }
 
-fn send<R: Read>(reply: Reply, response: Response<R>, head_only: bool) -> io::Result<()> {
+fn send<R: Read>(
+    reply: Reply,
+    response: Response<R>,
+    head_only: bool,
+    is_h2: bool,
+) -> io::Result<()> {
     let Response {
         status,
         headers,
         mut reader,
         length,
         in_memory,
+        close,
     } = response;
     let status =
         http::StatusCode::from_u16(status.0).unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
@@ -216,6 +233,12 @@ fn send<R: Read>(reply: Reply, response: Response<R>, head_only: bool) -> io::Re
         let mut resp = http::Response::new(body);
         *resp.status_mut() = status;
         copy_headers(&headers, resp.headers_mut());
+        if close && !is_h2 {
+            resp.headers_mut().insert(
+                http::header::CONNECTION,
+                http::HeaderValue::from_static("close"),
+            );
+        }
         resp
     };
     let gone = || io::Error::from(io::ErrorKind::BrokenPipe);
@@ -233,12 +256,8 @@ fn send<R: Read>(reply: Reply, response: Response<R>, head_only: bool) -> io::Re
     if in_memory {
         let mut data = Vec::with_capacity(length.unwrap_or(0));
         reader.read_to_end(&mut data)?;
-        let (taken, wait) = std_mpsc::channel::<()>();
-        let resp = build(OutBody::Full(Some(Bytes::from(data)), Some(taken)));
-        reply.head.send(resp).map_err(|_| gone())?;
-        // Resolves when the body is dropped, which closes `taken`.
-        let _ = wait.recv_timeout(HANDOVER_WAIT);
-        return Ok(());
+        let resp = build(OutBody::Full(Some(Bytes::from(data))));
+        return reply.head.send(resp).map_err(|_| gone());
     }
 
     let (tx, body) = OutBody::stream(length.map(|n| n as u64));

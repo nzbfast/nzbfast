@@ -514,7 +514,7 @@ jobs:
       - name: toolchain
         run: rustup toolchain install stable --profile minimal --component rustfmt && rustup default stable
       - name: fmt
-        run: cargo fmt -p nzbkit-base -p nzbkit -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbfast -p postfast -p parfast -p nzbtray -p nzbfast-ffi --check
+        run: cargo fmt -p nzbkit-base -p nzbkit -p nzbfast-http -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbfast -p postfast -p parfast -p nzbtray -p nzbfast-ffi --check
   site-version-gate:
     if: github.repository != 'nzbfast/nzbfast'
     runs-on: ubuntu-latest
@@ -2015,7 +2015,7 @@ jobs:
         # Consequence to expect: re-running an OLD commit whose lock
         # predates a manifest edit now fails where it used to pass. That
         # is the flag doing its job, not a regression.
-        run: cargo clippy -p nzbkit-base -p nzbkit -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbfast -p postfast -p parfast -p nzbtray -p nzbfast-ffi --locked --all-targets --no-deps --features nzbkit/heavy-tests,nzbfast/heavy-tests -- -D warnings
+        run: cargo clippy -p nzbkit-base -p nzbkit -p nzbfast-http -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbfast -p postfast -p parfast -p nzbtray -p nzbfast-ffi --locked --all-targets --no-deps --features nzbkit/heavy-tests,nzbfast/heavy-tests -- -D warnings
       # Prebuilt binary pinned by version and checked by SHA256 rather
       # than trusted, same pattern (and rationale) as the cargo-deny
       # step below.
@@ -2218,7 +2218,7 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: >-
-          cargo doc -p nzbkit-base -p nzbkit -p nzbfast-core -p nzbfast-unpack
+          cargo doc -p nzbkit-base -p nzbkit -p nzbfast-http -p nzbfast-core -p nzbfast-unpack
           -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks
           -p nzbfast-api -p nzbfast -p postfast -p parfast --no-deps --locked
       # `always()`, and immediately after the build - see the restore
@@ -4632,7 +4632,7 @@ jobs:
       # mingw-w64 required, per the recipe in 012549847): 35.8 s ->
       # 44.5 s wall, 127 s -> 149 s CPU, zero new findings.
       - name: clippy (windows-gated code)
-        run: cargo clippy -p nzbkit-base -p nzbkit -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbfast -p postfast -p parfast -p nzbtray -p nzbfast-ffi --locked --all-targets --no-deps --keep-going --features nzbkit/heavy-tests,nzbfast/heavy-tests -- -D warnings
+        run: cargo clippy -p nzbkit-base -p nzbkit -p nzbfast-http -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbfast -p postfast -p parfast -p nzbtray -p nzbfast-ffi --locked --all-targets --no-deps --keep-going --features nzbkit/heavy-tests,nzbfast/heavy-tests -- -D warnings
 
   # The ARM64 gate. `cargo clippy --target` runs in check mode - it
   # never links - so an x64 runner covers aarch64-pc-windows-msvc with
@@ -5208,11 +5208,11 @@ jobs:
       - name: toolchain
         run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
       - name: clippy the slim set (Android engine, iOS store engine)
-        run: cargo clippy -p nzbkit-base -p nzbkit -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbfast --no-default-features --locked --no-deps -- -D warnings
+        run: cargo clippy -p nzbkit-base -p nzbkit -p nzbfast-http -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbfast --no-default-features --locked --no-deps -- -D warnings
       - name: clippy the slim + dashboard set (iOS harness)
-        run: cargo clippy -p nzbkit-base -p nzbkit -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbfast --no-default-features --locked --no-deps --features nzbfast/dashboard -- -D warnings
+        run: cargo clippy -p nzbkit-base -p nzbkit -p nzbfast-http -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbfast --no-default-features --locked --no-deps --features nzbfast/dashboard -- -D warnings
       - name: clippy the ffi set (iOS store staticlib)
-        run: cargo clippy -p nzbkit-base -p nzbkit -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbfast -p nzbfast-ffi --no-default-features --locked --no-deps --features nzbfast/ffi -- -D warnings
+        run: cargo clippy -p nzbkit-base -p nzbkit -p nzbfast-http -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbfast -p nzbfast-ffi --no-default-features --locked --no-deps --features nzbfast/ffi -- -D warnings
 
   # ===================================================================
   # THE OTHER CONFIGURATION NOBODY BUILDS, added 29 Aug 2026, and it is

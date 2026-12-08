@@ -293,7 +293,7 @@ jobs:
       # pre-split package list until 17 Sep 2026, when it drifted alone
       # because that gate only pinned ci-private.yml's copy.
       - name: fmt
-        run: cargo fmt -p nzbkit-base -p nzbkit -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbfast -p postfast -p parfast -p nzbtray -p nzbfast-ffi --check
+        run: cargo fmt -p nzbkit-base -p nzbkit -p nzbfast-http -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbfast -p postfast -p parfast -p nzbtray -p nzbfast-ffi --check
       # Parity with ci-private.yml; see TODO 102b for why this is a script
       # rather than clippy's disallowed-methods.
       - name: lock gate
@@ -364,7 +364,7 @@ jobs:
         # the dependency graph. Pinned against CLAUDE.md's documented
         # host clippy line by tools/claude-clippy-gate.py's
         # `pr-check-clippy` pair.
-        run: cargo clippy -p nzbkit-base -p nzbkit -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbfast -p postfast -p parfast -p nzbtray -p nzbfast-ffi --locked --all-targets --no-deps --features nzbkit/heavy-tests,nzbfast/heavy-tests -- -D warnings
+        run: cargo clippy -p nzbkit-base -p nzbkit -p nzbfast-http -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbfast -p postfast -p parfast -p nzbtray -p nzbfast-ffi --locked --all-targets --no-deps --features nzbkit/heavy-tests,nzbfast/heavy-tests -- -D warnings
 
   # Windows, x64. The workspace suite had NEVER run on Windows on any
   # architecture until a Windows-on-ARM build probe added a job that ran
@@ -592,7 +592,7 @@ jobs:
       # those. Pinned against CLAUDE.md's documented windows clippy line
       # by tools/claude-clippy-gate.py's `pr-check-clippy-windows` pair.
       - name: clippy
-        run: cargo clippy -p nzbkit-base -p nzbkit -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbfast -p postfast -p parfast -p nzbtray -p nzbfast-ffi --locked --all-targets --no-deps --keep-going --features nzbkit/heavy-tests,nzbfast/heavy-tests -- -D warnings
+        run: cargo clippy -p nzbkit-base -p nzbkit -p nzbfast-http -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbfast -p postfast -p parfast -p nzbtray -p nzbfast-ffi --locked --all-targets --no-deps --keep-going --features nzbkit/heavy-tests,nzbfast/heavy-tests -- -D warnings
       # The ARM64 gate. `cargo clippy --target` runs in check mode - it
       # never links - so an x64 runner covers aarch64-pc-windows-msvc with
       # nothing installed but the rust target, and the ARM64 MSVC linker

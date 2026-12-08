@@ -1345,3 +1345,121 @@ fn the_port_is_free_as_soon_as_the_server_is_dropped() {
     drop(server);
     Server::http(addr.as_str()).expect("the port was still held");
 }
+
+/// A handler that sets `Connection: close` closes an HTTP/1.1 keep-alive
+/// connection after sending that single response.
+#[test]
+fn handler_connection_close_closes_the_connection() {
+    let (addr, _server) = serve_with(ServerLimits::default(), 1, |rq| {
+        let h = nzbfast_http::Header::from_bytes("Connection", "close").unwrap();
+        let _ = rq.respond(Response::from_string("bye").with_header(h));
+    });
+    let reply = send_raw(
+        &addr,
+        b"GET /one HTTP/1.1\r\nHost: x\r\n\r\nGET /two HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    );
+    assert!(reply.starts_with("HTTP/1.1 200"), "got: {:?}", reply);
+    assert!(
+        reply.to_ascii_lowercase().contains("connection: close"),
+        "expected Connection: close header, got: {:?}",
+        reply
+    );
+    assert_eq!(
+        reply.matches("HTTP/1.1 ").count(),
+        1,
+        "connection stayed open for second request: {:?}",
+        reply
+    );
+}
+
+/// `HEAD` on an event route answers 200 without taking an event-stream slot,
+/// and 503 overflow replies preserve CORS headers.
+#[test]
+fn event_streams_preserve_cors_on_503_and_handle_head() {
+    let limits = ServerLimits {
+        max_event_streams: 1,
+        ..ServerLimits::default()
+    };
+    let (addr, _server) = serve_with(limits, 1, |rq| {
+        let headers = vec![
+            nzbfast_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap(),
+            nzbfast_http::Header::from_bytes("Access-Control-Allow-Origin", "http://example.test")
+                .unwrap(),
+        ];
+        rq.respond_events(headers, Duration::from_millis(20), || {
+            Some(b"data: 1\n\n".to_vec())
+        });
+    });
+
+    let head = send_raw(
+        &addr,
+        b"HEAD /events HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    );
+    assert!(head.starts_with("HTTP/1.1 200"), "HEAD got: {:?}", head);
+    assert!(!head.contains("data: 1"), "HEAD sent body: {:?}", head);
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("access-control-allow-origin: http://example.test"),
+        "HEAD missing CORS: {:?}",
+        head
+    );
+
+    let mut stream = TcpStream::connect(&addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .write_all(b"GET /events HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    let mut buf = [0u8; 512];
+    let mut got = String::new();
+    while !got.contains("data: 1\n") {
+        let n = stream.read(&mut buf).unwrap();
+        assert!(n > 0, "first GET stream ended: {:?}", got);
+        got.push_str(&String::from_utf8_lossy(&buf[..n]));
+    }
+
+    let overflow = send_raw(
+        &addr,
+        b"GET /events HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    );
+    assert!(
+        overflow.starts_with("HTTP/1.1 503"),
+        "expected 503, got: {:?}",
+        overflow
+    );
+    assert!(
+        overflow
+            .to_ascii_lowercase()
+            .contains("access-control-allow-origin: http://example.test"),
+        "503 missing CORS: {:?}",
+        overflow
+    );
+}
+
+/// Dropping the server with a saturated admission queue wakes and rejects
+/// pending semaphore waiters instead of letting freed permits re-queue work.
+#[test]
+fn server_drop_does_not_hang_with_saturated_queue() {
+    let limits = ServerLimits {
+        max_connections: 2,
+        ..ServerLimits::default()
+    };
+    let server = Server::http_with_limits("127.0.0.1:0", limits).unwrap();
+    let addr = server.server_addr().to_string();
+    let mut clients = Vec::new();
+    for _ in 0..3 {
+        let mut sock = TcpStream::connect(&addr).unwrap();
+        sock.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .unwrap();
+        clients.push(sock);
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    let start = Instant::now();
+    drop(server);
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "drop took {:?}",
+        start.elapsed()
+    );
+}

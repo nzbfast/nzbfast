@@ -203,11 +203,7 @@ async fn drain(mut body: Incoming, limits: ServerLimits) {
 
 /// A response body: either all in memory or fed through a channel.
 pub(crate) enum OutBody {
-    /// The sender is never used: dropping it with the body is the signal.
-    Full(
-        Option<Bytes>,
-        #[allow(dead_code)] Option<std::sync::mpsc::Sender<()>>,
-    ),
+    Full(Option<Bytes>),
     Stream {
         rx: mpsc::Receiver<io::Result<Bytes>>,
         left: Option<u64>,
@@ -217,7 +213,7 @@ pub(crate) enum OutBody {
 
 impl OutBody {
     pub(crate) fn empty() -> OutBody {
-        OutBody::Full(None, None)
+        OutBody::Full(None)
     }
 
     pub(crate) fn stream(length: Option<u64>) -> (mpsc::Sender<io::Result<Bytes>>, OutBody) {
@@ -240,7 +236,7 @@ impl Body for OutBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
         match self.get_mut() {
-            OutBody::Full(data, _) => Poll::Ready(
+            OutBody::Full(data) => Poll::Ready(
                 data.take()
                     .filter(|d| !d.is_empty())
                     .map(|d| Ok(Frame::data(d))),
@@ -274,14 +270,14 @@ impl Body for OutBody {
 
     fn is_end_stream(&self) -> bool {
         match self {
-            OutBody::Full(data, _) => data.as_ref().is_none_or(Bytes::is_empty),
+            OutBody::Full(data) => data.as_ref().is_none_or(Bytes::is_empty),
             OutBody::Stream { done, .. } => *done,
         }
     }
 
     fn size_hint(&self) -> SizeHint {
         match self {
-            OutBody::Full(data, _) => {
+            OutBody::Full(data) => {
                 SizeHint::with_exact(data.as_ref().map_or(0, |d| d.len() as u64))
             }
             OutBody::Stream { left, .. } => left.map_or_else(SizeHint::new, SizeHint::with_exact),

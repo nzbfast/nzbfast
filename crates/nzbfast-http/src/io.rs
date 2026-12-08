@@ -12,6 +12,10 @@ use tokio::time::{Instant, Sleep};
 
 use crate::types::ServerLimits;
 
+/// Maximum silence from the peer while lingering on shutdown before we stop
+/// waiting for its EOF.
+const LINGER_IDLE: Duration = Duration::from_millis(200);
+
 /// A socket whose writes fail when the peer stops taking bytes, or takes
 /// them below a sustained floor. Only time spent blocked is counted, so a
 /// response that is waiting for its own data costs nothing.
@@ -27,6 +31,7 @@ pub(crate) struct BoundedIo {
     moved: u64,
     /// Set once our side is shut; ends the lingering read.
     linger: Option<Pin<Box<Sleep>>>,
+    linger_deadline: Option<Instant>,
 }
 
 impl BoundedIo {
@@ -38,6 +43,7 @@ impl BoundedIo {
             linger_for: limits.max_drain_time,
             max_linger: limits.max_drain,
             linger: None,
+            linger_deadline: None,
             since: None,
             timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
             blocked: Duration::ZERO,
@@ -126,7 +132,12 @@ impl AsyncWrite for BoundedIo {
         let this = &mut *self;
         if this.linger.is_none() {
             std::task::ready!(Pin::new(&mut this.inner).poll_shutdown(cx))?;
-            this.linger = Some(Box::pin(tokio::time::sleep(this.linger_for)));
+            let now = Instant::now();
+            let deadline = now + this.linger_for;
+            this.linger_deadline = Some(deadline);
+            this.linger = Some(Box::pin(tokio::time::sleep_until(
+                (now + LINGER_IDLE).min(deadline),
+            )));
         }
         let mut scrap = [0u8; 8 * 1024];
         while this.max_linger > 0 {
@@ -140,6 +151,12 @@ impl AsyncWrite for BoundedIo {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Ok(())) if !buf.filled().is_empty() => {
                     this.max_linger = this.max_linger.saturating_sub(buf.filled().len());
+                    if let (Some(timer), Some(deadline)) = (&mut this.linger, this.linger_deadline)
+                    {
+                        timer
+                            .as_mut()
+                            .reset((Instant::now() + LINGER_IDLE).min(deadline));
+                    }
                 }
                 Poll::Ready(_) => break,
             }

@@ -81,6 +81,7 @@ struct Shared {
 pub struct Server {
     addr: SocketAddr,
     queue: Arc<Queue>,
+    room: Arc<Semaphore>,
     stop: watch::Sender<bool>,
     closed: Mutex<std_mpsc::Receiver<()>>,
     runtime: Option<Runtime>,
@@ -129,8 +130,9 @@ impl Server {
         });
         let (stop, stopping) = watch::channel(false);
         let (closed_tx, closed) = std_mpsc::channel();
+        let room = Arc::new(Semaphore::new(limits.max_connections));
         let shared = Arc::new(Shared {
-            room: Arc::new(Semaphore::new(limits.max_connections)),
+            room: room.clone(),
             events: Arc::new(Semaphore::new(limits.max_event_streams)),
             queue: queue.clone(),
             stopping,
@@ -142,6 +144,7 @@ impl Server {
         Ok(Server {
             addr,
             queue,
+            room,
             stop,
             closed: Mutex::new(closed),
             runtime: Some(runtime),
@@ -192,6 +195,9 @@ impl Drop for Server {
     /// then gives replies in flight a moment to reach their clients.
     fn drop(&mut self) {
         let _ = self.stop.send(true);
+        // Wake and reject queued waiters before draining so freed permits
+        // cannot push fresh requests behind the drain.
+        self.room.close();
         let closed = self
             .closed
             .get_mut()
@@ -375,14 +381,16 @@ where
     let _ = tokio::time::timeout(CLOSE_GRACE, conn).await;
 }
 
-fn refuse(status: u16) -> http::Response<OutBody> {
+fn refuse(status: u16, version: http::Version) -> http::Response<OutBody> {
     let mut resp = http::Response::new(OutBody::empty());
     *resp.status_mut() =
         http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::BAD_REQUEST);
-    resp.headers_mut().insert(
-        http::header::CONNECTION,
-        http::HeaderValue::from_static("close"),
-    );
+    if version < http::Version::HTTP_2 {
+        resp.headers_mut().insert(
+            http::header::CONNECTION,
+            http::HeaderValue::from_static("close"),
+        );
+    }
     resp
 }
 
@@ -438,7 +446,7 @@ async fn handle(
     let (parts, body) = req.into_parts();
     let headers = match admit(&parts, &shared.limits) {
         Ok(headers) => headers,
-        Err(status) => return Ok(refuse(status)),
+        Err(status) => return Ok(refuse(status, parts.version)),
     };
     let expects_continue = parts
         .headers
@@ -455,7 +463,7 @@ async fn handle(
         // a connection slot and nothing else.
         match preread(body, shared.limits.clone()).await {
             Ok(data) => Box::new(Cursor::new(data)),
-            Err(_) => return Ok(refuse(408)),
+            Err(_) => return Ok(refuse(408, parts.version)),
         }
     } else {
         Box::new(WireBody::new(
@@ -482,8 +490,16 @@ async fn handle(
         _ => HttpVersion(1, 1),
     };
 
-    let Ok(room) = shared.room.clone().acquire_owned().await else {
-        return Ok(refuse(503));
+    let mut stopping = shared.stopping.clone();
+    if *stopping.borrow_and_update() {
+        return Ok(refuse(503, parts.version));
+    }
+    let room = tokio::select! {
+        acquired = shared.room.clone().acquire_owned() => match acquired {
+            Ok(room) => room,
+            Err(_) => return Ok(refuse(503, parts.version)),
+        },
+        _ = stopping.changed() => return Ok(refuse(503, parts.version)),
     };
     let (head, answer) = oneshot::channel();
     let request = Request {
