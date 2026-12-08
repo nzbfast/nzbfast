@@ -286,37 +286,20 @@ impl Census {
     }
 }
 
-#[expect(clippy::too_many_arguments)]
-pub(super) fn take_census(
+/// The per-server half of the census: who never connected, who left
+/// part-way, and how many independent backbones actually answered.
+struct ServerSummary {
+    dead_servers: Vec<String>,
+    left_servers: Vec<String>,
+    server_refusals: Vec<u64>,
+    backbones: Vec<String>,
+}
+
+/// Log each server's session-end line and collect the [`ServerSummary`].
+fn log_server_summary(
     servers: &[(ServerConfig, nzbkit::pool::PoolConfig)],
     stats: &[nzbkit::pool::PoolStats],
-    nzb: &Arc<Nzb>,
-    slots: &[Arc<FileSlot>],
-    sniff: &Arc<SniffCtl>,
-    verifier: &Arc<nzbkit::live::LiveVerifier>,
-    extractor: &Arc<nzbkit::extract::Extractor>,
-    decode_errors: &Arc<AtomicU64>,
-    retention_excluded: &Arc<CauseSplit>,
-    decoded_bytes: &Arc<AtomicU64>,
-    elapsed: std::time::Duration,
-) -> Census {
-    let total: u64 = stats.iter().map(|s| s.bytes).sum();
-    info!(
-        target: "get",
-        "{:.1} MB raw in {:.2?} → {:.1} MB/s ({:.2} Gbps); {:.1} MB written in {} write(s)",
-        total as f64 / 1e6,
-        elapsed,
-        total as f64 / 1e6 / elapsed.as_secs_f64(),
-        total as f64 * 8.0 / 1e9 / elapsed.as_secs_f64(),
-        decoded_bytes.load(Ordering::Relaxed) as f64 / 1e6,
-        // The positioned-write CALL count, not the bytes: round 23
-        // measured a `pwrite` as costing about the same for 50 KB as for
-        // 700 KB, so this is the quantity the write-coalescing window
-        // moves and the bytes beside it are the control that must not.
-        // Load-immune, which is what makes it readable on a box shared
-        // with eleven other lanes.
-        nzbkit::disk::writes_issued(),
-    );
+) -> ServerSummary {
     // Servers that never held a usable connection: their articles' fates
     // were decided by the others alone, and the failure summary must say
     // so - one dead backup silently turns a single 430 into "missing".
@@ -453,6 +436,294 @@ pub(super) fn take_census(
         .collect();
     backbones.sort();
     backbones.dedup();
+    ServerSummary {
+        dead_servers,
+        left_servers,
+        server_refusals,
+        backbones,
+    }
+}
+
+/// Does a recovery set speak for this slot: the verifier's own binding,
+/// or a set naming either the posted `hint` or the on-disk name `known`.
+fn slot_covered_by_set(
+    i: usize,
+    hint: &str,
+    known: Option<&str>,
+    verifier: &nzbkit::live::LiveVerifier,
+    set_names: Option<&std::collections::HashSet<String>>,
+) -> bool {
+    let name = nzbkit::disk::sanitize_out_name(hint).to_ascii_lowercase();
+    verifier.slot_in_set(i)
+        || set_names.is_some_and(|n| {
+            n.contains(&name)
+                || known
+                    .is_some_and(|w| n.contains(&nzbkit::disk::sanitize_out_name(w).to_lowercase()))
+        })
+}
+
+/// What a per-slot check needs, the same for every slot of the walk.
+#[derive(Clone, Copy)]
+struct SlotCtx<'a> {
+    nzb: &'a Nzb,
+    sniff: &'a SniffCtl,
+    verifier: &'a nzbkit::live::LiveVerifier,
+    extractor: &'a nzbkit::extract::Extractor,
+    set_names: Option<&'a std::collections::HashSet<String>>,
+    reconciled: &'a std::collections::HashSet<usize>,
+    spare_rule: &'a SpareRule,
+}
+
+/// What the walk does with a slot that retired every article.
+enum SlotVerdict {
+    Complete,
+    /// Short, but optional furniture: the job still completes.
+    Spared {
+        extra_gaps: u64,
+    },
+    /// Short, and no recovery set covers it.
+    Incomplete {
+        extra_gaps: u64,
+    },
+}
+
+/// A slot whose every article is accounted for: did the bytes cover the
+/// file the post declared? [`SlotVerdict::Complete`] also means "not this
+/// check's finding", and the caller goes on to [`check_listing_gap_slot`].
+fn check_sparse_slot(ctx: &SlotCtx<'_>, i: usize, slot: &FileSlot) -> SlotVerdict {
+    let SlotCtx {
+        verifier,
+        extractor,
+        ..
+    } = *ctx;
+    // Every article accounted for, but did the bytes actually COVER
+    // the file the post declared? The decoder validates each part
+    // against its own `=ypart` range and deliberately not against
+    // `=ybegin size` (posters do misstate totals, and rejecting on
+    // that would break real posts), while the writer is sized from
+    // exactly that untrusted total. So a self-consistent post can
+    // declare 16 MiB, ship one CRC-valid byte, retire every counter
+    // to zero, and leave a file that is one byte plus a hole - which
+    // used to complete green (review sweep 3 Aug M7). The interval
+    // map is the ground truth and costs one lock to ask.
+    //
+    // The interval map records what THIS run's decoder wrote, which
+    // is not the same as what the file legitimately holds, so some
+    // slots have to sit the census out. Which ones is a PER-SLOT
+    // question, and asking it globally - `verifier.set().is_none()
+    // && deferred_arts == 0` - exempted every slot in the job the
+    // moment any set existed or anything anywhere was deferred
+    // (review sweep 2, 3 Aug M2). A sparse out-of-set `.nfo` beside
+    // a healthy covered RAR therefore completed green with a
+    // one-byte-plus-hole file, and one unactivatable sniffed
+    // recovery volume exempted the entire payload of the post.
+    //
+    // The two real exemptions, both narrow:
+    //  - the recovery set NAMES the file, or the verifier has
+    //    matched this slot to one of its entries: repair rebuilds
+    //    such a file from parity, bytes no decoder in this run ever
+    //    wrote, and the set's own verification is the stronger
+    //    statement about it anyway;
+    //  - the slot was deferred as par2-shaped and then reconciled
+    //    back to payload, whose bytes arrive by side fetch
+    //    (`fetch_volumes` straight to disk) rather than through the
+    //    writer.
+    // Both were real false positives on the e2e suite. A stable
+    // plain slot outside the set is neither, and is exactly the
+    // case where NOTHING else checks the bytes - `slot_uncovered`
+    // itself returns None for the mapped and chased shapes that
+    // legitimately hold less than they declare.
+    // The name test uses the name the BYTES WERE WRITTEN UNDER, not
+    // the NZB subject's guess at it. `slot.hint` comes off the
+    // subject line; the writer opens the file under the yEnc
+    // `name=`, and that is also the only thing `LiveVerifier` ever
+    // matches on, so it is the name a PAR2 FileDesc would carry.
+    // Granting an exemption on the hint meant a post whose subject
+    // disagreed with its yEnc header - a copy-pasted subject block,
+    // a repost - could be excused by a set that does not speak for
+    // it at all, which is a false green in the one place nothing
+    // else checks the bytes. It also makes the test WORK for an
+    // obfuscated post, whose hint is a hash and therefore matched
+    // nothing: there the on-disk name is the real one.
+    let written_as = extractor.slot_file_info(i).map(|(n, _)| n);
+    let covered_by_set = verifier.slot_in_set(i)
+        || match (ctx.set_names, &written_as) {
+            (Some(n), Some(name)) => {
+                n.contains(&nzbkit::disk::sanitize_out_name(name).to_lowercase())
+            }
+            _ => false,
+        };
+    // A par-race abandonment leaves exactly this shape (articles
+    // that will never arrive), but it is accounted as damage and
+    // healed by repair - not a size-header lie.
+    if covered_by_set
+        || ctx.reconciled.contains(&i)
+        || slot.deferred.load(Ordering::Relaxed) != 0
+        || slot.abandoned.load(Ordering::Relaxed) != 0
+    {
+        return SlotVerdict::Complete;
+    }
+    let Some(gap) = extractor.slot_uncovered(i).filter(|&gap| gap > 0) else {
+        return SlotVerdict::Complete;
+    };
+    let declared_mb = extractor
+        .slot_file_info(i)
+        .map(|(_, sz)| sz)
+        .unwrap_or_default() as f64
+        / 1e6;
+    let errs = slot.errors.load(Ordering::Relaxed);
+    // 20 Nov 2026 sweep engine-4: an article that failed its CRC
+    // on every server is charged to `errors`, not `missing`, so a
+    // multi-segment furniture file short one corrupt article
+    // reaches HERE rather than the walk's short branch, and was
+    // failed as a size-header lie over a `.txt` while the same
+    // file with that article 430'd was spared. The gap is that
+    // lost article, so it gets the short branch's spare question,
+    // asked the same way (subject AND on-disk name, coverage by
+    // either), and a spared slot is handed to the finish-time
+    // delete like any other. A gap with NO error charged is still
+    // the size-header lie this census exists for and still fails.
+    if errs > 0 {
+        let known = slot_known_name(extractor, i);
+        let covered = slot_covered_by_set(i, &slot.hint, known.as_deref(), verifier, ctx.set_names);
+        if !covered && ctx.spare_rule.spares_slot(&slot.hint, known.as_deref()) {
+            warn!(
+                target: "get",
+                "{}: {errs} of {} segment(s) arrived corrupt - metadata \
+                 the recovery set does not cover, so the download is \
+                 still complete",
+                slot.hint,
+                slot.total_segments
+            );
+            return SlotVerdict::Spared { extra_gaps: 0 };
+        }
+    }
+    if errs > 0 {
+        warn!(
+            target: "get",
+            "{}: {errs} of {} segment(s) arrived corrupt, and {:.1} MB \
+             of the declared {:.1} MB was never written",
+            slot.hint,
+            slot.total_segments,
+            gap as f64 / 1e6,
+            declared_mb,
+        );
+    } else {
+        warn!(
+            target: "get",
+            "{}: every article arrived but {:.1} MB of the declared \
+         {:.1} MB was never written - the post's size header and its \
+         parts disagree",
+            slot.hint,
+            gap as f64 / 1e6,
+            declared_mb,
+        );
+    }
+    SlotVerdict::Incomplete { extra_gaps: 0 }
+}
+
+/// A slot the coverage census cannot speak for: does the NZB even list
+/// every part of it? `extra_gaps` is what the caller adds to both segment
+/// totals.
+fn check_listing_gap_slot(ctx: &SlotCtx<'_>, i: usize, slot: &FileSlot) -> SlotVerdict {
+    let SlotCtx {
+        verifier,
+        extractor,
+        ..
+    } = *ctx;
+    // 20 Nov 2026 sweep engine-1: the shapes the coverage census
+    // ([`check_sparse_slot`]) cannot speak for (`slot_uncovered` answers None for a
+    // mapped volume, a chase, a materialized volume, or a slot with
+    // no writer) get the one coverage evidence the engine holds for
+    // them: whether the NZB even lists every part. Same exemptions
+    // as there, and coverage asked as the short branch asks it
+    // (subject or on-disk name, or the verifier's binding), because
+    // a set that names the file is what heals it - its never-fed
+    // blocks fail its own verification. The caller carries a
+    // find into `sparse_slots`, as it does the coverage census's.
+    if ctx.reconciled.contains(&i)
+        || slot.deferred.load(Ordering::Relaxed) != 0
+        || slot.abandoned.load(Ordering::Relaxed) != 0
+        || extractor.slot_uncovered(i).is_some()
+    {
+        return SlotVerdict::Complete;
+    }
+    let Some(f) = ctx
+        .sniff
+        .slot_file
+        .get(i)
+        .and_then(|&fi| ctx.nzb.files.get(fi))
+    else {
+        return SlotVerdict::Complete;
+    };
+    let gaps = nzb_listing_gaps(f);
+    if gaps == 0 {
+        return SlotVerdict::Complete;
+    }
+    let known = slot_known_name(extractor, i);
+    let covered = slot_covered_by_set(i, &slot.hint, known.as_deref(), verifier, ctx.set_names);
+    if covered {
+        return SlotVerdict::Complete;
+    }
+    // Its own missing-segment total, so the failure summary does
+    // not report a post short nothing.
+    if ctx.spare_rule.spares_slot(&slot.hint, known.as_deref()) {
+        warn!(
+            target: "get",
+            "{}: the NZB lists no article for {gaps} part(s) of it - \
+             metadata the recovery set does not cover, so the \
+             download is still complete",
+            slot.hint
+        );
+        return SlotVerdict::Spared { extra_gaps: gaps };
+    }
+    warn!(
+        target: "get",
+        "{}: every listed article arrived, but the NZB lists no \
+         article for {gaps} part(s) of it, and no recovery set covers \
+         the file",
+        slot.hint
+    );
+    SlotVerdict::Incomplete { extra_gaps: gaps }
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(super) fn take_census(
+    servers: &[(ServerConfig, nzbkit::pool::PoolConfig)],
+    stats: &[nzbkit::pool::PoolStats],
+    nzb: &Arc<Nzb>,
+    slots: &[Arc<FileSlot>],
+    sniff: &Arc<SniffCtl>,
+    verifier: &Arc<nzbkit::live::LiveVerifier>,
+    extractor: &Arc<nzbkit::extract::Extractor>,
+    decode_errors: &Arc<AtomicU64>,
+    retention_excluded: &Arc<CauseSplit>,
+    decoded_bytes: &Arc<AtomicU64>,
+    elapsed: std::time::Duration,
+) -> Census {
+    let total: u64 = stats.iter().map(|s| s.bytes).sum();
+    info!(
+        target: "get",
+        "{:.1} MB raw in {:.2?} → {:.1} MB/s ({:.2} Gbps); {:.1} MB written in {} write(s)",
+        total as f64 / 1e6,
+        elapsed,
+        total as f64 / 1e6 / elapsed.as_secs_f64(),
+        total as f64 * 8.0 / 1e9 / elapsed.as_secs_f64(),
+        decoded_bytes.load(Ordering::Relaxed) as f64 / 1e6,
+        // The positioned-write CALL count, not the bytes: round 23
+        // measured a `pwrite` as costing about the same for 50 KB as for
+        // 700 KB, so this is the quantity the write-coalescing window
+        // moves and the bytes beside it are the control that must not.
+        // Load-immune, which is what makes it readable on a box shared
+        // with eleven other lanes.
+        nzbkit::disk::writes_issued(),
+    );
+    let ServerSummary {
+        dead_servers,
+        left_servers,
+        server_refusals,
+        backbones,
+    } = log_server_summary(servers, stats);
     // The post's own age - as young as its youngest article. A post
     // nobody carries YET and a post nobody carries ANY MORE are the same
     // picture from in here (every article 430, not a byte arrived), and
@@ -570,15 +841,14 @@ pub(super) fn take_census(
             // `name=` is `bonus.mkv`, is payload, and sparing it handed
             // the file to `drop_spared_metadata` to unlink at rc=0. The
             // coverage census below has always asked it this way.
-            let name = nzbkit::disk::sanitize_out_name(&slot.hint).to_ascii_lowercase();
             let written_as = slot_known_name(extractor, i);
-            let covered = verifier.slot_in_set(i)
-                || set_names.as_ref().is_some_and(|n| {
-                    n.contains(&name)
-                        || written_as.as_ref().is_some_and(|w| {
-                            n.contains(&nzbkit::disk::sanitize_out_name(w).to_lowercase())
-                        })
-                });
+            let covered = slot_covered_by_set(
+                i,
+                &slot.hint,
+                written_as.as_deref(),
+                verifier,
+                set_names.as_ref(),
+            );
             if !covered && spare_rule.spares_slot(&slot.hint, written_as.as_deref()) {
                 warn!(
                     target: "get",
@@ -599,192 +869,34 @@ pub(super) fn take_census(
             );
             continue;
         }
-        // Every article accounted for, but did the bytes actually COVER
-        // the file the post declared? The decoder validates each part
-        // against its own `=ypart` range and deliberately not against
-        // `=ybegin size` (posters do misstate totals, and rejecting on
-        // that would break real posts), while the writer is sized from
-        // exactly that untrusted total. So a self-consistent post can
-        // declare 16 MiB, ship one CRC-valid byte, retire every counter
-        // to zero, and leave a file that is one byte plus a hole - which
-        // used to complete green (review sweep 3 Aug M7). The interval
-        // map is the ground truth and costs one lock to ask.
-        //
-        // The interval map records what THIS run's decoder wrote, which
-        // is not the same as what the file legitimately holds, so some
-        // slots have to sit the census out. Which ones is a PER-SLOT
-        // question, and asking it globally - `verifier.set().is_none()
-        // && deferred_arts == 0` - exempted every slot in the job the
-        // moment any set existed or anything anywhere was deferred
-        // (review sweep 2, 3 Aug M2). A sparse out-of-set `.nfo` beside
-        // a healthy covered RAR therefore completed green with a
-        // one-byte-plus-hole file, and one unactivatable sniffed
-        // recovery volume exempted the entire payload of the post.
-        //
-        // The two real exemptions, both narrow:
-        //  - the recovery set NAMES the file, or the verifier has
-        //    matched this slot to one of its entries: repair rebuilds
-        //    such a file from parity, bytes no decoder in this run ever
-        //    wrote, and the set's own verification is the stronger
-        //    statement about it anyway;
-        //  - the slot was deferred as par2-shaped and then reconciled
-        //    back to payload, whose bytes arrive by side fetch
-        //    (`fetch_volumes` straight to disk) rather than through the
-        //    writer.
-        // Both were real false positives on the e2e suite. A stable
-        // plain slot outside the set is neither, and is exactly the
-        // case where NOTHING else checks the bytes - `slot_uncovered`
-        // itself returns None for the mapped and chased shapes that
-        // legitimately hold less than they declare.
-        // The name test uses the name the BYTES WERE WRITTEN UNDER, not
-        // the NZB subject's guess at it. `slot.hint` comes off the
-        // subject line; the writer opens the file under the yEnc
-        // `name=`, and that is also the only thing `LiveVerifier` ever
-        // matches on, so it is the name a PAR2 FileDesc would carry.
-        // Granting an exemption on the hint meant a post whose subject
-        // disagreed with its yEnc header - a copy-pasted subject block,
-        // a repost - could be excused by a set that does not speak for
-        // it at all, which is a false green in the one place nothing
-        // else checks the bytes. It also makes the test WORK for an
-        // obfuscated post, whose hint is a hash and therefore matched
-        // nothing: there the on-disk name is the real one.
-        let written_as = extractor.slot_file_info(i).map(|(n, _)| n);
-        let covered_by_set = verifier.slot_in_set(i)
-            || match (&set_names, &written_as) {
-                (Some(n), Some(name)) => {
-                    n.contains(&nzbkit::disk::sanitize_out_name(name).to_lowercase())
-                }
-                _ => false,
-            };
-        if !covered_by_set
-        && !reconciled.contains(&i)
-        && slot.deferred.load(Ordering::Relaxed) == 0
-        // A par-race abandonment leaves exactly this shape (articles
-        // that will never arrive), but it is accounted as damage and
-        // healed by repair - not a size-header lie.
-        && slot.abandoned.load(Ordering::Relaxed) == 0
-        && let Some(gap) = extractor.slot_uncovered(i)
-        && gap > 0
-        {
-            let declared_mb = extractor
-                .slot_file_info(i)
-                .map(|(_, sz)| sz)
-                .unwrap_or_default() as f64
-                / 1e6;
-            let errs = slot.errors.load(Ordering::Relaxed);
-            // 20 Nov 2026 sweep engine-4: an article that failed its CRC
-            // on every server is charged to `errors`, not `missing`, so a
-            // multi-segment furniture file short one corrupt article
-            // reaches HERE rather than the short branch above, and was
-            // failed as a size-header lie over a `.txt` while the same
-            // file with that article 430'd was spared. The gap is that
-            // lost article, so it gets the short branch's spare question,
-            // asked the same way (subject AND on-disk name, coverage by
-            // either), and a spared slot is handed to the finish-time
-            // delete like any other. A gap with NO error charged is still
-            // the size-header lie this census exists for and still fails.
-            if errs > 0 {
-                let name = nzbkit::disk::sanitize_out_name(&slot.hint).to_ascii_lowercase();
-                let known = slot_known_name(extractor, i);
-                let covered = set_names.as_ref().is_some_and(|n| {
-                    n.contains(&name)
-                        || known.as_ref().is_some_and(|w| {
-                            n.contains(&nzbkit::disk::sanitize_out_name(w).to_lowercase())
-                        })
-                });
-                if !covered && spare_rule.spares_slot(&slot.hint, known.as_deref()) {
-                    warn!(
-                        target: "get",
-                        "{}: {errs} of {} segment(s) arrived corrupt - metadata \
-                         the recovery set does not cover, so the download is \
-                         still complete",
-                        slot.hint,
-                        slot.total_segments
-                    );
-                    incomplete_spared.push(slot.hint.clone());
-                    continue;
-                }
-            }
-            incomplete += 1;
-            sparse_slots.push(slot.hint.clone());
-            if errs > 0 {
-                warn!(
-                    target: "get",
-                    "{}: {errs} of {} segment(s) arrived corrupt, and {:.1} MB \
-                     of the declared {:.1} MB was never written",
-                    slot.hint,
-                    slot.total_segments,
-                    gap as f64 / 1e6,
-                    declared_mb,
-                );
-            } else {
-                warn!(
-                    target: "get",
-                    "{}: every article arrived but {:.1} MB of the declared \
-                 {:.1} MB was never written - the post's size header and its \
-                 parts disagree",
-                    slot.hint,
-                    gap as f64 / 1e6,
-                    declared_mb,
-                );
-            }
-            continue;
+        let ctx = SlotCtx {
+            nzb,
+            sniff,
+            verifier,
+            extractor,
+            set_names: set_names.as_ref(),
+            reconciled: &reconciled,
+            spare_rule: &spare_rule,
+        };
+        let mut verdict = check_sparse_slot(&ctx, i, slot);
+        if matches!(verdict, SlotVerdict::Complete) {
+            verdict = check_listing_gap_slot(&ctx, i, slot);
         }
-        // 20 Nov 2026 sweep engine-1: the shapes the coverage census
-        // above cannot speak for (`slot_uncovered` answers None for a
-        // mapped volume, a chase, a materialized volume, or a slot with
-        // no writer) get the one coverage evidence the engine holds for
-        // them: whether the NZB even lists every part. Same exemptions
-        // as above, and coverage asked as the short branch asks it
-        // (subject or on-disk name, or the verifier's binding), because
-        // a set that names the file is what heals it - its never-fed
-        // blocks fail its own verification. Carried into `sparse_slots`
-        // for the same reason the coverage census's finds are: outside
-        // every set, no repair can rebuild it.
-        if !reconciled.contains(&i)
-            && slot.deferred.load(Ordering::Relaxed) == 0
-            && slot.abandoned.load(Ordering::Relaxed) == 0
-            && extractor.slot_uncovered(i).is_none()
-            && let Some(f) = sniff.slot_file.get(i).and_then(|&fi| nzb.files.get(fi))
-            && nzb_listing_gaps(f) > 0
-        {
-            let gaps = nzb_listing_gaps(f);
-            let name = nzbkit::disk::sanitize_out_name(&slot.hint).to_ascii_lowercase();
-            let known = slot_known_name(extractor, i);
-            let covered = verifier.slot_in_set(i)
-                || set_names.as_ref().is_some_and(|n| {
-                    n.contains(&name)
-                        || known.as_ref().is_some_and(|w| {
-                            n.contains(&nzbkit::disk::sanitize_out_name(w).to_lowercase())
-                        })
-                });
-            if covered {
-                continue;
-            }
-            // Its own missing-segment total, so the failure summary does
-            // not report a post short nothing.
-            missing_segments += gaps;
-            total_segments += gaps;
-            if spare_rule.spares_slot(&slot.hint, known.as_deref()) {
-                warn!(
-                    target: "get",
-                    "{}: the NZB lists no article for {gaps} part(s) of it - \
-                     metadata the recovery set does not cover, so the \
-                     download is still complete",
-                    slot.hint
-                );
+        match verdict {
+            SlotVerdict::Complete => {}
+            SlotVerdict::Spared { extra_gaps } => {
+                missing_segments += extra_gaps;
+                total_segments += extra_gaps;
                 incomplete_spared.push(slot.hint.clone());
-                continue;
             }
-            incomplete += 1;
-            sparse_slots.push(slot.hint.clone());
-            warn!(
-                target: "get",
-                "{}: every listed article arrived, but the NZB lists no \
-                 article for {gaps} part(s) of it, and no recovery set covers \
-                 the file",
-                slot.hint
-            );
+            // Carried into `sparse_slots`: outside every set, no repair
+            // can rebuild what these two checks find.
+            SlotVerdict::Incomplete { extra_gaps } => {
+                missing_segments += extra_gaps;
+                total_segments += extra_gaps;
+                incomplete += 1;
+                sparse_slots.push(slot.hint.clone());
+            }
         }
     }
     // Same exclusion for decode/write errors: one charged to a recovery

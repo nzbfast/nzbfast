@@ -192,12 +192,6 @@ BASELINE_FNS = {
     # par2-2 made a vanished donor volume a shortfall instead of an I/O
     # abort, and both arms carry their reasoning at the site.
     "crates/nzbkit-base/src/par2repair.rs::repair_dir_set_inner": 1491,
-    # take_census reached 581 on 20 Nov 2026 when engine-1 (a mapped slot
-    # whose NZB listing skips a part is incomplete) and engine-4 (a CRC
-    # failure in out-of-set furniture is spared, not a size lie) landed
-    # inside it. The seam is per-slot verdicts: the listing-gap and the
-    # sparse branches as sibling fns that each return a slot verdict.
-    "crates/nzbfast-engine/src/get/census.rs::take_census": 581,
     # compress is the Windows x86_64 MD5 block function, and nearly every
     # one of its lines is one string operand of a single `asm!` - the 64
     # steps, four rounds, written out. It cannot be cut into sibling fns
