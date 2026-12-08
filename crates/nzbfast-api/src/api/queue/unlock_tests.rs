@@ -461,7 +461,7 @@ async fn unlock_with_a_move_destination(
         write_through,
         "{tag}: premise"
     );
-    *d.move_completed.write().unwrap() = Some(dir.join("done"));
+    *d.mover.completed.write().unwrap() = Some(dir.join("done"));
     let v = api(
         &d,
         "set_password",
@@ -485,7 +485,7 @@ async fn unlock_with_a_move_destination(
         let j = job.lock().unwrap();
         (j.move_pending, j.state)
     };
-    let queued = d.mover_q.lock().unwrap().len();
+    let queued = d.mover.queue.lock().unwrap().len();
     let _ = std::fs::remove_dir_all(&dir);
     (pending, queued, state)
 }

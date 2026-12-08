@@ -444,13 +444,14 @@ fn resume_at(d: &Daemon, paused_now: bool, pause_source: &str) -> Option<i64> {
     if !paused_now {
         None
     } else if let Some(left) = d
-        .pause_until
+        .pause
+        .until
         .lock_ok()
         .map(|t| t.saturating_duration_since(Instant::now()).as_secs().max(1))
     {
         Some(job::unix_now() + left as i64)
     } else if pause_source == "schedule" {
-        let entries = d.schedule.lock_ok().clone();
+        let entries = d.sched.entries.lock_ok().clone();
         next_resume_in(&entries, local_minute_of_week())
             .map(|mins| job::unix_now() + i64::from(mins) * 60)
     } else {
@@ -462,7 +463,7 @@ fn resume_at(d: &Daemon, paused_now: bool, pause_source: &str) -> Option<i64> {
 /// (mode=watch_failed_delete). Sorted for a stable render. Built
 /// outside json! - the macro can't parse a typed let binding.
 fn watch_failed_json(d: &Daemon) -> Vec<Value> {
-    let wf = d.watch_failed.lock_ok();
+    let wf = d.watch.failed.lock_ok();
     let mut v: Vec<_> = wf
         .iter()
         .map(|(p, (_, _, err, id))| {
@@ -533,6 +534,7 @@ fn queue_notices(d: &Daemon) -> QueueNotices {
     // page keeps it until the user dismisses it
     // (mode=delete_kept_dismiss).
     let delete_kept: Vec<Value> = d
+        .undo
         .delete_kept
         .lock_ok()
         .iter()
@@ -1344,7 +1346,7 @@ pub fn queue_json(d: &Daemon, params: &std::collections::HashMap<String, String>
             .filter(|(_, m)| !m.script.is_empty())
             .map(|(name, m)| (name.clone(), m.script.clone()))
             .collect(),
-        global_script: d.scripts.lock_ok().clone(),
+        global_script: d.automation.scripts.lock_ok().clone(),
         pause_cost,
     };
     let walk = queue_walk(
@@ -1389,8 +1391,8 @@ pub fn queue_json(d: &Daemon, params: &std::collections::HashMap<String, String>
     // queue) is the fallback for the tick before the runner has
     // published anything (L5, 10 Aug sweep).
     let left_quota = {
-        let cap = d.quota.load(Ordering::Relaxed) as f64;
-        let spent = (d.quota_spent.load(Ordering::Relaxed) as f64)
+        let cap = d.quota.limit.load(Ordering::Relaxed) as f64;
+        let spent = (d.quota.spent.load(Ordering::Relaxed) as f64)
             .max(hold_quota_spent.unwrap_or(0.0) * 1e9);
         sab_units_b((cap - spent).max(0.0))
     };
@@ -1470,7 +1472,7 @@ pub fn queue_json(d: &Daemon, params: &std::collections::HashMap<String, String>
         // Update banner state: the dashboard already polls the queue
         // every second, so the chip appears without a dedicated poll.
         "update_version": d
-            .update_manifest
+            .update.manifest
             .lock_ok()
             .as_ref()
             .and_then(|m| m.get("version").cloned())
@@ -1516,7 +1518,7 @@ pub fn queue_json(d: &Daemon, params: &std::collections::HashMap<String, String>
         // drawn off the queue poll rather than off get_config (which is
         // only fetched when the settings view opens).
         "unpack_eat_volumes": d.unpack_eat_volumes.lock_ok().clone(),
-        "open_api": d.apikey.lock_ok().is_none(),
+        "open_api": d.auth.apikey.lock_ok().is_none(),
         "open_optin": std::env::var("NZBFAST_OPEN").is_ok_and(|v| v == "1"),
         // §91: `free_now` from the top of this function, not a second
         // statvfs. The per-slot `space_short` warnings are computed
@@ -1643,8 +1645,8 @@ pub fn queue_json(d: &Daemon, params: &std::collections::HashMap<String, String>
         // carries (spent, cap) in GB while a spent quota is holding
         // the queue, and nothing is spent from this facade's point of
         // view until it does.
-        "quota": sab_units_b(d.quota.load(Ordering::Relaxed) as f64),
-        "have_quota": d.quota.load(Ordering::Relaxed) > 0,
+        "quota": sab_units_b(d.quota.limit.load(Ordering::Relaxed) as f64),
+        "have_quota": d.quota.limit.load(Ordering::Relaxed) > 0,
         "left_quota": left_quota,
         // One-pass decodes straight into the output file and holds no
         // article cache, so SAB's cache pair is zero by construction.
@@ -2665,7 +2667,7 @@ fn jr_editqueue(d: &Arc<Daemon>, params: &[Value], rpc_error: &mut Option<String
                 // record names. Refuse the whole request, checked
                 // under the history lock like the SAB side.
                 let busy = {
-                    let m = d.moving.lock_ok();
+                    let m = d.mover.moving.lock_ok();
                     h.iter().any(|j| {
                         let g = j.lock_ok();
                         ids.contains(&nzo_int(&g.nzo_id)) && (m.contains(&g.nzo_id) || g.finalizing)
@@ -3013,8 +3015,8 @@ pub fn handle_jsonrpc(
     // first key while the body was stalled - the anonymous request then
     // completed as full admin against a now-keyed daemon.
     {
-        let now_apikey = d.apikey.lock_ok().clone();
-        let now_nzbkey = d.nzbkey.lock_ok().clone();
+        let now_apikey = d.auth.apikey.lock_ok().clone();
+        let now_nzbkey = d.auth.nzbkey.lock_ok().clone();
         let now_keys: Vec<&str> = [now_apikey.as_deref(), now_nzbkey.as_deref()]
             .into_iter()
             .flatten()

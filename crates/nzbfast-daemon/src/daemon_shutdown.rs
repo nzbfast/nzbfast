@@ -513,7 +513,7 @@ pub fn timed_pause(d: &Arc<Daemon>, mins: u64, graceful: bool) {
     // goes out - claimed after, it named the previous pause's owner
     // (Gemini 4 sweep 10 Nov 2026, DT-14). Harmless on a queue already
     // paused, which announces nothing.
-    *d.pause_source.lock_ok() = "user";
+    *d.pause.source.lock_ok() = "user";
     let was_paused = take_pause_cancel_timer(d);
     // M23e: also stop the transfer that's in flight, not just new jobs.
     d.suspend_active(graceful);
@@ -579,7 +579,7 @@ pub fn arm_pause_timer(d: &Arc<Daemon>, dur: std::time::Duration) {
     // timer, so capping it loses nothing a user can observe.
     let dur = dur.min(std::time::Duration::from_secs(365 * 24 * 3600));
     let spawn = {
-        let mut until = d.pause_until.lock_ok();
+        let mut until = d.pause.until.lock_ok();
         *until = Some(Instant::now() + dur);
         // Under the SAME lock the worker clears it under on its way out,
         // so exactly one of "reprogram the worker that is already there"
@@ -587,10 +587,10 @@ pub fn arm_pause_timer(d: &Arc<Daemon>, dur: std::time::Duration) {
         // and two arms landing together spawn two workers, or an arm
         // racing a retirement notifies a thread that has already gone
         // and the pause never lifts.
-        !d.pause_timer_live.swap(true, Ordering::Relaxed)
+        !d.pause.timer_live.swap(true, Ordering::Relaxed)
     };
     // Outside the lock: the woken worker's first act is to take it.
-    d.pause_wake.notify_all();
+    d.pause.wake.notify_all();
     if spawn {
         let weak = Arc::downgrade(d);
         let stop = crate::RunStop::current();
@@ -603,7 +603,7 @@ pub fn arm_pause_timer(d: &Arc<Daemon>, dur: std::time::Duration) {
         if !crate::spawn_aux("pause-timer", move || pause_timer(&weak, stop)) {
             // Nothing is running to clear the flag, so clear it here or
             // no later arm would ever start a worker again.
-            d.pause_timer_live.store(false, Ordering::Relaxed);
+            d.pause.timer_live.store(false, Ordering::Relaxed);
         }
     }
 }
@@ -643,18 +643,18 @@ fn pause_timer(weak: &std::sync::Weak<Daemon>, stop: crate::RunStop) {
     // from here at all, and a pending one carries it for at most
     // [`PAUSE_STOP_POLL`] past a stop.
     let Some(d) = weak.upgrade() else { return };
-    let mut until = d.pause_until.lock_ok();
+    let mut until = d.pause.until.lock_ok();
     loop {
         let Some(deadline) = *until else {
             // Cancelled by a resume, a manual pause, or going offline.
             // Retire under the lock, so an arm either sees the flag
             // still set and reprograms a worker that is still here, or
             // sees it clear and starts a new one.
-            d.pause_timer_live.store(false, Ordering::Relaxed);
+            d.pause.timer_live.store(false, Ordering::Relaxed);
             return;
         };
         if stop.stopping() {
-            d.pause_timer_live.store(false, Ordering::Relaxed);
+            d.pause.timer_live.store(false, Ordering::Relaxed);
             return;
         }
         let left = deadline.saturating_duration_since(Instant::now());
@@ -662,7 +662,8 @@ fn pause_timer(weak: &std::sync::Weak<Daemon>, stop: crate::RunStop) {
             break;
         }
         let (next, _) = d
-            .pause_wake
+            .pause
+            .wake
             .wait_timeout(until, left.min(PAUSE_STOP_POLL))
             .unwrap_or_else(|p| p.into_inner());
         until = next;
@@ -671,7 +672,7 @@ fn pause_timer(weak: &std::sync::Weak<Daemon>, stop: crate::RunStop) {
     // takes, then retire: a pause that wants a timer arms one.
     d.paused.store(false, Ordering::Relaxed);
     *until = None;
-    d.pause_timer_live.store(false, Ordering::Relaxed);
+    d.pause.timer_live.store(false, Ordering::Relaxed);
     drop(until);
     persist_pause(&d);
     info!(target: "pause", "timed pause over - resumed");
@@ -722,7 +723,7 @@ pub fn take_pause_cancel_timer(d: &Daemon) -> bool {
 
 fn set_paused_inner(d: &Daemon, paused: bool, revoke_offline: bool) -> bool {
     let was = {
-        let mut until = d.pause_until.lock_ok();
+        let mut until = d.pause.until.lock_ok();
         let was = d.paused.swap(paused, Ordering::Relaxed);
         if revoke_offline {
             d.paused_by_offline.store(false, Ordering::Relaxed);
@@ -732,7 +733,7 @@ fn set_paused_inner(d: &Daemon, paused: bool, revoke_offline: bool) -> bool {
     };
     // Outside the lock: the worker wakes, reads no deadline, and retires
     // rather than sleeping out the rest of a pause that is over.
-    d.pause_wake.notify_all();
+    d.pause.wake.notify_all();
     announce_pause(d);
     was
 }
@@ -745,7 +746,7 @@ pub fn pause_source_now(d: &Daemon) -> &'static str {
     if d.paused_by_offline.load(Ordering::Relaxed) {
         "offline"
     } else {
-        *d.pause_source.lock_ok()
+        *d.pause.source.lock_ok()
     }
 }
 
@@ -777,7 +778,7 @@ pub fn pause_source_now(d: &Daemon) -> &'static str {
 /// Call with no locks held.
 pub fn announce_pause(d: &Daemon) {
     let now = d.paused.load(Ordering::Relaxed);
-    if d.pause_announced.swap(now, Ordering::Relaxed) == now {
+    if d.pause.announced.swap(now, Ordering::Relaxed) == now {
         return;
     }
     // `source` only on the pause, for the same reason the payload nulls
@@ -821,7 +822,7 @@ pub fn persist_pause(d: &Daemon) {
     // regardless.
     d.queue_rev.fetch_add(1, Ordering::Relaxed);
     let paused = d.paused.load(Ordering::Relaxed);
-    let until = d.pause_until.lock_ok().map(|deadline| {
+    let until = d.pause.until.lock_ok().map(|deadline| {
         // Instant is monotonic and process-local, so convert through the
         // time REMAINING to get a wall-clock deadline we can write down.
         unix_now() + deadline.saturating_duration_since(Instant::now()).as_secs() as i64
@@ -1182,7 +1183,7 @@ mod pause_timer_tests {
 
         arm_pause_timer(&d, std::time::Duration::from_secs(u64::MAX));
         assert!(
-            d.pause_until.lock_ok().is_some(),
+            d.pause.until.lock_ok().is_some(),
             "a clamped pause is still a pause"
         );
 
@@ -1190,7 +1191,7 @@ mod pause_timer_tests {
         // saturate too or it panics one step earlier in debug builds.
         timed_pause(&d, u64::MAX, false);
         assert!(d.paused.load(Ordering::Relaxed), "still paused");
-        assert!(d.pause_until.lock_ok().is_some(), "timer armed");
+        assert!(d.pause.until.lock_ok().is_some(), "timer armed");
         wait_for_workers(1, "two absurd pauses - the second reprograms the first");
 
         set_paused_cancel_timer(&d, false);
@@ -1230,7 +1231,8 @@ mod pause_timer_tests {
         // place, rather than a 26th sleeper queueing up behind an hour.
         arm_pause_timer(&d, std::time::Duration::from_secs(30));
         let left = d
-            .pause_until
+            .pause
+            .until
             .lock_ok()
             .expect("re-armed pause is armed")
             .saturating_duration_since(Instant::now());
@@ -1267,7 +1269,7 @@ mod pause_timer_tests {
             "a timed pause that has run out is not a pause"
         );
         assert!(
-            d.pause_until.lock_ok().is_none(),
+            d.pause.until.lock_ok().is_none(),
             "and it leaves no deadline behind for `pause_int` to report"
         );
 
@@ -1390,7 +1392,7 @@ mod pause_timer_tests {
         d.set_offline(false);
         assert!(paused(&d), "online undid a timed pause taken while offline");
         assert!(
-            d.pause_until.lock_ok().is_some(),
+            d.pause.until.lock_ok().is_some(),
             "online dropped the timed pause's deadline, so it would never lift"
         );
         set_paused_cancel_timer(&d, false);

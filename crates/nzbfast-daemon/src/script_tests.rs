@@ -228,7 +228,10 @@ fn a_confined_script_may_not_write_outside_the_daemons_folders() {
     };
 
     // On, the default: refused, and nothing landed.
-    assert!(d.script_confined.load(Ordering::Relaxed), "default is ON");
+    assert!(
+        d.automation.script_confined.load(Ordering::Relaxed),
+        "default is ON"
+    );
     let st = run();
     assert!(
         st.is_some_and(|s| !s.success()),
@@ -238,7 +241,7 @@ fn a_confined_script_may_not_write_outside_the_daemons_folders() {
 
     // Off: the user's call, and it works exactly as it did before this
     // setting existed.
-    d.script_confined.store(false, Ordering::Relaxed);
+    d.automation.script_confined.store(false, Ordering::Relaxed);
     let st = run();
     assert!(
         st.is_some_and(|s| s.success()),

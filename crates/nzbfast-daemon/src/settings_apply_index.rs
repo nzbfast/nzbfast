@@ -69,7 +69,7 @@ pub(super) fn apply_setting_index(
             // behind is not one, and this is the user's own search
             // history on the user's own box.
             let on = flag();
-            d.index_search_log.store(on, Ordering::Relaxed);
+            d.search_log.enabled.store(on, Ordering::Relaxed);
             // TODO 166: _deferred, because this caller has no way to
             // report a busy index - the switch itself has already
             // landed - and an "off" that leaves the history behind is
@@ -79,7 +79,7 @@ pub(super) fn apply_setting_index(
             if !on {
                 d.clear_search_log_deferred();
             }
-            (true, json!(d.index_search_log.load(Ordering::Relaxed)))
+            (true, json!(d.search_log.enabled.load(Ordering::Relaxed)))
         }
         _ => apply_setting_tail(d, name, v)?,
     })

@@ -204,7 +204,7 @@ impl Daemon {
     /// indexer has nothing else, which is the ordinary outcome and not an
     /// error. Blocking: call from the blocking pool.
     pub(crate) fn report_failure(&self, job: &Arc<Mutex<Job>>) {
-        let mode = self.failure_link.lock_ok().clone();
+        let mode = self.automation.failure_link.lock_ok().clone();
         if mode == "off" {
             return;
         }
@@ -647,7 +647,7 @@ impl Daemon {
         nzb: Option<&std::path::Path>,
     ) -> bool {
         {
-            let mut k = self.delete_kept.lock_ok();
+            let mut k = self.undo.delete_kept.lock_ok();
             let path = path.display().to_string();
             // One entry per path. A bulk history sweep over a shared season
             // folder refuses once per record, and a dozen identical rows
@@ -733,7 +733,7 @@ impl Daemon {
         // Safe to hold: `write_atomic` takes no other lock of ours, and
         // this mutex is a leaf (never acquired while queue/history are
         // held - both delete arms record after dropping them).
-        let kept = self.delete_kept.lock_ok();
+        let kept = self.undo.delete_kept.lock_ok();
         if let Ok(text) = serde_json::to_string_pretty(&*kept) {
             let _ = crate::persist::write_atomic(&path, text.as_bytes());
         }
@@ -2580,7 +2580,7 @@ mod park_custody_tests {
         std::fs::create_dir_all(&dir).expect("temp dir");
         let d = test_daemon(&dir);
         let dest = dir.join("completed");
-        *d.move_completed.write_ok() = Some(dest.clone());
+        *d.mover.completed.write_ok() = Some(dest.clone());
 
         let job = early_job(&dir, JobState::Downloading);
         let mut batch = CustodyBatch::default();
@@ -2628,7 +2628,7 @@ mod park_custody_tests {
         std::fs::create_dir_all(&dir).expect("temp dir");
         let d = test_daemon(&dir);
         let dest = dir.join("completed");
-        *d.move_completed.write_ok() = Some(dest.clone());
+        *d.mover.completed.write_ok() = Some(dest.clone());
 
         let job = early_job(&dir, JobState::Queued);
         let mut batch = CustodyBatch::default();
@@ -2806,6 +2806,7 @@ mod park_custody_tests {
         d.park_gen(job.clone(), None);
 
         let note = d
+            .undo
             .delete_kept
             .lock_ok()
             .front()
@@ -3283,7 +3284,7 @@ mod failed_payload_tests {
             out.exists(),
             "the fixture never refused the removal, so this test proves nothing"
         );
-        let notes: Vec<KeptNote> = d.delete_kept.lock_ok().iter().cloned().collect();
+        let notes: Vec<KeptNote> = d.undo.delete_kept.lock_ok().iter().cloned().collect();
         assert_eq!(notes.len(), 1, "the refusal files one notice");
         assert!(
             notes[0].nzb.is_empty(),

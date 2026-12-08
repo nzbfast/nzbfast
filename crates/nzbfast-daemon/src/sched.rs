@@ -499,7 +499,7 @@ pub fn apply_action(d: &Arc<Daemon>, a: SchedAction) {
                 // claiming it left a later pause by a path that sets no
                 // source reading "schedule" (Gemini 4 sweep 10 Nov 2026,
                 // DT-14).
-                *d.pause_source.lock_ok() = "schedule";
+                *d.pause.source.lock_ok() = "schedule";
                 // Takes the pause from offline too: an off window that
                 // starts while offline must still hold once the
                 // connection comes back.
@@ -509,7 +509,7 @@ pub fn apply_action(d: &Arc<Daemon>, a: SchedAction) {
                 // Back to the neutral default once the queue runs, as the
                 // storage release does, so a later pause by a path that
                 // claims nothing is not mistaken for the schedule's.
-                *d.pause_source.lock_ok() = "user";
+                *d.pause.source.lock_ok() = "user";
             }
             if pause {
                 d.suspend_active(true); // scheduled pause winds down gracefully
@@ -555,7 +555,7 @@ pub fn apply_action(d: &Arc<Daemon>, a: SchedAction) {
         SchedAction::QuotaReset => {
             // The ledger lives in the download runner; hand it the
             // request rather than racing it for the file.
-            d.quota_reset.store(true, Ordering::Relaxed);
+            d.quota.reset.store(true, Ordering::Relaxed);
             info!(target: "schedule", "quota reset requested");
         }
     }
@@ -585,6 +585,14 @@ pub fn offline_pause_transition(
         // Release it only if it was ours; either way the claim is spent.
         false => (paused && !paused_by_offline, false),
     }
+}
+
+/// Time-of-week scheduler entries and raw JSON source text, lifted out of
+/// [`Daemon`] behind `Daemon::sched`.
+#[derive(Default)]
+pub struct ScheduleState {
+    pub entries: Mutex<Vec<SchedEntry>>,
+    pub text: Mutex<String>,
 }
 
 #[cfg(test)]

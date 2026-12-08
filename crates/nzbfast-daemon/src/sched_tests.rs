@@ -284,7 +284,7 @@ fn a_scheduled_server_toggle_edits_the_config_by_host() {
     // A quota reset only raises the flag; the download runner owns the
     // ledger and applies it on its next pass.
     super::apply_action(&d, SchedAction::QuotaReset);
-    assert!(d.quota_reset.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(d.quota.reset.load(std::sync::atomic::Ordering::Relaxed));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -7,6 +7,32 @@
 
 use super::*;
 
+/// Update checker state, lifted out of [`Daemon`] so its four fields move
+/// together behind `Daemon::update`.
+pub struct UpdateState {
+    /// Update checker: the manifest of a NEWER version once one is seen
+    /// (None = up to date as far as we know). NOTIFY-ONLY: the daemon
+    /// never downloads or replaces its own binary.
+    pub manifest: Mutex<Option<Value>>,
+    pub checks: std::sync::atomic::AtomicBool,
+    /// Highest `serial` ever seen in a signature-verified manifest; 0 =
+    /// none seen yet. Persisted (settings `update_serial_seen`) so the
+    /// one-way rollback ratchet survives a restart.
+    pub serial_seen: std::sync::atomic::AtomicU64,
+    pub url: Mutex<String>,
+}
+
+impl Default for UpdateState {
+    fn default() -> Self {
+        Self {
+            manifest: Mutex::new(None),
+            checks: std::sync::atomic::AtomicBool::new(true),
+            serial_seen: std::sync::atomic::AtomicU64::new(0),
+            url: Mutex::new(DEFAULT_UPDATE_URL.to_string()),
+        }
+    }
+}
+
 /// Where the update checker looks for the release manifest. GitHub's
 /// /releases/latest/download/ path serves the newest release's signed
 /// manifest over its CDN, no auth. The manifest is ed25519-signed and
@@ -198,7 +224,7 @@ fn sig_url_for(url: &str) -> String {
 /// a setting anything on the network can reach.
 pub(super) fn check_manifest_serial(d: &Arc<Daemon>, m: &Value) -> Result<(), String> {
     use std::sync::atomic::Ordering;
-    let mut seen = d.update_serial_seen.load(Ordering::Acquire);
+    let mut seen = d.update.serial_seen.load(Ordering::Acquire);
     // Spelled into every refusal rather than left to the docs. A user who
     // hits this has a dashboard saying "check failed" and no other thread
     // to pull, and the settings file is the only reset there is; a
@@ -234,7 +260,7 @@ pub(super) fn check_manifest_serial(d: &Arc<Daemon>, m: &Value) -> Result<(), St
                 f(d);
             }
         }
-        match d.update_serial_seen.compare_exchange(
+        match d.update.serial_seen.compare_exchange(
             seen,
             serial,
             Ordering::AcqRel,
@@ -253,7 +279,7 @@ pub(super) fn check_manifest_serial(d: &Arc<Daemon>, m: &Value) -> Result<(), St
             // then load the lower one. Whoever writes last writes the
             // highest value either has seen.
             let _g = RATCHET_SAVE.lock_ok();
-            let floor = d.update_serial_seen.load(Ordering::Acquire);
+            let floor = d.update.serial_seen.load(Ordering::Acquire);
             save_setting(&d.settings_path, "update_serial_seen", json!(floor));
             Ok(())
         }
@@ -352,7 +378,7 @@ pub fn serial_ratchet(seen: u64, m: &Value) -> SerialStep {
 }
 
 pub fn check_update(d: &Arc<Daemon>) -> std::result::Result<Option<Value>, String> {
-    let url = d.update_url.lock_ok().clone();
+    let url = d.update.url.lock_ok().clone();
     if url.is_empty() {
         return Ok(None);
     }
@@ -398,7 +424,7 @@ pub(super) fn latch_update_manifest(d: &Arc<Daemon>, latched: Option<Value>) {
         v.as_ref()
             .and_then(|m| m.get("version").and_then(Value::as_str).map(str::to_string))
     };
-    let mut g = d.update_manifest.lock_ok();
+    let mut g = d.update.manifest.lock_ok();
     let changed = ver(&g) != ver(&latched);
     let now = ver(&latched);
     *g = latched;
@@ -610,7 +636,7 @@ mod tests {
             // Establish a floor the way a real check does.
             check_manifest_serial(d, &serde_json::json!({"serial": 500}))
                 .expect("a first serial is always acceptable");
-            assert_eq!(d.update_serial_seen.load(Ordering::Relaxed), 500);
+            assert_eq!(d.update.serial_seen.load(Ordering::Relaxed), 500);
 
             for m in [
                 serde_json::json!({"version": "99.0.0", "serial": 1}),
@@ -629,7 +655,7 @@ mod tests {
                     "a refusal must name the local reset and where it lives: {e}"
                 );
                 assert_eq!(
-                    d.update_serial_seen.load(Ordering::Relaxed),
+                    d.update.serial_seen.load(Ordering::Relaxed),
                     500,
                     "a refused manifest must never move the floor: {m}"
                 );
@@ -639,7 +665,7 @@ mod tests {
             // would just be a broken update channel.
             check_manifest_serial(d, &serde_json::json!({"serial": 500})).expect("steady state");
             check_manifest_serial(d, &serde_json::json!({"serial": 501})).expect("newer");
-            assert_eq!(d.update_serial_seen.load(Ordering::Relaxed), 501);
+            assert_eq!(d.update.serial_seen.load(Ordering::Relaxed), 501);
         });
     }
 
@@ -661,7 +687,7 @@ mod tests {
             let r = check_manifest_serial(d, &serde_json::json!({"serial": 11}));
             RATCHET_GAP.with(|g| *g.borrow_mut() = None);
             assert_eq!(
-                d.update_serial_seen.load(Ordering::Relaxed),
+                d.update.serial_seen.load(Ordering::Relaxed),
                 12,
                 "the ratchet went DOWN: a replay of 11 would now be accepted"
             );

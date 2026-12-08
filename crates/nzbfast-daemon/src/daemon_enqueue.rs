@@ -1224,7 +1224,7 @@ impl Daemon {
         let mut hook_pp: Option<i64> = None;
         let mut hook_script = String::new();
         let mut hook_reject: Option<String> = None;
-        if self.pre_queue_script.lock_ok().is_some() {
+        if self.automation.pre_queue_script.lock_ok().is_some() {
             let mut groups: Vec<String> = Vec::new();
             for f in &nzb.files {
                 for g in &f.groups {

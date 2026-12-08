@@ -929,6 +929,26 @@ impl Daemon {
     }
 }
 
+/// Download quota budget and spending state, lifted out of [`Daemon`]
+/// behind `Daemon::quota`.
+pub struct QuotaState {
+    pub limit: AtomicU64,
+    pub period: std::sync::atomic::AtomicU8,
+    pub spent: AtomicU64,
+    pub reset: AtomicBool,
+}
+
+impl QuotaState {
+    pub fn new(limit: u64, period: u8) -> Self {
+        Self {
+            limit: AtomicU64::new(limit),
+            period: std::sync::atomic::AtomicU8::new(period),
+            spent: AtomicU64::new(0),
+            reset: AtomicBool::new(false),
+        }
+    }
+}
+
 // The readout arithmetic and the crossing latch. Its own file for the
 // size gate, and NOT unix-gated: nothing in it needs a mode bit, so
 // gating it would only hide it from windows-clippy.

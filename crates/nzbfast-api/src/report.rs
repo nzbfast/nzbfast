@@ -1258,7 +1258,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let d = super::super::testutil::test_daemon(&dir);
         let key = "f00dfeedcafe0123456789abcdef0123";
-        *d.apikey.lock_ok() = Some(key.into());
+        *d.auth.apikey.lock_ok() = Some(key.into());
         let job = Arc::new(Mutex::new(
             crate::job_from_json(&serde_json::json!({
                 "nzo_id": "SABnzbd_nzo_nzbfast9",

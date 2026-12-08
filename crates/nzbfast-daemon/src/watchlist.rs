@@ -170,7 +170,7 @@ struct MoveClaim(Arc<Daemon>, String);
 
 impl Drop for MoveClaim {
     fn drop(&mut self) {
-        self.0.moving.lock_ok().remove(&self.1);
+        self.0.mover.moving.lock_ok().remove(&self.1);
     }
 }
 
@@ -576,7 +576,7 @@ fn settle_pending_upgrades(
                 // flight over them, and reading `d.moving` once at the
                 // top of the history half left `mover_process` a window
                 // to start one in.
-                if !d.moving.lock_ok().insert(p.old_nzo.clone()) {
+                if !d.mover.moving.lock_ok().insert(p.old_nzo.clone()) {
                     info!(
                         target: "watch",
                         "upgrade landed, but the superseded {} is being moved - \
@@ -2560,7 +2560,7 @@ mod settle_tests {
         // relocate the payload rather than finding nothing to do.
         let done = dir.join("completed");
         std::fs::create_dir_all(&done).unwrap();
-        *d.move_completed.write_ok() = Some(done.clone());
+        *d.mover.completed.write_ok() = Some(done.clone());
         let old_job = d
             .history
             .lock_ok()
@@ -2612,7 +2612,7 @@ mod settle_tests {
             "and its record with it"
         );
         assert!(
-            !d.moving.lock_ok().contains("old3"),
+            !d.mover.moving.lock_ok().contains("old3"),
             "the fence has to be given back, or every later mover and retry \
              stands off this id forever"
         );

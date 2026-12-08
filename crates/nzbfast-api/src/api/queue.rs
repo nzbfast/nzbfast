@@ -710,7 +710,7 @@ fn m_set_password(
                     // of the two committed second sees the other
                     // and refuses - never both proceeding on one
                     // directory.
-                    if locked && d.moving.lock_ok().contains(&id) {
+                    if locked && d.mover.moving.lock_ok().contains(&id) {
                         job.lock_ok().finalizing = false;
                         // KEYED for i18n: this exact sentence is an `err.` key in
                         // web/i18n/extract.js and all 27 catalogues (census 16 Sep 2026,
@@ -1646,7 +1646,7 @@ fn m_watch_failed_delete(
     Some({
         let want = params.get("value").cloned().unwrap_or_default();
         let path = {
-            let wf = d.watch_failed.lock_ok();
+            let wf = d.watch.failed.lock_ok();
             wf.keys()
                 .find(|p| crate::watchfail::watch_fail_id(p) == want)
                 // Name fallback for any caller still addressing the
@@ -1729,7 +1729,7 @@ fn m_delete_kept_dismiss(
 /// the ring and its revision are serve-wide state, not this module's.
 pub fn spend_kept_notice(d: &Arc<Daemon>, path: &str) -> bool {
     let gone = {
-        let mut k = d.delete_kept.lock_ok();
+        let mut k = d.undo.delete_kept.lock_ok();
         let before = k.len();
         for note in k.iter().filter(|n| n.path == path) {
             drop_kept_nzb(note);
@@ -1809,7 +1809,7 @@ pub(crate) fn retry_kept_notice(d: &Arc<Daemon>, path: &str) -> Value {
     // complete downloads of the same release (review sweep 3, L3). The
     // loser now gets the ordinary "that notice is gone" answer.
     let claimed = {
-        let mut k = d.delete_kept.lock_ok();
+        let mut k = d.undo.delete_kept.lock_ok();
         let at = k.iter().position(|n| n.path == path && !n.nzb.is_empty());
         at.and_then(|at| k.remove(at).map(|note| (at, note)))
     };
@@ -1825,7 +1825,7 @@ pub(crate) fn retry_kept_notice(d: &Arc<Daemon>, path: &str) -> Value {
     // claim would otherwise never see the notice again.
     let restore = |note: KeptNote| {
         {
-            let mut k = d.delete_kept.lock_ok();
+            let mut k = d.undo.delete_kept.lock_ok();
             let at = at.min(k.len());
             k.insert(at, note);
         }

@@ -703,7 +703,7 @@ impl Daemon {
         for j in self.history.lock_ok().iter() {
             note(&j.lock_ok());
         }
-        for k in self.delete_kept.lock_ok().iter() {
+        for k in self.undo.delete_kept.lock_ok().iter() {
             if let Some(f) = Path::new(&k.nzb).file_name() {
                 named.insert(f.to_os_string());
             }

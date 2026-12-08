@@ -52,7 +52,7 @@ fn a_write_that_arrives_mid_slice_lands_mid_slice() {
         // with an empty group vector and the call below is the one the
         // scan loop makes.
         d.index_enabled.store(false, Ordering::Relaxed);
-        d.spot_enabled.store(true, Ordering::Relaxed);
+        d.spot.enabled.store(true, Ordering::Relaxed);
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()

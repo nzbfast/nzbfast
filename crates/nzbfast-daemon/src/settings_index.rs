@@ -444,7 +444,7 @@ pub(super) fn set_spot_enabled(
 ) -> std::result::Result<(bool, Value), String> {
     Ok({
         let on = v == "1" || v.eq_ignore_ascii_case("true");
-        d.spot_enabled.store(on, Ordering::Relaxed);
+        d.spot.enabled.store(on, Ordering::Relaxed);
         if on {
             // Same reasoning as the indexer switch: scan now rather
             // than after a full interval of an empty list.
@@ -470,7 +470,7 @@ pub(super) fn set_spot_groups(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
-        *d.spot_groups.lock_ok() = groups.clone();
+        *d.spot.groups.lock_ok() = groups.clone();
         d.scan_now.notify_one();
         (true, json!(groups))
     })
@@ -492,7 +492,7 @@ pub(super) fn set_spot_backfill(
             .parse()
             .map_err(|_| "spot_backfill: expected a number".to_string())?;
         let n = n.clamp(1_000, 1_000_000);
-        d.spot_backfill.store(n, Ordering::Relaxed);
+        d.spot.backfill.store(n, Ordering::Relaxed);
         (true, json!(n))
     })
 }
@@ -511,7 +511,7 @@ pub(super) fn set_spot_deepen(
             .parse()
             .map_err(|_| "spot_deepen: expected a number".to_string())?;
         let n = n.min(1_000_000);
-        d.spot_deepen.store(n, Ordering::Relaxed);
+        d.spot.deepen.store(n, Ordering::Relaxed);
         d.scan_now.notify_one();
         (true, json!(n))
     })
@@ -532,7 +532,7 @@ pub(super) fn set_spot_resolve(
             .parse()
             .map_err(|_| "spot_resolve: expected a number".to_string())?;
         let n = n.min(1_000);
-        d.spot_resolve.store(n, Ordering::Relaxed);
+        d.spot.resolve.store(n, Ordering::Relaxed);
         d.scan_now.notify_one();
         (true, json!(n))
     })
@@ -552,7 +552,7 @@ pub(super) fn set_index_evict_order(
                 EVICT_ORDERS.join(", ")
             ));
         }
-        *d.index_evict_order.lock_ok() = o.clone();
+        *d.index_evict.order.lock_ok() = o.clone();
         (true, json!(o))
     })
 }
@@ -569,7 +569,7 @@ pub(super) fn set_index_evict_kinds(
         // restrict eviction to a kind no row carries, leaving a cap
         // that silently never frees a byte.
         let kinds = parse_evict_kinds(v).map_err(|e| format!("index_evict_kinds: {e}"))?;
-        *d.index_evict_kinds.lock_ok() = kinds.clone();
+        *d.index_evict.kinds.lock_ok() = kinds.clone();
         (true, json!(kinds))
     })
 }
@@ -586,7 +586,7 @@ pub(super) fn set_index_keep_kinds(
         // kept. Same vocabulary, same typo refusal - a misspelt kind here
         // would silently protect nothing.
         let kinds = parse_evict_kinds(v).map_err(|e| format!("index_keep_kinds: {e}"))?;
-        *d.index_keep_kinds.lock_ok() = kinds.clone();
+        *d.index_evict.keep_kinds.lock_ok() = kinds.clone();
         (true, json!(kinds))
     })
 }
@@ -608,7 +608,7 @@ pub(super) fn set_index_evict_scope(
         // "" parses as All for a hand-edited file; store the canonical
         // spelling so the UI's select always finds its option.
         let s = if s.is_empty() { "all".to_string() } else { s };
-        *d.index_evict_scope.lock_ok() = s.clone();
+        *d.index_evict.scope.lock_ok() = s.clone();
         (true, json!(s))
     })
 }
@@ -631,7 +631,7 @@ pub(super) fn set_index_evict_headroom(
         if n > 50 {
             return Err("index_evict_headroom: at most 50 percent".to_string());
         }
-        d.index_evict_headroom.store(n, Ordering::Relaxed);
+        d.index_evict.headroom.store(n, Ordering::Relaxed);
         (true, json!(n))
     })
 }
@@ -646,9 +646,9 @@ pub(super) fn set_index_evict(
         // its own. Default OFF and it stays off until the user says
         // otherwise - see the field doc on Daemon::index_evict.
         let on = v == "1" || v.eq_ignore_ascii_case("true");
-        d.index_evict.store(on, Ordering::Relaxed);
+        d.index_evict.enabled.store(on, Ordering::Relaxed);
         if on {
-            let cap = d.index_max_bytes.load(Ordering::Relaxed);
+            let cap = d.index_evict.max_bytes.load(Ordering::Relaxed);
             info!(
                 target: "index",
                 "automatic eviction ON{}",

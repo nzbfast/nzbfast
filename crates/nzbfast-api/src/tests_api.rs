@@ -1811,7 +1811,7 @@ fn relocate_attempts_the_move_for_an_out_of_root_job() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let d = test_daemon(&dir);
-    *d.move_completed.write_ok() = Some(dir.join("nas"));
+    *d.mover.completed.write_ok() = Some(dir.join("nas"));
     // The job's folder is NOT under crate::naming::out_dir(d) - strip_prefix fails and
     // the category fallback (empty cat, the watch-folder default) must
     // still produce a destination rather than an early return.
@@ -1847,7 +1847,7 @@ fn relocate_reports_a_nothing_moved_failure_as_data() {
     let d = test_daemon(&dir);
     let nas = dir.join("nas");
     std::fs::create_dir_all(&nas).unwrap();
-    *d.move_completed.write_ok() = Some(nas.clone());
+    *d.mover.completed.write_ok() = Some(nas.clone());
     let job_dir = dir.join("elsewhere").join("Some.Release");
     std::fs::create_dir_all(&job_dir).unwrap();
     std::fs::write(job_dir.join("payload.bin"), b"bytes").unwrap();
@@ -1920,7 +1920,7 @@ fn a_move_that_keeps_failing_backs_off_and_finally_gives_up() {
 /// removed (`research/TMPDIR-SCRATCH-LEAK-2026-08-31.md` section 4).
 async fn wait_for_move_quiesce(d: &Arc<Daemon>, nzo_id: &str) {
     let deadline = std::time::Instant::now() + crate::testutil::NO_PROGRESS;
-    while d.moving.lock_ok().contains(nzo_id) {
+    while d.mover.moving.lock_ok().contains(nzo_id) {
         assert!(
             std::time::Instant::now() < deadline,
             "{nzo_id}: redrive_move's background task never released the moving fence"
@@ -2033,7 +2033,7 @@ fn a_move_to_an_unmounted_volume_explains_itself_and_arms_one_retry() {
         std::process::id()
     ));
     assert!(!absent.exists(), "the test needs a genuinely absent volume");
-    *d.move_completed.write_ok() = Some(absent.clone());
+    *d.mover.completed.write_ok() = Some(absent.clone());
     d.auto_retry_secs.store(1200, Ordering::Relaxed);
 
     let job_dir = crate::naming::out_dir(&d).join("Some.Release");
@@ -2115,7 +2115,7 @@ async fn redrive_move_retries_the_move_and_clears_the_marker() {
     );
     let d = test_daemon(&dir);
     let nas = dir.join("nas");
-    *d.move_completed.write_ok() = Some(nas.clone());
+    *d.mover.completed.write_ok() = Some(nas.clone());
     let job_dir = dir.join("elsewhere").join("Some.Release");
     std::fs::create_dir_all(&job_dir).unwrap();
     std::fs::write(job_dir.join("payload.bin"), b"bytes").unwrap();
@@ -2241,7 +2241,7 @@ fn setting_move_completed_probes_with_a_real_write() {
     let e = v.expect_err("an unwritable destination must be refused");
     assert!(e.contains("test write"), "{e}");
     assert!(
-        d.move_completed.read_ok().is_none(),
+        d.mover.completed.read_ok().is_none(),
         "the bad value must not stick"
     );
     // And the probe leaves no droppings on success.
@@ -2263,7 +2263,7 @@ async fn mover_process_moves_a_pending_job_and_clears_the_marker() {
     std::fs::create_dir_all(&dir).unwrap();
     let d = test_daemon(&dir);
     let nas = dir.join("nas");
-    *d.move_completed.write_ok() = Some(nas.clone());
+    *d.mover.completed.write_ok() = Some(nas.clone());
     let job_dir = dir.join("out").join("Some.Release");
     std::fs::create_dir_all(&job_dir).unwrap();
     std::fs::write(job_dir.join("payload.bin"), b"bytes").unwrap();
@@ -2297,7 +2297,7 @@ async fn mover_process_moves_a_pending_job_and_clears_the_marker() {
     assert!(g.out_dir.join("payload.bin").exists());
     drop(g);
     assert!(
-        !d.moving.lock_ok().contains("SABnzbd_nzo_moverstep"),
+        !d.mover.moving.lock_ok().contains("SABnzbd_nzo_moverstep"),
         "the fence must come down with the step"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -2327,7 +2327,7 @@ async fn a_move_survives_a_store_that_refuses_the_append() {
     std::fs::create_dir_all(&dir).unwrap();
     let d = test_daemon(&dir);
     let nas = dir.join("nas");
-    *d.move_completed.write_ok() = Some(nas.clone());
+    *d.mover.completed.write_ok() = Some(nas.clone());
     let job_dir = dir.join("out").join("Some.Release");
     std::fs::create_dir_all(&job_dir).unwrap();
     std::fs::write(job_dir.join("payload.bin"), b"bytes").unwrap();
@@ -2393,9 +2393,9 @@ fn mover_budget_follows_the_mode() {
         Some(5_000_000),
         "the floor keeps a saturated line from starving the move to zero"
     );
-    *d.move_pace.lock_ok() = "80".to_string();
+    *d.mover.pace.lock_ok() = "80".to_string();
     assert_eq!(d.mover_budget_bps(60_000_000), Some(80_000_000));
-    *d.move_pace.lock_ok() = "full".to_string();
+    *d.mover.pace.lock_ok() = "full".to_string();
     assert_eq!(d.mover_budget_bps(60_000_000), None);
     let _ = std::fs::remove_dir_all(&dir);
 }

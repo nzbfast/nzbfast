@@ -740,7 +740,7 @@ pub(super) fn hist_delete_arm(
     // just before the marker went up while the move
     // still proceeded (review H7).
     let busy: Vec<String> = {
-        let m = d.moving.lock_ok();
+        let m = d.mover.moving.lock_ok();
         value
             .split(',')
             .map(str::trim)
@@ -774,7 +774,7 @@ pub(super) fn hist_delete_arm(
     // `completed` sweeps hit it too (and a bulk sweep
     // catching a mid-move id is refused here as well).
     let busy: Vec<String> = {
-        let m = d.moving.lock_ok();
+        let m = d.mover.moving.lock_ok();
         h.iter()
             .zip(&plan)
             .filter(|(_, p)| p.doomed)

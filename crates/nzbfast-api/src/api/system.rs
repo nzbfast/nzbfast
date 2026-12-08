@@ -105,7 +105,8 @@ fn m_version(
         // Same handshake as the keyless refusal above answers,
         // for a keyless install (where this arm IS what a
         // wrapper's probe reaches).
-        if let Some(proof) = launcher_proof(&d.launcher_token, params.get("hs").map(String::as_str))
+        if let Some(proof) =
+            launcher_proof(&d.auth.launcher_token, params.get("hs").map(String::as_str))
         {
             v["hs_proof"] = json!(proof);
         }
@@ -222,11 +223,16 @@ fn m_open_dir(
         };
         let target: Option<PathBuf> = match key {
             "out_dir" => Some(crate::naming::out_dir(d).clone()),
-            "move_completed" => d.move_completed.read_ok().clone(),
-            "watch" => d.watch_dir.lock_ok().clone(),
+            "move_completed" => d.mover.completed.read_ok().clone(),
+            "watch" => d.watch.dir.lock_ok().clone(),
             // The chain's FIRST link names the scripts folder - the
             // same one `nzbop_options` reports as NZBOP_ScriptDir.
-            "script" => d.scripts.lock_ok().first().and_then(|p| parent_of(p)),
+            "script" => d
+                .automation
+                .scripts
+                .lock_ok()
+                .first()
+                .and_then(|p| parent_of(p)),
             "password_file" => parent_of(&d.password_file.lock_ok()),
             #[cfg(feature = "indexer")]
             "index_db" => parent_of(&d.index_db),
@@ -524,7 +530,7 @@ fn m_remote_info(
                             "label": "Tailscale - works from anywhere"}));
         }
         json!({"urls": urls, "port": port,
-                        "has_apikey": d.apikey.lock_ok().is_some()})
+                        "has_apikey": d.auth.apikey.lock_ok().is_some()})
     })
 }
 
@@ -598,6 +604,7 @@ fn m_notify_test(
                     // server_test borrows a saved password.
                     if (t.token.is_empty() || t.secret.is_empty())
                         && let Some(prev) = d
+                            .automation
                             .notify_targets
                             .lock_ok()
                             .iter()
@@ -618,7 +625,7 @@ fn m_notify_test(
                     // still had a red "last send failed" sitting on
                     // the row until the next download finished.
                     let r = crate::notify::test(&t);
-                    d.notify_health.lock_ok().insert(
+                    d.automation.notify_health.lock_ok().insert(
                         crate::notify::target_key(&t),
                         crate::notify::Outcome {
                             at: unix_now(),
@@ -1091,7 +1098,7 @@ fn m_sysbench(
                 json!({"status": false, "error": e})
             }
             Ok(v) => {
-                d.bench_last.store(now, Ordering::Relaxed);
+                d.bench.last.store(now, Ordering::Relaxed);
                 d.bench_append(json!({
                     "ts": now, "source": "manual",
                     // See the scheduled twin in tasks.rs: history rows are
@@ -1330,8 +1337,8 @@ pub(crate) fn dispatch(
         // Scheduled-benchmark history (manual + scheduled runs).
         "bench_history" => json!({
             "history": d.bench_history(),
-            "interval": d.bench_interval.load(Ordering::Relaxed),
-            "last": d.bench_last.load(Ordering::Relaxed),
+            "interval": d.bench.interval.load(Ordering::Relaxed),
+            "last": d.bench.last.load(Ordering::Relaxed),
         }),
         _ => return None,
     })

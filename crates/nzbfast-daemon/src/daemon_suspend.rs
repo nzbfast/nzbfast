@@ -416,6 +416,30 @@ impl Daemon {
     }
 }
 
+/// Queue pause, timed-pause, and hold state, lifted out of [`Daemon`]
+/// behind `Daemon::pause`.
+pub struct PauseState {
+    pub until: Mutex<Option<Instant>>,
+    pub wake: std::sync::Condvar,
+    pub timer_live: std::sync::atomic::AtomicBool,
+    pub source: Mutex<&'static str>,
+    pub announced: AtomicBool,
+    pub queue_hold: Mutex<Option<(String, f64, f64)>>,
+}
+
+impl Default for PauseState {
+    fn default() -> Self {
+        Self {
+            until: Mutex::new(None),
+            wake: std::sync::Condvar::new(),
+            timer_live: std::sync::atomic::AtomicBool::new(false),
+            source: Mutex::new("user"),
+            announced: AtomicBool::new(false),
+            queue_hold: Mutex::new(None),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

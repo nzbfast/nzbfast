@@ -649,14 +649,14 @@ impl Daemon {
         // mover, a delete or a recategorize owns these files right now,
         // and a publish landing under any of them is the "(2)"
         // duplicate or the stale record the fence exists to prevent.
-        if !self.moving.lock_ok().insert(nzo.to_string()) {
+        if !self.mover.moving.lock_ok().insert(nzo.to_string()) {
             let _ = std::fs::remove_file(&staging);
             return Publish::Stop;
         }
         struct Fence<'a>(&'a Daemon, &'a str);
         impl Drop for Fence<'_> {
             fn drop(&mut self) {
-                self.0.moving.lock_ok().remove(self.1);
+                self.0.mover.moving.lock_ok().remove(self.1);
             }
         }
         let _fence = Fence(self, nzo);

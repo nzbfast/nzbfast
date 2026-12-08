@@ -66,7 +66,8 @@ pub(crate) fn sab_age(date: i64) -> String {
 /// caller hands it.
 pub(crate) fn pause_int(d: &Daemon) -> String {
     let secs = d
-        .pause_until
+        .pause
+        .until
         .lock_ok()
         .map(|t| t.saturating_duration_since(Instant::now()).as_secs());
     match secs {

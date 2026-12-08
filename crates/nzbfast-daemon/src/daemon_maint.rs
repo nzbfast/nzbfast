@@ -298,3 +298,15 @@ impl Daemon {
             && (self.indexing_pause_reason().is_none() || self.spot_pause_reason().is_none())
     }
 }
+
+/// Background provider-benchmark scheduling state, lifted out of [`Daemon`]
+/// behind `Daemon::bench`.
+#[derive(Default)]
+pub struct BenchState {
+    pub interval: std::sync::atomic::AtomicU64,
+    pub last: std::sync::atomic::AtomicU64,
+    pub running: std::sync::atomic::AtomicBool,
+    /// Serializes `bench_history.json` read-modify-write cycles so
+    /// concurrent benchmark completions do not clobber each other.
+    pub history_lock: std::sync::Mutex<()>,
+}

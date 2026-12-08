@@ -233,7 +233,7 @@ fn indexing_pause_reason_precedence_ladder() {
 #[test]
 fn spot_pause_reason_same_shape_reads_index_paused() {
     with_daemon("spotreason", |d| {
-        d.spot_enabled.store(false, Ordering::Relaxed);
+        d.spot.enabled.store(false, Ordering::Relaxed);
         d.index_paused.store(true, Ordering::Relaxed);
         d.index_pause_on_download.store(true, Ordering::Relaxed);
         d.index_jobs_active.store(1, Ordering::Release);
@@ -244,7 +244,7 @@ fn spot_pause_reason_same_shape_reads_index_paused() {
         d.offline.store(false, Ordering::Relaxed);
         assert_eq!(d.spot_pause_reason(), Some("off"));
 
-        d.spot_enabled.store(true, Ordering::Relaxed);
+        d.spot.enabled.store(true, Ordering::Relaxed);
         // The spot leg honors the INDEX pause switch.
         assert_eq!(d.spot_pause_reason(), Some("paused"));
 
@@ -281,11 +281,11 @@ fn every_pause_reason_has_its_own_phrase() {
             ("off", &|d: &Arc<Daemon>| {
                 d.offline.store(false, Ordering::Relaxed);
                 d.index_enabled.store(false, Ordering::Relaxed);
-                d.spot_enabled.store(false, Ordering::Relaxed);
+                d.spot.enabled.store(false, Ordering::Relaxed);
             }),
             ("paused", &|d: &Arc<Daemon>| {
                 d.index_enabled.store(true, Ordering::Relaxed);
-                d.spot_enabled.store(true, Ordering::Relaxed);
+                d.spot.enabled.store(true, Ordering::Relaxed);
                 d.index_paused.store(true, Ordering::Relaxed);
             }),
             ("downloading", &|d: &Arc<Daemon>| {
@@ -318,12 +318,12 @@ fn every_pause_reason_has_its_own_phrase() {
 fn index_db_wanted_when_either_switch_is_on() {
     with_daemon("dbwanted", |d| {
         d.index_enabled.store(false, Ordering::Relaxed);
-        d.spot_enabled.store(false, Ordering::Relaxed);
+        d.spot.enabled.store(false, Ordering::Relaxed);
         assert!(!d.index_db_wanted());
         d.index_enabled.store(true, Ordering::Relaxed);
         assert!(d.index_db_wanted());
         d.index_enabled.store(false, Ordering::Relaxed);
-        d.spot_enabled.store(true, Ordering::Relaxed);
+        d.spot.enabled.store(true, Ordering::Relaxed);
         assert!(d.index_db_wanted());
     });
 }
@@ -950,13 +950,13 @@ fn corr_confirm_source_state_tells_the_four_states_apart() {
 #[test]
 fn evict_policy_unknown_order_falls_back_to_ladder() {
     with_daemon("evict", |d| {
-        *d.index_evict_order.lock_ok() = "bogus".to_string();
-        *d.index_evict_kinds.lock_ok() = vec!["movie".to_string()];
+        *d.index_evict.order.lock_ok() = "bogus".to_string();
+        *d.index_evict.kinds.lock_ok() = vec!["movie".to_string()];
         let p = d.evict_policy();
         assert!(matches!(p.order, nzbkit::index::EvictOrder::Ladder));
         assert_eq!(p.kinds, vec!["movie".to_string()]);
 
-        *d.index_evict_order.lock_ok() = "largest".to_string();
+        *d.index_evict.order.lock_ok() = "largest".to_string();
         assert!(matches!(
             d.evict_policy().order,
             nzbkit::index::EvictOrder::Largest
@@ -1705,7 +1705,7 @@ fn a_completed_recategorize_lands_where_the_mover_would_and_owes_nothing() {
         let root = crate::naming::out_dir(d);
         let nas = root.parent().unwrap().join("nas");
         std::fs::create_dir_all(&nas).unwrap();
-        *d.move_completed.write_ok() = Some(nas.clone());
+        *d.mover.completed.write_ok() = Some(nas.clone());
         d.cat_meta.lock_ok().insert(
             "movies".to_string(),
             CatMeta {
@@ -1804,7 +1804,7 @@ fn a_write_through_finalize_climbs_out_umask_to_the_destination_root() {
     use std::os::unix::fs::PermissionsExt;
     with_daemon("umask-write-through", |d| {
         let lib = crate::naming::out_dir(d).parent().unwrap().join("library");
-        *d.move_completed.write_ok() = Some(lib.clone());
+        *d.mover.completed.write_ok() = Some(lib.clone());
         d.write_through.store(true, Ordering::Relaxed);
         d.out_umask.store(0o002, Ordering::Relaxed);
         let show = lib.join("tv").join("Some Show");
@@ -2436,7 +2436,7 @@ fn a_deleted_release_is_not_a_duplicate_until_the_mark_is_spent() {
         // ...and it does expire. Stamped by hand rather than by waiting
         // a day: the window is the only thing under test here.
         d.note_releases_deleted(&[a.to_string()]);
-        d.deleted_recent.lock_ok().iter_mut().for_each(|m| {
+        d.undo.deleted_recent.lock_ok().iter_mut().for_each(|m| {
             m.at -= 25 * 3600;
         });
         assert!(
@@ -2503,12 +2503,12 @@ fn a_kept_files_notice_holds_the_nzb_it_offers_and_drops_it_with_the_note() {
         // once per record and must not bury the notice in copies.
         d.note_delete_kept("Some.Release", &dir, "again", None);
         {
-            let k = d.delete_kept.lock_ok();
+            let k = d.undo.delete_kept.lock_ok();
             assert_eq!(k.len(), 1, "one notice per path");
             assert_eq!(k[0].nzb, nzb.display().to_string(), "the offer is recorded");
         }
         // Losing the notice means losing the only name that file had.
-        drop_kept_nzb(&d.delete_kept.lock_ok()[0]);
+        drop_kept_nzb(&d.undo.delete_kept.lock_ok()[0]);
         assert!(
             !nzb.exists(),
             "the kept NZB goes with the notice that named it"

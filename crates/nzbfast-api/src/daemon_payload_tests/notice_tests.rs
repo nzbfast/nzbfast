@@ -62,7 +62,7 @@ fn watch_failed_mutations_move_the_queue_rev() {
         d.watch_failed_prune_missing();
         assert_eq!(rev(), r1 + 1, "pruning a vanished file must bump");
         assert!(
-            d.watch_failed.lock_ok().contains_key(&present),
+            d.watch.failed.lock_ok().contains_key(&present),
             "pruning must keep entries whose file is still on disk"
         );
         d.watch_failed_prune_missing();
@@ -130,7 +130,7 @@ fn delete_kept_mutations_move_the_queue_rev() {
         );
         assert_eq!(rev(), r1 + 1, "a real dismiss must bump");
         assert!(
-            d.delete_kept.lock_ok().is_empty(),
+            d.undo.delete_kept.lock_ok().is_empty(),
             "and it must actually leave the ring"
         );
     });

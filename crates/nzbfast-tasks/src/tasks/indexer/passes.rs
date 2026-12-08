@@ -32,9 +32,9 @@ pub(crate) async fn spot_pass(
     config: &std::path::Path,
     db: &std::path::Path,
 ) {
-    let spot_groups = daemon2.spot_groups.lock_ok().clone();
-    let backfill = daemon2.spot_backfill.load(Ordering::Relaxed);
-    let deepen = daemon2.spot_deepen.load(Ordering::Relaxed);
+    let spot_groups = daemon2.spot.groups.lock_ok().clone();
+    let backfill = daemon2.spot.backfill.load(Ordering::Relaxed);
+    let deepen = daemon2.spot.deepen.load(Ordering::Relaxed);
     for g in &spot_groups {
         if daemon2.spot_pause_reason().is_some() {
             break;
@@ -104,7 +104,7 @@ pub(crate) async fn spot_pass(
     // per pass - each spot is one HEAD plus a few BODYs on
     // the scan server - with the same preemption contract
     // as the scan above.
-    let resolve_budget = daemon2.spot_resolve.load(Ordering::Relaxed) as u32;
+    let resolve_budget = daemon2.spot.resolve.load(Ordering::Relaxed) as u32;
     if daemon2.spot_pause_reason().is_none() && resolve_budget > 0 {
         let era = daemon2.index_era();
         match nzbkit::index::Index::open_scratch(db) {
@@ -1142,7 +1142,7 @@ pub(crate) async fn evict_between_passes(daemon2: &Arc<Daemon>) {
         if let Ok(crate::daemon::EvictOutcome::Ran(rep, _)) = &outcome
             && rep.removed > 0
         {
-            *daemon2.last_auto_trim.lock_ok() = Some((
+            *daemon2.index_evict.last_auto_trim.lock_ok() = Some((
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs() as i64)

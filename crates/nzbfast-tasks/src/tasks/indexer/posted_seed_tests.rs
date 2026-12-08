@@ -101,7 +101,7 @@ fn posted_settlement_is_durable_before_cursor_and_has_fixed_private_provenance()
 fn posted_seed_retries_without_creating_a_switched_off_index() {
     with_daemon("off", |d| {
         d.index_enabled.store(false, Ordering::Relaxed);
-        d.spot_enabled.store(false, Ordering::Relaxed);
+        d.spot.enabled.store(false, Ordering::Relaxed);
         d.close_index();
         let xml = xml("payload.mkv");
         let candidate = candidate("Outer.Show.S01E01.1080p-GRP.nzb");
@@ -124,7 +124,7 @@ fn posted_seed_capacity_is_terminal_and_advances_the_cursor() {
         assert!(settle_for_test(d, &first, Some(data.clone())));
 
         d.index_enabled.store(false, Ordering::Relaxed);
-        d.spot_enabled.store(false, Ordering::Relaxed);
+        d.spot.enabled.store(false, Ordering::Relaxed);
         d.close_index();
         let db = rusqlite::Connection::open(&d.index_db).unwrap();
         db.execute(
@@ -159,7 +159,7 @@ fn posted_seed_catalog_corruption_retries_without_advancing_the_cursor() {
         assert!(settle_for_test(d, &first, Some(data.clone())));
 
         d.index_enabled.store(false, Ordering::Relaxed);
-        d.spot_enabled.store(false, Ordering::Relaxed);
+        d.spot.enabled.store(false, Ordering::Relaxed);
         d.close_index();
         let db = rusqlite::Connection::open(&d.index_db).unwrap();
         assert_eq!(
@@ -228,7 +228,7 @@ fn a_seed_retry_survives_temporary_index_disablement_in_the_retry_journal() {
         let (era, catalog_id) = confirm_catalog_fence(d).unwrap();
         let title = "Retry.Journal.S01E01.1080p-GRP";
         d.index_enabled.store(false, Ordering::Relaxed);
-        d.spot_enabled.store(false, Ordering::Relaxed);
+        d.spot.enabled.store(false, Ordering::Relaxed);
         d.close_index();
 
         retry_confirm_pick(d, era, &catalog_id, true, None, title);
@@ -251,7 +251,7 @@ fn an_expected_retry_survives_temporary_index_disablement_in_the_retry_journal()
             episode: 2,
         };
         d.index_enabled.store(false, Ordering::Relaxed);
-        d.spot_enabled.store(false, Ordering::Relaxed);
+        d.spot.enabled.store(false, Ordering::Relaxed);
         d.close_index();
 
         retry_confirm_pick(d, era, &catalog_id, false, Some(&pick), &pick.query());
@@ -342,7 +342,7 @@ fn a_legacy_retry_without_a_catalog_witness_is_not_injected_after_wipe() {
         );
 
         d.index_enabled.store(false, Ordering::Relaxed);
-        d.spot_enabled.store(false, Ordering::Relaxed);
+        d.spot.enabled.store(false, Ordering::Relaxed);
         d.close_index();
         for suffix in ["", "-wal", "-shm"] {
             let path = PathBuf::from(format!("{}{suffix}", d.index_db.display()));
@@ -363,7 +363,7 @@ fn a_retry_journal_from_a_wiped_catalog_is_not_injected_into_the_new_index() {
         let (era, catalog_id) = confirm_catalog_fence(d).unwrap();
         let title = "Wiped.Catalog.S01E01.1080p-GRP";
         d.index_enabled.store(false, Ordering::Relaxed);
-        d.spot_enabled.store(false, Ordering::Relaxed);
+        d.spot.enabled.store(false, Ordering::Relaxed);
         d.close_index();
         retry_confirm_pick(d, era, &catalog_id, true, None, title);
         assert!(confirm_retry_path(d).is_file());
@@ -394,7 +394,7 @@ fn a_retry_journal_restores_after_restart_against_the_same_catalog() {
         d.index_enabled.store(true, Ordering::Relaxed);
         let (era, catalog_id) = confirm_catalog_fence(&d).unwrap();
         d.index_enabled.store(false, Ordering::Relaxed);
-        d.spot_enabled.store(false, Ordering::Relaxed);
+        d.spot.enabled.store(false, Ordering::Relaxed);
         d.close_index();
         retry_confirm_pick(&d, era, &catalog_id, true, None, title);
         assert!(confirm_retry_path(&d).is_file());
@@ -436,7 +436,7 @@ fn an_old_fence_cannot_pop_a_candidate_from_a_recreated_catalog() {
         d.index_enabled.store(true, Ordering::Relaxed);
         let (old_era, _) = confirm_catalog_fence(d).unwrap();
         d.index_enabled.store(false, Ordering::Relaxed);
-        d.spot_enabled.store(false, Ordering::Relaxed);
+        d.spot.enabled.store(false, Ordering::Relaxed);
         d.close_index();
         for suffix in ["", "-wal", "-shm"] {
             let path = PathBuf::from(format!("{}{suffix}", d.index_db.display()));
@@ -575,7 +575,7 @@ fn posted_settlement_never_advances_a_fresh_index_with_an_old_era() {
         .unwrap();
 
         d.index_enabled.store(false, Ordering::Relaxed);
-        d.spot_enabled.store(false, Ordering::Relaxed);
+        d.spot.enabled.store(false, Ordering::Relaxed);
         d.close_index();
         d.index_enabled.store(true, Ordering::Relaxed);
         assert_ne!(d.index_era(), stale_era);

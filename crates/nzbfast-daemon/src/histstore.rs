@@ -1586,7 +1586,7 @@ impl Daemon {
         let mut removed: Vec<(usize, Arc<Mutex<Job>>)> = Vec::new();
         {
             let mut h = self.history.lock_ok();
-            let moving = self.moving.lock_ok();
+            let moving = self.mover.moving.lock_ok();
             // A row that still OWES a move is as untouchable as one being
             // moved: `moving` names a job only once its mover lane starts
             // the move, so a Completed row queued behind

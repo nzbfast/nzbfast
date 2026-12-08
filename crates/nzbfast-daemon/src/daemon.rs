@@ -11,6 +11,7 @@ use tracing::{debug, error, info, warn};
 // is the opposite of what a sibling module would have cost.
 #[path = "daemon_index.rs"]
 mod daemon_index;
+pub use daemon_index::SearchLogState;
 // `Daemon`'s own field is typed on this, and `startup.rs` and
 // `testutil.rs` construct it by name, so the pool type keeps the
 // reach it had inline.
@@ -44,6 +45,7 @@ mod daemon_persist;
 // Same child-module shape.
 #[path = "daemon_usage.rs"]
 mod daemon_usage;
+pub use daemon_usage::QuotaState;
 
 // The warm pool, the idle-release policy, and the offline switch over
 // the top (TODO 106). Same child-module shape.
@@ -58,6 +60,7 @@ mod daemon_idle;
 #[path = "daemon_speed.rs"]
 mod daemon_speed;
 pub use daemon_speed::AUTO_SPEED_TARGET_MS;
+pub use daemon_speed::LadderState;
 pub use daemon_speed::auto_speed_step;
 pub(crate) use daemon_speed::window_rate;
 // The per-job rates a queue row divides its own bytes-left by. The api
@@ -139,6 +142,7 @@ mod daemon_indexgate;
 // for good, daemon_shutdown is how the DAEMON stops.
 #[path = "daemon_suspend.rs"]
 mod daemon_suspend;
+pub use daemon_suspend::PauseState;
 
 // How the daemon stops - the graceful wind-down under mode=shutdown and
 // SIGTERM/SIGINT - and the pause timer that stops it temporarily, with
@@ -170,7 +174,8 @@ pub struct LadderPermit(std::sync::Arc<Daemon>);
 impl LadderPermit {
     /// `None` when another ladder already holds it.
     pub fn try_take(d: &std::sync::Arc<Daemon>) -> Option<Self> {
-        d.ladder_busy
+        d.ladder
+            .busy
             .compare_exchange(
                 false,
                 true,
@@ -185,7 +190,8 @@ impl LadderPermit {
 impl Drop for LadderPermit {
     fn drop(&mut self) {
         self.0
-            .ladder_busy
+            .ladder
+            .busy
             .store(false, std::sync::atomic::Ordering::Release);
     }
 }
@@ -369,11 +375,6 @@ pub struct Daemon {
     /// pick so it can be said again. Without the latch every park of a
     /// quiet queue would repeat it.
     pub queue_idle_latch: AtomicBool,
-    /// §129 1b(b): the pause flag's last ANNOUNCED value - the edge
-    /// `queue.paused` / `queue.resumed` ride. EVERY writer of `paused`
-    /// owes `announce_pause`; the rules, and why they are survivable,
-    /// are at that function in daemon_shutdown.rs.
-    pub pause_announced: AtomicBool,
     /// §129 4a: post-processing tickets the lane has taken custody of
     /// and not yet parked (running + waiting). `PostprocLane` owns the
     /// increments; the counter lives HERE because `note_queue_idle` has
@@ -431,11 +432,6 @@ pub struct Daemon {
     /// because the condition it reports is "the queue on disk is stale
     /// RIGHT NOW" and not "a save failed once".
     pub save_failed_at: AtomicU64,
-    /// §129 4a: the lifecycle webhook dispatcher's inbox. None until
-    /// the dispatcher is spawned (boot does it; unit tests that want
-    /// deliveries call `hooks::spawn_dispatcher`). Offers are try-sends:
-    /// the emitter never blocks on delivery.
-    pub hooks_tx: Mutex<Option<std::sync::mpsc::SyncSender<Value>>>,
     /// §129 D5: optional retention, BOTH 0 = unlimited (the shipped
     /// default, by ruling). Count keeps the newest N records; age drops
     /// Completed records that finished more than N seconds ago.
@@ -469,43 +465,8 @@ pub struct Daemon {
     /// Never taken while holding a queue, history or job lock - it sits
     /// ABOVE all three, and `dir_claim` locks every job in both lists.
     pub add_lock: Mutex<()>,
-    /// nzo_ids whose payload is being MOVED on disk right now.
-    ///
-    /// Recategorizing a finished job runs `move_tree` with no locks
-    /// held, deliberately - on a NAS it takes seconds and the queue must
-    /// not stall behind it. But the job it snapshotted stays fully live
-    /// meanwhile: an auto-retry whose cooldown came due pulled the same
-    /// record out of history, reset it to Queued and let the scheduler
-    /// start writers at the old path while the move was emptying it, and
-    /// a history delete removed the record from under the move entirely.
-    /// A job listed here refuses both until the move settles.
-    pub moving: Mutex<std::collections::HashSet<String>>,
-    /// The mover's work queue: finished jobs whose move to the
-    /// completed folder is owed (Job::move_pending). Fed by finalize,
-    /// unlock and the boot rescan; drained by per-TARGET sequential
-    /// lanes (mover.rs) - same destination stays serial, two
-    /// different destinations never queue behind each other.
-    pub mover_q: Mutex<VecDeque<Arc<Mutex<Job>>>>,
-    /// Moves in mover custody: counted up by `mover_enqueue`, down when
-    /// a lane's `mover_process` returns without a requeue. `mover_q`
-    /// and `moving` are BOTH empty while a job is in transit between
-    /// them (the dispatcher's lane-key resolution, a lane's 2 s busy
-    /// requeue sleep); the queue-finished drain check reads this so a
-    /// sleep or shutdown cannot fire inside those windows.
-    pub mover_inflight: std::sync::atomic::AtomicUsize,
-    /// Wakes the mover when `mover_q` gains work.
-    pub mover_wake: tokio::sync::Notify,
-    /// The mover's pacing token bucket - ONE for the whole daemon, so
-    /// concurrent lanes divide one budget instead of each granting
-    /// itself the whole of it. See `mover::mover_pacer`.
-    pub mover_bucket: Mutex<mover::PaceState>,
-    /// How file moves share the machine with downloads ("File moves").
-    /// "yield" (default): pace the copy to the measured headroom and go
-    /// full speed when the queue is idle. "full": never pace. Any
-    /// integer: a fixed cap in MB/s. One setting with three modes on
-    /// purpose - fast networks want "full", shared links want a number,
-    /// everyone else wants downloads to win.
-    pub move_pace: Mutex<String>,
+    /// Completed-job mover queue, pacing, and destination roots.
+    pub mover: crate::mover::MoverState,
     /// §296: publish a job's finished, PAR2-vouched plain files to the
     /// completed folder as they verify, instead of holding every one of
     /// them until the last file of the job does ("Publish files as they
@@ -642,17 +603,6 @@ pub struct Daemon {
     /// queue journal / usage ledger / art cache never move out from under a
     /// running daemon.
     pub out_root: std::sync::RwLock<PathBuf>,
-    /// M33: when set, completed jobs move here after unpack/rename/
-    /// filing - e.g. a NAS share - preserving the category subfolder
-    /// layout. None = leave downloads under out_root. Live setting
-    /// (`move_completed`); for what a failed move leaves behind see
-    /// `relocate_completed`.
-    pub move_completed: std::sync::RwLock<Option<PathBuf>>,
-    /// M33 v2: per-category destination overrides ("tv=/NAS/TV, …").
-    /// An override IS that category's root - the category subfolder is
-    /// not repeated inside it. Overrides apply even when the global
-    /// `move_completed` is unset (only listed categories move then).
-    pub move_completed_cats: std::sync::RwLock<Vec<(String, PathBuf)>>,
     /// TODO 317 (GitHub #67): write the payload STRAIGHT INTO the
     /// category's destination instead of moving it there at completion.
     ///
@@ -693,12 +643,6 @@ pub struct Daemon {
     /// `bind_ip`, which picks the local address OUTGOING NNTP
     /// connections leave from; this one is the dashboard's own listener.
     pub bind: String,
-    /// Per-start secret shared with the desktop wrapper through
-    /// `runtime.json` - see [`write_runtime_file`]. Never logged, never
-    /// sent: it is only ever hashed with a caller-supplied nonce, which is
-    /// what lets a wrapper tell this daemon from anything else holding the
-    /// port before it hands over the API key.
-    pub launcher_token: String,
     /// The launcher owns the port, not the dashboard (see
     /// [`port_locked`]). Set for a container, a compose service and the
     /// Synology package, where the listening port is baked into a
@@ -858,53 +802,16 @@ pub struct Daemon {
     /// commitment; it is reversed by a decision with that data, not by
     /// the commit that made the setting work.
     pub post_health_fail: std::sync::atomic::AtomicBool,
-    /// Update checker: the manifest of a NEWER version once one is seen
-    /// (None = up to date as far as we know), the check on/off toggle,
-    /// and the manifest URL (live settings update_checks/update_url).
-    /// NOTIFY-ONLY: the daemon never downloads or replaces its own
-    /// binary - a newer version just raises the dashboard banner, which
-    /// links to the download page.
-    pub update_manifest: Mutex<Option<Value>>,
-    pub update_checks: std::sync::atomic::AtomicBool,
-    /// Highest `serial` ever seen in a signature-verified manifest; 0 =
-    /// none seen yet. Persisted (settings `update_serial_seen`) so the
-    /// ratchet survives a restart.
-    ///
-    /// ENFORCED: a manifest whose serial is lower than this, or which has
-    /// no usable serial once this is non-zero, is refused outright. It
-    /// shipped read-only from 28 Jul to 2 Sep so the enforcing build would
-    /// not be the first one clients met, and the field evidence that
-    /// bought is in - `serial` present and strictly increasing across all
-    /// 26 published manifests from v1.0.11 to v1.3.1. The rules live on
-    /// `super::update::check_manifest_serial`.
-    ///
-    /// THE RESET IS A LOCAL FILE EDIT, and that is the whole safety
-    /// argument for enforcing at all. This is a one-way ratchet with no
-    /// server-side reset: a release that shipped a wrong serial would wedge
-    /// the update channel on every install that recorded it, and no later
-    /// release could unwedge it. What unwedges it is deleting the
-    /// `update_serial_seen` line from settings.json and restarting, which
-    /// every refusal message spells out with the actual path.
-    ///
-    /// Deliberately NOT a settable setting, for the same reason it is a
-    /// usable escape hatch: the API is reachable over the LAN and, on a
-    /// keyless install, by anyone at all, so a settable reset would hand
-    /// the network the ability to lower this install's rollback floor -
-    /// which is precisely the attack the ratchet exists to stop. Needing a
-    /// shell on the box and a stopped daemon is the point, not friction to
-    /// be smoothed away later.
-    pub update_serial_seen: std::sync::atomic::AtomicU64,
+    /// Update checker state (manifest, checks toggle, anti-rollback serial, URL).
+    pub update: crate::update::UpdateState,
     /// Display preference only (not behaviour): show speeds in bits (Mb/s)
     /// instead of bytes (MB/s). Per-daemon so every dashboard client agrees.
     pub unit_bits: std::sync::atomic::AtomicBool,
-    pub update_url: Mutex<String>,
     /// §5 i18n: daemon-default UI locale ("" = auto/navigator.language).
     /// Injected into the served dashboard/wall HTML so embedded webviews
     /// (which have no saved browser preference) come up in the right
     /// language. Live setting ui_locale; the API itself stays English.
     pub ui_locale: Mutex<String>,
-    /// §141 live setting `cors_origin` - values and why on [`CORS_DEFAULT`].
-    pub cors_origin: Mutex<String>,
     /// Auto-deepen (live setting index_deepen): articles of group
     /// HISTORY each scan pass adds below the low-water mark, so the
     /// index grows backward in the background. 0 = off.
@@ -952,39 +859,8 @@ pub struct Daemon {
     /// head for the mandatory hash gate); the default 120 clears the
     /// census's ~70 sets/day inflow many times over.
     pub index_pesto_budget: AtomicU64,
-    /// §131 workstream D item D3 search-miss logging (live setting
-    /// index_search_log, ON by default): record what this index was
-    /// asked for and how much of it we answered, so the queries we
-    /// answer with nothing can say what to deepen or backfill next.
-    ///
-    /// Purely local behaviour data - see the privacy paragraph on the
-    /// `search_log` table. Switching this off also CLEARS the table:
-    /// a privacy switch that leaves the history behind is not one.
-    pub index_search_log: std::sync::atomic::AtomicBool,
-    /// Searches waiting to be written, merged in memory.
-    ///
-    /// The load-bearing property: every interactive search runs on a
-    /// pooled READ-ONLY index connection (`query_only=ON`), which
-    /// exists precisely so an HTTP worker never queues behind the
-    /// writer. Recording a search therefore may not touch SQLite at
-    /// all on the query path - reaching for the read-write handle
-    /// there is the http_wedge class of bug. [`Daemon::note_search`]
-    /// only takes this mutex; the 60 s flush task does the writing.
-    #[cfg(feature = "indexer")]
-    pub search_log_buf: Mutex<std::collections::HashMap<SearchLogKey, SearchLogPending>>,
-    /// TODO 166: a "forget every recorded search" that could not get the
-    /// write mutex inside `HTTP_INDEX_WAIT`, waiting to be run on the
-    /// writer's own thread by [`Daemon::search_log_tick`]. Only the
-    /// SWITCH latches here - see `clear_search_log_deferred`, which
-    /// carries the argument.
-    #[cfg(feature = "indexer")]
-    pub search_log_clear_pending: std::sync::atomic::AtomicBool,
-    /// Bumped by every clear of the search log, so a flush that drained
-    /// its batch BEFORE a clear and reached the index AFTER it can tell,
-    /// and drops the batch instead of writing the forgotten searches
-    /// back (Gemini 4 sweep 10 Nov 2026, DT-16).
-    #[cfg(feature = "indexer")]
-    pub search_log_clear_gen: AtomicU64,
+    /// §131 D3 search-miss logging state (toggle, buffered misses, clear latch/gen).
+    pub search_log: SearchLogState,
     /// §131 #6 posted-NZB ingestion (live setting index_nzbimport, ON
     /// by default): one-file `*.nzb` posts are fetched, parsed and
     /// joined against the identity substrate by message-id. The kill
@@ -997,22 +873,8 @@ pub struct Daemon {
     /// walk's own ceiling (3 objects a minute) on the census's
     /// mostly-single-article population.
     pub index_nzbimport_budget: AtomicU64,
-    /// Scheduled system benchmark (live setting bench_interval): hours
-    /// between automatic sysbench runs, 0 = off. Results (scheduled AND
-    /// manual) append to .spool/bench_history.json.
-    pub bench_interval: AtomicU64,
-    /// Epoch-seconds of the last benchmark run (either kind).
-    pub bench_last: AtomicU64,
-    /// Single-flight latch for system benchmarks (review sweep 10 Aug
-    /// M14): two tabs, or a manual run racing the schedule, ran the
-    /// 128 MiB compute + 512 MiB disk + provider-traffic workload
-    /// concurrently and distorted each other's numbers. Claim through
-    /// [`Daemon::bench_begin`] only.
-    pub bench_running: std::sync::atomic::AtomicBool,
-    /// Serialises the load-modify-write in [`Daemon::bench_append`]:
-    /// unlocked, two concurrent appends both read the same history and
-    /// one overwrote the other's row.
-    pub bench_history_lock: Mutex<()>,
+    /// Scheduled/manual system benchmark state (interval, last, running latch, history lock).
+    pub bench: BenchState,
     /// Idle-server prefetch on/off (live setting auto_prefetch): servers
     /// the active job can't use (their copies 430'd) download the next
     /// queued job in a restricted secondary pipeline instead of idling.
@@ -1294,14 +1156,8 @@ pub struct Daemon {
     /// reported through unpack_blocked_by). Consumed client-side except
     /// for the "never" completion shape, which finalize applies.
     pub password_prompt: Mutex<String>,
-    /// §73 phase 2: how far the preview-and-verify feature goes.
-    /// "off" (nothing: `/preview/probe` refuses and the panel is gone),
-    /// "metadata-only" (the default - the panel reads the container and
-    /// says what the file is, and hands off to the user's own player),
-    /// or "full" (the panel plus a player in the page for the files this
-    /// browser can open). It gates the endpoint, not just the UI: "off"
-    /// means the daemon stops reading half-downloaded files for anyone.
-    pub preview: Mutex<String>,
+    /// Realtime preview mode ("off" | "metadata-only" | "full") and grab-time probe cache.
+    pub preview: crate::stream::PreviewState,
     /// TODO 101: "off" (the default - volumes are only ever swept AFTER
     /// a successful extraction), "low_disk" (eat them during extraction,
     /// but only on a job whose forecast says it cannot otherwise fit and
@@ -1354,55 +1210,8 @@ pub struct Daemon {
     pub history_rows: AtomicU64,
     /// Colour finished names green and failed ones red in History.
     pub history_color_names: std::sync::atomic::AtomicBool,
-    /// Live state of a connection ladder while it runs, for the
-    /// dashboard to poll. A full run is minutes long now, and the number
-    /// it prints is the sharpest single knob in the product - watching
-    /// it being derived is how a user comes to trust it, or to spot that
-    /// it is measuring a bad evening. `None` between runs.
-    ///
-    /// SINGLE-WRITER, held by [`LadderPermit`]: do not write this without
-    /// holding one. The invariant is structural rather than checked - one
-    /// permit means one ladder means one writer - and a generation stamp
-    /// here would be a second mechanism asserting what the permit already
-    /// guarantees, which is the kind of pair that rots when a third
-    /// writer appears and only one of them gets updated.
-    pub ladder_live: Mutex<Option<LadderLive>>,
-    /// One connection ladder at a time, across BOTH paths.
-    ///
-    /// Two ladders running at once do not merely race to write a knee -
-    /// they invalidate each other's numbers, because each one's sockets
-    /// are the other's contention, and a tuner whose whole job is
-    /// measuring contention cannot be measuring itself. The existing
-    /// post-hoc check ("a manual test landed while this probe ran")
-    /// decides who WINS the write; it does not stop either measurement
-    /// being wrong. They also both publish `ladder_live`, so the panel
-    /// would show one provider's phase against another's rungs.
-    pub ladder_busy: std::sync::atomic::AtomicBool,
-    /// Set by the dashboard's Cancel to stop a ladder in flight.
-    ///
-    /// A full run is minutes long and spends real, billed provider
-    /// traffic, so "I have changed my mind" has to be answerable. Read
-    /// between rungs rather than mid-rung: a rung is 5-10 s, and
-    /// abandoning one halfway would leave a half-measured step that is
-    /// worse than no step. Cleared when a run starts, so a stale cancel
-    /// cannot kill the next one.
-    pub ladder_cancel: std::sync::atomic::AtomicBool,
-    /// §303 grab-time preview: finished verdicts keyed by post identity
-    /// (`spare::post_ids().identity()` - the same "is this the same
-    /// post" question §295 answers, folded to one u64), with the unix
-    /// time each probe ran. This is the preview's WHOLE re-ask budget:
-    /// there is no queue row for `MAX_PROBES` to hang on, so a fresh
-    /// entry answers without a provider round trip, and only an entry
-    /// past `RECHECK_AFTER_SECS` is probed again (a post that was
-    /// mid-propagation has usually landed by then - the prober's own
-    /// recheck reasoning). Bounded; the handler evicts from the front.
-    pub preview_cache: Mutex<Vec<(u64, i64, Value)>>,
-    /// One preview probe at a time, daemon-wide. A probe opens its own
-    /// connection per server, so N dialog files racing would open N
-    /// fleets of them; the loser answers "busy" and the dialog says it
-    /// could not check, which is the degrade-to-unknown contract. Held
-    /// via an RAII guard in `api/queue/preview.rs`, never bare.
-    pub preview_busy: std::sync::atomic::AtomicBool,
+    /// Connection-ladder tuner state (live progress, single-flight busy, cancel).
+    pub ladder: LadderState,
     /// Tint the media chip by video codec, and the archive-shape chip by
     /// what it took to unpack. Two switches rather than one because they
     /// answer different questions - "what is this file" and "what did
@@ -1548,22 +1357,7 @@ pub struct Daemon {
     // `dead_code` cannot judge in any configuration. Step 3 of the
     // crate-split plan met the identical pair on
     // `nzbfast_core::interests::Interest::cats`.
-    pub spot_enabled: std::sync::atomic::AtomicBool,
-    /// Spot groups to scan. free.pt is the one live Spotnet group.
-    pub spot_groups: Mutex<Vec<String>>,
-    /// Articles to walk back on the first pass; later passes resume from
-    /// the stored `spots:<group>` high-water mark.
-    pub spot_backfill: AtomicU64,
-    /// Articles of Spotnet HISTORY to read per pass, below the group's
-    /// low-water mark (0 = off). Without this the catalogue is whatever
-    /// the first backfill reached plus ~190 spots a day; free.pt carries
-    /// 4.43 M articles back to 2011 and, measured at five depths, the
-    /// NZBs behind them are all still fetchable.
-    pub spot_deepen: AtomicU64,
-    /// Spot NZBs the resolver may fetch per pass (0 = off). Each costs
-    /// one HEAD plus a few BODYs, so this is the throttle on the
-    /// expensive half; the cheap half is `spot_deepen` above.
-    pub spot_resolve: AtomicU64,
+    pub spot: crate::groupscan::SpotState,
     /// Bumped every time the database underneath the index is
     /// invalidated - switched off, or wiped. A scan pass owns a
     /// DEDICATED `Index::open` connection and republishes a fresh shared
@@ -1578,61 +1372,8 @@ pub struct Daemon {
     /// terminal park yet. Job N's tail can overlap job N+1's network
     /// phase, so `started_at` cannot represent this lifetime.
     pub index_jobs_active: Arc<AtomicUsize>,
-    /// Size cap for the index database in bytes (0 = unlimited, the
-    /// default). Live setting, SAB-style sizes accepted on input
-    /// ("20G"). Only a cap: nothing is deleted until `index_evict` is
-    /// also on - see that field.
-    pub index_max_bytes: AtomicU64,
-    /// The size cap's master switch, and the ONLY thing that lets the
-    /// daemon delete indexed rows on its own. Default OFF, deliberately:
-    /// a feature that throws data away does not turn itself on, and a
-    /// user who sets a cap out of curiosity must not lose their index to
-    /// it. With this off the cap is inert - `index_stats` still reports
-    /// how big the database has grown, which is most of the value.
-    pub index_evict: std::sync::atomic::AtomicBool,
-    /// Which rows the cap sheds first: "ladder" (the engine's blended
-    /// junk/age/availability order), "oldest", "newest", "largest",
-    /// "smallest". Validated on write, so this always holds one of those.
-    #[cfg(feature = "indexer")]
-    pub index_evict_order: Mutex<String>,
-    /// Restrict eviction to these release kinds ("movie", "tv",
-    /// "software", "other"); empty = every kind is fair game.
-    #[cfg(feature = "indexer")]
-    pub index_evict_kinds: Mutex<Vec<String>>,
-    /// The protective complement: kinds the cap must NEVER evict,
-    /// whatever `index_evict_kinds` says (a kind in both lists is
-    /// kept). Empty = nothing is exempt by kind.
-    #[cfg(feature = "indexer")]
-    pub index_keep_kinds: Mutex<Vec<String>>,
-    /// Which rows are candidates at all: "all", "junk", "incomplete",
-    /// "junk_incomplete" (never delete real complete content).
-    /// Validated on write, so this always holds one of those.
-    #[cfg(feature = "indexer")]
-    pub index_evict_scope: Mutex<String>,
-    /// How far below the cap an eviction empties, percent 0..=50.
-    /// Default 10 - the engine's own hysteresis figure; see the
-    /// headroom note in nzbkit's evict.rs for what 0 costs.
-    #[cfg(feature = "indexer")]
-    pub index_evict_headroom: AtomicU64,
-    /// A prune left free pages behind and the file wants a VACUUM.
-    /// Deliberately NOT acted on where it is set: VACUUM exclusive-locks
-    /// and rewrites the whole database, so it waits for a genuinely idle
-    /// moment (`spawn_index_compact`) rather than stalling a scan pass
-    /// or a download. Survives only in memory - a restart is itself an
-    /// idle moment and the next prune re-raises it.
-    #[cfg(feature = "indexer")]
-    pub compact_pending: std::sync::atomic::AtomicBool,
-    /// Truth-audit I: what the last AUTOMATIC index trim removed, and
-    /// when - (unix seconds, releases removed). The manual button
-    /// narrates its own outcome in full; the hourly pass that does the
-    /// same work silently was the reason a user could watch their index
-    /// shrink with nothing anywhere admitting to it.
-    ///
-    /// In memory only. It describes this daemon's run: a restart has not
-    /// trimmed anything yet, and claiming a trim from a previous process
-    /// would be answering a question about now with a fact about then.
-    #[cfg(feature = "indexer")]
-    pub last_auto_trim: std::sync::Mutex<Option<(i64, u64)>>,
+    /// M34 index size cap, eviction policy, compact latch, and auto-trim state.
+    pub index_evict: IndexEvictState,
     /// The index space ledger - last compaction and evictions to date.
     /// Unlike `last_auto_trim` above this one is PERSISTED (in the
     /// index's own kv, reconciled by the maintenance loop), because it
@@ -1729,24 +1470,8 @@ pub struct Daemon {
     /// entries), because two entries may share one host with different
     /// block sizes and standings are per entry.
     pub block_band: Mutex<std::collections::HashMap<String, u8>>,
-    /// Timed pause ("pause for N minutes"): auto-resume deadline, and
-    /// the ONLY thing that decides whether the timer fires. Every
-    /// pause/resume writer clears or replaces it under this mutex (see
-    /// `set_paused_cancel_timer`), so a cancelled or re-armed timer is
-    /// cancelled or re-armed for the one worker that reads it - there is
-    /// no second copy to go stale.
-    pub pause_until: Mutex<Option<Instant>>,
-    /// Wakes the auto-resume worker when the deadline above is replaced
-    /// or cleared. Paired with `pause_until`'s mutex: every writer of
-    /// that deadline notifies this, so a re-arm reprograms the sleeping
-    /// worker instead of stacking another one behind it.
-    pub pause_wake: std::sync::Condvar,
-    /// Whether an auto-resume worker is running. Read and written ONLY
-    /// under the `pause_until` lock, which is what makes "the worker
-    /// retires" and "an arm reprograms it" mutually exclusive: the
-    /// worker clears this on its way out under the same lock an armer
-    /// sets it under, so exactly one of the two happens.
-    pub pause_timer_live: std::sync::atomic::AtomicBool,
+    /// Queue pause, timed-pause, and hold state.
+    pub pause: PauseState,
     /// Sessions the §77 post-health bursts hold open right now, per
     /// account (`ConnBudget::key`). Every burst reserves its width here
     /// for as long as it runs and `postprobe::probe_width` subtracts what
@@ -1772,23 +1497,6 @@ pub struct Daemon {
     pub verify_lean: std::sync::atomic::AtomicBool,
     /// Pause new jobs below this many free bytes (0 = off).
     pub min_free: AtomicU64,
-    /// Why the scheduler is starting nothing, for the queue payload:
-    /// `("disk", free_gb, floor_gb)` while the min_free guard holds, or
-    /// `("quota", spent_gb, cap_gb)` while the period's quota is spent.
-    /// `None` when downloads can start. Mirrors the worker's own
-    /// guard_reason - without this the dashboard showed "idle" over a
-    /// full queue and the only explanation lived in the daemon log.
-    pub queue_hold: Mutex<Option<(String, f64, f64)>>,
-    /// Who paused the queue, for the header pill: `"user"` (a person at
-    /// the dashboard, a remote app, the API) or `"schedule"` (a schedule
-    /// entry fired). The offline case is derived from
-    /// `paused_by_offline` at render time and needs no slot here.
-    ///
-    /// Display only - nothing schedules on this. A pause the user never
-    /// made read exactly like one they did, so the only way to find out
-    /// that a quiet hour had started was to open Settings and work
-    /// through the schedule by hand.
-    pub pause_source: Mutex<&'static str>,
     /// Who set the speed ceiling now in force: `"user"` (the dashboard
     /// or the config API), `"schedule"`, or `"api"` (a remote app's rate
     /// call). `"auto"` is derived from `auto_speed` at render time.
@@ -1812,22 +1520,8 @@ pub struct Daemon {
     /// Both are now legible: the queue row names the provider and the
     /// duration either way.
     pub server_outage_mins: AtomicU64,
-    /// Byte budget per quota period (0 = off).
-    pub quota: AtomicU64,
-    /// b'd' (daily), b'w' (weekly, Monday) or b'm' (monthly).
-    pub quota_period: std::sync::atomic::AtomicU8,
-    /// Bytes billed to the CURRENT quota period, republished by the
-    /// download runner (which owns the ledger) on every pass.
-    ///
-    /// The ledger itself is a local in that loop, so the SAB facade had
-    /// no way to ask it and derived `left_quota` from the queue hold -
-    /// which only exists once the quota is exhausted. Every client saw
-    /// the full cap remaining right up to the moment it saw zero (L5,
-    /// 10 Aug sweep).
-    pub quota_spent: AtomicU64,
-    /// §129 2g: a scheduled quota_reset fired; the download runner owns
-    /// the ledger and zeroes it on its next pass.
-    pub quota_reset: AtomicBool,
+    /// Download quota budget and spending state.
+    pub quota: QuotaState,
     /// §129 2d: what happens to a duplicate add. "pause" (the default,
     /// M14f: held as an ALTERNATIVE that auto-promotes if the original
     /// fails), "discard" (refused outright - the add errors), or "fail"
@@ -1850,192 +1544,25 @@ pub struct Daemon {
     /// empty script = the global one. Live - read per add and per
     /// job completion.
     pub cat_meta: Mutex<std::collections::HashMap<String, CatMeta>>,
-    /// Watch folder for dropped .nzb files (None = off).
-    pub watch_dir: Mutex<Option<PathBuf>>,
-    /// Keep the picked-up .nzb in the watch folder instead of moving it
-    /// to the Trash (Gary: collectors, and handing the file to someone
-    /// for debugging). Off = today's behaviour, where deletion IS the
-    /// processed-marker; on, the marker is the persisted seen-set the
-    /// watch loop keeps beside the spool (see watch_seen_path), or every
-    /// restart would re-download the whole folder. Live - read per
-    /// pickup, so it needs no boot-apply beyond the saved-settings replay.
-    pub watch_keep_nzb: AtomicBool,
-    /// TODO 280: queue an NZB found in a finished download's own output,
-    /// paused. Off; caps and reasoning in `refeed.rs`. Live.
-    pub refeed_nzb: AtomicBool,
-    /// TODO 314 stage 1: run post-processing, pre-queue and
-    /// queue-finished scripts through the confinement wrapper
-    /// (`crate::sandbox`). ON by default, and what it buys is WRITE
-    /// confinement: a confined script keeps its network and its reads -
-    /// a notifier needs one and a library filer needs the other - but
-    /// may only write under the directories the daemon already knows
-    /// about (the job, the download root, the move-completed
-    /// destinations, the watch folder and the system temp directory).
-    /// That still removes traversal writes and every persistence trick.
-    /// Turn it off for a script that genuinely needs to write somewhere
-    /// else. Live - read per spawn, so a change applies to the next
-    /// script without a restart. No-op where no confinement mechanism
-    /// is available; the settings page's `sandbox` row says which.
-    pub script_confined: AtomicBool,
-    /// Scan subfolders of the watch folder too, with the first
-    /// subfolder's name becoming the job's category (watch/tv/x.nzb
-    /// lands in "tv") - the layout Sonarr-era muscle memory expects.
-    /// A first-level folder named "rejected" is never scanned: it is
-    /// the quarantine below. Live - read per pass.
-    pub watch_recursive: AtomicBool,
-    /// Move a complete-but-unusable .nzb (parse/enqueue rejection) into
-    /// `<watch>`/rejected/ with a .txt beside it saying why. Off, the
-    /// file stays put and only the dashboard strip explains it.
-    /// Truncated files are NEVER moved regardless: a stalled copy can
-    /// resume, and yanking the destination mid-copy is exactly the
-    /// "nzbfast deleted my download" complaint the strip exists to
-    /// prevent. Live - read per rejection.
-    pub watch_move_rejected: AtomicBool,
-    /// Watch-folder files that failed to parse/enqueue, with the
-    /// (mtime, len, error, related nzo_id) they failed at. Skipped on
-    /// later passes until the file changes - with the watch folder
-    /// defaulting to the user's whole Downloads folder, a stray
-    /// unparseable .nzb must not be re-read every 5 s forever. Surfaced
-    /// in queue_json for the UI.
-    ///
-    /// The id is the RECORD this file lost to, empty when there isn't
-    /// one: "already downloaded" is only actionable if the History entry
-    /// standing in the way can be reached, and matching it back up by
-    /// name in the page finds the wrong row for a re-post.
-    pub watch_failed: Mutex<std::collections::HashMap<PathBuf, (u64, u64, String, String)>>,
-    /// Deletes whose RECORD went but whose FILES did not: (job name, the
-    /// path still on disk, why it was refused, unix seconds), newest
-    /// last, capped small. See `Daemon::note_delete_kept`.
-    ///
-    /// Unlike the rings above this one is not a moment that scrolls past.
-    /// The dashboard keeps it on screen until the user dismisses it,
-    /// because the path IS the handle: the history row they would have
-    /// found the download by is exactly what the delete removed.
-    pub delete_kept: Mutex<std::collections::VecDeque<KeptNote>>,
-    /// Releases the user has DELETED lately, newest last - the duplicate
-    /// check reads it and declines to hold a re-add of any of them. See
-    /// `Daemon::note_releases_deleted`.
-    pub deleted_recent: Mutex<std::collections::VecDeque<dupe::DeleteMark>>,
-    /// GH #86: cancelled queue rows still inside their grace window,
-    /// oldest batch first - one entry per delete REQUEST, spent as a
-    /// unit by [`Daemon::take_cancel_undo`].
-    ///
-    /// In memory and never persisted, which is the point rather than an
-    /// omission: a token means nothing to a run that did not mint it,
-    /// and a retained copy that outlived a restart would be the
-    /// cancelled-release-comes-back-at-next-start defect
-    /// `mask_spool_path` exists to prevent. `purge_cancel_undo` empties
-    /// the store's directory at startup for the same reason. See
-    /// `crates/nzbfast-daemon/src/cancelundo.rs`.
-    pub cancel_undo: Mutex<std::collections::VecDeque<cancelundo::UndoBatch>>,
-    /// GH #86: deleted HISTORY rows still inside their grace window,
-    /// oldest batch first - one entry per delete REQUEST, spent as a
-    /// unit by [`Daemon::take_hist_undo`].
-    ///
-    /// Its own store and not a second kind of entry in `cancel_undo`
-    /// above: the two restore by different routes (an `enqueue_as`
-    /// there, a `history_restore` here) and a token must MISS the wrong
-    /// one rather than half-match it. Everything else about it is that
-    /// one's - in memory, never persisted, and purged from the same
-    /// directory at startup. See `crates/nzbfast-daemon/src/histundo.rs`.
-    pub hist_undo: Mutex<std::collections::VecDeque<histundo::HistUndoBatch>>,
-    /// Failed API-key attempts per source address: (count, window start).
-    ///
-    /// The key comparison is constant-time, but nothing recorded a wrong one
-    /// and nothing slowed one down - so an unauthenticated peer on the LAN
-    /// could grind the key at full request rate, leaving no trace anywhere in
-    /// the logs. See `note_auth_failure`.
-    pub auth_fails: Mutex<std::collections::HashMap<std::net::IpAddr, (u32, Instant)>>,
+    /// Watch-folder settings, refeed flag, and rejected-file tracking.
+    pub watch: crate::watchfail::WatchFolderState,
+    /// Recent-deletion notes and cancel/history undo grace-window buffers.
+    pub undo: crate::cancelundo::UndoState,
     /// M30: viewport-priority enrichment - title keys the wall is
     /// showing unenriched RIGHT NOW. The enricher lanes drain these
     /// ahead of the newest-first backlog, so what's on screen gets its
     /// art first. Bounded FIFO (stale entries evict).
     #[cfg(feature = "indexer")]
     pub enrich_hot: Mutex<std::collections::VecDeque<String>>,
-    /// Newsgroup discovery catalogue (mode=groups): the primary server's
-    /// LIST ACTIVE + LIST NEWSGROUPS, cached in groups.tsv next to the
-    /// index db so a restart doesn't refetch ~100k groups. None until the
-    /// cache loads or the first fetch lands.
-    #[cfg(feature = "indexer")]
-    pub group_catalog: Mutex<Option<Arc<crate::groups::Catalog>>>,
-    /// True while a catalogue fetch is in flight (single-flight guard).
-    #[cfg(feature = "indexer")]
-    pub group_fetching: std::sync::atomic::AtomicBool,
-    /// Last catalogue-fetch failure, surfaced in the browser UI.
-    #[cfg(feature = "indexer")]
-    pub group_fetch_err: Mutex<Option<String>>,
-    /// Sampled per-group profiles (size, freshness, rate, content mix)
-    /// from an OVER over each group's newest articles. Separate from the
-    /// catalogue because it is filled in lazily and incrementally: the
-    /// catalogue is one fetch for every group, this is one round trip
-    /// PER group, so it is only ever done for groups someone looked at
-    /// or that the background pass has reached.
-    #[cfg(feature = "indexer")]
-    pub group_stats: Mutex<Arc<crate::groupstats::StatsCache>>,
-    /// Groups with a sample in flight, so two viewers opening the same
-    /// row do not both go to the provider (and so the background pass
-    /// never races an on-demand request).
-    #[cfg(feature = "indexer")]
-    pub group_sampling: Mutex<std::collections::HashSet<String>>,
-    /// Opt-in: also fetch newsgroup descriptions from ISC. Off by
-    /// default because it is the daemon's only outbound request to a host
-    /// that is not the user's news provider.
-    pub group_desc_isc: std::sync::atomic::AtomicBool,
-    /// The post-processing script CHAIN (empty = off). §192: NZBGet
-    /// runs an ordered list, not one script, and the `script` setting
-    /// holds that list comma-separated; this is it, parsed. Order is
-    /// the list's, and a failing link does not stop the ones after it -
-    /// see `Daemon::run_script_chain` for both contracts.
-    pub scripts: Mutex<Vec<PathBuf>>,
-    /// Seconds before a post-processing script is killed. 0 = wait
-    /// forever, which is what a multi-hour transcode wants; the default
-    /// is generous but finite, because a script that hangs otherwise
-    /// holds its blocking thread for the life of the daemon and does so
-    /// again for every job that completes after it.
-    pub script_timeout: AtomicU64,
-    /// §129 4a: the pre-queue hook script (None = off) and its own
-    /// deadline. Its own knob because 3600 is a post-processing budget
-    /// and this one blocks an add: default 30 s, 0 = wait forever.
-    pub pre_queue_script: Mutex<Option<PathBuf>>,
-    pub pre_queue_timeout: AtomicU64,
-    /// Media servers / webhooks told about every finished job. Empty =
-    /// off, which is the default. See [`crate::notify`].
-    pub notify_targets: Mutex<Vec<crate::notify::Target>>,
-    /// §G: how each target's last delivery went, keyed by
-    /// [`crate::notify::target_key`]. A failed notification was log-only,
-    /// so a webhook with a revoked token stopped working and the only
-    /// place that said so was a log line nobody reads. The key embeds the
-    /// target url, which is itself a bearer credential for Discord/ntfy:
-    /// it is a map key and NOTHING else - never logged, never shipped.
-    pub notify_health: Mutex<std::collections::HashMap<String, crate::notify::Outcome>>,
-    /// What to do with an indexer's `X-DNZB-Failure` link when a job
-    /// fails: "off" (default), "report", or "regrab". See
-    /// `Daemon::report_failure`.
-    pub failure_link: Mutex<String>,
+    /// Newsgroup discovery catalogue and per-group sampling state.
+    pub group_cat: crate::groupscan::GroupCatalogState,
+    /// Post-processing scripts, pre-queue hook, notification targets, failure link, and webhooks.
+    pub automation: crate::script::AutomationState,
     /// Which encode the user would rather have when a title has several.
     /// Biases the order releases are listed in; never hides any of them.
     pub quality_prefs: Mutex<nzbfast_meta::watchlist::QualityPrefs>,
-    /// API keys, rotatable live. None = open (no auth).
-    pub apikey: Mutex<Option<String>>,
-    pub nzbkey: Mutex<Option<String>>,
-    /// TODO 19 (public request #4): the OPTIONAL dashboard login name.
-    /// `None` (and an empty string, which the setter normalises to
-    /// `None`) means no login form exists and the browser authenticates
-    /// with the API key exactly as it always has. Never a credential on
-    /// its own - it is echoed back by `get_config` like any other
-    /// non-secret setting.
-    pub web_username: Mutex<Option<String>>,
-    /// The Argon2id PHC string for [`Self::web_username`]'s password.
-    /// The plaintext is hashed at the setter and is never stored, never
-    /// logged and never echoed; `has_web_password` is all the UI learns.
-    /// A login form exists only when BOTH this and the username are set.
-    pub web_password: Mutex<Option<String>>,
-    /// Signed-in browsers. Empty unless a login form is configured.
-    pub sessions: crate::websession::Sessions,
-    /// Per-install secret behind stream_token(). Generated once, persisted
-    /// in settings.json - deliberately NOT the apikey, so rotating the key
-    /// doesn't orphan every .strm pointer in a Jellyfin/Emby library.
-    pub stream_secret: String,
+    /// HTTP/API credentials, dashboard sessions, stream secret, and CORS policy.
+    pub auth: crate::websession::AuthState,
     /// Optional OMDb key (free tier, email-only signup) - richer movie
     /// metadata in the enricher + fix-match search. Live setting.
     pub omdb_key: Mutex<Option<String>>,
@@ -2107,10 +1634,8 @@ pub struct Daemon {
     /// M29 availability oracle: idle STAT sampling budget in
     /// STATs/hour/server (live setting; 0 disables the sampler).
     pub oracle_sample: AtomicU64,
-    /// Time-of-week scheduler entries + their JSON source text (the text
-    /// is what get_config echoes back for the UI editor).
-    pub schedule: Mutex<Vec<SchedEntry>>,
-    pub schedule_text: Mutex<String>,
+    /// Time-of-week scheduler entries and raw JSON source text.
+    pub sched: crate::sched::ScheduleState,
     /// M23 watchlist - a live setting (key "watchlist"): the watcher
     /// re-reads this each pass, so dashboard edits apply immediately.
     pub watchlist: Mutex<Vec<nzbfast_meta::watchlist::WatchItem>>,
@@ -2305,6 +1830,7 @@ mod daemon_evict;
 pub use daemon_evict::EVICT_MAX_PASSES;
 #[cfg(feature = "indexer")]
 pub(crate) use daemon_evict::EVICT_PREVIEW_MAX_EXAMINE;
+pub use daemon_evict::IndexEvictState;
 #[cfg(feature = "indexer")]
 pub use daemon_evict::{
     EVICT_ORDERS, EVICT_SCOPES, OPENED_PROTECT_DAYS, OpenedLog, parse_evict_kinds,
@@ -2392,6 +1918,7 @@ pub fn wall_tip_body(tip: Option<nzbkit::index::TipInfo>, initialized: bool) -> 
 // existing `daemon::` / `super::` path still resolves here.
 #[path = "daemon_maint.rs"]
 mod daemon_maint;
+pub use daemon_maint::BenchState;
 #[cfg(feature = "indexer")]
 pub use daemon_maint::{COMPACT_CHUNK_PAGES, MaintenanceArm, abort_compact_when_job_starts};
 #[cfg(feature = "indexer")]
@@ -2488,7 +2015,7 @@ impl Daemon {
         v: (u64, u64, String, String),
     ) -> bool {
         let changed = {
-            let mut wf = self.watch_failed.lock_ok();
+            let mut wf = self.watch.failed.lock_ok();
             match wf.get(&p) {
                 Some(old) if *old == v => false,
                 _ => {
@@ -2504,7 +2031,7 @@ impl Daemon {
     }
 
     pub fn watch_failed_remove(&self, p: &std::path::Path) {
-        if self.watch_failed.lock_ok().remove(p).is_some() {
+        if self.watch.failed.lock_ok().remove(p).is_some() {
             self.queue_rev.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -2513,7 +2040,7 @@ impl Daemon {
     /// or moved it themselves).
     pub fn watch_failed_prune_missing(&self) {
         let changed = {
-            let mut wf = self.watch_failed.lock_ok();
+            let mut wf = self.watch.failed.lock_ok();
             let before = wf.len();
             wf.retain(|p, _| p.exists());
             wf.len() != before
@@ -2558,7 +2085,7 @@ impl Daemon {
     /// a .strm months after it was written).
     pub fn stream_token(&self, nzo_id: &str) -> String {
         use sha2::Digest as _;
-        let d = sha2::Sha256::digest(format!("{}:{nzo_id}", self.stream_secret).as_bytes());
+        let d = sha2::Sha256::digest(format!("{}:{nzo_id}", self.auth.stream_secret).as_bytes());
         hex::encode(d)[..32].to_string()
     }
 }
@@ -2838,7 +2365,7 @@ impl Daemon {
         // Load-modify-write under the lock: two unlocked appends both
         // read the same history and one silently overwrote the other's
         // row (review sweep 10 Aug M14).
-        let _serialised = self.bench_history_lock.lock_ok();
+        let _serialised = self.bench.history_lock.lock_ok();
         let p = self.bench_history_path();
         let mut list = self.bench_history();
         list.push(entry);
@@ -2856,7 +2383,8 @@ impl Daemon {
     /// The latch releases when the returned guard drops, panics
     /// included.
     pub fn bench_begin(&self) -> Option<BenchRun<'_>> {
-        self.bench_running
+        self.bench
+            .running
             .compare_exchange(
                 false,
                 true,
@@ -2864,7 +2392,7 @@ impl Daemon {
                 std::sync::atomic::Ordering::SeqCst,
             )
             .ok()
-            .map(|_| BenchRun(&self.bench_running))
+            .map(|_| BenchRun(&self.bench.running))
     }
 
     /// The queued job with this id, cloned out so the caller works

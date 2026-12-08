@@ -370,7 +370,7 @@ pub(super) fn m_spot_search(
         match d.index_read_checked(|ix| ix.spot_browse(&q).ok()) {
             Err(why) => why.refusal(),
             Ok(None) => json!({"status": true, "results": [], "total": 0,
-                            "on": d.spot_enabled.load(Ordering::Relaxed)}),
+                            "on": d.spot.enabled.load(Ordering::Relaxed)}),
             Ok(Some((hits, total))) => {
                 let rows: Vec<Value> = hits
                     .iter()
@@ -401,7 +401,7 @@ pub(super) fn m_spot_search(
                     })
                     .collect();
                 json!({"status": true, "results": rows, "total": total,
-                                "on": d.spot_enabled.load(Ordering::Relaxed)})
+                                "on": d.spot.enabled.load(Ordering::Relaxed)})
             }
         }
     })

@@ -62,7 +62,7 @@ fn two_overlapping_retries_of_one_notice_add_the_release_once() {
         "one press on the notice, one download"
     );
     assert!(
-        d.delete_kept.lock_ok().is_empty(),
+        d.undo.delete_kept.lock_ok().is_empty(),
         "the spent notice must not come back"
     );
 
@@ -92,7 +92,7 @@ fn a_failed_retry_leaves_the_notice_where_it_was() {
         serde_json::Value::Bool(false),
         "a spool copy that does not parse cannot be admitted"
     );
-    let ring = d.delete_kept.lock_ok().clone();
+    let ring = d.undo.delete_kept.lock_ok().clone();
     assert_eq!(ring.len(), 2, "the unspent notice was dropped");
     assert_eq!(
         ring[1].path,
@@ -503,7 +503,7 @@ fn a_recategorize_places_the_job_where_a_fresh_add_would() {
     let root = crate::naming::out_dir(&d);
     let nas = dir.join("nas");
     std::fs::create_dir_all(&nas).expect("destination");
-    *d.move_completed_cats.write_ok() = vec![("movies".to_string(), nas.clone())];
+    *d.mover.completed_cats.write_ok() = vec![("movies".to_string(), nas.clone())];
     *d.write_through_cats.lock_ok() = vec!["movies".to_string()];
     d.cat_meta.lock_ok().insert(
         "tv".into(),

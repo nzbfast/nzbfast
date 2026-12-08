@@ -174,7 +174,7 @@ impl ShellKey {
             page,
             locale: d.ui_locale.lock_ok().clone(),
             index_on: !d.indexer_off(),
-            spots: d.spot_enabled.load(Ordering::Relaxed),
+            spots: d.spot.enabled.load(Ordering::Relaxed),
             indexers: d.enabled_indexers(),
             web_login: nzbfast_daemon::websession::login_on(d),
             csrf_cookie: nzbfast_daemon::websession::csrf_cookie(d.port),

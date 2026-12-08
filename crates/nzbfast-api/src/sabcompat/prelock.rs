@@ -121,7 +121,7 @@ pub(super) fn prelock_reads(d: &Daemon) -> PreLock {
     // already spent, which is the only live view this payload has of
     // SAB's `left_quota`.
     let (hold, hold_quota_spent) = {
-        let h = d.queue_hold.lock_ok();
+        let h = d.pause.queue_hold.lock_ok();
         (
             h.as_ref().map(|(k, a, b)| hold_json(k, *a, *b)),
             h.as_ref()

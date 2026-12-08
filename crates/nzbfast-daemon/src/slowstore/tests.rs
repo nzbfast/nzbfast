@@ -452,7 +452,7 @@ fn evidence_pauses_the_queue_and_a_healed_volume_resumes_it() {
     // Confirmed slow: pause.
     assert!(engage(&d, &ev, &out, &Probe::Slow(4_200)));
     assert!(d.paused.load(Ordering::Relaxed));
-    assert_eq!(*d.pause_source.lock_ok(), "storage");
+    assert_eq!(*d.pause.source.lock_ok(), "storage");
     assert!(
         job.lock_ok().suspended,
         "the running job must be wound down, not left transferring"
@@ -513,7 +513,7 @@ fn a_user_pause_takes_ownership_and_the_probe_stands_down() {
     assert!(still_ours(&d));
     // The user pauses: `pause_source` moves, and the watcher's next tick
     // sees the pause is no longer its own.
-    *d.pause_source.lock_ok() = "user";
+    *d.pause.source.lock_ok() = "user";
     assert!(!still_ours(&d));
     release(&d, "handed over");
     assert!(
@@ -543,25 +543,25 @@ fn a_pause_already_in_force_is_never_taken_over() {
         norm_bps: 100e6,
     };
     // A timed user pause: paused, sourced "user", deadline armed.
-    *d.pause_source.lock_ok() = "user";
+    *d.pause.source.lock_ok() = "user";
     d.paused.store(true, Ordering::Relaxed);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3_600);
-    *d.pause_until.lock_ok() = Some(deadline);
+    *d.pause.until.lock_ok() = Some(deadline);
 
     assert!(
         !engage(&d, &ev, &out, &Probe::Slow(3_000)),
         "a pause somebody else owns must not be engaged over"
     );
     assert!(!d.slow_storage.paused(), "no storage state is claimed");
-    assert_eq!(*d.pause_source.lock_ok(), "user");
-    assert_eq!(*d.pause_until.lock_ok(), Some(deadline), "deadline kept");
+    assert_eq!(*d.pause.source.lock_ok(), "user");
+    assert_eq!(*d.pause.until.lock_ok(), Some(deadline), "deadline kept");
 
     // And so no healed probe can lift it.
     for _ in 0..5 {
         assert!(!heal(&d, &Probe::Fast(3)));
     }
     assert!(d.paused.load(Ordering::Relaxed), "the user's pause stands");
-    assert_eq!(*d.pause_source.lock_ok(), "user");
+    assert_eq!(*d.pause.source.lock_ok(), "user");
 }
 
 /// Every tick's gating, including the one that matters most: OFFLINE.
@@ -599,9 +599,9 @@ fn offline_stands_the_whole_feature_down() {
     assert_eq!(step(&d), Step::Probe);
 
     // A user pause on top hands ownership over.
-    *d.pause_source.lock_ok() = "user";
+    *d.pause.source.lock_ok() = "user";
     assert!(matches!(step(&d), Step::Release(_)));
-    *d.pause_source.lock_ok() = "storage";
+    *d.pause.source.lock_ok() = "storage";
 
     // Switching the feature off must RELEASE, not strand.
     d.slow_storage.set_enabled(false);
@@ -799,7 +799,7 @@ fn the_diagnostic_never_pauses_anything() {
     assert!(!d.paused.load(Ordering::Relaxed), "no pause");
     assert!(!d.slow_storage.paused(), "no held state");
     assert_eq!(payload(&d), Value::Null, "nothing on the queue payload");
-    assert_eq!(*d.pause_source.lock_ok(), "user", "source untouched");
+    assert_eq!(*d.pause.source.lock_ok(), "user", "source untouched");
 }
 
 /// `diag_secs` is the lighter of the two cadences by construction: the

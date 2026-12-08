@@ -7,6 +7,37 @@
 
 use super::*;
 
+/// Post-processing scripts, pre-queue hook, notification targets, failure
+/// reporting, and lifecycle webhook channel, lifted out of [`Daemon`] behind
+/// `Daemon::automation`.
+pub struct AutomationState {
+    pub scripts: Mutex<Vec<PathBuf>>,
+    pub script_timeout: AtomicU64,
+    pub script_confined: AtomicBool,
+    pub pre_queue_script: Mutex<Option<PathBuf>>,
+    pub pre_queue_timeout: AtomicU64,
+    pub notify_targets: Mutex<Vec<crate::notify::Target>>,
+    pub notify_health: Mutex<std::collections::HashMap<String, crate::notify::Outcome>>,
+    pub failure_link: Mutex<String>,
+    pub hooks_tx: Mutex<Option<std::sync::mpsc::SyncSender<Value>>>,
+}
+
+impl AutomationState {
+    pub fn new(scripts: Vec<PathBuf>) -> Self {
+        Self {
+            scripts: Mutex::new(scripts),
+            script_timeout: AtomicU64::new(3600),
+            script_confined: AtomicBool::new(true),
+            pre_queue_script: Mutex::new(None),
+            pre_queue_timeout: AtomicU64::new(30),
+            notify_targets: Mutex::new(Vec::new()),
+            notify_health: Mutex::new(Default::default()),
+            failure_link: Mutex::new("off".to_string()),
+            hooks_tx: Mutex::new(None),
+        }
+    }
+}
+
 /// What [`run_capped_inner`] does with the child's stdout. Three modes
 /// because three callers want three different SLICES of it, and none of
 /// them wants all of it: a script that prints for a living must not be
@@ -38,7 +69,7 @@ pub(super) fn confined_command(
     script: &std::path::Path,
     extra: &[&std::path::Path],
 ) -> std::process::Command {
-    if !d.script_confined.load(Ordering::Relaxed) {
+    if !d.automation.script_confined.load(Ordering::Relaxed) {
         // sandbox-seam-gate: THE escape hatch, and the one place the seam's
         // rule is deliberately not applied. `script_confined` off is a setting
         // the user turned off on purpose, for a script that genuinely needs
@@ -64,16 +95,17 @@ pub(super) fn confined_command(
 fn script_writable(d: &Daemon, extra: &[&std::path::Path]) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = vec![crate::naming::out_dir(d), std::env::temp_dir()];
     out.extend(extra.iter().map(|p| p.to_path_buf()));
-    if let Some(dest) = d.move_completed.read_ok().clone() {
+    if let Some(dest) = d.mover.completed.read_ok().clone() {
         out.push(dest);
     }
     out.extend(
-        d.move_completed_cats
+        d.mover
+            .completed_cats
             .read_ok()
             .iter()
             .map(|(_, p)| p.clone()),
     );
-    if let Some(w) = d.watch_dir.lock_ok().clone() {
+    if let Some(w) = d.watch.dir.lock_ok().clone() {
         out.push(w);
     }
     out.retain(|p| !p.as_os_str().is_empty());
@@ -655,7 +687,7 @@ impl Daemon {
             return;
         };
         let opts = self.nzbop_options();
-        let secs = self.script_timeout.load(Ordering::Relaxed);
+        let secs = self.automation.script_timeout.load(Ordering::Relaxed);
         // The chain's state, carried link to link. `final_dir` starts
         // empty because nothing has moved anything yet - NZBGet reports
         // NZBPP_FINALDIR empty until a script sets one, and a script

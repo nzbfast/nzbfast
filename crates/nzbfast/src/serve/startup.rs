@@ -662,7 +662,7 @@ pub(super) fn announce_ready(
     // then silently degraded to the no-token path, which is exactly the
     // permissive arm. The listener is already bound here, so nothing
     // about the file's meaning changes.
-    write_runtime_file(settings_path, port, tls, &daemon.launcher_token);
+    write_runtime_file(settings_path, port, tls, &daemon.auth.launcher_token);
     // The scheme in the banner is load-bearing: harnesses and launchers
     // treat the exact line as the readiness signal, and a user pasting
     // the URL must get the one this listener actually answers.
@@ -705,7 +705,7 @@ pub(super) fn announce_ready(
         // be noise.
         mint_disclosure.disarm();
     }
-    if daemon.apikey.lock_ok().is_none() {
+    if daemon.auth.apikey.lock_ok().is_none() {
         // No API key → every request is treated as fully authorized (bug
         // sweep). Make the exposure impossible to miss; logtee mirrors
         // this into the dashboard log as well.
@@ -1059,7 +1059,6 @@ fn build_daemon(
         life_seq: AtomicU64::new(0),
         life_events: Mutex::new(VecDeque::new()),
         queue_idle_latch: AtomicBool::new(true),
-        pause_announced: AtomicBool::new(false),
         postproc_backlog: Arc::new(AtomicUsize::new(0)),
         finish: Default::default(),
         save_soon: AtomicBool::new(false),
@@ -1068,16 +1067,10 @@ fn build_daemon(
         seed_harvest_wake: tokio::sync::Notify::new(),
         saver_armed: AtomicBool::new(false),
         save_failed_at: AtomicU64::new(0),
-        hooks_tx: Mutex::new(None),
         history_keep_count: AtomicU64::new(0),
         history_keep_secs: AtomicU64::new(0),
         add_lock: Mutex::new(()),
-        moving: Mutex::new(std::collections::HashSet::new()),
-        mover_q: Mutex::new(VecDeque::new()),
-        mover_inflight: std::sync::atomic::AtomicUsize::new(0),
-        mover_wake: tokio::sync::Notify::new(),
-        mover_bucket: Mutex::new(mover::PaceState::default()),
-        move_pace: Mutex::new("yield".to_string()),
+        mover: Default::default(),
         // §296. OFF by default - see the field docs for why the answer
         // is not "it is safe, so turn it on": it engages only for a job
         // whose tail renames and sweeps nothing, so for everyone else it
@@ -1101,8 +1094,6 @@ fn build_daemon(
         playback_disk: Mutex::new(std::collections::HashMap::new()),
         next_id: AtomicU64::new(1),
         out_root: std::sync::RwLock::new(out_root.clone()),
-        move_completed: std::sync::RwLock::new(None),
-        move_completed_cats: std::sync::RwLock::new(Vec::new()),
         // TODO 317: opt-in and OFF by default. See `Daemon::write_through`.
         write_through: AtomicBool::new(false),
         write_through_cats: Mutex::new(Vec::new()),
@@ -1114,12 +1105,6 @@ fn build_daemon(
         // string (Booted returns it for the readiness banner), so this
         // is a clone rather than a move.
         bind,
-        // A failed mint leaves an EMPTY token, and `launcher_proof` then
-        // answers a challenge with sha256(":nonce") - a value any process
-        // could compute. Refuse to answer at all instead: the wrappers
-        // treat "no proof" as "an older daemon" and fall back, which is
-        // strictly better than a proof anyone can forge.
-        launcher_token: random_apikey().unwrap_or_default(),
         port_locked: port_locked(),
         // What THIS run bound with (both present and valid, or the run
         // would not exist) - the settings card reads these back, and
@@ -1166,33 +1151,13 @@ fn build_daemon(
         index_probe7z_budget: AtomicU64::new(150),
         index_pesto: std::sync::atomic::AtomicBool::new(true),
         index_pesto_budget: AtomicU64::new(120),
-        index_search_log: std::sync::atomic::AtomicBool::new(true),
-        #[cfg(feature = "indexer")]
-        search_log_buf: Mutex::new(std::collections::HashMap::new()),
-        #[cfg(feature = "indexer")]
-        search_log_clear_pending: std::sync::atomic::AtomicBool::new(false),
-        #[cfg(feature = "indexer")]
-        search_log_clear_gen: AtomicU64::new(0),
+        search_log: SearchLogState::default(),
         index_nzbimport: std::sync::atomic::AtomicBool::new(true),
         index_nzbimport_budget: AtomicU64::new(300),
-        bench_interval: AtomicU64::new(0),
-        bench_last: AtomicU64::new(0),
-        bench_running: std::sync::atomic::AtomicBool::new(false),
-        bench_history_lock: Mutex::new(()),
-        update_manifest: Mutex::new(None),
-        update_serial_seen: std::sync::atomic::AtomicU64::new(0),
-        // Notify-only: finding a newer version raises the dashboard
-        // banner and nothing else - the daemon never replaces its own
-        // binary (the self-update code was removed in 1.0.5; the
-        // manifest itself is still ed25519-verified before the banner
-        // trusts it). ON by default so users hear about releases; turn
-        // it off here (or empty update_url) and the daemon never
-        // phones the manifest at all.
-        update_checks: std::sync::atomic::AtomicBool::new(true),
+        bench: BenchState::default(),
+        update: Default::default(),
         unit_bits: std::sync::atomic::AtomicBool::new(false),
-        update_url: Mutex::new(DEFAULT_UPDATE_URL.to_string()),
         ui_locale: Mutex::new(String::new()),
-        cors_origin: Mutex::new(CORS_DEFAULT.to_string()),
         sidecar: Mutex::new(None),
         sidecar_tails: Mutex::new(Vec::new()),
         media_final_owed: Mutex::new(Vec::new()),
@@ -1238,7 +1203,7 @@ fn build_daemon(
         refuse_exts: Mutex::new(nzbfast_daemon::exerefuse::refuse_exts_default()),
         password_file: Mutex::new(config.with_file_name("passwords.txt")),
         password_prompt: Mutex::new("done".to_string()),
-        preview: Mutex::new(PREVIEW_DEFAULT.to_string()),
+        preview: Default::default(),
         unpack_eat_volumes: Mutex::new("off".to_string()),
         // Loaded from settings.json below (next to smart_folders); the
         // reclassify flag starts set so startup reconciles the stored
@@ -1258,11 +1223,7 @@ fn build_daemon(
         rename: crate::serve::daemon::RenameSettings::new(legacy_rename_punctuation),
         history_rows: AtomicU64::new(10),
         history_color_names: std::sync::atomic::AtomicBool::new(true),
-        ladder_live: Mutex::new(None),
-        ladder_busy: std::sync::atomic::AtomicBool::new(false),
-        ladder_cancel: std::sync::atomic::AtomicBool::new(false),
-        preview_cache: Mutex::new(Vec::new()),
-        preview_busy: std::sync::atomic::AtomicBool::new(false),
+        ladder: LadderState::default(),
         media_chip_color: std::sync::atomic::AtomicBool::new(true),
         shape_chip_color: std::sync::atomic::AtomicBool::new(true),
         // Default OFF, where SABnzbd's equivalent is on. Skipping is
@@ -1304,35 +1265,13 @@ fn build_daemon(
         corr_confirm_source: seed_corr_confirm_source(&settings_path),
         // Follows the resolved index switch unless spots were saved
         // on or off by hand: a fresh install scans nothing (GitHub #100).
-        spot_enabled: seed_spot_enabled(&settings_path, index_enabled),
-        spot_groups: seed_spot_groups(&settings_path),
-        spot_backfill: seed_spot_backfill(&settings_path),
-        spot_deepen: seed_spot_deepen(&settings_path),
-        spot_resolve: seed_spot_resolve(&settings_path),
+        spot: nzbfast_daemon::groupscan::SpotState::seed(&settings_path, index_enabled),
         #[cfg(feature = "indexer")]
         index_generation: AtomicU64::new(0),
         index_jobs_active: Arc::new(AtomicUsize::new(0)),
         // M34 size cap. UI-only settings (no CLI flags), read straight
         // off settings.json like index_retention above.
-        index_max_bytes: seed_index_max_bytes(&settings_path),
-        // OFF unless the user has explicitly saved it on. A missing key,
-        // a null, or a non-bool all land here - there is no path that
-        // turns deletion on by accident.
-        index_evict: seed_index_evict(&settings_path),
-        #[cfg(feature = "indexer")]
-        index_evict_order: seed_index_evict_order(&settings_path),
-        #[cfg(feature = "indexer")]
-        index_evict_kinds: seed_index_evict_kinds(&settings_path),
-        #[cfg(feature = "indexer")]
-        index_keep_kinds: seed_index_keep_kinds(&settings_path),
-        #[cfg(feature = "indexer")]
-        index_evict_scope: seed_index_evict_scope(&settings_path),
-        #[cfg(feature = "indexer")]
-        index_evict_headroom: seed_index_evict_headroom(&settings_path),
-        #[cfg(feature = "indexer")]
-        compact_pending: std::sync::atomic::AtomicBool::new(false),
-        #[cfg(feature = "indexer")]
-        last_auto_trim: std::sync::Mutex::new(None),
+        index_evict: IndexEvictState::seed(&settings_path),
         #[cfg(feature = "indexer")]
         index_ledger: std::sync::Mutex::new(Default::default()),
         #[cfg(feature = "indexer")]
@@ -1360,9 +1299,7 @@ fn build_daemon(
         provquality: provquality::ProvQuality::load(spool.join("provquality.json")),
         run_usage_flushed: Mutex::new(Default::default()),
         block_band: Mutex::new(Default::default()),
-        pause_until: Mutex::new(None),
-        pause_wake: std::sync::Condvar::new(),
-        pause_timer_live: std::sync::atomic::AtomicBool::new(false),
+        pause: PauseState::default(),
         probe_sessions: Mutex::new(Default::default()),
         connections: std::sync::atomic::AtomicUsize::new(connections.max(1)),
         window: std::sync::atomic::AtomicUsize::new(window.max(1)),
@@ -1370,69 +1307,39 @@ fn build_daemon(
         fast_verify: std::sync::atomic::AtomicBool::new(fast_verify),
         verify_lean: std::sync::atomic::AtomicBool::new(verify_lean),
         min_free: AtomicU64::new(min_free.unwrap_or(MIN_FREE_DEFAULT)),
-        queue_hold: std::sync::Mutex::new(None),
-        pause_source: std::sync::Mutex::new("user"),
         limit_source: std::sync::Mutex::new("user"),
         auto_retry_secs: seed_auto_retry_secs(&settings_path, auto_retry_mins),
         server_outage_mins: seed_server_outage_mins(&settings_path),
-        quota: AtomicU64::new(quota.unwrap_or(0)),
-        quota_spent: AtomicU64::new(0),
-        quota_reset: AtomicBool::new(false),
+        quota: QuotaState::new(
+            quota.unwrap_or(0),
+            match quota_period {
+                'm' => b'm',
+                'w' => b'w',
+                _ => b'd',
+            },
+        ),
         dupe_action: Mutex::new("pause".to_string()),
         dupe_scope: Mutex::new("smart".to_string()),
         cat_meta: Mutex::new(std::collections::HashMap::new()),
-        quota_period: std::sync::atomic::AtomicU8::new(match quota_period {
-            'm' => b'm',
-            'w' => b'w',
-            _ => b'd',
-        }),
-        watch_dir: Mutex::new(watch),
-        watch_keep_nzb: AtomicBool::new(false),
-        refeed_nzb: AtomicBool::new(false),
-        script_confined: AtomicBool::new(true),
-        watch_recursive: AtomicBool::new(false),
-        watch_move_rejected: AtomicBool::new(false),
-        watch_failed: Mutex::new(std::collections::HashMap::new()),
-        delete_kept: Mutex::new(std::collections::VecDeque::new()),
-        deleted_recent: Mutex::new(std::collections::VecDeque::new()),
-        cancel_undo: Mutex::new(std::collections::VecDeque::new()),
-        hist_undo: Mutex::new(std::collections::VecDeque::new()),
-        auth_fails: Mutex::new(std::collections::HashMap::new()),
+        watch: nzbfast_daemon::watchfail::WatchFolderState::new(watch),
+        undo: Default::default(),
         #[cfg(feature = "indexer")]
         enrich_hot: Mutex::new(std::collections::VecDeque::new()),
-        #[cfg(feature = "indexer")]
-        group_catalog: Mutex::new(None),
-        #[cfg(feature = "indexer")]
-        group_fetching: std::sync::atomic::AtomicBool::new(false),
-        #[cfg(feature = "indexer")]
-        group_fetch_err: Mutex::new(None),
-        #[cfg(feature = "indexer")]
-        group_stats: Mutex::new(Arc::new(crate::groupstats::StatsCache::default())),
-        #[cfg(feature = "indexer")]
-        group_sampling: Mutex::new(std::collections::HashSet::new()),
-        group_desc_isc: std::sync::atomic::AtomicBool::new(group_desc_isc),
+        group_cat: nzbfast_daemon::groupscan::GroupCatalogState::new(group_desc_isc),
         // The CLI/settings value is the raw chain text (§192); the
         // daemon holds it parsed.
-        scripts: Mutex::new(nzbget_script::script_chain(
+        automation: nzbfast_daemon::script::AutomationState::new(nzbget_script::script_chain(
             &script
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default(),
         )),
-        script_timeout: AtomicU64::new(3600),
-        pre_queue_script: Mutex::new(None),
-        pre_queue_timeout: AtomicU64::new(30),
-        notify_targets: Mutex::new(Vec::new()),
-        notify_health: Mutex::new(Default::default()),
-        failure_link: Mutex::new("off".to_string()),
         quality_prefs: seed_quality_prefs(&settings_path),
-        apikey: Mutex::new(apikey),
-        nzbkey: Mutex::new(nzbkey),
-        // TODO 19: seeded from settings.json by `apply_saved_settings`,
-        // like every other restored credential - never from a flag.
-        web_username: Mutex::new(None),
-        web_password: Mutex::new(None),
-        sessions: Default::default(),
-        stream_secret: seed_stream_secret(&settings_path),
+        auth: nzbfast_daemon::websession::AuthState::new(
+            apikey,
+            nzbkey,
+            random_apikey().unwrap_or_default(),
+            seed_stream_secret(&settings_path),
+        ),
         omdb_key: seed_omdb_key(&settings_path),
         tmdb_key: seed_tmdb_key(&settings_path, &config),
         library_recheck_secs: AtomicU64::new(library_recheck_secs.max(1)),
@@ -1463,8 +1370,7 @@ fn build_daemon(
         watch_interval_secs: AtomicU64::new(5),
         watch_scan_now: tokio::sync::Notify::new(),
         oracle_sample: AtomicU64::new(300),
-        schedule: Mutex::new(Vec::new()),
-        schedule_text: Mutex::new(String::new()),
+        sched: Default::default(),
         watchlist: seed_watchlist(&settings_path),
         watch_state: seed_watch_state(&spool),
         watch_now: tokio::sync::Notify::new(),

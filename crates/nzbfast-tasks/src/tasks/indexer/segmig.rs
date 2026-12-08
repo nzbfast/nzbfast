@@ -220,7 +220,10 @@ pub(crate) async fn segments_rebuild_pass(daemon2: &Arc<Daemon>) {
                 // 8 MB chunks, so the reclaim is abortable and every
                 // chunk it does run is already committed and
                 // truncated.
-                daemon2.compact_pending.store(true, Ordering::Relaxed);
+                daemon2
+                    .index_evict
+                    .compact_pending
+                    .store(true, Ordering::Relaxed);
             }
             if rows > 0 || finished {
                 info!(
@@ -278,7 +281,7 @@ mod tests {
             "fixture is already rebuilt - the passes below would be no-ops"
         );
         assert!(
-            !d.compact_pending.load(Ordering::Relaxed),
+            !d.index_evict.compact_pending.load(Ordering::Relaxed),
             "fixture starts with the flag already raised"
         );
 
@@ -297,7 +300,7 @@ mod tests {
             "the rebuild did not finish"
         );
         assert!(
-            d.compact_pending.load(Ordering::Relaxed),
+            d.index_evict.compact_pending.load(Ordering::Relaxed),
             "the rebuild finished without asking for a compaction, so the freed pages \
              would sit on the freelist forever - the 23 Aug 2026 :6789 defect"
         );

@@ -118,8 +118,8 @@ pub fn spawn_scheduler(
             daemon.set_speed_ceiling_from(l, "schedule");
             info!(target: "schedule", "startup: speedlimit {:.1} KB/s", l as f64 / 1e3);
         }
-        *daemon.schedule.lock_ok() = entries;
-        *daemon.schedule_text.lock_ok() = text;
+        *daemon.sched.entries.lock_ok() = entries;
+        *daemon.sched.text.lock_ok() = text;
     }
     let d = daemon.clone();
     tokio::spawn(async move {
@@ -135,7 +135,7 @@ pub fn spawn_scheduler(
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
             let now = local_minute_of_week();
             let now_utc = localtime::unix_secs();
-            let entries = d.schedule.lock_ok().clone();
+            let entries = d.sched.entries.lock_ok().clone();
             let (next, tick, effects) = sched_step(&entries, last, now, last_utc, now_utc);
             for effect in effects {
                 match effect {
@@ -547,11 +547,11 @@ pub fn spawn_group_catalog(daemon: &Arc<Daemon>, config: &std::path::Path) {
         let _ = tokio::task::spawn_blocking(move || {
             if let Some(cat) = crate::groups::Catalog::load(&d2.groups_cache_path()) {
                 info!(target: "groups", "catalogue cache: {} groups", cat.groups.len());
-                *d2.group_catalog.lock_ok() = Some(Arc::new(cat));
+                *d2.group_cat.catalog.lock_ok() = Some(Arc::new(cat));
             }
             if let Some(st) = crate::groupstats::StatsCache::load(&d2.groupstats_cache_path()) {
                 info!(target: "groups", "sampled profiles: {} groups", st.map.len());
-                *d2.group_stats.lock_ok() = Arc::new(st);
+                *d2.group_cat.stats.lock_ok() = Arc::new(st);
             }
         })
         .await;
@@ -593,13 +593,13 @@ pub fn spawn_group_catalog(daemon: &Arc<Daemon>, config: &std::path::Path) {
             // callers are a click, not a clock.
             let indexing = !d.indexer_off() && !d.offline.load(Ordering::Relaxed);
             let age = {
-                let cat = d.group_catalog.lock_ok();
+                let cat = d.group_cat.catalog.lock_ok();
                 cat.as_ref().map(|c| epoch_secs() as i64 - c.fetched_at)
             };
             if indexing && age.is_none_or(|a| a >= 24 * 3600) {
                 kick_group_fetch(&d, config.clone());
             }
-            let profiled = d.group_stats.lock_ok().map.len();
+            let profiled = d.group_cat.stats.lock_ok().map.len();
             let burst = indexing
                 && should_burst_profiles(
                     profiled,
@@ -1934,7 +1934,7 @@ pub fn spawn_update_checker(daemon: &Arc<Daemon>) {
         }
         loop {
             let Some(d) = d.upgrade() else { return };
-            if d.update_checks.load(Ordering::Relaxed) {
+            if d.update.checks.load(Ordering::Relaxed) {
                 match check_update(&d) {
                     Ok(Some(m)) => {
                         let ver = m.get("version").and_then(Value::as_str).unwrap_or("?");
@@ -1985,7 +1985,7 @@ pub fn spawn_scheduled_bench(daemon: &Arc<Daemon>, config: &std::path::Path) {
                 .last()
                 .and_then(|e| e.get("ts").and_then(Value::as_u64))
             {
-                d.bench_last.store(ts, Ordering::Relaxed);
+                d.bench.last.store(ts, Ordering::Relaxed);
             }
         }
         loop {
@@ -1993,12 +1993,12 @@ pub fn spawn_scheduled_bench(daemon: &Arc<Daemon>, config: &std::path::Path) {
                 return;
             }
             let Some(d) = dw.upgrade() else { return };
-            let hrs = d.bench_interval.load(Ordering::Relaxed);
+            let hrs = d.bench.interval.load(Ordering::Relaxed);
             if hrs == 0 {
                 continue;
             }
             let now = epoch_secs();
-            if now.saturating_sub(d.bench_last.load(Ordering::Relaxed)) < hrs * 3600 {
+            if now.saturating_sub(d.bench.last.load(Ordering::Relaxed)) < hrs * 3600 {
                 continue;
             }
             let busy = d.queue.lock_ok().iter().any(|j| {
@@ -2028,7 +2028,7 @@ pub fn spawn_scheduled_bench(daemon: &Arc<Daemon>, config: &std::path::Path) {
                 continue;
             };
             info!(target: "bench", "scheduled system benchmark (every {hrs} h)");
-            d.bench_last.store(now, Ordering::Relaxed);
+            d.bench.last.store(now, Ordering::Relaxed);
             match measure_system(&d, &cfg_path, &rt) {
                 Ok(v) => d.bench_append(json!({
                     "ts": now, "source": "scheduled",

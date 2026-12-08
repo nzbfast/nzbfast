@@ -106,7 +106,7 @@ pub(super) fn set_update_url(
         if !t.is_empty() && !(t.starts_with("http://") || t.starts_with("https://")) {
             return Err("update_url: must be http(s), or empty to disable checks".into());
         }
-        *d.update_url.lock_ok() = t.to_string();
+        *d.update.url.lock_ok() = t.to_string();
         (true, json!(t))
     })
 }
@@ -193,7 +193,7 @@ pub(super) fn set_cors_origin(
         return Err("cors_origin: `*` cannot be combined with named origins".into());
     }
     let joined = cleaned.join(", ");
-    *d.cors_origin.lock_ok() = joined.clone();
+    *d.auth.cors_origin.lock_ok() = joined.clone();
     Ok((true, json!(joined)))
 }
 
@@ -332,7 +332,7 @@ pub(super) fn set_bench_interval(
         if h > 720 {
             return Err("bench_interval: 0-720 hours".into());
         }
-        d.bench_interval.store(h, Ordering::Relaxed);
+        d.bench.interval.store(h, Ordering::Relaxed);
         (true, json!(h))
     })
 }
@@ -533,7 +533,7 @@ pub(super) fn set_quota_period(
             "m" | "M" => b'm',
             _ => return Err("quota_period must be d, w or m".into()),
         };
-        d.quota_period.store(p, Ordering::Relaxed);
+        d.quota.period.store(p, Ordering::Relaxed);
         (true, json!((p as char).to_string()))
     })
 }
@@ -548,7 +548,7 @@ pub(super) fn set_watch(
         if !p.is_empty() {
             let _ = std::fs::create_dir_all(p);
         }
-        *d.watch_dir.lock_ok() = (!p.is_empty()).then(|| PathBuf::from(p));
+        *d.watch.dir.lock_ok() = (!p.is_empty()).then(|| PathBuf::from(p));
         (true, json!(p))
     })
 }
@@ -561,8 +561,8 @@ pub(super) fn set_schedule(
     Ok({
         let text = v.trim().to_string();
         if text.is_empty() {
-            d.schedule.lock_ok().clear();
-            d.schedule_text.lock_ok().clear();
+            d.sched.entries.lock_ok().clear();
+            d.sched.text.lock_ok().clear();
         } else {
             let entries = parse_schedule(&text).map_err(|e| e.to_string())?;
             // Re-evaluate the week immediately, exactly like startup:
@@ -584,8 +584,8 @@ pub(super) fn set_schedule(
             if let Some(l) = limit {
                 d.set_speed_ceiling_from(l, "schedule");
             }
-            *d.schedule.lock_ok() = entries;
-            *d.schedule_text.lock_ok() = text.clone();
+            *d.sched.entries.lock_ok() = entries;
+            *d.sched.text.lock_ok() = text.clone();
         }
         (true, json!(text))
     })
@@ -776,7 +776,7 @@ pub(super) fn set_apikey(
     }
     Ok({
         let k = v.trim().to_string();
-        *d.apikey.lock_ok() = (!k.is_empty()).then(|| k.clone());
+        *d.auth.apikey.lock_ok() = (!k.is_empty()).then(|| k.clone());
         // settings.json and the key file are both siblings of the
         // config (see settings_file / first_run_apikey).
         let keyfile = d.settings_path.with_file_name("apikey");
@@ -1218,7 +1218,7 @@ pub(super) fn set_preview(
         if !PREVIEW_MODES.contains(&m.as_str()) {
             return Err("preview must be off, metadata-only or full".into());
         }
-        *d.preview.lock_ok() = m.clone();
+        *d.preview.mode.lock_ok() = m.clone();
         (true, json!(m))
     })
 }
@@ -1378,7 +1378,7 @@ pub(super) fn set_failure_link(
         if !matches!(m.as_str(), "off" | "report" | "regrab") {
             return Err("failure_link must be off, report or regrab".into());
         }
-        *d.failure_link.lock_ok() = m.clone();
+        *d.automation.failure_link.lock_ok() = m.clone();
         (true, json!(m))
     })
 }
@@ -1424,11 +1424,11 @@ pub(super) fn set_notify_targets(
         // and the save, and an index match would hand one target's
         // credential to another.
         {
-            let old = d.notify_targets.lock_ok().clone();
+            let old = d.automation.notify_targets.lock_ok().clone();
             merge_notify_tokens(&mut list, &old);
         }
         let persist = serde_json::to_value(&list).unwrap_or(json!([]));
-        *d.notify_targets.lock_ok() = list;
+        *d.automation.notify_targets.lock_ok() = list;
         (true, persist)
     })
 }
@@ -1680,7 +1680,7 @@ pub(super) fn set_move_completed(
         // clears it - downloads then stay under out_dir.
         let p = v.trim();
         if p.is_empty() {
-            *d.move_completed.write_ok() = None;
+            *d.mover.completed.write_ok() = None;
             (true, json!(""))
         } else {
             let path = PathBuf::from(p);
@@ -1699,7 +1699,7 @@ pub(super) fn set_move_completed(
                     "move_completed is the download folder itself - nothing to move".into(),
                 );
             }
-            *d.move_completed.write_ok() = Some(path);
+            *d.mover.completed.write_ok() = Some(path);
             (true, json!(p))
         }
     })
@@ -1731,7 +1731,7 @@ pub(super) fn set_move_completed_cats(
             }
         }
         let echo = fmt_cat_dests(&list);
-        *d.move_completed_cats.write_ok() = list;
+        *d.mover.completed_cats.write_ok() = list;
         (true, json!(echo))
     })
 }
@@ -1829,8 +1829,8 @@ pub(super) fn set_web_username(
 ) -> std::result::Result<(bool, Value), String> {
     let t = v.trim();
     if t.is_empty() {
-        *d.web_username.lock_ok() = None;
-        d.sessions.drop_all();
+        *d.auth.web_username.lock_ok() = None;
+        d.auth.sessions.drop_all();
         return Ok((true, Value::Null));
     }
     if t.chars().count() > 128 {
@@ -1839,8 +1839,8 @@ pub(super) fn set_web_username(
     if t.chars().any(|c| c.is_control()) {
         return Err("web_username: no control characters".into());
     }
-    *d.web_username.lock_ok() = Some(t.to_string());
-    d.sessions.drop_all();
+    *d.auth.web_username.lock_ok() = Some(t.to_string());
+    d.auth.sessions.drop_all();
     Ok((true, json!(t)))
 }
 
@@ -1867,8 +1867,8 @@ pub(super) fn set_web_password(
     // character and silently dropping a leading one would mean the
     // password that was set is not the password that was typed.
     if v.is_empty() {
-        *d.web_password.lock_ok() = None;
-        d.sessions.drop_all();
+        *d.auth.web_password.lock_ok() = None;
+        d.auth.sessions.drop_all();
         return Ok((true, Value::Null));
     }
     // The floor AND the weak-credential refusals, in one place so the
@@ -1883,13 +1883,13 @@ pub(super) fn set_web_password(
     // cannot be made to without deciding how to identify a client behind
     // a reverse proxy. Until that is decided the credential itself is
     // the only defence there is, so the worst ones are refused here.
-    let user = d.web_username.lock_ok().clone().unwrap_or_default();
+    let user = d.auth.web_username.lock_ok().clone().unwrap_or_default();
     if let Some(why) = crate::websession::password_refusal(v, &user) {
         return Err(format!("web_password: {why}"));
     }
     let hash = crate::websession::hash_password(v)
         .map_err(|e| format!("web_password: could not hash it ({e})"))?;
-    *d.web_password.lock_ok() = Some(hash.clone());
-    d.sessions.drop_all();
+    *d.auth.web_password.lock_ok() = Some(hash.clone());
+    d.auth.sessions.drop_all();
     Ok((true, json!(hash)))
 }

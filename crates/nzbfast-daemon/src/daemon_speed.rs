@@ -38,6 +38,19 @@
 
 use super::*;
 
+/// Connection-ladder tuner state, lifted out of [`Daemon`] behind
+/// `Daemon::ladder`.
+#[derive(Default)]
+pub struct LadderState {
+    /// Live progress of the connection ladder, polled by the UI while
+    /// tuning is running; `None` once idle or cleared.
+    pub live: Mutex<Option<super::LadderLive>>,
+    /// Single-flight guard for the connection ladder (`LadderPermit`).
+    pub busy: std::sync::atomic::AtomicBool,
+    /// Cancellation flag checked between ladder rungs.
+    pub cancel: std::sync::atomic::AtomicBool,
+}
+
 pub const AUTO_SPEED_TARGET_MS: u64 = 60;
 pub const AUTO_SPEED_FLOOR: u64 = 512_000;
 pub const AUTO_SPEED_START: u64 = 8_000_000;

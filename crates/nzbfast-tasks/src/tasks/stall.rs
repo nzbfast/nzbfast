@@ -1747,8 +1747,8 @@ pub fn spawn_slow_job_watchdog(
             if d.auto_prefetch.load(Ordering::Relaxed)
                 && !d.paused.load(Ordering::Relaxed)
                 && !d.offline.load(Ordering::Relaxed)
-                && d.queue_hold.lock_ok().is_none()
-                && d.quota.load(Ordering::Relaxed) == 0
+                && d.pause.queue_hold.lock_ok().is_none()
+                && d.quota.limit.load(Ordering::Relaxed) == 0
                 && d.sidecar.lock_ok().is_none()
                 && !handing_over
             {

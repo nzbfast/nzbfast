@@ -168,13 +168,13 @@ impl Daemon {
         // owns the directory. The fence is dropped by the guard inside
         // the blocking task, so it holds exactly as long as files can
         // be moving; the early-out paths below release it by hand.
-        if !self.moving.lock_ok().insert(nzo_id.to_string()) {
+        if !self.mover.moving.lock_ok().insert(nzo_id.to_string()) {
             return false;
         }
         struct MoveClaim(Arc<Daemon>, String);
         impl Drop for MoveClaim {
             fn drop(&mut self) {
-                self.0.moving.lock_ok().remove(&self.1);
+                self.0.mover.moving.lock_ok().remove(&self.1);
             }
         }
         let claim = MoveClaim(self.clone(), nzo_id.to_string());
@@ -322,7 +322,7 @@ impl Daemon {
         // a full payload at the destination named by no record, while
         // the re-queued job downloaded the release again into the
         // directory the move was emptying.
-        if self.moving.lock_ok().contains(nzo_id) {
+        if self.mover.moving.lock_ok().contains(nzo_id) {
             info!(target: "retry", "{nzo_id}: refused - its files are being moved right now");
             return Err("its files are being moved right now");
         }

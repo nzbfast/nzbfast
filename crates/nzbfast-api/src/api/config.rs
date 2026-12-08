@@ -322,14 +322,14 @@ fn m_apikey_show(
     _api_body: &mut Option<Vec<u8>>,
 ) -> Option<Value> {
     Some({
-        let k = d.apikey.lock_ok().clone();
+        let k = d.auth.apikey.lock_ok().clone();
         info!(target: "config", "apikey revealed to an authenticated caller");
         json!({
             "status": true,
             // Null, not "", so the UI can tell "no key set on
             // this install" from "a key that is empty".
             "apikey": k,
-            "nzbkey": d.nzbkey.lock_ok().clone(),
+            "nzbkey": d.auth.nzbkey.lock_ok().clone(),
         })
     })
 }
@@ -788,7 +788,7 @@ fn m_config(
             // same-site gate as the pair below.
             (Some("web_logout_all"), _) => match credential_write_allowed(d, req) {
                 Ok(()) => {
-                    d.sessions.drop_all();
+                    d.auth.sessions.drop_all();
                     info!(target: "config", "every dashboard session signed out");
                     json!({"status": true})
                 }
@@ -1103,7 +1103,7 @@ fn m_import_apply(
                     // the reason rather than left to a log line.
                     let mut dirs_added = 0;
                     let mut dirs_failed: Vec<Value> = Vec::new();
-                    let before = crate::fmt_cat_dests(&d.move_completed_cats.read_ok());
+                    let before = crate::fmt_cat_dests(&d.mover.completed_cats.read_ok());
                     let mut keep: Vec<String> = before
                         .split(',')
                         .map(str::trim)
@@ -1378,7 +1378,7 @@ fn credential_mutation_allowed(req: &tiny_http::Request) -> Result<(), String> {
 /// a peer that is not loopback. The dashboard writes credentials by
 /// POST, and a script on another machine can do the same.
 fn credential_write_allowed(d: &Daemon, req: &tiny_http::Request) -> Result<(), String> {
-    let keyless = d.apikey.lock_ok().is_none() && d.nzbkey.lock_ok().is_none();
+    let keyless = d.auth.apikey.lock_ok().is_none() && d.auth.nzbkey.lock_ok().is_none();
     // A same-host reverse proxy (nginx on the NAS forwarding to
     // 127.0.0.1) makes every remote browser's peer loopback while the
     // browser still sends no `Sec-Fetch-*` for its plain-http URL. A
@@ -1568,8 +1568,8 @@ mod tests {
             params.insert("value".to_string(), "x".to_string());
             m_config(&d, &mut req, &params, &ctx, &mut None).unwrap()
         };
-        *d.apikey.lock().unwrap() = None;
-        *d.nzbkey.lock().unwrap() = None;
+        *d.auth.apikey.lock().unwrap() = None;
+        *d.auth.nzbkey.lock().unwrap() = None;
         for name in [
             "apikey",
             "nzbkey",
@@ -1581,7 +1581,9 @@ mod tests {
             assert_eq!(v["status"], false, "keyless LAN GET {name}: {v}");
             // Put the install back to keyless for the next name (a refused
             // write changed nothing, but be explicit).
-            assert!(d.apikey.lock().unwrap().is_none() && d.nzbkey.lock().unwrap().is_none());
+            assert!(
+                d.auth.apikey.lock().unwrap().is_none() && d.auth.nzbkey.lock().unwrap().is_none()
+            );
         }
         // Controls: loopback GET (the browser labels a loopback URL, and
         // the first-run flows use it) and a LAN POST both still work.
@@ -1604,7 +1606,7 @@ mod tests {
         assert_eq!(v["status"], true, "LAN POST: {v}");
         // A keyed install is not exposed - the page cannot supply the
         // key - so its GET contract is untouched.
-        *d.apikey.lock().unwrap() = Some("k".to_string());
+        *d.auth.apikey.lock().unwrap() = Some("k".to_string());
         let v = call(tiny_http::Method::Get, Some(lan), "web_logout_all");
         assert_eq!(v["status"], true, "keyed LAN GET: {v}");
         let _ = std::fs::remove_dir_all(&scratch);

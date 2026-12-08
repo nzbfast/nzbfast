@@ -1725,7 +1725,7 @@ impl WhySlow {
         // surface, and holding the core mutex across it would park the
         // 1 s ticker behind a slow spool.
         let (bench_net_bps, bench_ts) = {
-            let last = d.bench_last.load(Ordering::Relaxed);
+            let last = d.bench.last.load(Ordering::Relaxed);
             let mut b = self.bench.lock_ok();
             if b.0 != last && last != 0 {
                 let (net, ts) = d

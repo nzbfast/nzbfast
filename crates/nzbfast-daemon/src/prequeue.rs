@@ -100,7 +100,7 @@ impl Daemon {
         size: u64,
         groups: &[String],
     ) -> Option<PreVerdict> {
-        let script = self.pre_queue_script.lock_ok().clone()?;
+        let script = self.automation.pre_queue_script.lock_ok().clone()?;
         // A bare name is resolved against the configured scripts folder,
         // exactly like the name a verdict hands back on line 5 and like
         // an add's `script=`. Stored raw it went to `Command::new` as
@@ -129,7 +129,7 @@ impl Daemon {
             .map(|m| m.script.clone())
             .filter(|s| !s.is_empty())
             .map(|s| nzbget_script::script_chain(&s))
-            .unwrap_or_else(|| self.scripts.lock_ok().clone())
+            .unwrap_or_else(|| self.automation.scripts.lock_ok().clone())
             .iter()
             .filter_map(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
             .collect::<Vec<_>>()
@@ -159,7 +159,7 @@ impl Daemon {
             .env("SAB_VERSION", SAB_VERSION)
             .env("NZBFAST_NZO_ID", nzo_id)
             .env("NZBFAST_ORIGIN", origin);
-        let secs = self.pre_queue_timeout.load(Ordering::Relaxed);
+        let secs = self.automation.pre_queue_timeout.load(Ordering::Relaxed);
         let (status, stdout, stderr) = match run_capped_capture(cmd, secs) {
             Ok(r) => r,
             Err(e) => {
@@ -254,19 +254,21 @@ impl Daemon {
     /// the size gate's 500-line function ceiling.
     pub(crate) fn restore_script_knobs(&self, saved: &serde_json::Map<String, Value>) {
         if let Some(v) = saved.get("script_timeout_secs").and_then(Value::as_u64) {
-            self.script_timeout.store(v, Ordering::Relaxed);
+            self.automation.script_timeout.store(v, Ordering::Relaxed);
         }
         if let Some(v) = saved.get("pre_queue_script").and_then(Value::as_str) {
             let p = v.trim();
-            *self.pre_queue_script.lock_ok() = (!p.is_empty()).then(|| PathBuf::from(p));
+            *self.automation.pre_queue_script.lock_ok() = (!p.is_empty()).then(|| PathBuf::from(p));
         }
         if let Some(v) = saved.get("pre_queue_timeout_secs").and_then(Value::as_u64) {
-            self.pre_queue_timeout.store(v, Ordering::Relaxed);
+            self.automation
+                .pre_queue_timeout
+                .store(v, Ordering::Relaxed);
         }
         // TODO 314 stage 1. Absent = the default (on), which is what an
         // install that predates the setting gets.
         if let Some(on) = saved.get("script_confined").and_then(Value::as_bool) {
-            self.script_confined.store(on, Ordering::Relaxed);
+            self.automation.script_confined.store(on, Ordering::Relaxed);
         }
     }
 }
@@ -290,7 +292,7 @@ mod tests {
         let hook = dir.join("reject.sh");
         std::fs::write(&hook, "#!/bin/sh\nprintf '0\\n'\n").unwrap();
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        *d.pre_queue_script.lock_ok() = Some(hook);
+        *d.automation.pre_queue_script.lock_ok() = Some(hook);
         for (seg, name, cat) in [
             ("nul-name", "Anything\u{0}", ""),
             ("nul-cat", "Other", "tv\u{0}"),
@@ -320,7 +322,7 @@ mod tests {
         let rename = dir.join("rename.sh");
         std::fs::write(&rename, "#!/bin/sh\nprintf '1\\nNew\\000Name\\n'\n").unwrap();
         std::fs::set_permissions(&rename, std::fs::Permissions::from_mode(0o755)).unwrap();
-        *d.pre_queue_script.lock_ok() = Some(rename);
+        *d.automation.pre_queue_script.lock_ok() = Some(rename);
         let nzb = crate::testutil::one_file_nzb("nul-rename");
         let e = d
             .enqueue(nzb.as_bytes(), "Plain", "", 0, None, None, "api", false)

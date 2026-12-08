@@ -346,7 +346,7 @@ impl Daemon {
                 out.push((name, p.to_path_buf()));
             }
         };
-        for g in self.scripts.lock_ok().iter() {
+        for g in self.automation.scripts.lock_ok().iter() {
             push(g);
         }
         for m in self.cat_meta.lock_ok().values() {
@@ -392,7 +392,7 @@ impl Daemon {
         if !cs.trim().is_empty() {
             return script_chain(&cs);
         }
-        self.scripts.lock_ok().clone()
+        self.automation.scripts.lock_ok().clone()
     }
 
     /// §129 2b: record the SAB add params the API used to accept and
@@ -585,6 +585,7 @@ impl Daemon {
         // `mode=get_scripts` and the folder-open button already treat as
         // the script directory (api/system.rs).
         let script_dir = self
+            .automation
             .scripts
             .lock_ok()
             .first()
@@ -608,7 +609,7 @@ impl Daemon {
             // than handed DestDir under a second name.
             ("InterDir", String::new()),
             ("TempDir", path(Some(std::env::temp_dir()))),
-            ("NzbDir", path(self.watch_dir.lock_ok().clone())),
+            ("NzbDir", path(self.watch.dir.lock_ok().clone())),
             ("ScriptDir", path(script_dir)),
             ("WebDir", String::new()),
             ("LockFile", String::new()),
@@ -622,7 +623,7 @@ impl Daemon {
             ("ControlUsername", "nzbget".to_string()),
             (
                 "ControlPassword",
-                self.apikey.lock_ok().clone().unwrap_or_default(),
+                self.auth.apikey.lock_ok().clone().unwrap_or_default(),
             ),
             ("SecureControl", yes_no(self.tls_cert.is_some())),
             (

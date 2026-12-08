@@ -164,7 +164,7 @@ fn pause_int_is_sabs_minutes_colon_seconds() {
         assert_eq!(pause_int(d), "0");
 
         for (secs, want_mins) in [(300u64, 5u64), (59, 0), (60, 1), (3661, 61)] {
-            *d.pause_until.lock_ok() = Some(Instant::now() + std::time::Duration::from_secs(secs));
+            *d.pause.until.lock_ok() = Some(Instant::now() + std::time::Duration::from_secs(secs));
             let got = pause_int(d);
             let (m, s) = got
                 .split_once(':')
@@ -188,7 +188,7 @@ fn pause_int_is_sabs_minutes_colon_seconds() {
         }
         // A pause already expired reads "0:00" and never a negative:
         // `saturating_duration_since` floors the interval at zero.
-        *d.pause_until.lock_ok() = Some(Instant::now() - std::time::Duration::from_secs(90));
+        *d.pause.until.lock_ok() = Some(Instant::now() - std::time::Duration::from_secs(90));
         assert_eq!(pause_int(d), "0:00");
     }
     drop(d);
