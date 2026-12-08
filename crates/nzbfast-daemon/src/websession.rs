@@ -422,7 +422,7 @@ pub fn csrf_cookie(port: u16) -> String {
 /// Deliberately hand-rolled and deliberately strict: split on `;`, then
 /// on the FIRST `=`, and compare the name exactly. A cookie value may
 /// contain `=` (base64 padding), which is why only the first one splits.
-pub fn cookie_value(req: &tiny_http::Request, name: &str) -> Option<String> {
+pub fn cookie_value(req: &nzbfast_http::Request, name: &str) -> Option<String> {
     let raw = req
         .headers()
         .iter()
@@ -443,7 +443,7 @@ pub fn cookie_value(req: &tiny_http::Request, name: &str) -> Option<String> {
 }
 
 /// The `X-CSRF-Token` header, if the caller sent one.
-pub fn csrf_header(req: &tiny_http::Request) -> Option<String> {
+pub fn csrf_header(req: &nzbfast_http::Request) -> Option<String> {
     req.headers()
         .iter()
         .find(|h| h.field.equiv("X-CSRF-Token"))

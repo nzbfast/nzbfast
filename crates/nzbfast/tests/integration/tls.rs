@@ -1,8 +1,7 @@
 //! TODO §129 phase 2a: opt-in native HTTPS for the daemon UI/API.
 //!
 //! With `--tls-cert`/`--tls-key` the ONE listener answers https instead
-//! of http (rustls acceptor on tiny_http's own accept loop - see
-//! vendor/tiny_http VENDORING.md patch 13). This file pins:
+//! of http (a rustls acceptor in the `nzbfast-http` server). This file pins:
 //!
 //!  * the dashboard (/) and the API (/api?mode=version) answer over a
 //!    verified TLS session - the client trusts exactly the test CA, so a

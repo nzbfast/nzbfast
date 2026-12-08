@@ -131,7 +131,7 @@ pub(super) fn take_listener(
     bind: &str,
     port: u16,
     tls: Option<(&Path, &Path)>,
-) -> Result<tiny_http::Server> {
+) -> Result<nzbfast_http::Server> {
     // Take the listener HERE: after the API key is settled, and before the
     // first thing that writes to the data directory.
     //
@@ -160,7 +160,7 @@ pub(super) fn take_listener(
     // before it would turn a lost port into a bind error where an operator
     // (and firstrun_key.rs) expects to be told the credential is broken.
     // Binding after it also means the listener never exists before the
-    // credential does, so there is no window in which tiny_http's accept
+    // credential does, so there is no window in which the HTTP server's accept
     // thread is up without an API key behind it. The one thing a failed
     // bind can still leave is the minted key file, which is harmless: it
     // feeds neither `legacy_rename_punctuation` nor anything else that
@@ -174,31 +174,31 @@ pub(super) fn take_listener(
     // needs the daemon's launcher token, which is only constructed below.
     match tls {
         None => bind_past_a_closing_predecessor(bind, port, || match bind.parse() {
-            Ok(a6) => tiny_http::Server::from_listener(
+            Ok(a6) => nzbfast_http::Server::from_listener(
                 dual_stack_v6_listener(a6, port)?,
                 None,
-                tiny_http::ServerLimits::default(),
+                nzbfast_http::ServerLimits::default(),
             ),
-            Err(_) => tiny_http::Server::http((bind, port)),
+            Err(_) => nzbfast_http::Server::http((bind, port)),
         })
         .map_err(|e| anyhow::anyhow!("bind {bind}:{port}: {e}")),
         Some((cert, key)) => {
             // Certificate problems are diagnosed HERE, before the bind,
             // so the error names the file and what is wrong with it -
-            // tiny_http's own failure would say neither, and a browser's
+            // the HTTP server's own failure would say neither, and a browser's
             // refusal says it in a different tab on a different machine.
             let config = tls_server_config(cert, key)?;
             bind_past_a_closing_predecessor(bind, port, || {
-                let ssl = tiny_http::SslConfig {
+                let ssl = nzbfast_http::SslConfig {
                     server_config: config.clone(),
                 };
                 match bind.parse() {
-                    Ok(a6) => tiny_http::Server::from_listener(
+                    Ok(a6) => nzbfast_http::Server::from_listener(
                         dual_stack_v6_listener(a6, port)?,
                         Some(ssl),
-                        tiny_http::ServerLimits::default(),
+                        nzbfast_http::ServerLimits::default(),
                     ),
-                    Err(_) => tiny_http::Server::https((bind, port), ssl),
+                    Err(_) => nzbfast_http::Server::https((bind, port), ssl),
                 }
             })
             .map_err(|e| anyhow::anyhow!("bind {bind}:{port} (tls): {e}"))
@@ -313,7 +313,7 @@ fn bind_past_a_closing_predecessor<T>(
             }
             Err(e) => e,
         };
-        // tiny_http boxes the io::Error from its own bind verbatim, so
+        // the HTTP server boxes the io::Error from its own bind verbatim, so
         // the kind survives; anything else is a real failure and is
         // reported at once.
         let busy = e
@@ -784,7 +784,7 @@ pub(super) fn warn_if_config_moved(minted_key: &Option<(String, PathBuf)>, out_r
 /// consumed into the Daemon's fields.
 pub(super) struct Booted {
     pub(super) daemon: Arc<Daemon>,
-    pub(super) server: tiny_http::Server,
+    pub(super) server: nzbfast_http::Server,
     /// The single-instance lock. Held, never read: dropping it
     /// frees the lock, so it must outlive the run - see the bind
     /// note in serve().
@@ -1564,7 +1564,7 @@ mod bind_grace_tests {
         );
     }
 
-    /// End to end through tiny_http, because the retry hinges on its
+    /// End to end through the HTTP server, because the retry hinges on its
     /// boxed error still being the io::Error the bind produced: if that
     /// ever stops downcasting, every test above keeps passing and the
     /// daemon quietly goes back to dying on a 4%-of-restarts race.

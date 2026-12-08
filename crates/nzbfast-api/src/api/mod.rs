@@ -38,7 +38,7 @@ pub struct ApiCtx<'a> {
 
 pub fn dispatch(
     d: &Arc<Daemon>,
-    req: &mut tiny_http::Request,
+    req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     mode: &str,
     ctx: &ApiCtx<'_>,

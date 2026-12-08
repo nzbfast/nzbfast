@@ -194,7 +194,7 @@ fn server_stats_json(
 
 fn m_server_stats(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -225,7 +225,7 @@ fn m_server_stats(
 
 fn m_server_save(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     api_body: &mut Option<Vec<u8>>,
@@ -301,7 +301,7 @@ fn m_server_save(
 
 fn m_server_secret(
     _d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -365,7 +365,7 @@ fn m_server_secret(
 /// timing here without that decision.
 fn m_server_enable(
     _d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -409,7 +409,7 @@ fn m_server_enable(
 
 fn m_server_reorder(
     _d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     api_body: &mut Option<Vec<u8>>,
@@ -443,7 +443,7 @@ fn m_server_reorder(
 
 fn m_server_delete(
     _d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -495,7 +495,7 @@ fn m_server_delete(
 /// several rows and no usable index is refused, for the same reason.
 fn m_server_block_refilled(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -624,7 +624,7 @@ pub(crate) fn group_suggestion(
 /// heuristic must never set the field by itself.
 fn m_server_backbone(
     _d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -709,7 +709,7 @@ fn server_for_a_test_dial(
 
 fn m_server_test(
     _d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     api_body: &mut Option<Vec<u8>>,
@@ -804,13 +804,13 @@ fn feed_body_url(d: &Arc<Daemon>, body: &Value) -> String {
 
 fn m_feed_test(
     d: &Arc<Daemon>,
-    req: &mut tiny_http::Request,
+    req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     api_body: &mut Option<Vec<u8>>,
 ) -> Option<Value> {
     Some({
-        if req.method() != &tiny_http::Method::Post {
+        if req.method() != &nzbfast_http::Method::Post {
             json!({"status": false, "error": "POST required"})
         } else {
             // The body always arrives pre-read: serve() drains every
@@ -869,13 +869,13 @@ fn m_feed_test(
 /// exactly what the poller would mean by it.
 fn m_feed_preview(
     d: &Arc<Daemon>,
-    req: &mut tiny_http::Request,
+    req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     api_body: &mut Option<Vec<u8>>,
 ) -> Option<Value> {
     Some({
-        if req.method() != &tiny_http::Method::Post {
+        if req.method() != &nzbfast_http::Method::Post {
             json!({"status": false, "error": "POST required"})
         } else {
             let raw = api_body.take().unwrap_or_default();
@@ -1001,7 +1001,7 @@ fn borrow_indexer_key(
 
 fn m_indexer_test(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     api_body: &mut Option<Vec<u8>>,
@@ -1074,7 +1074,7 @@ fn m_indexer_test(
 
 fn m_pooltest(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -1613,7 +1613,7 @@ fn carry_refusal(
 /// using the account.
 fn m_server_carry(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     api_body: &mut Option<Vec<u8>>,
@@ -1960,7 +1960,7 @@ fn m_server_carry(
 
 fn m_connladder(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -2452,7 +2452,7 @@ fn diversity_pool(
 /// which would be the same defect one layer up.
 fn m_diversity(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -2541,7 +2541,7 @@ fn m_diversity(
 
 pub(crate) fn dispatch(
     d: &Arc<Daemon>,
-    req: &mut tiny_http::Request,
+    req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     mode: &str,
     ctx: &ApiCtx<'_>,

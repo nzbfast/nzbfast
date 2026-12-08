@@ -150,7 +150,7 @@ impl BodyBudget {
     ///
     /// Two more doors, from the 18 Nov 2026 sweep's B102. The oldest-
     /// holder rule means everything queues behind the OLDEST body, and an
-    /// uncredentialed client can make that body as slow as tiny_http's
+    /// uncredentialed client can make that body as slow as the HTTP server's
     /// rate floor allows - an hour. With one or two 256 MiB key-in-body
     /// uploads holding the pool, every later body read parked here,
     /// `/login` and 2-byte JSON saves included, until all eight HTTP
@@ -341,7 +341,7 @@ pub fn api_body_cap(mode: &str) -> u64 {
 /// through parsing.
 ///
 /// The cap exists because no single POST may balloon the daemon's RSS -
-/// tiny_http hands us the raw reader and nothing upstream bounds it. A
+/// the HTTP server hands us the raw reader and nothing upstream bounds it. A
 /// body that hits the cap comes back truncated and fails its parse,
 /// which surfaces as the normal bad-request error for that endpoint.
 ///

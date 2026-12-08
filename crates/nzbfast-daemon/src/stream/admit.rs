@@ -274,12 +274,12 @@ pub(super) fn hub_run_still_queued(d: &Daemon, want: Option<&str>) -> bool {
 ///
 /// `what` is the `note_auth_failure` label: which door was knocked on,
 /// for the rate limiter that turns a sweep of guesses into a 429.
-pub(super) fn refuse_finished(d: &Daemon, req: tiny_http::Request, what: &str) {
+pub(super) fn refuse_finished(d: &Daemon, req: nzbfast_http::Request, what: &str) {
     let blocked = d.note_auth_failure(peer_ip(&req), what);
     let _ = req.respond(if blocked {
-        tiny_http::Response::from_string("too many bad keys").with_status_code(429)
+        nzbfast_http::Response::from_string("too many bad keys").with_status_code(429)
     } else {
-        tiny_http::Response::from_string(
+        nzbfast_http::Response::from_string(
             "playing a finished download needs an apikey or stream token (?t=)",
         )
         .with_status_code(401)

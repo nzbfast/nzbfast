@@ -1,5 +1,5 @@
 //! The HTTP surface (TODO 106 phase 2.3, cut C): the 8-worker pool
-//! over the shared tiny_http listener and the whole request router.
+//! over the shared `nzbfast_http` server and the whole request router.
 //! Body is a verbatim move from serve(); see
 //! research/SEAM-TABLE-serve-fns-2026-08-05.md.
 
@@ -43,7 +43,7 @@ fn full_key_ok(
 
 /// The session id this request presented, if any. `None` on every
 /// keyless-browser caller, which is every *arr and every phone remote.
-fn session_id(req: &tiny_http::Request, d: &Daemon) -> Option<String> {
+fn session_id(req: &nzbfast_http::Request, d: &Daemon) -> Option<String> {
     nzbfast_daemon::websession::cookie_value(
         req,
         &nzbfast_daemon::websession::session_cookie(d.port),
@@ -67,7 +67,7 @@ fn session_id(req: &tiny_http::Request, d: &Daemon) -> Option<String> {
 /// force-starts a parked job past a user pause, and `/watch`, which
 /// enqueues - are deliberately NOT on this path and stay key-or-token.
 fn read_door_ok(
-    req: &tiny_http::Request,
+    req: &nzbfast_http::Request,
     d: &Arc<Daemon>,
     given: Option<&str>,
     apikey: &Option<String>,
@@ -108,7 +108,7 @@ fn preview_range_unhonourable(value: &str) -> bool {
     rest.trim() != "0-"
 }
 
-fn route_stream(req: tiny_http::Request, d: &Arc<Daemon>, path: &str, query: &str) {
+fn route_stream(req: nzbfast_http::Request, d: &Arc<Daemon>, path: &str, query: &str) {
     // M11: progressive playback of the active download's media
     // file; M14i: /stream/<nzo_id> fetches a parked library job
     // on demand. Own thread - a stream can outlive many API polls.
@@ -160,9 +160,9 @@ fn route_stream(req: tiny_http::Request, d: &Arc<Daemon>, path: &str, query: &st
     }) {
         let blocked = d.note_auth_failure(peer_ip(&req), "stream signed out");
         let _ = req.respond(if blocked {
-            tiny_http::Response::from_string("too many bad keys").with_status_code(429)
+            nzbfast_http::Response::from_string("too many bad keys").with_status_code(429)
         } else {
-            tiny_http::Response::from_string(STREAM_SIGNED_OUT).with_status_code(401)
+            nzbfast_http::Response::from_string(STREAM_SIGNED_OUT).with_status_code(401)
         });
         return;
     }
@@ -179,7 +179,8 @@ fn route_stream(req: tiny_http::Request, d: &Arc<Daemon>, path: &str, query: &st
     if STREAM_THREADS.fetch_add(1, Ordering::AcqRel) >= MAX_STREAM_THREADS {
         STREAM_THREADS.fetch_sub(1, Ordering::AcqRel);
         let _ = req.respond(
-            tiny_http::Response::from_string("too many concurrent streams").with_status_code(503),
+            nzbfast_http::Response::from_string("too many concurrent streams")
+                .with_status_code(503),
         );
         return;
     }
@@ -259,16 +260,16 @@ fn m3u_target(
 fn spawn_capped(
     counter: &'static AtomicUsize,
     name: &str,
-    req: tiny_http::Request,
-    handle: impl FnOnce(tiny_http::Request) + Send + 'static,
+    req: nzbfast_http::Request,
+    handle: impl FnOnce(nzbfast_http::Request) + Send + 'static,
 ) {
     let refused = spawn_capped_with(counter, name, req, handle, |b, job| b.spawn(job).map(drop));
     if let Some(req) = refused {
         let _ = req.respond(
-            tiny_http::Response::from_string("busy - try again")
+            nzbfast_http::Response::from_string("busy - try again")
                 .with_status_code(503)
                 .with_header(
-                    tiny_http::Header::from_bytes(&b"Retry-After"[..], &b"2"[..])
+                    nzbfast_http::Header::from_bytes(&b"Retry-After"[..], &b"2"[..])
                         .expect("static header"),
                 ),
         );
@@ -280,10 +281,10 @@ fn spawn_capped(
 fn spawn_capped_with<S>(
     counter: &'static AtomicUsize,
     name: &str,
-    req: tiny_http::Request,
-    handle: impl FnOnce(tiny_http::Request) + Send + 'static,
+    req: nzbfast_http::Request,
+    handle: impl FnOnce(nzbfast_http::Request) + Send + 'static,
     spawn: S,
-) -> Option<tiny_http::Request>
+) -> Option<nzbfast_http::Request>
 where
     S: FnOnce(std::thread::Builder, Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
 {
@@ -312,7 +313,7 @@ where
     }
 }
 
-fn route_preview_probe(req: tiny_http::Request, d: &Arc<Daemon>, id: &str, query: &str) {
+fn route_preview_probe(req: nzbfast_http::Request, d: &Arc<Daemon>, id: &str, query: &str) {
     // §73 phase 1: what the downloading file IS -
     // container, tracks, codecs, languages, HDR - so the
     // dashboard can say "this is the right file" (or the
@@ -327,8 +328,8 @@ fn route_preview_probe(req: tiny_http::Request, d: &Arc<Daemon>, id: &str, query
     // so it takes its own smaller cap.
     let id = id.trim_matches('/').to_string();
     if id.is_empty() {
-        let _ =
-            req.respond(tiny_http::Response::from_string("nzo_id required").with_status_code(404));
+        let _ = req
+            .respond(nzbfast_http::Response::from_string("nzo_id required").with_status_code(404));
         return;
     }
     let mut sp = parse_query(query);
@@ -345,9 +346,9 @@ fn route_preview_probe(req: tiny_http::Request, d: &Arc<Daemon>, id: &str, query
     if !(key_ok || token_ok) {
         let blocked = d.note_auth_failure(peer_ip(&req), "preview probe");
         let _ = req.respond(if blocked {
-            tiny_http::Response::from_string("too many bad keys").with_status_code(429)
+            nzbfast_http::Response::from_string("too many bad keys").with_status_code(429)
         } else {
-            tiny_http::Response::from_string(
+            nzbfast_http::Response::from_string(
                 "inspecting a download needs an apikey or stream token (?t=)",
             )
             .with_status_code(401)
@@ -378,7 +379,7 @@ fn route_preview_probe(req: tiny_http::Request, d: &Arc<Daemon>, id: &str, query
             json_resp(serde_json::json!({"error": "busy", "pending": true}))
                 .with_status_code(503)
                 .with_header(
-                    tiny_http::Header::from_bytes(&b"Retry-After"[..], &b"2"[..]).unwrap(),
+                    nzbfast_http::Header::from_bytes(&b"Retry-After"[..], &b"2"[..]).unwrap(),
                 ),
         );
         return;
@@ -403,11 +404,11 @@ fn route_preview_probe(req: tiny_http::Request, d: &Arc<Daemon>, id: &str, query
 /// a socket for as long as somebody is watching, so it is sized like the
 /// `/stream` family rather than like an API poll - but lower, because a
 /// remux session also holds an open fragment in memory.
-fn route_preview_media(req: tiny_http::Request, d: &Arc<Daemon>, id: &str, query: &str) {
+fn route_preview_media(req: nzbfast_http::Request, d: &Arc<Daemon>, id: &str, query: &str) {
     let id = id.trim_matches('/').to_string();
     if id.is_empty() {
-        let _ =
-            req.respond(tiny_http::Response::from_string("nzo_id required").with_status_code(404));
+        let _ = req
+            .respond(nzbfast_http::Response::from_string("nzo_id required").with_status_code(404));
         return;
     }
     let mut sp = parse_query(query);
@@ -424,9 +425,9 @@ fn route_preview_media(req: tiny_http::Request, d: &Arc<Daemon>, id: &str, query
     if !(key_ok || token_ok) {
         let blocked = d.note_auth_failure(peer_ip(&req), "preview media");
         let _ = req.respond(if blocked {
-            tiny_http::Response::from_string("too many bad keys").with_status_code(429)
+            nzbfast_http::Response::from_string("too many bad keys").with_status_code(429)
         } else {
-            tiny_http::Response::from_string(
+            nzbfast_http::Response::from_string(
                 "previewing a download needs an apikey or stream token (?t=)",
             )
             .with_status_code(401)
@@ -483,7 +484,7 @@ fn route_preview_media(req: tiny_http::Request, d: &Arc<Daemon>, id: &str, query
             }))
             .with_status_code(416)
             .with_header(
-                tiny_http::Header::from_bytes(&b"Accept-Ranges"[..], &b"none"[..]).unwrap(),
+                nzbfast_http::Header::from_bytes(&b"Accept-Ranges"[..], &b"none"[..]).unwrap(),
             ),
         );
         return;
@@ -493,10 +494,10 @@ fn route_preview_media(req: tiny_http::Request, d: &Arc<Daemon>, id: &str, query
     if REMUX_THREADS.fetch_add(1, Ordering::AcqRel) >= MAX_REMUX_THREADS {
         REMUX_THREADS.fetch_sub(1, Ordering::AcqRel);
         let _ = req.respond(
-            tiny_http::Response::from_string("too many concurrent previews")
+            nzbfast_http::Response::from_string("too many concurrent previews")
                 .with_status_code(503)
                 .with_header(
-                    tiny_http::Header::from_bytes(&b"Retry-After"[..], &b"2"[..]).unwrap(),
+                    nzbfast_http::Header::from_bytes(&b"Retry-After"[..], &b"2"[..]).unwrap(),
                 ),
         );
         return;
@@ -546,7 +547,7 @@ fn cached_thumb(art_root: &std::path::Path, thumb: &str, src: &str) -> Option<Ve
 }
 
 #[cfg(feature = "indexer")]
-fn route_art(req: tiny_http::Request, d: &Arc<Daemon>, f: &str) {
+fn route_art(req: nzbfast_http::Request, d: &Arc<Daemon>, f: &str) {
     // M13: cached TMDB posters/backdrops. Names are our own
     // sanitized art_name() output - refuse anything else. A
     // "thumb_" request also joins the source name it strips
@@ -571,13 +572,13 @@ fn route_art(req: tiny_http::Request, d: &Arc<Daemon>, f: &str) {
     match bytes {
         Some(bytes) => {
             let _ = req.respond(
-                tiny_http::Response::from_data(bytes)
+                nzbfast_http::Response::from_data(bytes)
                     .with_header(
-                        tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"image/jpeg"[..])
+                        nzbfast_http::Header::from_bytes(&b"Content-Type"[..], &b"image/jpeg"[..])
                             .unwrap(),
                     )
                     .with_header(
-                        tiny_http::Header::from_bytes(
+                        nzbfast_http::Header::from_bytes(
                             &b"Cache-Control"[..],
                             &b"max-age=604800"[..],
                         )
@@ -586,12 +587,12 @@ fn route_art(req: tiny_http::Request, d: &Arc<Daemon>, f: &str) {
             );
         }
         None => {
-            let _ = req.respond(tiny_http::Response::from_string("").with_status_code(404));
+            let _ = req.respond(nzbfast_http::Response::from_string("").with_status_code(404));
         }
     }
 }
 
-fn route_m3u(req: tiny_http::Request, d: &Arc<Daemon>, id: &str, query: &str) {
+fn route_m3u(req: nzbfast_http::Request, d: &Arc<Daemon>, id: &str, query: &str) {
     // M11: player handoff - a one-line playlist pointing at the
     // stream; the OS opens it in the default player (VLC/IINA/
     // Infuse), which then speaks HTTP ranges to /stream. The
@@ -638,9 +639,9 @@ fn route_m3u(req: tiny_http::Request, d: &Arc<Daemon>, id: &str, query: &str) {
     if !(key_ok || token_ok) {
         let blocked = d.note_auth_failure(peer_ip(&req), "m3u/watch");
         let _ = req.respond(if blocked {
-            tiny_http::Response::from_string("too many bad keys").with_status_code(429)
+            nzbfast_http::Response::from_string("too many bad keys").with_status_code(429)
         } else {
-            tiny_http::Response::from_string("apikey required").with_status_code(401)
+            nzbfast_http::Response::from_string("apikey required").with_status_code(401)
         });
         return;
     }
@@ -661,18 +662,18 @@ fn route_m3u(req: tiny_http::Request, d: &Arc<Daemon>, id: &str, query: &str) {
         active.as_deref(),
         |job| d.stream_token(job),
     ) else {
-        let _ =
-            req.respond(tiny_http::Response::from_string("no active media").with_status_code(404));
+        let _ = req
+            .respond(nzbfast_http::Response::from_string("no active media").with_status_code(404));
         return;
     };
     let _ = req.respond(
-        tiny_http::Response::from_string(format!("#EXTM3U\n{target}\n"))
+        nzbfast_http::Response::from_string(format!("#EXTM3U\n{target}\n"))
             .with_header(
-                tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"audio/x-mpegurl"[..])
+                nzbfast_http::Header::from_bytes(&b"Content-Type"[..], &b"audio/x-mpegurl"[..])
                     .unwrap(),
             )
             .with_header(
-                tiny_http::Header::from_bytes(
+                nzbfast_http::Header::from_bytes(
                     &b"Content-Disposition"[..],
                     &b"attachment; filename=\"nzbfast.m3u\""[..],
                 )
@@ -723,9 +724,10 @@ fn route_m3u(req: tiny_http::Request, d: &Arc<Daemon>, id: &str, query: &str) {
 ///
 /// GET only. A scrape is a read, and a POST that answered would be a
 /// route a browser form could reach cross-origin.
-fn route_metrics(req: tiny_http::Request, d: &Arc<Daemon>, query: &str) {
-    if req.method() != &tiny_http::Method::Get {
-        let _ = req.respond(tiny_http::Response::from_string("GET required").with_status_code(405));
+fn route_metrics(req: nzbfast_http::Request, d: &Arc<Daemon>, query: &str) {
+    if req.method() != &nzbfast_http::Method::Get {
+        let _ =
+            req.respond(nzbfast_http::Response::from_string("GET required").with_status_code(405));
         return;
     }
     let open = d.metrics_open.load(Ordering::Relaxed);
@@ -747,9 +749,9 @@ fn route_metrics(req: tiny_http::Request, d: &Arc<Daemon>, query: &str) {
         // one door with no rate limit on it.
         let blocked = d.note_auth_failure(peer_ip(&req), "metrics");
         let _ = req.respond(if blocked {
-            tiny_http::Response::from_string("too many bad keys").with_status_code(429)
+            nzbfast_http::Response::from_string("too many bad keys").with_status_code(429)
         } else {
-            tiny_http::Response::from_string("apikey required").with_status_code(401)
+            nzbfast_http::Response::from_string("apikey required").with_status_code(401)
         });
         return;
     }
@@ -763,20 +765,20 @@ fn route_metrics(req: tiny_http::Request, d: &Arc<Daemon>, query: &str) {
     // goes with it: this body is a few kilobytes, against a scrape every
     // fifteen seconds on a local network.
     let body = metrics::render(d);
-    let mut resp = tiny_http::Response::from_string(body).with_header(
-        tiny_http::Header::from_bytes(
+    let mut resp = nzbfast_http::Response::from_string(body).with_header(
+        nzbfast_http::Header::from_bytes(
             &b"Content-Type"[..],
             metrics::METRICS_CONTENT_TYPE.as_bytes(),
         )
         .expect("static content type header"),
     );
-    if let Ok(h) = tiny_http::Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]) {
+    if let Ok(h) = nzbfast_http::Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]) {
         resp.add_header(h);
     }
     let _ = req.respond(resp);
 }
 
-fn route_watch(req: tiny_http::Request, d: &Arc<Daemon>, query: &str) {
+fn route_watch(req: nzbfast_http::Request, d: &Arc<Daemon>, query: &str) {
     // One-link streaming: GET /watch?url=<nzb-url> enqueues at
     // Force priority and redirects to the .m3u - bookmark it,
     // paste it in a player, or wire it into an indexer's
@@ -796,14 +798,15 @@ fn route_watch(req: tiny_http::Request, d: &Arc<Daemon>, query: &str) {
     if !ok {
         let blocked = d.note_auth_failure(peer_ip(&req), "m3u/watch");
         let _ = req.respond(if blocked {
-            tiny_http::Response::from_string("too many bad keys").with_status_code(429)
+            nzbfast_http::Response::from_string("too many bad keys").with_status_code(429)
         } else {
-            tiny_http::Response::from_string("apikey required").with_status_code(401)
+            nzbfast_http::Response::from_string("apikey required").with_status_code(401)
         });
         return;
     }
     let Some(url) = sp.get("url").filter(|u| !u.is_empty()).cloned() else {
-        let _ = req.respond(tiny_http::Response::from_string("missing url=").with_status_code(400));
+        let _ =
+            req.respond(nzbfast_http::Response::from_string("missing url=").with_status_code(400));
         return;
     };
     // Same naming ladder as addurl (issue #26): an explicit name wins,
@@ -824,7 +827,7 @@ fn route_watch(req: tiny_http::Request, d: &Arc<Daemon>, query: &str) {
             // Reflect the key into the redirect ONLY when it really
             // is a configured key. On a keyless install `ok` above
             // is true for ANY `apikey=` value, and this value went
-            // verbatim into a `Location:` header - tiny_http
+            // verbatim into a `Location:` header - the HTTP server
             // validates header values with `AsciiString::from_ascii`
             // and CR/LF are ASCII, so `apikey=%0d%0aHTTP/1.1 200...`
             // wrote a second, attacker-controlled response onto the
@@ -855,10 +858,10 @@ fn route_watch(req: tiny_http::Request, d: &Arc<Daemon>, query: &str) {
             // in-UI log viewer. Same treatment the failure-link
             // and RSS-origin paths already give a remote URL.
             info!(target: "watch", "{} → {id} (streaming)", redact_url_creds(&url));
-            tiny_http::Response::from_string("")
+            nzbfast_http::Response::from_string("")
                 .with_status_code(303)
                 .with_header(
-                    tiny_http::Header::from_bytes(
+                    nzbfast_http::Header::from_bytes(
                         &b"Location"[..],
                         format!("/m3u/{id}{key_q}").into_bytes(),
                     )
@@ -866,7 +869,7 @@ fn route_watch(req: tiny_http::Request, d: &Arc<Daemon>, query: &str) {
                 )
         }
         Err(e) => {
-            tiny_http::Response::from_string(format!("watch failed: {e}")).with_status_code(502)
+            nzbfast_http::Response::from_string(format!("watch failed: {e}")).with_status_code(502)
         }
     };
     let _ = req.respond(resp);
@@ -874,7 +877,7 @@ fn route_watch(req: tiny_http::Request, d: &Arc<Daemon>, query: &str) {
 
 #[cfg(feature = "indexer")]
 fn route_getnzb(
-    req: tiny_http::Request,
+    req: nzbfast_http::Request,
     d: &Arc<Daemon>,
     rest: &str,
     nz_authed: &impl Fn() -> bool,
@@ -885,9 +888,9 @@ fn route_getnzb(
     if !(nz_authed() || d.sessions.is_live(session_id(&req, d).as_deref())) {
         let blocked = d.note_auth_failure(peer_ip(&req), "getnzb");
         let _ = req.respond(if blocked {
-            tiny_http::Response::from_string("too many bad keys").with_status_code(429)
+            nzbfast_http::Response::from_string("too many bad keys").with_status_code(429)
         } else {
-            tiny_http::Response::from_string("bad apikey").with_status_code(401)
+            nzbfast_http::Response::from_string("bad apikey").with_status_code(401)
         });
         return;
     }
@@ -900,16 +903,16 @@ fn route_getnzb(
             // it for the next OPENED_PROTECT_DAYS days.
             d.touch_opened_release(id);
             let _ = req.respond(
-                tiny_http::Response::from_string(xml)
+                nzbfast_http::Response::from_string(xml)
                     .with_header(
-                        tiny_http::Header::from_bytes(
+                        nzbfast_http::Header::from_bytes(
                             &b"Content-Type"[..],
                             &b"application/x-nzb"[..],
                         )
                         .unwrap(),
                     )
                     .with_header(
-                        tiny_http::Header::from_bytes(
+                        nzbfast_http::Header::from_bytes(
                             &b"Content-Disposition"[..],
                             format!("attachment; filename=\"{id}.nzb\"").into_bytes(),
                         )
@@ -919,13 +922,13 @@ fn route_getnzb(
         }
         None => {
             let _ =
-                req.respond(tiny_http::Response::from_string("not found").with_status_code(404));
+                req.respond(nzbfast_http::Response::from_string("not found").with_status_code(404));
         }
     }
 }
 
 fn route_jobnzb(
-    req: tiny_http::Request,
+    req: nzbfast_http::Request,
     d: &Arc<Daemon>,
     rest: &str,
     params: &std::collections::HashMap<String, String>,
@@ -945,9 +948,9 @@ fn route_jobnzb(
     if !full_ok {
         let blocked = d.note_auth_failure(peer_ip(&req), "jobnzb");
         let _ = req.respond(if blocked {
-            tiny_http::Response::from_string("too many bad keys").with_status_code(429)
+            nzbfast_http::Response::from_string("too many bad keys").with_status_code(429)
         } else {
-            tiny_http::Response::from_string("bad apikey").with_status_code(401)
+            nzbfast_http::Response::from_string("bad apikey").with_status_code(401)
         });
         return;
     }
@@ -967,7 +970,7 @@ fn route_jobnzb(
             // smuggle a quote or CR/LF into the header.
             //
             // ASCII-only, and that is load-bearing rather
-            // than tidiness: tiny_http header values are
+            // than tidiness: the HTTP server header values are
             // `AsciiString`, so `Header::from_bytes` REFUSES
             // any byte >= 0x80 and the `.unwrap()` below
             // panics. `sanitize_filename` maps separators and
@@ -995,16 +998,16 @@ fn route_jobnzb(
                 fname
             };
             let _ = req.respond(
-                tiny_http::Response::from_data(bytes)
+                nzbfast_http::Response::from_data(bytes)
                     .with_header(
-                        tiny_http::Header::from_bytes(
+                        nzbfast_http::Header::from_bytes(
                             &b"Content-Type"[..],
                             &b"application/x-nzb"[..],
                         )
                         .unwrap(),
                     )
                     .with_header(
-                        tiny_http::Header::from_bytes(
+                        nzbfast_http::Header::from_bytes(
                             &b"Content-Disposition"[..],
                             format!("attachment; filename=\"{fname}.nzb\"").into_bytes(),
                         )
@@ -1014,7 +1017,7 @@ fn route_jobnzb(
         }
         None => {
             let _ =
-                req.respond(tiny_http::Response::from_string("not found").with_status_code(404));
+                req.respond(nzbfast_http::Response::from_string("not found").with_status_code(404));
         }
     }
 }
@@ -1032,8 +1035,8 @@ fn route_jobnzb(
 /// bookmark to `/login` made while a password was set must not become a
 /// dead link when the owner removes it.
 #[cfg(feature = "dashboard")]
-fn route_login(req: tiny_http::Request, d: &Arc<Daemon>) {
-    let post = req.method() == &tiny_http::Method::Post;
+fn route_login(req: nzbfast_http::Request, d: &Arc<Daemon>) {
+    let post = req.method() == &nzbfast_http::Method::Post;
     let on = nzbfast_daemon::websession::login_on(d);
     if !post {
         // Already signed in, or there is nothing to sign in to: go to
@@ -1076,9 +1079,9 @@ fn route_login(req: tiny_http::Request, d: &Arc<Daemon>) {
     // The pool is shared with /api's key-in-body reads, so four slow
     // uncredentialed /api uploads held it full and every sign-in was
     // refused `login.busy` for as long as they dripped. A credential form
-    // is a few hundred bytes, and tiny_http reads a body of at most
-    // 1 KiB on the connection's own thread while it parses the request
-    // (`body_is_buffered`, vendored patch 21) - so reading it here costs
+    // is a few hundred bytes, and the HTTP server reads a body of at most
+    // 1 KiB before any worker sees the request
+    // (`body_is_buffered`) - so reading it here costs
     // this worker no wait at all, and it needs no slot. Only a body that
     // is still on the wire (larger, chunked, or held behind
     // `Expect: 100-continue`) takes one, and the login page sends none
@@ -1089,7 +1092,7 @@ fn route_login(req: tiny_http::Request, d: &Arc<Daemon>) {
         let Some(slot) = PREAUTH_POOL.try_take(PREAUTH_BODY_READERS) else {
             let mut resp =
                 json_resp(json!({"status": false, "error": "login.busy"})).with_status_code(503);
-            if let Ok(h) = tiny_http::Header::from_bytes(&b"Retry-After"[..], &b"1"[..]) {
+            if let Ok(h) = nzbfast_http::Header::from_bytes(&b"Retry-After"[..], &b"1"[..]) {
                 resp.add_header(h);
             }
             let _ = req.respond(resp);
@@ -1141,7 +1144,7 @@ fn route_login(req: tiny_http::Request, d: &Arc<Daemon>) {
         nzbfast_daemon::websession::VerifyOutcome::Busy => {
             let mut resp =
                 json_resp(json!({"status": false, "error": "login.busy"})).with_status_code(503);
-            if let Ok(h) = tiny_http::Header::from_bytes(&b"Retry-After"[..], &b"1"[..]) {
+            if let Ok(h) = nzbfast_http::Header::from_bytes(&b"Retry-After"[..], &b"1"[..]) {
                 resp.add_header(h);
             }
             let _ = req.respond(resp);
@@ -1178,7 +1181,7 @@ fn route_login(req: tiny_http::Request, d: &Arc<Daemon>) {
     let secure = public_base(&req, d).starts_with("https:");
     let mut resp = json_resp(json!({"status": true, "csrf": csrf}));
     for c in nzbfast_daemon::websession::login_cookies(d.port, &id, &csrf, secure) {
-        if let Ok(h) = tiny_http::Header::from_bytes(&b"Set-Cookie"[..], c.into_bytes()) {
+        if let Ok(h) = nzbfast_http::Header::from_bytes(&b"Set-Cookie"[..], c.into_bytes()) {
             resp.add_header(h);
         }
     }
@@ -1195,10 +1198,10 @@ fn route_login(req: tiny_http::Request, d: &Arc<Daemon>) {
 /// companion cookie - has no way to sign out at all, which is the
 /// failure that actually hurts.
 #[cfg(feature = "dashboard")]
-fn route_logout(req: tiny_http::Request, d: &Arc<Daemon>) {
-    if req.method() != &tiny_http::Method::Post {
+fn route_logout(req: nzbfast_http::Request, d: &Arc<Daemon>) {
+    if req.method() != &nzbfast_http::Method::Post {
         let _ =
-            req.respond(tiny_http::Response::from_string("POST required").with_status_code(405));
+            req.respond(nzbfast_http::Response::from_string("POST required").with_status_code(405));
         return;
     }
     if api::config::same_site_only(&req).is_err() {
@@ -1210,7 +1213,7 @@ fn route_logout(req: tiny_http::Request, d: &Arc<Daemon>) {
     d.sessions.drop_one(session_id(&req, d).as_deref());
     let mut resp = json_resp(json!({"status": true}));
     for c in nzbfast_daemon::websession::logout_cookies(d.port) {
-        if let Ok(h) = tiny_http::Header::from_bytes(&b"Set-Cookie"[..], c.into_bytes()) {
+        if let Ok(h) = nzbfast_http::Header::from_bytes(&b"Set-Cookie"[..], c.into_bytes()) {
             resp.add_header(h);
         }
     }
@@ -1222,14 +1225,14 @@ fn route_logout(req: tiny_http::Request, d: &Arc<Daemon>) {
 /// browser forever, and whether a login form stands in front of the
 /// dashboard is a SETTING, which can be turned off ten seconds later.
 #[cfg(feature = "dashboard")]
-fn redirect_to(req: tiny_http::Request, where_to: &str) {
-    let mut resp = tiny_http::Response::from_string("").with_status_code(302);
-    if let Ok(h) = tiny_http::Header::from_bytes(&b"Location"[..], where_to.as_bytes()) {
+fn redirect_to(req: nzbfast_http::Request, where_to: &str) {
+    let mut resp = nzbfast_http::Response::from_string("").with_status_code(302);
+    if let Ok(h) = nzbfast_http::Header::from_bytes(&b"Location"[..], where_to.as_bytes()) {
         resp.add_header(h);
     }
     // A redirect that a browser caches is a redirect the owner cannot
     // undo by changing the setting.
-    if let Ok(h) = tiny_http::Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]) {
+    if let Ok(h) = nzbfast_http::Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]) {
         resp.add_header(h);
     }
     let _ = req.respond(resp);
@@ -1241,7 +1244,7 @@ fn redirect_to(req: tiny_http::Request, where_to: &str) {
 /// SAB parity forces that read: NZBDonkey and NZB Unity send
 /// `apikey` as a form field with nothing in the query, so the body has to
 /// be read to find the key (see the router's note above `handle_api`).
-/// The body budget bounds the MEMORY such reads hold, and tiny_http's
+/// The body budget bounds the MEMORY such reads hold, and the HTTP server's
 /// rate floor (8 KiB/s after a 30 s grace, an hour at most) bounds how
 /// slow one may be - but nothing bounded how many WORKERS they hold, so
 /// eight peers each trickling 8 KiB/s pinned all eight and the dashboard,
@@ -1284,7 +1287,7 @@ static PREAUTH_POOL: PreauthPool = PreauthPool(std::sync::atomic::AtomicUsize::n
 /// decision below makes). Only for the gate above - authorisation is
 /// still decided after the body, against the key as of the decision.
 fn credentialed_before_body(
-    req: &tiny_http::Request,
+    req: &nzbfast_http::Request,
     d: &Daemon,
     params: &std::collections::HashMap<String, String>,
 ) -> bool {
@@ -1317,7 +1320,7 @@ fn credentialed_before_body(
 /// key, no NZB key and no dashboard login means the request is authorised
 /// only by being keyless, and `*` would let any page read the answer.
 /// See [`cors_allow_for`].
-fn api_cors(d: &Daemon, req: &tiny_http::Request, preflight: bool) -> Vec<tiny_http::Header> {
+fn api_cors(d: &Daemon, req: &nzbfast_http::Request, preflight: bool) -> Vec<nzbfast_http::Header> {
     let keyless_open = api_keyless_open(d);
     let allow = d.cors_origin.lock_ok().clone();
     cors_headers(
@@ -1340,7 +1343,7 @@ fn api_keyless_open(d: &Daemon) -> bool {
 }
 
 fn handle_api(
-    req: tiny_http::Request,
+    req: nzbfast_http::Request,
     d: &Arc<Daemon>,
     cfg_path: &std::path::Path,
     params: std::collections::HashMap<String, String>,
@@ -1358,7 +1361,7 @@ fn handle_api(
     // Keeps the body-budget reservation alive for as long as
     // `api_body` (and the parse of it) is - see [`BodyHold`].
     let mut _api_body_hold: Option<BodyHold> = None;
-    if req.method() == &tiny_http::Method::Post {
+    if req.method() == &nzbfast_http::Method::Post {
         let ctype = req
             .headers()
             .iter()
@@ -1422,7 +1425,7 @@ fn handle_api(
                         }))
                         .with_status_code(503)
                         .with_header(
-                            tiny_http::Header::from_bytes(&b"Retry-After"[..], &b"5"[..])
+                            nzbfast_http::Header::from_bytes(&b"Retry-After"[..], &b"5"[..])
                                 .expect("static header"),
                         ),
                         cors,
@@ -1695,6 +1698,30 @@ fn handle_api(
         let _ = req.respond(with_cors(refusal.with_status_code(403), cors));
         return;
     }
+    if full
+        && mode == "dashboard"
+        && params.get("stream").map(String::as_str) == Some("1")
+        && req.method() == &nzbfast_http::Method::Get
+    {
+        let given = given.map(str::to_string);
+        let sid = session_id(&req, d);
+        let csrf = nzbfast_daemon::websession::csrf_header(&req);
+        let same_site = api::config::same_site_only(&req).is_ok();
+        // The same two credentials as above, re-read for every event.
+        let authorised = move |d: &Daemon| {
+            let apikey = d.apikey.lock_ok().clone();
+            let nzbkey = d.nzbkey.lock_ok().clone();
+            let login = nzbfast_daemon::websession::login_on(d);
+            full_key_ok(given.as_deref(), &apikey, &nzbkey, login)
+                || (same_site
+                    && matches!(
+                        d.sessions.check(sid.as_deref(), csrf.as_deref()),
+                        nzbfast_daemon::websession::SessionCheck::Ok
+                    ))
+        };
+        super::events::stream_dashboard(req, d, cfg_path.to_path_buf(), params, cors, authorised);
+        return;
+    }
     // For stream-mode adds: absolute player-handoff links need the
     // host the CLIENT used to reach us.
     let host_hdr = req
@@ -1749,7 +1776,7 @@ fn handle_api(
 /// request from off the box, or on a run with no live token, is refused by
 /// `route_handoff` without its body being read, and must not occupy a slot
 /// while it is.
-fn route_handoff_bounded(req: tiny_http::Request, d: &Arc<Daemon>) {
+fn route_handoff_bounded(req: nzbfast_http::Request, d: &Arc<Daemon>) {
     let _preauth_slot =
         if nzbfast_daemon::bootstrap::handoff_worth_reading(req.remote_addr().copied()) {
             match PREAUTH_POOL.try_take(PREAUTH_BODY_READERS) {
@@ -1759,7 +1786,7 @@ fn route_handoff_bounded(req: tiny_http::Request, d: &Arc<Daemon>) {
                         json_resp(json!({"status": false, "error": "busy - try again"}))
                             .with_status_code(503)
                             .with_header(
-                                tiny_http::Header::from_bytes(&b"Retry-After"[..], &b"1"[..])
+                                nzbfast_http::Header::from_bytes(&b"Retry-After"[..], &b"1"[..])
                                     .expect("static header"),
                             ),
                     );
@@ -1787,20 +1814,49 @@ fn stopping(stop_baseline: u64) -> bool {
 /// listener closes only when the LAST worker drops its server handle.
 /// `None` means the request was answered 503 `Connection: close` and the
 /// worker must leave.
-fn refuse_if_stopping(req: tiny_http::Request, stop_baseline: u64) -> Option<tiny_http::Request> {
+fn refuse_if_stopping(
+    req: nzbfast_http::Request,
+    stop_baseline: u64,
+) -> Option<nzbfast_http::Request> {
     if !stopping(stop_baseline) {
         return Some(req);
     }
-    let mut resp = tiny_http::Response::from_string("stopping").with_status_code(503);
-    if let Ok(h) = tiny_http::Header::from_bytes(&b"Connection"[..], &b"close"[..]) {
+    let mut resp = nzbfast_http::Response::from_string("stopping").with_status_code(503);
+    if let Ok(h) = nzbfast_http::Header::from_bytes(&b"Connection"[..], &b"close"[..]) {
         resp.add_header(h);
     }
     let _ = req.respond(resp);
     None
 }
 
-pub(super) fn spawn_http_workers(server: tiny_http::Server, daemon: Arc<Daemon>, config: PathBuf) {
-    // A small worker pool over the shared listener (tiny_http's recv() is
+/// One browser icon or the web manifest.
+#[cfg(feature = "dashboard")]
+fn respond_icon(req: nzbfast_http::Request, body: Vec<u8>, mime: &str) {
+    // These carry no validator at all, only a freshness window - so under
+    // the dev override a re-exported icon or an edited manifest would sit
+    // in the browser cache for a day. Dev mode says no-cache instead;
+    // every ordinary run keeps the day: immutable content, but a daemon
+    // upgrade can change the artwork, and a day is long enough to keep the
+    // tab strip quiet and short enough to pick that up.
+    let cache = match devweb::dev_web_dir().is_some() {
+        true => "no-cache",
+        false => "max-age=86400",
+    };
+    let mut resp = nzbfast_http::Response::from_data(body);
+    for (field, value) in [("Content-Type", mime), ("Cache-Control", cache)] {
+        if let Ok(h) = nzbfast_http::Header::from_bytes(field, value) {
+            resp.add_header(h);
+        }
+    }
+    let _ = req.respond(resp);
+}
+
+pub(super) fn spawn_http_workers(
+    server: nzbfast_http::Server,
+    daemon: Arc<Daemon>,
+    config: PathBuf,
+) {
+    // A small worker pool over the shared server (its `recv` is
     // thread-safe): slow handlers - sysbench (~30-60 s), server_test (12 s),
     // addurl fetches, large index searches - must not freeze queue/stats
     // polling, or the dashboard appears to hang while they run. Eight, not
@@ -1823,7 +1879,7 @@ pub(super) fn spawn_http_workers(server: tiny_http::Server, daemon: Arc<Daemon>,
             loop {
                 // The socket has been listening since partway through
                 // startup (see the bind note beside spool_dir), and
-                // tiny_http's accept thread has been parsing into its queue
+                // the HTTP server has been parsing into its queue
                 // since then. This is the first line that ANSWERS anything,
                 // so it must stay below first_run_apikey - as must the bind
                 // itself.
@@ -1955,10 +2011,10 @@ pub(super) fn spawn_http_workers(server: tiny_http::Server, daemon: Arc<Daemon>,
                 #[cfg(feature = "dashboard")]
                 if path == "/config/categories" {
                     let _ = req.respond(
-                        tiny_http::Response::from_string("")
+                        nzbfast_http::Response::from_string("")
                             .with_status_code(302)
                             .with_header(
-                                tiny_http::Header::from_bytes(
+                                nzbfast_http::Header::from_bytes(
                                     &b"Location"[..],
                                     // The Categories card's own deep link
                                     // (`data-sk="categories"` in
@@ -2012,7 +2068,7 @@ pub(super) fn spawn_http_workers(server: tiny_http::Server, daemon: Arc<Daemon>,
                         }
                         None => {
                             let _ = req.respond(
-                                tiny_http::Response::from_string("{}").with_status_code(404),
+                                nzbfast_http::Response::from_string("{}").with_status_code(404),
                             );
                         }
                     }
@@ -2023,35 +2079,7 @@ pub(super) fn spawn_http_workers(server: tiny_http::Server, daemon: Arc<Daemon>,
                 // manifest without our session, and they carry nothing private.
                 #[cfg(feature = "dashboard")]
                 if let Some((body, mime)) = web_icon(path) {
-                    // These carry no validator at all, only a freshness
-                    // window - so under the dev override a re-exported
-                    // icon or an edited manifest would sit in the
-                    // browser cache for a day. Dev mode says no-cache
-                    // instead; every ordinary run keeps the day.
-                    let cache = match devweb::dev_web_dir().is_some() {
-                        true => "no-cache",
-                        false => "max-age=86400",
-                    };
-                    let _ = req.respond(
-                        tiny_http::Response::from_data(body.into_owned())
-                            .with_header(
-                                tiny_http::Header::from_bytes(
-                                    &b"Content-Type"[..],
-                                    mime.as_bytes(),
-                                )
-                                .unwrap(),
-                            )
-                            // Immutable content, but a daemon upgrade can change
-                            // the artwork - a day is long enough to keep the tab
-                            // strip quiet and short enough to pick that up.
-                            .with_header(
-                                tiny_http::Header::from_bytes(
-                                    &b"Cache-Control"[..],
-                                    cache.as_bytes(),
-                                )
-                                .unwrap(),
-                            ),
-                    );
+                    respond_icon(req, body.into_owned(), mime);
                     continue;
                 }
                 if path == "/stream" || path.starts_with("/stream/") {
@@ -2089,7 +2117,7 @@ pub(super) fn spawn_http_workers(server: tiny_http::Server, daemon: Arc<Daemon>,
                     };
                     let Some(page) = page else {
                         let _ = req.respond(
-                            tiny_http::Response::from_string("not found").with_status_code(404),
+                            nzbfast_http::Response::from_string("not found").with_status_code(404),
                         );
                         continue;
                     };
@@ -2131,7 +2159,7 @@ pub(super) fn spawn_http_workers(server: tiny_http::Server, daemon: Arc<Daemon>,
                         && !d.sessions.is_live(session_id(&req, &d).as_deref())
                     {
                         let _ = req.respond(
-                            tiny_http::Response::from_string("not found").with_status_code(404),
+                            nzbfast_http::Response::from_string("not found").with_status_code(404),
                         );
                         continue;
                     }
@@ -2159,11 +2187,11 @@ pub(super) fn spawn_http_workers(server: tiny_http::Server, daemon: Arc<Daemon>,
                 // the real request at all and the header on the real
                 // response is never reached. 204 with no body: a
                 // preflight answer carries permissions, not content.
-                if path == "/api" && req.method() == &tiny_http::Method::Options {
+                if path == "/api" && req.method() == &nzbfast_http::Method::Options {
                     // Through `api_cors`, so a keyless-open install
                     // grants no wildcard preflight either (api-http-2).
                     let hdrs = api_cors(&d, &req, true);
-                    let _ = req.respond(with_cors(tiny_http::Response::empty(204), hdrs));
+                    let _ = req.respond(with_cors(nzbfast_http::Response::empty(204), hdrs));
                     continue;
                 }
                 let mut params = parse_query(query);
@@ -2202,10 +2230,10 @@ pub(super) fn spawn_http_workers(server: tiny_http::Server, daemon: Arc<Daemon>,
                     if !nz_authed() {
                         let blocked = d.note_auth_failure(peer_ip(&req), "newznab");
                         let _ = req.respond(if blocked {
-                        tiny_http::Response::from_string("too many bad keys")
+                        nzbfast_http::Response::from_string("too many bad keys")
                             .with_status_code(429)
                     } else {
-                        tiny_http::Response::from_string(
+                        nzbfast_http::Response::from_string(
                             r#"<?xml version="1.0"?><error code="100" description="Incorrect user credentials"/>"#,
                         )
                         .with_status_code(401)
@@ -2216,8 +2244,8 @@ pub(super) fn spawn_http_workers(server: tiny_http::Server, daemon: Arc<Daemon>,
                     let key = params.get("apikey").cloned().unwrap_or_default();
                     let xml = newznab_xml(&d, &params, &base, &key);
                     let _ = req.respond(
-                        tiny_http::Response::from_string(xml).with_header(
-                            tiny_http::Header::from_bytes(
+                        nzbfast_http::Response::from_string(xml).with_header(
+                            nzbfast_http::Header::from_bytes(
                                 &b"Content-Type"[..],
                                 &b"application/rss+xml; charset=utf-8"[..],
                             )
@@ -2264,8 +2292,9 @@ pub(super) fn spawn_http_workers(server: tiny_http::Server, daemon: Arc<Daemon>,
                     continue;
                 }
                 if path != "/api" {
-                    let _ = req
-                        .respond(tiny_http::Response::from_string("nzbfast").with_status_code(404));
+                    let _ = req.respond(
+                        nzbfast_http::Response::from_string("nzbfast").with_status_code(404),
+                    );
                     continue;
                 }
                 // SABnzbd merges GET and POST parameters; the browser addons
@@ -2319,7 +2348,7 @@ mod tests {
         let back = spawn_capped_with(
             &COUNT,
             "test",
-            tiny_http::TestRequest::new().into(),
+            nzbfast_http::TestRequest::new().into(),
             move |_| r2.store(true, Ordering::SeqCst),
             |_, _job| {
                 Err(std::io::Error::new(
@@ -2338,7 +2367,7 @@ mod tests {
         let back = spawn_capped_with(
             &COUNT,
             "test",
-            tiny_http::TestRequest::new().into(),
+            nzbfast_http::TestRequest::new().into(),
             move |_| {
                 assert_eq!(COUNT.load(Ordering::Acquire), 1, "held while running");
                 r3.store(true, Ordering::SeqCst);
@@ -3059,7 +3088,7 @@ mod tests {
         let d = nzbfast_daemon::testutil::test_daemon(&dir);
         *d.apikey.lock_ok() = None;
         *d.nzbkey.lock_ok() = None;
-        let server = tiny_http::Server::http("127.0.0.1:0").expect("bind");
+        let server = nzbfast_http::Server::http("127.0.0.1:0").expect("bind");
         let port = server.server_addr().to_ip().expect("ip").port();
         // The workers loop until the process-wide stop epoch moves, which a
         // test must not touch, so the runtime is shut down WITHOUT waiting

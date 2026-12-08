@@ -423,7 +423,7 @@ pub(super) fn hist_undelete_arm(d: &Arc<Daemon>, value: &str) -> Value {
 
 pub(super) fn m_queue(
     d: &Arc<Daemon>,
-    req: &mut tiny_http::Request,
+    req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     api_body: &mut Option<Vec<u8>>,
@@ -691,7 +691,7 @@ pub(super) fn m_queue(
 /// `return Some(..)`s became plain returns.
 ///
 /// The testability half is not incidental here. `m_history` takes a
-/// `&mut tiny_http::Request`, so until this arm came out of it there
+/// `&mut nzbfast_http::Request`, so until this arm came out of it there
 /// was no unit-test door onto the largest destructive handler in the
 /// file at all - which is exactly the door `histundo_tests` needed, for
 /// the reason `cancelundo_tests` states: what is under test is "the
@@ -1099,7 +1099,7 @@ pub(super) fn hist_delete_arm(
 
 pub(super) fn m_history(
     d: &Arc<Daemon>,
-    req: &mut tiny_http::Request,
+    req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     api_body: &mut Option<Vec<u8>>,

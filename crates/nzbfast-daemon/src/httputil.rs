@@ -99,7 +99,7 @@ pub fn note_auth_failure_in(
 }
 
 /// The client address of a request, when the transport knows one.
-pub fn peer_ip(req: &tiny_http::Request) -> Option<std::net::IpAddr> {
+pub fn peer_ip(req: &nzbfast_http::Request) -> Option<std::net::IpAddr> {
     req.remote_addr().map(|a| a.ip())
 }
 
@@ -120,7 +120,7 @@ pub fn ct_eq(a: &str, b: &str) -> bool {
 /// or `Authorization: Bearer <key>` (what auth proxies inject). The
 /// query string still wins when both are present and stays supported
 /// forever - Sonarr/Radarr and plain links can only do URLs.
-pub fn header_apikey(req: &tiny_http::Request) -> Option<String> {
+pub fn header_apikey(req: &nzbfast_http::Request) -> Option<String> {
     let hv = |name: &'static str| {
         req.headers()
             .iter()
@@ -152,7 +152,7 @@ pub fn header_apikey(req: &tiny_http::Request) -> Option<String> {
 /// compliant, and what some proxies and HTTP libraries emit - got a 401
 /// with correct credentials. The Bearer parser above already got this
 /// right (review sweep 12 Aug F18).
-pub fn auth_credentials(req: &tiny_http::Request, scheme: &str) -> Option<String> {
+pub fn auth_credentials(req: &nzbfast_http::Request, scheme: &str) -> Option<String> {
     let v = req
         .headers()
         .iter()
@@ -182,7 +182,7 @@ pub(super) fn auth_scheme_value(header: &str, scheme: &str) -> Option<String> {
 /// Absent on curl, on the *arrs, and on every server-side caller - which
 /// is the point: [`cors_headers`] only has work to do when a browser is
 /// asking.
-pub fn origin_hdr(req: &tiny_http::Request) -> Option<String> {
+pub fn origin_hdr(req: &nzbfast_http::Request) -> Option<String> {
     req.headers()
         .iter()
         .find(|h| h.field.equiv("Origin"))
@@ -240,7 +240,7 @@ pub fn cors_allow_for(allow: &str, keyless_open: bool) -> &str {
 /// ONE origin - a browser accepts exactly one value - so the caller's is
 /// matched against the list and the CONFIGURED spelling is what goes out.
 /// Echoing the request's own bytes back would put attacker text in a
-/// response header, and tiny_http header values are `AsciiString` with
+/// response header, and the HTTP server header values are `AsciiString` with
 /// CR and LF firmly inside ASCII: that is the response-splitting shape
 /// the `/watch` redirect already learned once. `Vary: Origin` rides
 /// every list-mode answer so a shared cache cannot serve one origin's
@@ -249,7 +249,11 @@ pub fn cors_allow_for(allow: &str, keyless_open: bool) -> &str {
 /// `preflight` adds the OPTIONS-only trio. Without an answer to the
 /// preflight Firefox never sends the real request, so the header on the
 /// real response would never be seen.
-pub fn cors_headers(allow: &str, origin: Option<&str>, preflight: bool) -> Vec<tiny_http::Header> {
+pub fn cors_headers(
+    allow: &str,
+    origin: Option<&str>,
+    preflight: bool,
+) -> Vec<nzbfast_http::Header> {
     let allow = allow.trim();
     if allow.is_empty() {
         return Vec::new();
@@ -275,7 +279,7 @@ pub fn cors_headers(allow: &str, origin: Option<&str>, preflight: bool) -> Vec<t
     // so a bad value drops the header rather than killing the worker for
     // the life of the process.
     let mk =
-        |name: &str, v: &str| tiny_http::Header::from_bytes(name.as_bytes(), v.as_bytes()).ok();
+        |name: &str, v: &str| nzbfast_http::Header::from_bytes(name.as_bytes(), v.as_bytes()).ok();
     let mut out = Vec::new();
     if let Some(v) = &value {
         out.extend(mk("Access-Control-Allow-Origin", v));
@@ -304,9 +308,9 @@ pub fn cors_headers(allow: &str, origin: Option<&str>, preflight: bool) -> Vec<t
 /// the two `/api` exits - the 403 refusal and the dispatched answer -
 /// cannot disagree about the header set.
 pub fn with_cors<R: std::io::Read>(
-    resp: tiny_http::Response<R>,
-    headers: Vec<tiny_http::Header>,
-) -> tiny_http::Response<R> {
+    resp: nzbfast_http::Response<R>,
+    headers: Vec<nzbfast_http::Header>,
+) -> nzbfast_http::Response<R> {
     let mut resp = resp;
     for h in headers {
         resp.add_header(h);
@@ -326,7 +330,7 @@ pub fn parse_query(q: &str) -> std::collections::HashMap<String, String> {
 /// [`parse_query`] for a REQUEST BODY, bounded the way `multipart_fields`
 /// is and for exactly the same reason.
 ///
-/// A query string is bounded by tiny_http's header limit before it ever
+/// A query string is bounded by the HTTP server's header limit before it ever
 /// reaches `parse_query`. A body is not: the /api pre-drain reads up to
 /// `API_BODY_MAX` (256 MiB) BEFORE authenticating, so a form of that size
 /// full of tiny `k=` pairs turned into tens of millions of live `String`
@@ -593,10 +597,10 @@ pub fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-pub fn json_resp(v: Value) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
+pub fn json_resp(v: Value) -> nzbfast_http::Response<std::io::Cursor<Vec<u8>>> {
     let data = v.to_string().into_bytes();
-    tiny_http::Response::from_data(data).with_header(
-        tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap(),
+    nzbfast_http::Response::from_data(data).with_header(
+        nzbfast_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap(),
     )
 }
 
@@ -607,9 +611,10 @@ pub fn json_resp(v: Value) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
 /// is judged against SAB rather than against the registry. No charset
 /// parameter either, for the same reason - the declaration is in the
 /// document's own prolog, which is where an XML parser looks first.
-pub fn xml_resp(body: String) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
-    tiny_http::Response::from_data(body.into_bytes())
-        .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"text/xml"[..]).unwrap())
+pub fn xml_resp(body: String) -> nzbfast_http::Response<std::io::Cursor<Vec<u8>>> {
+    nzbfast_http::Response::from_data(body.into_bytes()).with_header(
+        nzbfast_http::Header::from_bytes(&b"Content-Type"[..], &b"text/xml"[..]).unwrap(),
+    )
 }
 
 /// May a scan pass that began at `pass_era` hand its freshly-opened

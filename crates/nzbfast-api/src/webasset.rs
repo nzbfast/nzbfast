@@ -34,7 +34,7 @@ use super::*;
 /// the result and a deflate of it - about 11 ms - and a 304, the case
 /// the ETag was added to make cheap, paid every bit of that before
 /// discovering it had nothing to send.
-pub fn respond_page(req: tiny_http::Request, body: String, ctype: &str) {
+pub fn respond_page(req: nzbfast_http::Request, body: String, ctype: &str) {
     let etag = fnv_etag(body.as_bytes());
     let (gzip_ok, unchanged) = negotiate(&req, &etag);
     if unchanged {
@@ -74,7 +74,7 @@ pub struct Precompressed {
 ///
 /// The whole request is two header reads and a write: no substitution,
 /// no hash, no deflate. A 304 does not even touch the body.
-pub fn respond_static(req: tiny_http::Request, asset: Precompressed, ctype: &str) {
+pub fn respond_static(req: nzbfast_http::Request, asset: Precompressed, ctype: &str) {
     let (gzip_ok, unchanged) = negotiate(&req, asset.etag);
     if unchanged {
         return respond_304(req, asset.etag);
@@ -166,7 +166,7 @@ impl ShellKey {
     /// The locale is CLONED out of its mutex HERE rather than borrowed
     /// into the response. As a temporary in the argument expression the
     /// guard lived until the `;`, so the lock was held across the gzip
-    /// and the whole socket write - up to tiny_http's 30 s write timeout
+    /// and the whole socket write - up to the HTTP server's 30 s write timeout
     /// on a slow reader, with every other locale reader and writer
     /// queued behind it.
     fn of(d: &Daemon, page: Shell) -> Self {
@@ -230,7 +230,7 @@ static SHELL_CACHE: Mutex<Vec<Arc<ShellPage>>> = Mutex::new(Vec::new());
 const SHELL_CACHE_MAX: usize = 6;
 
 /// Serve the dashboard or the wall.
-pub fn respond_shell(req: tiny_http::Request, d: &Daemon, page: Shell) {
+pub fn respond_shell(req: nzbfast_http::Request, d: &Daemon, page: Shell) {
     let entry = shell_page(ShellKey::of(d, page));
     let (gzip_ok, unchanged) = negotiate(&req, &entry.etag);
     if unchanged {
@@ -338,7 +338,7 @@ pub(super) fn inflate(gz: &[u8]) -> Vec<u8> {
 
 /// The two request headers that decide the answer: may the body be
 /// compressed, and does the client already hold this exact one?
-fn negotiate(req: &tiny_http::Request, etag: &str) -> (bool, bool) {
+fn negotiate(req: &nzbfast_http::Request, etag: &str) -> (bool, bool) {
     let (mut gzip_ok, mut unchanged) = (false, false);
     for hdr in req.headers() {
         if hdr.field.equiv("Accept-Encoding") {
@@ -352,21 +352,21 @@ fn negotiate(req: &tiny_http::Request, etag: &str) -> (bool, bool) {
     (gzip_ok, unchanged)
 }
 
-fn header(k: &str, v: &str) -> tiny_http::Header {
-    tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap()
+fn header(k: &str, v: &str) -> nzbfast_http::Header {
+    nzbfast_http::Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap()
 }
 
 /// A revalidation that succeeded: the validator and nothing else.
-fn respond_304(req: tiny_http::Request, etag: &str) {
+fn respond_304(req: nzbfast_http::Request, etag: &str) {
     let _ = req.respond(
-        tiny_http::Response::empty(304)
+        nzbfast_http::Response::empty(304)
             .with_header(header("ETag", etag))
             .with_header(header("Cache-Control", "no-cache")),
     );
 }
 
 /// A 200 with the house headers.
-fn send(req: tiny_http::Request, body: Vec<u8>, gzipped: bool, ctype: &str, etag: &str) {
+fn send(req: nzbfast_http::Request, body: Vec<u8>, gzipped: bool, ctype: &str, etag: &str) {
     let _ = req.respond(asset_response(body, gzipped, ctype, etag));
 }
 
@@ -383,8 +383,8 @@ fn asset_response(
     gzipped: bool,
     ctype: &str,
     etag: &str,
-) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
-    let resp = tiny_http::Response::from_data(body);
+) -> nzbfast_http::Response<std::io::Cursor<Vec<u8>>> {
+    let resp = nzbfast_http::Response::from_data(body);
     let resp = match gzipped {
         true => resp.with_header(header("Content-Encoding", "gzip")),
         false => resp,

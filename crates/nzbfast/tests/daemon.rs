@@ -1263,7 +1263,7 @@ async fn rss_feed_auto_grabs() {
 
     // Indexer stand-in: /rss (feed with one 1080p item + one 480p item)
     // and /grab (the NZB). Counts grabs to prove seen-dedupe.
-    let web = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let web = nzbfast_http::Server::http("127.0.0.1:0").unwrap();
     let web_port = web.server_addr().to_ip().unwrap().port();
     let grabs = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let grabs2 = grabs.clone();
@@ -1286,7 +1286,7 @@ async fn rss_feed_auto_grabs() {
                 grabs2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 nzb_body.clone()
             };
-            let _ = req.respond(tiny_http::Response::from_string(body));
+            let _ = req.respond(nzbfast_http::Response::from_string(body));
         }
     });
 

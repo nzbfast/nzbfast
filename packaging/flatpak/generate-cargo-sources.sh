@@ -7,7 +7,7 @@
 # Cargo.lock change or the build stops offline at the first crate that
 # moved.
 #
-# Path-only dependencies (vendor/rars, vendor/tiny_http) carry no
+# Path-only dependencies (vendor/rars, vendor/lzma-rust2) carry no
 # registry source, so the generator skips them - they arrive inside the
 # source tarball like the rest of the tree.
 #

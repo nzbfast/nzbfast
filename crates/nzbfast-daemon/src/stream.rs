@@ -64,7 +64,7 @@ pub fn write_strm(
 ///
 /// This is the BIND and not `public_base`, and the difference is not a
 /// preference: `public_base` does the right header arithmetic but takes a
-/// `&tiny_http::Request`, and there is no request in scope at finalize -
+/// `&nzbfast_http::Request`, and there is no request in scope at finalize -
 /// the file is written when the job settles and read back months later.
 /// So the listener is the only witness available, exactly as it is for
 /// the scheme above:
@@ -283,9 +283,9 @@ pub(super) fn find_completed_media(dir: &std::path::Path) -> Option<PathBuf> {
 /// [`serve_range`] cannot do this job: it reads through a
 /// `FileWriter` and blocks waiting for a write frontier that, for a
 /// finished download, will never move again.
-pub(super) fn serve_file_range(req: tiny_http::Request, path: &std::path::Path) {
+pub(super) fn serve_file_range(req: nzbfast_http::Request, path: &std::path::Path) {
     let Ok(mut f) = std::fs::File::open(path) else {
-        let _ = req.respond(tiny_http::Response::from_string("gone").with_status_code(410));
+        let _ = req.respond(nzbfast_http::Response::from_string("gone").with_status_code(410));
         return;
     };
     let total = f.metadata().map(|m| m.len()).unwrap_or(0);
@@ -303,7 +303,8 @@ pub(super) fn serve_file_range(req: tiny_http::Request, path: &std::path::Path) 
     };
     use std::io::{Read, Seek};
     if f.seek(std::io::SeekFrom::Start(start)).is_err() {
-        let _ = req.respond(tiny_http::Response::from_string("unreadable").with_status_code(500));
+        let _ =
+            req.respond(nzbfast_http::Response::from_string("unreadable").with_status_code(500));
         return;
     }
     let name = path
@@ -324,30 +325,30 @@ pub(super) fn serve_file_range(req: tiny_http::Request, path: &std::path::Path) 
     // bytes than its own Content-Range claimed. `Take` is u64, so the
     // reader was the one thing that never needed narrowing.
     //
-    // What cannot carry a >4 GiB span on a 32-bit target is tiny_http's
+    // What cannot carry a >4 GiB span on a 32-bit target is the HTTP server's
     // `data_length`, which is `Option<usize>`. So the two cases split:
     // a span that FITS keeps the identity framing players want (exact
     // Content-Length, no chunking - `with_chunked_threshold(usize::MAX)`
     // below), and a span that does not is served CHUNKED with no
     // Content-Length at all, which is the honest answer and is what
-    // tiny_http already does for `None` (see `choose_transfer_encoding`).
+    // the HTTP server already does for `None`.
     // Content-Range still names the true span either way; a chunked 206
     // with a correct Content-Range is well-formed, a short one is not.
     // Both arms are a no-op on 64-bit, where the span always fits.
     let len = end - start;
     let fits = usize::try_from(len).ok();
     let mut headers = vec![
-        tiny_http::Header::from_bytes(&b"Content-Type"[..], ctype).unwrap(),
-        tiny_http::Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]).unwrap(),
+        nzbfast_http::Header::from_bytes(&b"Content-Type"[..], ctype).unwrap(),
+        nzbfast_http::Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]).unwrap(),
     ];
     if fits.is_some() {
         headers.push(
-            tiny_http::Header::from_bytes(&b"Content-Length"[..], len.to_string().into_bytes())
+            nzbfast_http::Header::from_bytes(&b"Content-Length"[..], len.to_string().into_bytes())
                 .unwrap(),
         );
     }
-    let mut resp = tiny_http::Response::new(
-        tiny_http::StatusCode(status),
+    let mut resp = nzbfast_http::Response::new(
+        nzbfast_http::StatusCode(status),
         headers,
         f.take(len),
         fits,
@@ -358,7 +359,7 @@ pub(super) fn serve_file_range(req: tiny_http::Request, path: &std::path::Path) 
     .with_chunked_threshold(usize::MAX);
     if status == 206 {
         resp.add_header(
-            tiny_http::Header::from_bytes(
+            nzbfast_http::Header::from_bytes(
                 &b"Content-Range"[..],
                 format!("bytes {start}-{}/{total}", end - 1).into_bytes(),
             )
@@ -412,7 +413,7 @@ pub fn payload_in_flight(d: &Daemon, job: &Arc<Mutex<Job>>) -> bool {
 /// The finished-download branch: a job whose bytes are on disk, not in
 /// the pipeline. Answers the request, or hands it back UNANSWERED
 /// (`Some`) when this job is not one - the caller carries on with the
-/// live path. Not a `Result`: a `tiny_http::Request` is 176 bytes and
+/// live path. Not a `Result`: a `nzbfast_http::Request` is 176 bytes and
 /// clippy's `result_large_err` is right that it does not belong in one.
 ///
 /// Without it the live path waits 30 s for media that is never coming
@@ -445,10 +446,10 @@ pub fn payload_in_flight(d: &Daemon, job: &Arc<Mutex<Job>>) -> bool {
 /// its stem, under the tail it was FILED with - may be served out of one.
 fn serve_finished_from_disk(
     d: &Daemon,
-    req: tiny_http::Request,
+    req: nzbfast_http::Request,
     job: &Arc<Mutex<Job>>,
     authed: bool,
-) -> Option<tiny_http::Request> {
+) -> Option<nzbfast_http::Request> {
     let (done, dir, filed, stem, tail) = {
         let j = job.lock_ok();
         let sfx = delete_tail(&j, || crate::naming::job_suffix(d, filed_stem(&j)));
@@ -492,13 +493,13 @@ fn serve_finished_from_disk(
         // a torn file costs the user's trust in the file itself.
         None if payload_in_flight(d, job) => {
             let _ = req.respond(
-                tiny_http::Response::from_string(
+                nzbfast_http::Response::from_string(
                     "this download's files are being moved right now - \
                      try again when it settles",
                 )
                 .with_status_code(503)
                 .with_header(
-                    tiny_http::Header::from_bytes(&b"Retry-After"[..], &b"5"[..])
+                    nzbfast_http::Header::from_bytes(&b"Retry-After"[..], &b"5"[..])
                         .expect("static header"),
                 ),
             );
@@ -507,7 +508,7 @@ fn serve_finished_from_disk(
         // it. Say which, rather than the live path's "no active media".
         None => {
             let _ = req.respond(
-                tiny_http::Response::from_string(
+                nzbfast_http::Response::from_string(
                     "this download has no playable file on disk any more",
                 )
                 .with_status_code(404),
@@ -526,7 +527,7 @@ fn serve_finished_from_disk(
 /// host or CSRF page could start downloads past a user pause.
 pub fn stream_request(
     d: Arc<Daemon>,
-    mut req: tiny_http::Request,
+    mut req: nzbfast_http::Request,
     want: Option<String>,
     authed: bool,
 ) {
@@ -554,8 +555,9 @@ pub fn stream_request(
             .cloned();
         let queued = running.is_some();
         if parked.is_none() && !queued {
-            let _ = req
-                .respond(tiny_http::Response::from_string("unknown nzo_id").with_status_code(404));
+            let _ = req.respond(
+                nzbfast_http::Response::from_string("unknown nzo_id").with_status_code(404),
+            );
             return;
         }
         tracked = parked.clone().or(running);
@@ -574,10 +576,10 @@ pub fn stream_request(
                         drop(j);
                         let blocked = d.note_auth_failure(peer_ip(&req), "stream start");
                         let _ = req.respond(if blocked {
-                            tiny_http::Response::from_string("too many bad keys")
+                            nzbfast_http::Response::from_string("too many bad keys")
                                 .with_status_code(429)
                         } else {
-                            tiny_http::Response::from_string(
+                            nzbfast_http::Response::from_string(
                                 "starting this download needs an apikey or stream token (?t=)",
                             )
                             .with_status_code(401)
@@ -627,8 +629,9 @@ pub fn stream_request(
             Custody::Parked
         };
         if !triggered && no_writers_and_no_prospect(&d, id, parked.as_ref(), held, wait_ends) {
-            let _ = req
-                .respond(tiny_http::Response::from_string("no active media").with_status_code(404));
+            let _ = req.respond(
+                nzbfast_http::Response::from_string("no active media").with_status_code(404),
+            );
             return;
         }
         deadline = Instant::now() + std::time::Duration::from_secs(ADMIT_WAIT_SECS);
@@ -679,7 +682,7 @@ pub fn stream_request(
                     req = back;
                 }
                 let _ = req.respond(
-                    tiny_http::Response::from_string("no active media").with_status_code(404),
+                    nzbfast_http::Response::from_string("no active media").with_status_code(404),
                 );
                 return;
             }
@@ -723,7 +726,8 @@ pub fn stream_request(
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    let _ = req.respond(tiny_http::Response::from_string("no active media").with_status_code(404));
+    let _ =
+        req.respond(nzbfast_http::Response::from_string("no active media").with_status_code(404));
 }
 
 // ---------------------------------------------------------------------------
@@ -900,7 +904,7 @@ pub(super) fn finished_media_path_checked(
 /// SeekHead-indexed Chapters) cannot be read until that tail arrives, so
 /// the probe pulls the same tail window the playhead promotion keeps hot
 /// and answers "pending" this time round. The next poll usually has it.
-pub fn preview_probe_request(d: Arc<Daemon>, req: tiny_http::Request, id: String) {
+pub fn preview_probe_request(d: Arc<Daemon>, req: nzbfast_http::Request, id: String) {
     let mut body = serde_json::json!({
         "nzo_id": id,
         "file": serde_json::Value::Null,
@@ -959,7 +963,7 @@ pub fn preview_probe_request(d: Arc<Daemon>, req: tiny_http::Request, id: String
                 }))
                 .with_status_code(503)
                 .with_header(
-                    tiny_http::Header::from_bytes(&b"Retry-After"[..], &b"5"[..])
+                    nzbfast_http::Header::from_bytes(&b"Retry-After"[..], &b"5"[..])
                         .expect("static header"),
                 ),
             )
@@ -1286,7 +1290,7 @@ pub(super) struct LiveRangeReader {
     /// End of a span already judged terminally undeliverable: reads
     /// inside [pos, dead_until) zero-fill immediately. The verdict is
     /// taken ONCE for the whole hole (up to the next covered byte) -
-    /// tiny_http reads in 8 KB chunks, and re-litigating per read call
+    /// the HTTP server reads in 8 KB chunks, and re-litigating per read call
     /// turned one dead article into minutes of grace waits. Coverage
     /// is still re-checked every read, so bytes that DO land inside a
     /// condemned span (a retry, a repair) serve as real data.
@@ -1344,7 +1348,7 @@ impl LiveRangeReader {
     /// [`FileWriter::abandon`]: nzbkit::disk::FileWriter::abandon
     ///
     /// Logged, not silent, and at most once per response: the first hit
-    /// returns an error out of `read`, tiny_http ends the response and
+    /// returns an error out of `read`, the HTTP server ends the response and
     /// nothing reads again. It is also the only trace this leaves - the
     /// regression test reads for it rather than for a response that
     /// merely happened to end (`stream_repair.rs` leg 2).
@@ -1919,15 +1923,16 @@ pub(super) enum RangeVerdict {
 /// Answer a `Range:` this resource cannot satisfy: 416 with the
 /// `Content-Range: bytes */<total>` the spec requires, so the client
 /// learns the length instead of guessing again.
-pub(super) fn respond_unsatisfiable(req: tiny_http::Request, total: u64) {
-    let mut resp = tiny_http::Response::from_string("range not satisfiable").with_status_code(416);
-    if let Ok(h) = tiny_http::Header::from_bytes(
+pub(super) fn respond_unsatisfiable(req: nzbfast_http::Request, total: u64) {
+    let mut resp =
+        nzbfast_http::Response::from_string("range not satisfiable").with_status_code(416);
+    if let Ok(h) = nzbfast_http::Header::from_bytes(
         &b"Content-Range"[..],
         format!("bytes */{total}").into_bytes(),
     ) {
         resp.add_header(h);
     }
-    if let Ok(h) = tiny_http::Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]) {
+    if let Ok(h) = nzbfast_http::Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]) {
         resp.add_header(h);
     }
     let _ = req.respond(resp);
@@ -1935,7 +1940,7 @@ pub(super) fn respond_unsatisfiable(req: tiny_http::Request, total: u64) {
 
 #[expect(clippy::too_many_arguments)]
 pub(super) fn serve_range(
-    req: tiny_http::Request,
+    req: nzbfast_http::Request,
     name: &str,
     w: Arc<nzbkit::disk::FileWriter>,
     pre_opened: Option<std::fs::File>,
@@ -1972,7 +1977,8 @@ pub(super) fn serve_range(
         None => match w.open_read() {
             Ok((f, lease)) => (f, Some(lease)),
             Err(_) => {
-                let _ = req.respond(tiny_http::Response::from_string("gone").with_status_code(410));
+                let _ =
+                    req.respond(nzbfast_http::Response::from_string("gone").with_status_code(410));
                 return;
             }
         },
@@ -2017,10 +2023,10 @@ pub(super) fn serve_range(
         stats,
         lease,
     };
-    // tiny_http chunks any body over ~1 MB even with a known length -
-    // players want identity + exact Content-Length for seeking.
+    // Players want identity framing and an exact Content-Length to seek,
+    // which is what the server sends whenever the length is known.
     //
-    // The reader's span is the full u64; only tiny_http's
+    // The reader's span is the full u64; only the HTTP server's
     // `data_length` (an `Option<usize>`) cannot carry a >4 GiB span on
     // a 32-bit target. Same split as `serve_file_range`: a span that
     // fits keeps the identity framing, one that does not is served
@@ -2029,24 +2035,29 @@ pub(super) fn serve_range(
     let span_len = end - start;
     let fits = usize::try_from(span_len).ok();
     let mut headers = vec![
-        tiny_http::Header::from_bytes(&b"Content-Type"[..], ctype).unwrap(),
-        tiny_http::Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]).unwrap(),
+        nzbfast_http::Header::from_bytes(&b"Content-Type"[..], ctype).unwrap(),
+        nzbfast_http::Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]).unwrap(),
     ];
     if fits.is_some() {
         headers.push(
-            tiny_http::Header::from_bytes(
+            nzbfast_http::Header::from_bytes(
                 &b"Content-Length"[..],
                 span_len.to_string().into_bytes(),
             )
             .unwrap(),
         );
     }
-    let mut resp =
-        tiny_http::Response::new(tiny_http::StatusCode(status), headers, reader, fits, None)
-            .with_chunked_threshold(usize::MAX);
+    let mut resp = nzbfast_http::Response::new(
+        nzbfast_http::StatusCode(status),
+        headers,
+        reader,
+        fits,
+        None,
+    )
+    .with_chunked_threshold(usize::MAX);
     if status == 206 {
         resp.add_header(
-            tiny_http::Header::from_bytes(
+            nzbfast_http::Header::from_bytes(
                 &b"Content-Range"[..],
                 format!("bytes {start}-{}/{total}", end - 1).into_bytes(),
             )

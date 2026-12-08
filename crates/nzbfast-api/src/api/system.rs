@@ -91,7 +91,7 @@ fn out_dir_for(d: &Daemon, ctx: &ApiCtx<'_>) -> String {
 
 fn m_version(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -115,7 +115,7 @@ fn m_version(
 
 fn m_warm_bench(
     _d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -172,7 +172,7 @@ fn m_warm_bench(
 
 fn m_log(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -202,7 +202,7 @@ fn m_log(
 
 fn m_open_dir(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -249,7 +249,7 @@ fn m_open_dir(
 
 fn m_fs_list(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -394,7 +394,7 @@ fn fs_list(d: &Arc<Daemon>, params: &std::collections::HashMap<String, String>) 
 
 fn m_fs_mkdir(
     _d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -433,7 +433,7 @@ fn m_fs_mkdir(
 
 fn m_remote_info(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -530,7 +530,7 @@ fn m_remote_info(
 
 fn m_qr(
     _d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -560,13 +560,13 @@ fn m_qr(
 
 fn m_notify_test(
     d: &Arc<Daemon>,
-    req: &mut tiny_http::Request,
+    req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     api_body: &mut Option<Vec<u8>>,
 ) -> Option<Value> {
     Some({
-        if req.method() != &tiny_http::Method::Post {
+        if req.method() != &nzbfast_http::Method::Post {
             json!({"status": false, "error": "POST required"})
         } else {
             // From the BODY, with `&value=` kept only for callers
@@ -975,7 +975,7 @@ fn sab_status_body(d: &Arc<Daemon>, ctx: &ApiCtx<'_>, unlimited_abs_as_empty: bo
 
 fn m_status(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -985,13 +985,13 @@ fn m_status(
 
 fn m_shutdown(
     d: &Arc<Daemon>,
-    req: &mut tiny_http::Request,
+    req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
 ) -> Option<Value> {
     Some({
-        if req.method() != &tiny_http::Method::Post {
+        if req.method() != &nzbfast_http::Method::Post {
             json!({"status": false, "error": "POST required"})
         } else {
             // Same wind-down SIGTERM now takes (issue #13) -
@@ -1012,13 +1012,13 @@ fn m_shutdown(
 
 fn m_restart_daemon(
     d: &Arc<Daemon>,
-    req: &mut tiny_http::Request,
+    req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
 ) -> Option<Value> {
     Some({
-        if req.method() != &tiny_http::Method::Post {
+        if req.method() != &nzbfast_http::Method::Post {
             json!({"status": false, "error": "POST required"})
         } else if !cfg!(unix) {
             json!({"status": false, "error": "restart-unsupported"})
@@ -1063,7 +1063,7 @@ fn m_restart_daemon(
 
 fn m_sysbench(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -1112,7 +1112,7 @@ fn m_sysbench(
 
 pub(crate) fn dispatch(
     d: &Arc<Daemon>,
-    req: &mut tiny_http::Request,
+    req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     mode: &str,
     ctx: &ApiCtx<'_>,

@@ -7,7 +7,7 @@ use super::*;
 
 pub(super) fn m_indexer_search(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -350,7 +350,7 @@ pub(super) fn m_indexer_search(
 
 pub(super) fn m_spot_search(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -443,7 +443,7 @@ async fn load_cfg_off_thread(path: std::path::PathBuf) -> Result<nzbkit::config:
 /// caller asked a question and the work is three articles.
 pub(super) fn m_rar_name(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -578,7 +578,7 @@ pub(super) fn m_rar_name(
 
 pub(super) fn m_spot_grab(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -686,7 +686,7 @@ pub(super) fn m_spot_grab(
 
 pub(super) fn m_indexer_grab(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,

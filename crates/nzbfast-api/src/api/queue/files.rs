@@ -594,7 +594,7 @@ fn live_row(
 /// hand back progress words for something that is not downloading.
 pub(super) fn m_get_files(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,

@@ -464,17 +464,24 @@ impl Read for PreviewBody {
 /// `425 Too Early` plus what the client needs to decide when to ask
 /// again. Never a long server-side hold: these are dashboard requests,
 /// and a held socket is a worker that cannot answer the next one.
-fn pending_resp(need_off: u64, covered_pct: f64) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
+fn pending_resp(
+    need_off: u64,
+    covered_pct: f64,
+) -> nzbfast_http::Response<std::io::Cursor<Vec<u8>>> {
     json_resp(serde_json::json!({
         "status": "pending",
         "need_off": need_off,
         "covered_pct": (covered_pct * 10.0).round() / 10.0,
     }))
     .with_status_code(425)
-    .with_header(tiny_http::Header::from_bytes(&b"Retry-After"[..], &b"2"[..]).unwrap())
+    .with_header(nzbfast_http::Header::from_bytes(&b"Retry-After"[..], &b"2"[..]).unwrap())
 }
 
-fn err_resp(code: u16, error: &str, hint: &str) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
+fn err_resp(
+    code: u16,
+    error: &str,
+    hint: &str,
+) -> nzbfast_http::Response<std::io::Cursor<Vec<u8>>> {
     let mut body = serde_json::json!({ "error": error });
     if !hint.is_empty() {
         body["hint"] = hint.into();
@@ -486,7 +493,7 @@ fn err_resp(code: u16, error: &str, hint: &str) -> tiny_http::Response<std::io::
 ///
 /// Runs on its own thread: unlike the probe next door, this one holds a
 /// socket for as long as the viewer watches.
-pub fn preview_media_request(d: Arc<Daemon>, req: tiny_http::Request, id: String, q: String) {
+pub fn preview_media_request(d: Arc<Daemon>, req: nzbfast_http::Request, id: String, q: String) {
     let sp = parse_query(&q);
     let start_ms: u64 = sp.get("start_ms").and_then(|v| v.parse().ok()).unwrap_or(0);
     let want_audio: Option<usize> = sp.get("a").and_then(|v| v.parse().ok());
@@ -561,7 +568,7 @@ pub fn preview_media_request(d: Arc<Daemon>, req: tiny_http::Request, id: String
                     "",
                 )
                 .with_header(
-                    tiny_http::Header::from_bytes(&b"Retry-After"[..], &b"5"[..])
+                    nzbfast_http::Header::from_bytes(&b"Retry-After"[..], &b"5"[..])
                         .expect("static header"),
                 ),
             )
@@ -601,7 +608,7 @@ pub fn preview_media_request(d: Arc<Daemon>, req: tiny_http::Request, id: String
 /// send, and a player that has already been handed a `200` reads a
 /// truncated body as a broken file rather than as "come back later".
 fn serve_remux(
-    req: tiny_http::Request,
+    req: nzbfast_http::Request,
     src: Box<dyn Source>,
     name: &str,
     start_ms: u64,
@@ -666,8 +673,8 @@ fn serve_remux(
         let bytes = session.init_bytes().to_vec();
         let n = bytes.len();
         let _ = req.respond(
-            tiny_http::Response::new(
-                tiny_http::StatusCode(200),
+            nzbfast_http::Response::new(
+                nzbfast_http::StatusCode(200),
                 media_headers(actual_ms, true),
                 std::io::Cursor::new(bytes),
                 Some(n),
@@ -690,10 +697,10 @@ fn serve_remux(
         name: name.to_string(),
     };
     // No Content-Length: the output does not exist yet and its size is
-    // not knowable, so tiny_http emits it chunked. That is also what
+    // not knowable, so the HTTP server emits it chunked. That is also what
     // tells the client this response cannot be range-requested.
-    let _ = req.respond(tiny_http::Response::new(
-        tiny_http::StatusCode(200),
+    let _ = req.respond(nzbfast_http::Response::new(
+        nzbfast_http::StatusCode(200),
         media_headers(actual_ms, false),
         body,
         None,
@@ -707,12 +714,12 @@ fn serve_remux(
 /// was asked for: MediaSource needs it to place the buffer, and a player
 /// told 1200 ms that receives content starting at 960 ms shows the seek
 /// as having failed.
-fn media_headers(start_ms: u64, known_length: bool) -> Vec<tiny_http::Header> {
+fn media_headers(start_ms: u64, known_length: bool) -> Vec<nzbfast_http::Header> {
     let mut h = vec![
-        tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"video/mp4"[..]).unwrap(),
-        tiny_http::Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).unwrap(),
-        tiny_http::Header::from_bytes(&b"X-Nzbfast-Path"[..], &b"remux"[..]).unwrap(),
-        tiny_http::Header::from_bytes(
+        nzbfast_http::Header::from_bytes(&b"Content-Type"[..], &b"video/mp4"[..]).unwrap(),
+        nzbfast_http::Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).unwrap(),
+        nzbfast_http::Header::from_bytes(&b"X-Nzbfast-Path"[..], &b"remux"[..]).unwrap(),
+        nzbfast_http::Header::from_bytes(
             &b"X-Nzbfast-Start-Ms"[..],
             start_ms.to_string().into_bytes(),
         )
@@ -721,7 +728,7 @@ fn media_headers(start_ms: u64, known_length: bool) -> Vec<tiny_http::Header> {
     if !known_length {
         // Ranges are meaningless over a stream that is produced as it is
         // read; saying so stops a player from trying.
-        h.push(tiny_http::Header::from_bytes(&b"Accept-Ranges"[..], &b"none"[..]).unwrap());
+        h.push(nzbfast_http::Header::from_bytes(&b"Accept-Ranges"[..], &b"none"[..]).unwrap());
     }
     h
 }

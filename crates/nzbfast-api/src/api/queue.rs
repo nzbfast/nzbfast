@@ -35,12 +35,12 @@ use payload::{m_history, m_queue};
 /// caps a value at 4096 bytes, and silently drops a longer one. The GET
 /// form stays for SAB parity.
 fn merge_body_params(
-    req: &tiny_http::Request,
+    req: &nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     api_body: &mut Option<Vec<u8>>,
 ) -> std::collections::HashMap<String, String> {
     let mut merged = params.clone();
-    if req.method() == &tiny_http::Method::Post
+    if req.method() == &nzbfast_http::Method::Post
         && let Some(raw) = api_body.take()
         && let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(&raw)
     {
@@ -71,8 +71,8 @@ mod body_door_tests {
         let long = "SABnzbd_nzo_nzbfast1,".repeat(500);
         let mut body =
             Some(serde_json::to_vec(&json!({"value": long, "del_files": "1", "n": 7})).unwrap());
-        let req: tiny_http::Request = tiny_http::TestRequest::new()
-            .with_method(tiny_http::Method::Post)
+        let req: nzbfast_http::Request = nzbfast_http::TestRequest::new()
+            .with_method(nzbfast_http::Method::Post)
             .into();
         let m = merge_body_params(&req, &params, &mut body);
         assert_eq!(m["name"], "delete", "query fields survive the merge");
@@ -83,7 +83,7 @@ mod body_door_tests {
 
         // A GET leaves the body alone and the params untouched.
         let mut body = Some(b"{\"value\":\"x\"}".to_vec());
-        let req: tiny_http::Request = tiny_http::TestRequest::new().into();
+        let req: nzbfast_http::Request = nzbfast_http::TestRequest::new().into();
         let m = merge_body_params(&req, &params, &mut body);
         assert_eq!(m["value"], "query-id");
         assert!(body.is_some(), "a GET never reads the body");
@@ -92,7 +92,7 @@ mod body_door_tests {
 
 fn m_pause(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -116,7 +116,7 @@ fn m_pause(
 
 fn m_resume(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -155,7 +155,7 @@ fn m_resume(
 #[cfg(feature = "indexer")]
 fn m_watch_calendar(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -226,7 +226,7 @@ fn m_watch_calendar(
 
 fn m_watchlist_status(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -319,7 +319,7 @@ fn m_watchlist_status(
 
 fn m_giveup_status(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -340,7 +340,7 @@ fn m_giveup_status(
 
 fn m_giveup_reset(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -364,7 +364,7 @@ fn m_giveup_reset(
 
 fn m_change_cat(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -454,7 +454,7 @@ fn m_change_cat(
 /// and the sentence says what to do about it.
 fn m_alt_switch(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -482,7 +482,7 @@ fn m_alt_switch(
 /// a post too young to be worth replacing.
 fn m_alt_hunt(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -510,7 +510,7 @@ fn m_alt_hunt(
 /// what. Nothing here re-spells any of that.
 fn m_alt_hunt_pick(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -533,7 +533,7 @@ fn m_alt_hunt_pick(
 /// `mode=heal_start` is the one that spends, on a second call.
 fn m_heal_offer(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -563,7 +563,7 @@ fn m_heal_offer(
 /// wire.
 fn m_heal_start(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -583,7 +583,7 @@ fn m_heal_start(
 
 fn m_eat_volumes(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -628,7 +628,7 @@ fn m_eat_volumes(
 
 fn m_set_password(
     d: &Arc<Daemon>,
-    req: &mut tiny_http::Request,
+    req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     api_body: &mut Option<Vec<u8>>,
@@ -1036,11 +1036,20 @@ fn m_set_password(
 /// this, and external clients keep their exact pre-§129 rows.
 fn m_dashboard(
     d: &Arc<Daemon>,
-    req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
-    api_body: &mut Option<Vec<u8>>,
+    _api_body: &mut Option<Vec<u8>>,
 ) -> Option<Value> {
+    Some(dashboard_payload(d, params, ctx.cfg_path))
+}
+
+/// One `mode=dashboard` answer, for the poll and for the event stream.
+pub fn dashboard_payload(
+    d: &Arc<Daemon>,
+    params: &std::collections::HashMap<String, String>,
+    cfg_path: &std::path::Path,
+) -> Value {
     let num = |k: &str| params.get(k).and_then(|v| v.parse::<u64>().ok());
     let (client_q, client_h) = (
         num("queue_rev").unwrap_or(0),
@@ -1105,8 +1114,8 @@ fn m_dashboard(
         None => (Vec::new(), false, d.life_cursor()),
         Some(n) => d.life_since(n),
     };
-    let stats = m_stats(d, req, params, ctx, api_body)?;
-    Some(json!({
+    let stats = stats_payload(d, cfg_path);
+    json!({
         "queue_revision": qrev,
         "queue": queue,
         "history_revision": hrev,
@@ -1115,75 +1124,68 @@ fn m_dashboard(
         "events": events,
         "events_seq": events_seq,
         "events_reset": reset,
-    }))
+    })
 }
 
-fn m_stats(
-    d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
-    _params: &std::collections::HashMap<String, String>,
-    ctx: &ApiCtx<'_>,
-    _api_body: &mut Option<Vec<u8>>,
-) -> Option<Value> {
-    Some({
-        // Host resources for the dashboard's combined chart -
-        // one getrusage + task_info + statvfs per poll, no
-        // sampling thread. CPU% is % of ALL cores (0-100),
-        // from the cpu-time delta since the previous poll;
-        // sub-500 ms re-polls (a second open dashboard) reuse
-        // the last reading instead of amplifying noise.
-        //
-        // §91: this block runs FIRST, before any of the live
-        // counters below, because the disk walk can take
-        // milliseconds. Sampling servers/verify/files and then
-        // walking the disk shipped counters from before the walk
-        // beside `downloaded` read after it - two instants in one
-        // answer. Monotone snapshots come last, beside the build.
-        let cpu_pct = d.cpu_pct();
-        let (disk_free, disk_total) = disk_stat_walk(&crate::naming::out_dir(d)).unwrap_or((0, 0));
-        // Phase 0(b) nested-archive prevalence: how often nested layers
-        // appear, of what inner type, and whether they streamed or
-        // demoted - real-world data for future nested-format priorities.
-        //
-        // The nine top-level keys are the RUNNING TOTAL across daemon
-        // runs since TODO 13 stage 0a (20 Sep 2026). They were this
-        // PROCESS's figures until then, which is why the instrument
-        // banked nothing in two months of soaking: every spawn started
-        // from zero and the log that carried the per-level line keeps two
-        // rotations. `nzbfast_core::nestedstat` owns the file.
-        //
-        // The two sub-objects break the total back apart, because a
-        // reader wants "since this daemon started" as well as "ever" -
-        // and because the prevalence tests assert deltas within one
-        // process and must keep having something to assert.
-        let nested_prevalence = {
-            let fields = |np: nzbkit::extract::NestedPrevalence| {
-                json!({
-                    "levels": np.levels,
-                    "in_stream": np.in_stream,
-                    "demoted": np.demoted,
-                    "disk": np.disk,
-                    "rar_store": np.rar_store,
-                    "rar_compressed": np.rar_compressed,
-                    "rar_encrypted": np.rar_encrypted,
-                    "sevenz": np.sevenz,
-                    "other": np.other,
-                })
-            };
-            let mut total = fields(nzbkit::extract::nested_prevalence_total());
-            if let Some(o) = total.as_object_mut() {
-                o.insert(
-                    "process".into(),
-                    fields(nzbkit::extract::nested_prevalence()),
-                );
-                o.insert(
-                    "previous_runs".into(),
-                    fields(nzbkit::extract::nested_prevalence_baseline()),
-                );
-            }
-            total
+fn stats_payload(d: &Arc<Daemon>, cfg_path: &std::path::Path) -> Value {
+    // Host resources for the dashboard's combined chart -
+    // one getrusage + task_info + statvfs per poll, no
+    // sampling thread. CPU% is % of ALL cores (0-100),
+    // from the cpu-time delta since the previous poll;
+    // sub-500 ms re-polls (a second open dashboard) reuse
+    // the last reading instead of amplifying noise.
+    //
+    // §91: this block runs FIRST, before any of the live
+    // counters below, because the disk walk can take
+    // milliseconds. Sampling servers/verify/files and then
+    // walking the disk shipped counters from before the walk
+    // beside `downloaded` read after it - two instants in one
+    // answer. Monotone snapshots come last, beside the build.
+    let cpu_pct = d.cpu_pct();
+    let (disk_free, disk_total) = disk_stat_walk(&crate::naming::out_dir(d)).unwrap_or((0, 0));
+    // Phase 0(b) nested-archive prevalence: how often nested layers
+    // appear, of what inner type, and whether they streamed or
+    // demoted - real-world data for future nested-format priorities.
+    //
+    // The nine top-level keys are the RUNNING TOTAL across daemon
+    // runs since TODO 13 stage 0a (20 Sep 2026). They were this
+    // PROCESS's figures until then, which is why the instrument
+    // banked nothing in two months of soaking: every spawn started
+    // from zero and the log that carried the per-level line keeps two
+    // rotations. `nzbfast_core::nestedstat` owns the file.
+    //
+    // The two sub-objects break the total back apart, because a
+    // reader wants "since this daemon started" as well as "ever" -
+    // and because the prevalence tests assert deltas within one
+    // process and must keep having something to assert.
+    let nested_prevalence = {
+        let fields = |np: nzbkit::extract::NestedPrevalence| {
+            json!({
+                "levels": np.levels,
+                "in_stream": np.in_stream,
+                "demoted": np.demoted,
+                "disk": np.disk,
+                "rar_store": np.rar_store,
+                "rar_compressed": np.rar_compressed,
+                "rar_encrypted": np.rar_encrypted,
+                "sevenz": np.sevenz,
+                "other": np.other,
+            })
         };
-        let live_servers: Vec<Value> = d
+        let mut total = fields(nzbkit::extract::nested_prevalence_total());
+        if let Some(o) = total.as_object_mut() {
+            o.insert(
+                "process".into(),
+                fields(nzbkit::extract::nested_prevalence()),
+            );
+            o.insert(
+                "previous_runs".into(),
+                fields(nzbkit::extract::nested_prevalence_baseline()),
+            );
+        }
+        total
+    };
+    let live_servers: Vec<Value> = d
             .hub
             .pool_live
             .lock_ok()
@@ -1280,152 +1282,151 @@ fn m_stats(
                     .collect()
             })
             .unwrap_or_default();
-        // The event ring, newest first. Timestamped in unix ms
-        // because the dashboard's throughput trace carries wall
-        // clock too - that is the whole point, laying one over the
-        // other. Capped well under the ring so a long-lived daemon
-        // cannot grow this payload without bound.
-        let pool_events: Vec<Value> = {
-            let mut evs: Vec<(u64, Value)> = d
-                .hub
-                .pool_live
-                .lock_ok()
-                .as_ref()
-                .map(|l| {
-                    l.recent_events(60)
-                        .into_iter()
-                        .map(|e| {
-                            (
-                                e.at_ms,
-                                json!({"at_ms": e.at_ms, "host": e.host,
+    // The event ring, newest first. Timestamped in unix ms
+    // because the dashboard's throughput trace carries wall
+    // clock too - that is the whole point, laying one over the
+    // other. Capped well under the ring so a long-lived daemon
+    // cannot grow this payload without bound.
+    let pool_events: Vec<Value> = {
+        let mut evs: Vec<(u64, Value)> = d
+            .hub
+            .pool_live
+            .lock_ok()
+            .as_ref()
+            .map(|l| {
+                l.recent_events(60)
+                    .into_iter()
+                    .map(|e| {
+                        (
+                            e.at_ms,
+                            json!({"at_ms": e.at_ms, "host": e.host,
                                            "kind": e.kind, "detail": e.detail}),
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            // The daemon's own ring - guard pauses, user actions,
-            // sidecar starts, late picks. It outlives the pool
-            // (pool_live is per-job), so the merged list is what
-            // keeps markers on the chart between jobs. Host is
-            // empty: these moments belong to the daemon, not to
-            // one news server.
-            evs.extend(d.recent_events(60).into_iter().map(|e| {
-                (
-                    e.at_ms,
-                    json!({"at_ms": e.at_ms, "host": "",
-                               "kind": e.kind, "detail": e.detail}),
-                )
-            }));
-            // Newest first like each source ring, capped so the
-            // payload stays bounded no matter how busy both were.
-            evs.sort_by_key(|e| std::cmp::Reverse(e.0));
-            evs.truncate(60);
-            evs.into_iter().map(|(_, v)| v).collect()
-        };
-        // Idle: report the plan rather than nothing, so the card
-        // stays up and the number in force is always visible.
-        let servers: Vec<Value> = if live_servers.is_empty() {
-            planned_servers(d, ctx.cfg_path)
-        } else {
-            live_servers
-        };
-        // §G: sorted by host so the card's rows do not reshuffle
-        // between polls (a HashMap's order is not stable).
-        let server_refusals: Vec<Value> = {
-            let keep = d.last_refusals.lock_ok();
-            let mut rows: Vec<&String> = keep.keys().collect();
-            rows.sort_unstable();
-            rows.into_iter()
-                .filter_map(|h| {
-                    keep.get(h).map(|r| {
-                        json!({"host": h, "permanent": r.permanent, "source_ips": r.source_ips,
-                                   "line": r.line, "at": r.at})
-                    })
-                })
-                .collect()
-        };
-        let (vdone, vbad, vtotal) = d
-            .hub
-            .verifier
-            .lock_ok()
-            .as_ref()
-            .map(|v| {
-                let (done, bad) = v.live_counts();
-                // Every adopted set (TODO 311) - the progress denominator
-                // is how many blocks this job will verify, and on a
-                // per-file-set post that is all of them.
-                let total: u64 = v
-                    .sets()
-                    .iter()
-                    .flat_map(|s| s.files.iter())
-                    .map(|f| f.blocks.len() as u64)
-                    .sum();
-                (done, bad, total)
-            })
-            .unwrap_or((0, 0, 0));
-        let files: Vec<Value> = d
-            .hub
-            .extractor
-            .lock_ok()
-            .as_ref()
-            .map(|(_owner, ex)| {
-                let mut ws = ex.writers_snapshot();
-                ws.sort_by_key(|(_, w)| std::cmp::Reverse(w.size));
-                ws.into_iter()
-                    .take(12)
-                    .map(|(name, w)| {
-                        json!({
-                            "name": name,
-                            "size": w.size,
-                            "written": w.written(),
-                        })
+                        )
                     })
                     .collect()
             })
             .unwrap_or_default();
-        // §91: the lane's two halves as one pair (active_counters).
-        let (dl_done, dl_total, _) = active_counters(d);
-        json!({
-            "active": d.started_at.lock_ok().is_some(),
-            "downloaded": dl_done,
-            "total": dl_total,
-            "servers": servers,
-            "events": pool_events,
-            // §G: the same refusals, kept past the pool that saw
-            // them. `servers` above is empty whenever nothing is
-            // downloading, which took the Providers card - and with
-            // it the only place that said a provider had rejected
-            // the sign-in - off the page at exactly the moment
-            // someone would go looking for why.
-            "server_refusals": server_refusals,
-            "verify": {"blocks_done": vdone, "blocks_bad": vbad, "blocks_total": vtotal},
-            "files": files,
-            "host": {
-                "cpu_pct": (cpu_pct * 10.0).round() / 10.0,
-                "rss_bytes": nzbkit::mem::dashboard_rss().unwrap_or(0),
-                "rss_peak_bytes": nzbkit::mem::peak_rss().unwrap_or(0),
-                "rss_budget": d.mem_budget_total,
-                "disk_free_bytes": disk_free,
-                "disk_total_bytes": disk_total,
-                // Cumulative engine disk writes - the client
-                // derives a live write rate from the deltas.
-                "disk_write_bytes": nzbkit::disk::bytes_written(),
-            },
-            "nested_prevalence": nested_prevalence,
-            // Instrument-first perf counters: see api/system.rs.
-            "instrumentation": super::system::instrument_counters(),
-            // Status chip strip: background subsystems active right
-            // now, as short tokens the page maps to chip.* phrases.
-            // Queue-side states ride the slots, never this list.
-            "busy": d.busy.active(),
+        // The daemon's own ring - guard pauses, user actions,
+        // sidecar starts, late picks. It outlives the pool
+        // (pool_live is per-job), so the merged list is what
+        // keeps markers on the chart between jobs. Host is
+        // empty: these moments belong to the daemon, not to
+        // one news server.
+        evs.extend(d.recent_events(60).into_iter().map(|e| {
+            (
+                e.at_ms,
+                json!({"at_ms": e.at_ms, "host": "",
+                               "kind": e.kind, "detail": e.detail}),
+            )
+        }));
+        // Newest first like each source ring, capped so the
+        // payload stays bounded no matter how busy both were.
+        evs.sort_by_key(|e| std::cmp::Reverse(e.0));
+        evs.truncate(60);
+        evs.into_iter().map(|(_, v)| v).collect()
+    };
+    // Idle: report the plan rather than nothing, so the card
+    // stays up and the number in force is always visible.
+    let servers: Vec<Value> = if live_servers.is_empty() {
+        planned_servers(d, cfg_path)
+    } else {
+        live_servers
+    };
+    // §G: sorted by host so the card's rows do not reshuffle
+    // between polls (a HashMap's order is not stable).
+    let server_refusals: Vec<Value> = {
+        let keep = d.last_refusals.lock_ok();
+        let mut rows: Vec<&String> = keep.keys().collect();
+        rows.sort_unstable();
+        rows.into_iter()
+            .filter_map(|h| {
+                keep.get(h).map(|r| {
+                    json!({"host": h, "permanent": r.permanent, "source_ips": r.source_ips,
+                                   "line": r.line, "at": r.at})
+                })
+            })
+            .collect()
+    };
+    let (vdone, vbad, vtotal) = d
+        .hub
+        .verifier
+        .lock_ok()
+        .as_ref()
+        .map(|v| {
+            let (done, bad) = v.live_counts();
+            // Every adopted set (TODO 311) - the progress denominator
+            // is how many blocks this job will verify, and on a
+            // per-file-set post that is all of them.
+            let total: u64 = v
+                .sets()
+                .iter()
+                .flat_map(|s| s.files.iter())
+                .map(|f| f.blocks.len() as u64)
+                .sum();
+            (done, bad, total)
         })
+        .unwrap_or((0, 0, 0));
+    let files: Vec<Value> = d
+        .hub
+        .extractor
+        .lock_ok()
+        .as_ref()
+        .map(|(_owner, ex)| {
+            let mut ws = ex.writers_snapshot();
+            ws.sort_by_key(|(_, w)| std::cmp::Reverse(w.size));
+            ws.into_iter()
+                .take(12)
+                .map(|(name, w)| {
+                    json!({
+                        "name": name,
+                        "size": w.size,
+                        "written": w.written(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // §91: the lane's two halves as one pair (active_counters).
+    let (dl_done, dl_total, _) = active_counters(d);
+    json!({
+        "active": d.started_at.lock_ok().is_some(),
+        "downloaded": dl_done,
+        "total": dl_total,
+        "servers": servers,
+        "events": pool_events,
+        // §G: the same refusals, kept past the pool that saw
+        // them. `servers` above is empty whenever nothing is
+        // downloading, which took the Providers card - and with
+        // it the only place that said a provider had rejected
+        // the sign-in - off the page at exactly the moment
+        // someone would go looking for why.
+        "server_refusals": server_refusals,
+        "verify": {"blocks_done": vdone, "blocks_bad": vbad, "blocks_total": vtotal},
+        "files": files,
+        "host": {
+            "cpu_pct": (cpu_pct * 10.0).round() / 10.0,
+            "rss_bytes": nzbkit::mem::dashboard_rss().unwrap_or(0),
+            "rss_peak_bytes": nzbkit::mem::peak_rss().unwrap_or(0),
+            "rss_budget": d.mem_budget_total,
+            "disk_free_bytes": disk_free,
+            "disk_total_bytes": disk_total,
+            // Cumulative engine disk writes - the client
+            // derives a live write rate from the deltas.
+            "disk_write_bytes": nzbkit::disk::bytes_written(),
+        },
+        "nested_prevalence": nested_prevalence,
+        // Instrument-first perf counters: see api/system.rs.
+        "instrumentation": super::system::instrument_counters(),
+        // Status chip strip: background subsystems active right
+        // now, as short tokens the page maps to chip.* phrases.
+        // Queue-side states ride the slots, never this list.
+        "busy": d.busy.active(),
     })
 }
 
 fn m_addfile(
     d: &Arc<Daemon>,
-    req: &mut tiny_http::Request,
+    req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     api_body: &mut Option<Vec<u8>>,
@@ -1517,7 +1518,7 @@ fn m_addfile(
 
 fn m_addurl(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -1594,7 +1595,7 @@ fn m_addurl(
 
 fn m_addnzblnk(
     d: &Arc<Daemon>,
-    req: &mut tiny_http::Request,
+    req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     api_body: &mut Option<Vec<u8>>,
@@ -1638,7 +1639,7 @@ fn m_addnzblnk(
 
 fn m_watch_failed_delete(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -1685,7 +1686,7 @@ fn m_watch_failed_delete(
 /// §188: the user has read the "history display was updated" strip.
 fn m_hist_upgraded_dismiss(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -1695,7 +1696,7 @@ fn m_hist_upgraded_dismiss(
 
 fn m_delete_kept_dismiss(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -1770,7 +1771,7 @@ pub fn spend_kept_notice(d: &Arc<Daemon>, path: &str) -> bool {
 /// still there either way.
 fn m_delete_kept_retry(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -1885,7 +1886,7 @@ pub(crate) fn retry_kept_notice(d: &Arc<Daemon>, path: &str) -> Value {
 
 fn m_queue_save(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -1918,7 +1919,7 @@ fn m_queue_save(
 
 pub(crate) fn dispatch(
     d: &Arc<Daemon>,
-    req: &mut tiny_http::Request,
+    req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     mode: &str,
     ctx: &ApiCtx<'_>,
@@ -2062,7 +2063,7 @@ pub(crate) fn dispatch(
         "set_password" => return m_set_password(d, req, params, ctx, api_body),
         // M14h: live pool + pipeline stats of the active download -
         // the overlapping-lanes view no sequential client can draw.
-        "stats" => return m_stats(d, req, params, ctx, api_body),
+        "stats" => stats_payload(d, ctx.cfg_path),
         "addfile" => return m_addfile(d, req, params, ctx, api_body),
         // §303: the add dialog's dry run - the §294 completable verdict
         // over POSTed NZB bytes, nothing enqueued. Full-key only, like
