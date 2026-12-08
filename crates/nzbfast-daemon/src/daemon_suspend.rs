@@ -186,6 +186,22 @@ impl Daemon {
         }
     }
 
+    /// One wind-down pulse aimed at every live wire slot holding a job in
+    /// `ids`: the active hub (if its owner matches) AND the drain slot
+    /// behind it.
+    ///
+    /// Pulsed independently rather than short-circuiting on `owns_hub`:
+    /// during cross-job hand-over or spill, job B owns `hub` while job A
+    /// is still in `drain_dl` and the runner awaits A's drain before
+    /// finishing B. Skipping `fire_drain` whenever `owns_hub` matched B
+    /// left A un-escalated if both were suspended together.
+    fn pulse_wind_down(&self, hard: bool, ids: &[String]) {
+        if self.owns_hub(|id| ids.iter().any(|s| s == id)) {
+            self.fire_pause(hard);
+        }
+        self.fire_drain(hard, |id| ids.iter().any(|s| s == id));
+    }
+
     /// Pause the active download. `graceful` winds it down - no new
     /// articles admitted, everything in flight finishes and journals, so a
     /// resume re-fetches only the unstarted queue. `graceful = false` is
@@ -359,8 +375,6 @@ impl Daemon {
         // installed, so the "signal landed in the gap" race the loop
         // exists for is unaffected: ownership is already true while
         // fire_pause is still a no-op, and the loop keeps retrying.
-        let owner_paused =
-            |d: &Arc<Self>, ids: &[String]| d.owns_hub(|id| ids.iter().any(|s| s == id));
         if !paused.is_empty() {
             // The pipeline installs its hub abort/queue-ctl handles
             // asynchronously after launch (the same race stop_sidecar
@@ -370,14 +384,7 @@ impl Daemon {
             // Re-fire until the tail handler actually parks it. First
             // shot goes out inline so the transfer is already stopping
             // by the time the pause API call returns.
-            if owner_paused(self, &paused) {
-                self.fire_pause(!graceful);
-            }
-            // A job that handed the hub over but is still draining behind
-            // the new one holds its own stop handles in the drain slot,
-            // and they are the ONLY way to wind it down. Aimed by id, so
-            // the successor is never touched.
-            self.fire_drain(!graceful, |id| paused.iter().any(|s| s == id));
+            self.pulse_wind_down(!graceful, &paused);
             let d = self.clone();
             std::thread::spawn(move || {
                 for i in 0..240 {
@@ -392,23 +399,17 @@ impl Daemon {
                         return;
                     }
                     // Ownership can change under us - job N+1 takes the
-                    // hub while N's tail runs - so re-check every pass
-                    // rather than inheriting the pause onto whoever is
-                    // downloading now.
-                    if !d.owns_hub(|id| paused.iter().any(|s| s == id)) {
-                        // Not the hub's - but it may be the job draining
-                        // behind it, whose handles are in the drain slot.
-                        // Same escalation, same aim-by-id.
-                        d.fire_drain(!graceful || i >= 40, |id| paused.iter().any(|s| s == id));
-                        std::thread::sleep(std::time::Duration::from_millis(250));
-                        continue;
-                    }
+                    // hub while N's tail runs - so re-check both slots
+                    // every pass rather than inheriting the pause onto
+                    // whoever is downloading now, and never skip the
+                    // drain slot while another matched job holds the hub.
+                    //
                     // A graceful pause lets in-flight articles finish, but
                     // not forever: after ~10 s escalate to a hard abort so
                     // one pathological article can't stall the pause (what
                     // already drained is journaled, so nothing extra is
                     // lost by then aborting the stragglers).
-                    d.fire_pause(!graceful || i >= 40);
+                    d.pulse_wind_down(!graceful || i >= 40, &paused);
                     std::thread::sleep(std::time::Duration::from_millis(250));
                 }
             });
@@ -808,5 +809,80 @@ mod tests {
             "the early start kept pulling after the Force was withdrawn"
         );
         *d.sidecar.lock_ok() = None;
+    }
+
+    /// During a cross-job hand-over or spill, job B owns `hub` while job A
+    /// is still draining in `drain_dl`. When both are suspended together,
+    /// the re-fire loop must keep pulsing `drain_dl` even though `owns_hub`
+    /// stays true for B.
+    #[test]
+    fn wind_down_refire_signals_drain_slot_even_while_another_paused_job_owns_hub() {
+        let dir = tmp("drain-refire");
+        let d = test_daemon(&dir);
+        d.queue.lock_ok().push_back(row("A", "Downloading", 0, false));
+        d.queue.lock_ok().push_back(row("B", "Downloading", 0, false));
+
+        let hub_abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        *d.active_stream.lock_ok() = Some("B".to_string());
+        *d.hub.abort.lock_ok() = Some(hub_abort.clone());
+
+        d.suspend_active(false);
+
+        let abort_a = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        *d.drain_dl.lock_ok() = Some(crate::wire::DrainSlot {
+            nzo_id: "A".to_string(),
+            t_start: Instant::now(),
+            progress: Arc::new(AtomicU64::new(0)),
+            counters: Arc::new(crate::streamhub::FetchCounters::default()),
+            total: 0,
+            resume_seeded: 0,
+            pool_live: None,
+            abort: Some(abort_a.clone()),
+            queue_ctl: Some(Arc::new(nzbkit::pool::QueueControl::default())),
+        });
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while !abort_a.load(Ordering::Relaxed) && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        assert!(
+            hub_abort.load(Ordering::Relaxed),
+            "active hub job B must receive the abort signal"
+        );
+        assert!(
+            abort_a.load(Ordering::Relaxed),
+            "drain slot job A must receive the re-fire abort signal even while B owns the hub"
+        );
+        settle(&d);
+    }
+
+    #[test]
+    fn pulse_wind_down_scopes_each_slot_by_id() {
+        let dir = tmp("pulse-scope");
+        let d = test_daemon(&dir);
+        let hub_abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        *d.active_stream.lock_ok() = Some("B".to_string());
+        *d.hub.abort.lock_ok() = Some(hub_abort.clone());
+
+        let abort_a = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        *d.drain_dl.lock_ok() = Some(crate::wire::DrainSlot {
+            nzo_id: "A".to_string(),
+            t_start: Instant::now(),
+            progress: Arc::new(AtomicU64::new(0)),
+            counters: Arc::new(crate::streamhub::FetchCounters::default()),
+            total: 0,
+            resume_seeded: 0,
+            pool_live: None,
+            abort: Some(abort_a.clone()),
+            queue_ctl: Some(Arc::new(nzbkit::pool::QueueControl::default())),
+        });
+
+        d.pulse_wind_down(true, &["A".to_string()]);
+        assert!(abort_a.load(Ordering::Relaxed), "drain slot A must be pulsed");
+        assert!(
+            !hub_abort.load(Ordering::Relaxed),
+            "active hub B must stay untouched when only A is named"
+        );
     }
 }
