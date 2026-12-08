@@ -201,7 +201,7 @@ fn cat_meta_priority_dir_and_script_apply() {
             one("/scripts/tv.py"),
             "category script beats the (unset) global"
         );
-        *d.scripts.lock_ok() = one("/scripts/global.py");
+        *d.automation.scripts.lock_ok() = one("/scripts/global.py");
         job.lock_ok().category = "movies".into();
         assert_eq!(
             d.resolve_scripts(&job),

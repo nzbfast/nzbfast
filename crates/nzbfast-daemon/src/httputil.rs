@@ -55,7 +55,7 @@ impl Daemon {
     /// full: failing open on *accounting* is fine, the key check itself still
     /// has to pass.
     pub fn note_auth_failure(&self, addr: Option<std::net::IpAddr>, what: &str) -> bool {
-        note_auth_failure_in(&self.auth_fails, addr, what)
+        note_auth_failure_in(&self.auth.auth_fails, addr, what)
     }
 }
 

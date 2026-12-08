@@ -455,15 +455,15 @@ fn set_password_prompt_lowercases_and_rejects() {
 #[test]
 fn set_failure_link_word_list() {
     let (_t, d) = daemon_in("faillink");
-    *d.failure_link.lock_ok() = "off".to_string();
+    *d.automation.failure_link.lock_ok() = "off".to_string();
     let e = set_failure_link(&d, "failure_link", "bogus").unwrap_err();
     assert!(e.contains("off, report or regrab"), "{e}");
-    assert_eq!(*d.failure_link.lock_ok(), "off");
+    assert_eq!(*d.automation.failure_link.lock_ok(), "off");
     assert_eq!(
         set_failure_link(&d, "failure_link", "regrab").unwrap(),
         (true, json!("regrab"))
     );
-    assert_eq!(*d.failure_link.lock_ok(), "regrab");
+    assert_eq!(*d.automation.failure_link.lock_ok(), "regrab");
 }
 
 #[test]
@@ -531,7 +531,7 @@ fn set_ui_locale_membership_and_empty_auto() {
 #[test]
 fn set_cors_origin_gates_the_charset_and_normalizes_the_list() {
     let (_t, d) = daemon_in("cors");
-    assert_eq!(*d.cors_origin.lock_ok(), CORS_DEFAULT);
+    assert_eq!(*d.auth.cors_origin.lock_ok(), CORS_DEFAULT);
 
     // The permissive default round-trips, whitespace and all.
     assert_eq!(
@@ -556,7 +556,7 @@ fn set_cors_origin_gates_the_charset_and_normalizes_the_list() {
         set_cors_origin(&d, "cors_origin", "").unwrap(),
         (true, json!(""))
     );
-    assert_eq!(*d.cors_origin.lock_ok(), "");
+    assert_eq!(*d.auth.cors_origin.lock_ok(), "");
 
     // Response splitting, a bare host with no scheme, a path, a space,
     // and a quote are all refused - and none of them lands.
@@ -578,7 +578,11 @@ fn set_cors_origin_gates_the_charset_and_normalizes_the_list() {
             set_cors_origin(&d, "cors_origin", bad).is_err(),
             "accepted {bad:?}"
         );
-        assert_eq!(*d.cors_origin.lock_ok(), "", "{bad:?} was stored anyway");
+        assert_eq!(
+            *d.auth.cors_origin.lock_ok(),
+            "",
+            "{bad:?} was stored anyway"
+        );
     }
 
     // A browser accepts exactly one value, so `*` plus named origins is
@@ -630,14 +634,14 @@ fn restored_settings_meet_the_setters_rules() {
         super::super::heal::MAX_HEAL_JOBS
     );
     assert_eq!(
-        *d.cors_origin.lock_ok(),
+        *d.auth.cors_origin.lock_ok(),
         CORS_DEFAULT,
         "a malformed saved origin must leave the default in place"
     );
     // A saved EMPTY string still survives as "send no header".
     let saved = json!({"cors_origin": ""});
     crate::settings_restore::restore_ui_and_index_settings(&d, saved.as_object().unwrap());
-    assert_eq!(*d.cors_origin.lock_ok(), "");
+    assert_eq!(*d.auth.cors_origin.lock_ok(), "");
 }
 
 #[cfg(feature = "indexer")]

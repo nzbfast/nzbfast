@@ -39,7 +39,7 @@ fn seeded(dir: &std::path::Path) -> std::sync::Arc<Daemon> {
         hits_per_day: 0,
         grabs_per_day: 0,
     }];
-    *d.apikey.lock_ok() = Some("DAEMONAPIKEY0001".to_string());
+    *d.auth.apikey.lock_ok() = Some("DAEMONAPIKEY0001".to_string());
     d
 }
 
@@ -123,7 +123,7 @@ fn a_short_or_absent_secret_redacts_nothing() {
         r#"{"servers":[{"host":"nl","username":"me","password":"pw"}]}"#,
     )
     .unwrap();
-    assert!(d.apikey.lock_ok().is_none(), "no key by default");
+    assert!(d.auth.apikey.lock_ok().is_none(), "no key by default");
     let s = LogScrub::new(&d);
     let line = "[get] me and pw and nl are ordinary words here";
     assert_eq!(s.line(line), line);
@@ -166,7 +166,7 @@ fn an_ordinary_line_is_unchanged() {
 fn a_notification_targets_secrets_never_leave_the_door() {
     let dir = scratch("notify");
     let d = seeded(&dir);
-    *d.notify_targets.lock_ok() = vec![
+    *d.automation.notify_targets.lock_ok() = vec![
         serde_json::from_str(
             r#"{"kind":"plex","url":"http://10.0.0.5:32400",
                 "token":"PLEXTOKEN0000001"}"#, // leakcheck-allow-synthetic
@@ -233,7 +233,7 @@ fn the_stream_secret_never_leaves_the_door() {
     )
     .unwrap();
     let d = test_daemon(&dir);
-    assert_eq!(d.stream_secret, "STREAMSECRET0001");
+    assert_eq!(d.auth.stream_secret, "STREAMSECRET0001");
     let s = LogScrub::new(&d);
     assert!(
         !s.line("mint: STREAMSECRET0001")

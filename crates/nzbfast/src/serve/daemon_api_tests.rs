@@ -1012,7 +1012,7 @@ fn a_disk_pass_miss_mid_move_is_not_a_row_with_no_chip() {
 
     // In flight: the mover holds the fence over a source folder its
     // copy has emptied, and `out_dir` still names it.
-    d.moving.lock_ok().insert(id.to_string());
+    d.mover.moving.lock_ok().insert(id.to_string());
     assert!(
         matches!(
             crate::serve::mediadisk::probe_disk_facts_checked(&d, &job),
@@ -1027,7 +1027,7 @@ fn a_disk_pass_miss_mid_move_is_not_a_row_with_no_chip() {
 
     // Settled: the same empty folder and the same `Ok(None)`, with
     // no marker over it. This one really is the end of it.
-    d.moving.lock_ok().remove(id);
+    d.mover.moving.lock_ok().remove(id);
     assert!(matches!(
         crate::serve::mediadisk::probe_disk_facts_checked(&d, &job),
         Ok(None)

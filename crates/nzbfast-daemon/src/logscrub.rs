@@ -97,7 +97,7 @@ impl LogScrub {
         // literal only matches a line that spells it exactly. That case
         // is the url pass's, and it is why the url pass stays wide (see
         // the note on `line`).
-        for t in d.notify_targets.lock_ok().iter() {
+        for t in d.automation.notify_targets.lock_ok().iter() {
             push(Some(t.token.clone()), "***".into(), MIN_KEY, false);
             // `secret` is the webhook HMAC key - write-only in
             // get_config for the same reason `token` is.
@@ -123,8 +123,8 @@ impl LogScrub {
             false,
         );
         for k in [
-            d.apikey.lock_ok().clone(),
-            d.nzbkey.lock_ok().clone(),
+            d.auth.apikey.lock_ok().clone(),
+            d.auth.nzbkey.lock_ok().clone(),
             d.omdb_key.lock_ok().clone(),
             // `tmdb_key` is `omdb_key`'s exact sibling - a live,
             // user-pasted metadata key - and was missing from this list
@@ -135,7 +135,7 @@ impl LogScrub {
             // printed, which is exactly the argument for having the
             // backstop know it - one leak forges playback tokens for
             // every job this install will ever have.
-            Some(d.stream_secret.clone()),
+            Some(d.auth.stream_secret.clone()),
         ] {
             push(k, "***".into(), MIN_KEY, false);
         }

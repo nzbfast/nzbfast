@@ -315,7 +315,7 @@ pub(super) fn rederive_row(d: &Daemon, job: &Arc<Mutex<Job>>) -> RowOutcome {
     // directory, and calling the miss "gone" would seal the row on the
     // strength of a millisecond. Cheap to ask, and asked with the job
     // lock already dropped.
-    if moving || d.moving.lock_ok().contains(&id) {
+    if moving || d.mover.moving.lock_ok().contains(&id) {
         return RowOutcome::Unreadable;
     }
 

@@ -102,7 +102,7 @@ struct PostJobOwed {
 /// asked for the token; the send goes to the blocking pool - the
 /// callers sit in the download runner.
 pub fn notify_event(d: &Arc<Daemon>, event: &'static str, message: &str) {
-    let targets = d.notify_targets.lock_ok().clone();
+    let targets = d.automation.notify_targets.lock_ok().clone();
     if !targets
         .iter()
         .any(|t| t.enabled && t.events.iter().any(|e| e == event))
@@ -113,7 +113,7 @@ pub fn notify_event(d: &Arc<Daemon>, event: &'static str, message: &str) {
     let d = d.clone();
     tokio::task::spawn_blocking(move || {
         let out = crate::notify::fire(&targets, &cx, unix_now());
-        let mut health = d.notify_health.lock_ok();
+        let mut health = d.automation.notify_health.lock_ok();
         for (k, o) in out {
             health.insert(k, o);
         }
@@ -216,8 +216,8 @@ fn post_job_owed(
     gen0: Option<(u32, u64)>,
 ) -> Option<PostJobOwed> {
     let script = d.resolve_scripts(job);
-    let targets = d.notify_targets.lock_ok().clone();
-    let mode = d.failure_link.lock_ok().clone();
+    let targets = d.automation.notify_targets.lock_ok().clone();
+    let mode = d.automation.failure_link.lock_ok().clone();
     let secs = d.auto_retry_secs.load(Ordering::Relaxed);
     let g = job.lock_ok();
     if !Daemon::same_generation(&g, gen0) {
@@ -310,7 +310,7 @@ fn spawn_post_job(d: &Arc<Daemon>, owed: PostJobOwed, job: &Arc<Mutex<Job>>) {
                 // is keyed by kind+url+name and only ever grows to
                 // the number of targets the user has configured.
                 let out = crate::notify::fire(&targets, &cx, unix_now());
-                let mut health = d.notify_health.lock_ok();
+                let mut health = d.automation.notify_health.lock_ok();
                 for (k, o) in out {
                     health.insert(k, o);
                 }
@@ -343,12 +343,12 @@ pub(crate) fn hooks_offer(d: &Daemon, event: &Value) {
     let Some(kind) = event["kind"].as_str() else {
         return;
     };
-    if !d.notify_targets.lock_ok().iter().any(|t| {
+    if !d.automation.notify_targets.lock_ok().iter().any(|t| {
         t.enabled && t.kind == crate::notify::Kind::Webhook && wants_lifecycle(&t.events, kind)
     }) {
         return;
     }
-    let tx = d.hooks_tx.lock_ok();
+    let tx = d.automation.hooks_tx.lock_ok();
     if let Some(tx) = tx.as_ref()
         && tx.try_send(event.clone()).is_err()
     {
@@ -489,7 +489,7 @@ pub(crate) struct Dispatcher {
 /// the daemon is dropped or the channel closes.
 pub fn spawn_dispatcher(d: &Arc<Daemon>) {
     let (tx, rx) = std::sync::mpsc::sync_channel(256);
-    *d.hooks_tx.lock_ok() = Some(tx);
+    *d.automation.hooks_tx.lock_ok() = Some(tx);
     let boot = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -536,7 +536,7 @@ impl Dispatcher {
             o.insert("delivery".into(), json!(delivery));
         }
         let body = body_v.to_string();
-        let targets = d.notify_targets.lock_ok().clone();
+        let targets = d.automation.notify_targets.lock_ok().clone();
         for t in targets.iter().filter(|t| {
             t.enabled
                 && t.kind == crate::notify::Kind::Webhook
@@ -640,7 +640,7 @@ impl LaneWorker {
             // configuration as it is now, not as it was when the event
             // fired. See `refresh_target`.
             if p.attempt > 0 {
-                let targets = d.notify_targets.lock_ok().clone();
+                let targets = d.automation.notify_targets.lock_ok().clone();
                 if !refresh_target(&mut p, &targets) {
                     continue;
                 }
@@ -718,7 +718,7 @@ impl LaneWorker {
         } else if !gave_up {
             warn!(target: "hooks", "{}: {} failed: {}", p.name, p.kind, error);
         }
-        d.notify_health.lock_ok().insert(
+        d.automation.notify_health.lock_ok().insert(
             p.key.clone(),
             crate::notify::Outcome {
                 at: unix_now(),
@@ -865,7 +865,7 @@ mod tests {
     /// place of [`RETRY_AFTER`]'s minutes.
     fn fast_dispatcher(d: &Arc<Daemon>, retry_after: &'static [Duration]) {
         let (tx, rx) = std::sync::mpsc::sync_channel(16);
-        *d.hooks_tx.lock_ok() = Some(tx);
+        *d.automation.hooks_tx.lock_ok() = Some(tx);
         let disp = Dispatcher {
             rx,
             d: Arc::downgrade(d),
@@ -1006,7 +1006,7 @@ mod tests {
         let d = testutil::test_daemon(&dir);
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
-        *d.notify_targets.lock_ok() = vec![target(&url, &["job.*"], "s3cret")];
+        *d.automation.notify_targets.lock_ok() = vec![target(&url, &["job.*"], "s3cret")];
         spawn_dispatcher(&d);
 
         d.life_emit("job.added", json!({"name": "X", "category": "tv"}));
@@ -1032,14 +1032,14 @@ mod tests {
             "{head}"
         );
         // Recorded as the target's last send.
-        let key = crate::notify::target_key(&d.notify_targets.lock_ok()[0]);
+        let key = crate::notify::target_key(&d.automation.notify_targets.lock_ok()[0]);
         for _ in 0..100 {
-            if d.notify_health.lock_ok().contains_key(&key) {
+            if d.automation.notify_health.lock_ok().contains_key(&key) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        let h = d.notify_health.lock_ok();
+        let h = d.automation.notify_health.lock_ok();
         let o = h.get(&key).expect("outcome recorded");
         assert_eq!(o.code, 200);
         assert!(o.error.is_empty(), "{}", o.error);
@@ -1053,7 +1053,7 @@ mod tests {
         let d = testutil::test_daemon(&dir);
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
-        *d.notify_targets.lock_ok() = vec![target(&url, &["job.*"], "")];
+        *d.automation.notify_targets.lock_ok() = vec![target(&url, &["job.*"], "")];
         spawn_dispatcher(&d);
         d.life_emit("queue.idle", json!({}));
         d.life_emit("job.added", json!({"name": "Y"}));
@@ -1098,7 +1098,7 @@ mod tests {
         healthy.name = "healthy".into();
         // The wedged one FIRST, which is the order a serial dispatcher
         // would have met them in.
-        *d.notify_targets.lock_ok() = vec![wedged, healthy];
+        *d.automation.notify_targets.lock_ok() = vec![wedged, healthy];
         spawn_dispatcher(&d);
 
         let started = Instant::now();
@@ -1135,7 +1135,8 @@ mod tests {
 
         const FAST_RETRY: &[Duration] = &[Duration::from_millis(200)];
         fast_dispatcher(&d, FAST_RETRY);
-        *d.notify_targets.lock_ok() = vec![target(&format!("http://{addr}"), &["job.*"], "")];
+        *d.automation.notify_targets.lock_ok() =
+            vec![target(&format!("http://{addr}"), &["job.*"], "")];
 
         // Event one is refused and deferred...
         d.life_emit("job.added", json!({"name": "one"}));
@@ -1175,7 +1176,8 @@ mod tests {
         fast_dispatcher(&d, FAST_RETRY);
 
         // Refused now; a listener appears before the 80 ms retry.
-        *d.notify_targets.lock_ok() = vec![target(&format!("http://{addr}"), &["job.*"], "")];
+        *d.automation.notify_targets.lock_ok() =
+            vec![target(&format!("http://{addr}"), &["job.*"], "")];
         d.life_emit("job.added", json!({"name": "R"}));
         std::thread::sleep(Duration::from_millis(30));
         let l = TcpListener::bind(addr).expect("rebind the same port");
@@ -1192,8 +1194,8 @@ mod tests {
         l.set_nonblocking(true).unwrap();
         std::thread::sleep(Duration::from_millis(250));
         assert!(l.accept().is_err(), "a 4xx answer must not be retried");
-        let key = crate::notify::target_key(&d.notify_targets.lock_ok()[0]);
-        let h = d.notify_health.lock_ok();
+        let key = crate::notify::target_key(&d.automation.notify_targets.lock_ok()[0]);
+        let h = d.automation.notify_health.lock_ok();
         let o = h.get(&key).expect("outcome recorded");
         assert_eq!(o.code, 404);
         assert!(o.error.contains("HTTP 404"), "{}", o.error);
@@ -1312,7 +1314,7 @@ mod tests {
         // block the worker on a socket nobody is accepting.
         let refused = target("http://127.0.0.1:1/hook", &["completed"], "");
         let refused_key = crate::notify::target_key(&refused);
-        *d.notify_targets.lock_ok() = vec![refused];
+        *d.automation.notify_targets.lock_ok() = vec![refused];
 
         // A two-party seam is only ever entered by the job it names.
         let stage = |id: &str| {
@@ -1354,7 +1356,10 @@ mod tests {
         wait(release.clone()).await;
         wait(release).await;
         assert!(
-            !d.notify_health.lock_ok().contains_key(&refused_key),
+            !d.automation
+                .notify_health
+                .lock_ok()
+                .contains_key(&refused_key),
             "the stale worker announced a completion for a release that is queued to download"
         );
 
@@ -1364,8 +1369,8 @@ mod tests {
         // honest.
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
-        *d.notify_targets.lock_ok() = vec![target(&url, &["completed"], "")];
-        let key = crate::notify::target_key(&d.notify_targets.lock_ok()[0]);
+        *d.automation.notify_targets.lock_ok() = vec![target(&url, &["completed"], "")];
+        let key = crate::notify::target_key(&d.automation.notify_targets.lock_ok()[0]);
         let out2 = dir.join("Second.Release");
         let job2 = completed_job("nzo-hookgen-2", &out2);
         let gen2 = Daemon::record_generation(&job2.lock_ok());
@@ -1399,7 +1404,7 @@ mod tests {
         assert_eq!(v["dir"], out2.to_string_lossy().to_string(), "{v}");
         assert_eq!(v["error"], "", "{v}");
         assert!(
-            d.notify_health.lock_ok().contains_key(&key),
+            d.automation.notify_health.lock_ok().contains_key(&key),
             "and the live half still records its outcome"
         );
     }

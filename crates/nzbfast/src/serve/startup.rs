@@ -662,7 +662,7 @@ pub(super) fn announce_ready(
     // then silently degraded to the no-token path, which is exactly the
     // permissive arm. The listener is already bound here, so nothing
     // about the file's meaning changes.
-    write_runtime_file(settings_path, port, tls, &daemon.launcher_token);
+    write_runtime_file(settings_path, port, tls, &daemon.auth.launcher_token);
     // The scheme in the banner is load-bearing: harnesses and launchers
     // treat the exact line as the readiness signal, and a user pasting
     // the URL must get the one this listener actually answers.
@@ -705,7 +705,7 @@ pub(super) fn announce_ready(
         // be noise.
         mint_disclosure.disarm();
     }
-    if daemon.apikey.lock_ok().is_none() {
+    if daemon.auth.apikey.lock_ok().is_none() {
         // No API key → every request is treated as fully authorized (bug
         // sweep). Make the exposure impossible to miss; logtee mirrors
         // this into the dashboard log as well.
@@ -1067,16 +1067,10 @@ fn build_daemon(
         seed_harvest_wake: tokio::sync::Notify::new(),
         saver_armed: AtomicBool::new(false),
         save_failed_at: AtomicU64::new(0),
-        hooks_tx: Mutex::new(None),
         history_keep_count: AtomicU64::new(0),
         history_keep_secs: AtomicU64::new(0),
         add_lock: Mutex::new(()),
-        moving: Mutex::new(std::collections::HashSet::new()),
-        mover_q: Mutex::new(VecDeque::new()),
-        mover_inflight: std::sync::atomic::AtomicUsize::new(0),
-        mover_wake: tokio::sync::Notify::new(),
-        mover_bucket: Mutex::new(mover::PaceState::default()),
-        move_pace: Mutex::new("yield".to_string()),
+        mover: Default::default(),
         // §296. OFF by default - see the field docs for why the answer
         // is not "it is safe, so turn it on": it engages only for a job
         // whose tail renames and sweeps nothing, so for everyone else it
@@ -1100,8 +1094,6 @@ fn build_daemon(
         playback_disk: Mutex::new(std::collections::HashMap::new()),
         next_id: AtomicU64::new(1),
         out_root: std::sync::RwLock::new(out_root.clone()),
-        move_completed: std::sync::RwLock::new(None),
-        move_completed_cats: std::sync::RwLock::new(Vec::new()),
         // TODO 317: opt-in and OFF by default. See `Daemon::write_through`.
         write_through: AtomicBool::new(false),
         write_through_cats: Mutex::new(Vec::new()),
@@ -1113,12 +1105,6 @@ fn build_daemon(
         // string (Booted returns it for the readiness banner), so this
         // is a clone rather than a move.
         bind,
-        // A failed mint leaves an EMPTY token, and `launcher_proof` then
-        // answers a challenge with sha256(":nonce") - a value any process
-        // could compute. Refuse to answer at all instead: the wrappers
-        // treat "no proof" as "an older daemon" and fall back, which is
-        // strictly better than a proof anyone can forge.
-        launcher_token: random_apikey().unwrap_or_default(),
         port_locked: port_locked(),
         // What THIS run bound with (both present and valid, or the run
         // would not exist) - the settings card reads these back, and
@@ -1172,7 +1158,6 @@ fn build_daemon(
         update: Default::default(),
         unit_bits: std::sync::atomic::AtomicBool::new(false),
         ui_locale: Mutex::new(String::new()),
-        cors_origin: Mutex::new(CORS_DEFAULT.to_string()),
         sidecar: Mutex::new(None),
         sidecar_tails: Mutex::new(Vec::new()),
         media_final_owed: Mutex::new(Vec::new()),
@@ -1337,34 +1322,24 @@ fn build_daemon(
         dupe_scope: Mutex::new("smart".to_string()),
         cat_meta: Mutex::new(std::collections::HashMap::new()),
         watch: nzbfast_daemon::watchfail::WatchFolderState::new(watch),
-        script_confined: AtomicBool::new(true),
         undo: Default::default(),
-        auth_fails: Mutex::new(std::collections::HashMap::new()),
         #[cfg(feature = "indexer")]
         enrich_hot: Mutex::new(std::collections::VecDeque::new()),
         group_cat: nzbfast_daemon::groupscan::GroupCatalogState::new(group_desc_isc),
         // The CLI/settings value is the raw chain text (§192); the
         // daemon holds it parsed.
-        scripts: Mutex::new(nzbget_script::script_chain(
+        automation: nzbfast_daemon::script::AutomationState::new(nzbget_script::script_chain(
             &script
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default(),
         )),
-        script_timeout: AtomicU64::new(3600),
-        pre_queue_script: Mutex::new(None),
-        pre_queue_timeout: AtomicU64::new(30),
-        notify_targets: Mutex::new(Vec::new()),
-        notify_health: Mutex::new(Default::default()),
-        failure_link: Mutex::new("off".to_string()),
         quality_prefs: seed_quality_prefs(&settings_path),
-        apikey: Mutex::new(apikey),
-        nzbkey: Mutex::new(nzbkey),
-        // TODO 19: seeded from settings.json by `apply_saved_settings`,
-        // like every other restored credential - never from a flag.
-        web_username: Mutex::new(None),
-        web_password: Mutex::new(None),
-        sessions: Default::default(),
-        stream_secret: seed_stream_secret(&settings_path),
+        auth: nzbfast_daemon::websession::AuthState::new(
+            apikey,
+            nzbkey,
+            random_apikey().unwrap_or_default(),
+            seed_stream_secret(&settings_path),
+        ),
         omdb_key: seed_omdb_key(&settings_path),
         tmdb_key: seed_tmdb_key(&settings_path, &config),
         library_recheck_secs: AtomicU64::new(library_recheck_secs.max(1)),

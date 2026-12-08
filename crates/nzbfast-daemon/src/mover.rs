@@ -29,6 +29,34 @@ use super::*;
 use std::collections::HashMap;
 use tracing::debug;
 
+/// Completed-job mover queue, pacing, and destination roots, lifted out of
+/// [`Daemon`] behind `Daemon::mover`.
+pub struct MoverState {
+    pub moving: Mutex<std::collections::HashSet<String>>,
+    pub queue: Mutex<VecDeque<Arc<Mutex<crate::job::Job>>>>,
+    pub inflight: std::sync::atomic::AtomicUsize,
+    pub wake: tokio::sync::Notify,
+    pub bucket: Mutex<PaceState>,
+    pub pace: Mutex<String>,
+    pub completed: std::sync::RwLock<Option<PathBuf>>,
+    pub completed_cats: std::sync::RwLock<Vec<(String, PathBuf)>>,
+}
+
+impl Default for MoverState {
+    fn default() -> Self {
+        Self {
+            moving: Mutex::new(std::collections::HashSet::new()),
+            queue: Mutex::new(VecDeque::new()),
+            inflight: std::sync::atomic::AtomicUsize::new(0),
+            wake: tokio::sync::Notify::new(),
+            bucket: Mutex::new(PaceState::default()),
+            pace: Mutex::new("yield".to_string()),
+            completed: std::sync::RwLock::new(None),
+            completed_cats: std::sync::RwLock::new(Vec::new()),
+        }
+    }
+}
+
 /// How many moves may be in flight at once across ALL lanes.
 ///
 /// Lanes exist so two destinations stop queueing behind each other, not
@@ -158,7 +186,7 @@ impl Lanes {
         // cannot fail; if it somehow did, the job goes back on the
         // dispatcher's queue rather than vanishing.
         if let Err(e) = tx.send(job) {
-            d.mover_q.lock_ok().push_back(e.0);
+            d.mover.queue.lock_ok().push_back(e.0);
         }
     }
 
@@ -201,7 +229,7 @@ fn spawn_lane(
                 // (below) the job stays in this lane's channel, still
                 // invisible to `mover_q` and `moving`, so the count
                 // must ride with it.
-                d.mover_inflight.fetch_sub(1, Ordering::Relaxed);
+                d.mover.inflight.fetch_sub(1, Ordering::Relaxed);
             }
             if requeue {
                 // Another actor holds this job's files (a recategorize
@@ -210,7 +238,7 @@ fn spawn_lane(
                 // ones behind it, and must not spin either.
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 if let Err(e) = back.send(job) {
-                    d.mover_q.lock_ok().push_back(e.0);
+                    d.mover.queue.lock_ok().push_back(e.0);
                 }
             }
         }
@@ -227,7 +255,7 @@ pub fn spawn_mover(daemon: &Arc<Daemon>) {
     tokio::spawn(async move {
         let mut lanes = Lanes::new();
         loop {
-            let job = d.mover_q.lock_ok().pop_front();
+            let job = d.mover.queue.lock_ok().pop_front();
             match job {
                 Some(job) => {
                     let cat = job.lock_ok().category.clone();
@@ -237,7 +265,7 @@ pub fn spawn_mover(daemon: &Arc<Daemon>) {
                     let key = lane_key_for(&d, &cat);
                     lanes.dispatch(&d, key, job);
                 }
-                None => d.mover_wake.notified().await,
+                None => d.mover.wake.notified().await,
             }
         }
     });
@@ -285,7 +313,7 @@ pub(super) fn mover_pacer(d: &Daemon) -> impl Fn(u64) + Send + Sync + '_ {
     move |bytes: u64| {
         let now = Instant::now();
         let nap = {
-            let mut g = d.mover_bucket.lock_ok();
+            let mut g = d.mover.bucket.lock_ok();
             // Refresh the download-rate sample every ~500 ms from the
             // daemon's own progress counter.
             let since = now.duration_since(g.sample_at).as_secs_f64();
@@ -365,14 +393,15 @@ impl Daemon {
         // Per-category override wins, and applies even when the global
         // destination is unset.
         let cat_root = self
-            .move_completed_cats
+            .mover
+            .completed_cats
             .read_ok()
             .iter()
             .find(|(c, _)| *c == cat)
             .map(|(_, p)| p.clone());
         match cat_root {
             Some(p) => Some((p, true)),
-            None => self.move_completed.read_ok().clone().map(|p| (p, false)),
+            None => self.mover.completed.read_ok().clone().map(|p| (p, false)),
         }
     }
 
@@ -503,7 +532,7 @@ impl Daemon {
     /// and the NAS itself do, and the download's own measured rate is
     /// the one lever that tracks all of them.
     pub fn mover_budget_bps(&self, wire_bps: u64) -> Option<u64> {
-        let mode = self.move_pace.lock_ok().clone();
+        let mode = self.mover.pace.lock_ok().clone();
         match mode.as_str() {
             "full" => None,
             "yield" | "" => {
@@ -546,9 +575,9 @@ impl Daemon {
         // matching decrement is the lane's, when `mover_process`
         // returns without a requeue - a second enqueue of the same job
         // is balanced by its own pop reaching the "nothing owed" arm.
-        self.mover_inflight.fetch_add(1, Ordering::Relaxed);
-        self.mover_q.lock_ok().push_back(job.clone());
-        self.mover_wake.notify_one();
+        self.mover.inflight.fetch_add(1, Ordering::Relaxed);
+        self.mover.queue.lock_ok().push_back(job.clone());
+        self.mover.wake.notify_one();
     }
 
     /// One mover step: attempt the owed relocation for `job`. Runs on
@@ -593,13 +622,13 @@ impl Daemon {
         }
         // Same fence as recategorize and redrive: deletes and retries
         // stand off while files are in flight.
-        if !self.moving.lock_ok().insert(id.clone()) {
+        if !self.mover.moving.lock_ok().insert(id.clone()) {
             return true; // busy - try again shortly
         }
         struct Fence(Arc<Daemon>, String);
         impl Drop for Fence {
             fn drop(&mut self) {
-                self.0.moving.lock_ok().remove(&self.1);
+                self.0.mover.moving.lock_ok().remove(&self.1);
             }
         }
         let _fence = Fence(self.clone(), id.clone());

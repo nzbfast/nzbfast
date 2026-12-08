@@ -1346,7 +1346,7 @@ pub fn queue_json(d: &Daemon, params: &std::collections::HashMap<String, String>
             .filter(|(_, m)| !m.script.is_empty())
             .map(|(name, m)| (name.clone(), m.script.clone()))
             .collect(),
-        global_script: d.scripts.lock_ok().clone(),
+        global_script: d.automation.scripts.lock_ok().clone(),
         pause_cost,
     };
     let walk = queue_walk(
@@ -1518,7 +1518,7 @@ pub fn queue_json(d: &Daemon, params: &std::collections::HashMap<String, String>
         // drawn off the queue poll rather than off get_config (which is
         // only fetched when the settings view opens).
         "unpack_eat_volumes": d.unpack_eat_volumes.lock_ok().clone(),
-        "open_api": d.apikey.lock_ok().is_none(),
+        "open_api": d.auth.apikey.lock_ok().is_none(),
         "open_optin": std::env::var("NZBFAST_OPEN").is_ok_and(|v| v == "1"),
         // §91: `free_now` from the top of this function, not a second
         // statvfs. The per-slot `space_short` warnings are computed
@@ -2667,7 +2667,7 @@ fn jr_editqueue(d: &Arc<Daemon>, params: &[Value], rpc_error: &mut Option<String
                 // record names. Refuse the whole request, checked
                 // under the history lock like the SAB side.
                 let busy = {
-                    let m = d.moving.lock_ok();
+                    let m = d.mover.moving.lock_ok();
                     h.iter().any(|j| {
                         let g = j.lock_ok();
                         ids.contains(&nzo_int(&g.nzo_id)) && (m.contains(&g.nzo_id) || g.finalizing)
@@ -3015,8 +3015,8 @@ pub fn handle_jsonrpc(
     // first key while the body was stalled - the anonymous request then
     // completed as full admin against a now-keyed daemon.
     {
-        let now_apikey = d.apikey.lock_ok().clone();
-        let now_nzbkey = d.nzbkey.lock_ok().clone();
+        let now_apikey = d.auth.apikey.lock_ok().clone();
+        let now_nzbkey = d.auth.nzbkey.lock_ok().clone();
         let now_keys: Vec<&str> = [now_apikey.as_deref(), now_nzbkey.as_deref()]
             .into_iter()
             .flatten()

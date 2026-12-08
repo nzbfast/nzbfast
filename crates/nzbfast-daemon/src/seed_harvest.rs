@@ -394,7 +394,7 @@ fn try_retained_guard<'a>(
     d: &Arc<Daemon>,
     candidate: &'a Candidate,
 ) -> Retained<std::sync::MutexGuard<'a, Job>> {
-    let moving = match d.moving.try_lock() {
+    let moving = match d.mover.moving.try_lock() {
         Ok(guard) => guard,
         Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return Retained::Busy,
@@ -1487,9 +1487,9 @@ mod tests {
             let record = d.queue_job(&id).unwrap();
             let candidate = Candidate::from_job(&record).unwrap();
 
-            d.moving.lock_ok().insert(id.clone());
+            d.mover.moving.lock_ok().insert(id.clone());
             assert!(matches!(try_retained_guard(d, &candidate), Retained::Busy));
-            d.moving.lock_ok().remove(&id);
+            d.mover.moving.lock_ok().remove(&id);
 
             d.hist_inflight.lock_ok().insert(id.clone());
             assert!(matches!(try_retained_guard(d, &candidate), Retained::Busy));

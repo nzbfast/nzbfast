@@ -552,7 +552,10 @@ fn a_row_whose_payload_is_mid_move_is_not_recorded_as_gone() {
     write_payload(&out);
     let before = stale_facts("1440p");
     let job = hist_row(&d, "Movie.2019.1080p.x264-GRP", &out, before.clone());
-    d.moving.lock_ok().insert(job.lock_ok().nzo_id.clone());
+    d.mover
+        .moving
+        .lock_ok()
+        .insert(job.lock_ok().nzo_id.clone());
 
     migrate_once(&d);
 

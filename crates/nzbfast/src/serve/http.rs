@@ -78,7 +78,7 @@ fn read_door_ok(
         apikey,
         nzbkey,
         nzbfast_daemon::websession::login_on(d),
-    ) || d.sessions.is_live(session_id(req, d).as_deref())
+    ) || d.auth.sessions.is_live(session_id(req, d).as_deref())
 }
 
 /// Is this `Range` value one `/preview/media` must refuse with a 416?
@@ -144,8 +144,8 @@ fn route_stream(req: tiny_http::Request, d: &Arc<Daemon>, path: &str, query: &st
     }
     let given = sp.get("apikey").map(String::as_str);
     let key_ok = {
-        let a = d.apikey.lock_ok().clone();
-        let n = d.nzbkey.lock_ok().clone();
+        let a = d.auth.apikey.lock_ok().clone();
+        let n = d.auth.nzbkey.lock_ok().clone();
         full_key_ok(given, &a, &n, nzbfast_daemon::websession::login_on(d))
     };
     let token_ok = want
@@ -156,7 +156,7 @@ fn route_stream(req: tiny_http::Request, d: &Arc<Daemon>, path: &str, query: &st
     // Per request, never per byte: at most one cookie lookup, and only
     // on a login install whose caller brought no key or token.
     if !stream_login_gate_ok(nzbfast_daemon::websession::login_on(d), authed, || {
-        d.sessions.is_live(session_id(&req, d).as_deref())
+        d.auth.sessions.is_live(session_id(&req, d).as_deref())
     }) {
         let blocked = d.note_auth_failure(peer_ip(&req), "stream signed out");
         let _ = req.respond(if blocked {
@@ -337,8 +337,8 @@ fn route_preview_probe(req: tiny_http::Request, d: &Arc<Daemon>, id: &str, query
     }
     let given = sp.get("apikey").map(String::as_str);
     let key_ok = {
-        let a = d.apikey.lock_ok().clone();
-        let n = d.nzbkey.lock_ok().clone();
+        let a = d.auth.apikey.lock_ok().clone();
+        let n = d.auth.nzbkey.lock_ok().clone();
         read_door_ok(&req, d, given, &a, &n)
     };
     let token_ok = sp.get("t").is_some_and(|t| ct_eq(t, &d.stream_token(&id)));
@@ -416,8 +416,8 @@ fn route_preview_media(req: tiny_http::Request, d: &Arc<Daemon>, id: &str, query
     }
     let given = sp.get("apikey").map(String::as_str);
     let key_ok = {
-        let a = d.apikey.lock_ok().clone();
-        let n = d.nzbkey.lock_ok().clone();
+        let a = d.auth.apikey.lock_ok().clone();
+        let n = d.auth.nzbkey.lock_ok().clone();
         read_door_ok(&req, d, given, &a, &n)
     };
     let token_ok = sp.get("t").is_some_and(|t| ct_eq(t, &d.stream_token(&id)));
@@ -608,8 +608,8 @@ fn route_m3u(req: tiny_http::Request, d: &Arc<Daemon>, id: &str, query: &str) {
     }
     let given = sp.get("apikey").map(String::as_str);
     let key_ok = {
-        let a = d.apikey.lock_ok().clone();
-        let n = d.nzbkey.lock_ok().clone();
+        let a = d.auth.apikey.lock_ok().clone();
+        let n = d.auth.nzbkey.lock_ok().clone();
         read_door_ok(&req, d, given, &a, &n)
     };
     // The job's OWN `?t=` capability token authenticates here as well as
@@ -735,8 +735,8 @@ fn route_metrics(req: tiny_http::Request, d: &Arc<Daemon>, query: &str) {
             sp.entry("apikey".to_string()).or_insert(k);
         }
         let given = sp.get("apikey").map(String::as_str);
-        let a = d.apikey.lock_ok().clone();
-        let n = d.nzbkey.lock_ok().clone();
+        let a = d.auth.apikey.lock_ok().clone();
+        let n = d.auth.nzbkey.lock_ok().clone();
         read_door_ok(&req, d, given, &a, &n)
     };
     if !ok {
@@ -789,8 +789,8 @@ fn route_watch(req: tiny_http::Request, d: &Arc<Daemon>, query: &str) {
     }
     let given = sp.get("apikey").map(String::as_str);
     let ok = {
-        let a = d.apikey.lock_ok().clone();
-        let n = d.nzbkey.lock_ok().clone();
+        let a = d.auth.apikey.lock_ok().clone();
+        let n = d.auth.nzbkey.lock_ok().clone();
         full_key_ok(given, &a, &n, nzbfast_daemon::websession::login_on(d))
     };
     if !ok {
@@ -835,8 +835,8 @@ fn route_watch(req: tiny_http::Request, d: &Arc<Daemon>, query: &str) {
             // anything else is dropped.
             let key_q = given
                 .filter(|g| {
-                    let a = d.apikey.lock_ok().clone();
-                    let n = d.nzbkey.lock_ok().clone();
+                    let a = d.auth.apikey.lock_ok().clone();
+                    let n = d.auth.nzbkey.lock_ok().clone();
                     a.as_deref().is_some_and(|k| ct_eq(g, k))
                         || n.as_deref().is_some_and(|k| ct_eq(g, k))
                 })
@@ -882,7 +882,7 @@ fn route_getnzb(
     // TODO 19: or a signed-in dashboard. This is an ordinary `<a href>`
     // in the page, which cannot carry a header, and it is a read - see
     // [`read_door_ok`] for the full argument.
-    if !(nz_authed() || d.sessions.is_live(session_id(&req, d).as_deref())) {
+    if !(nz_authed() || d.auth.sessions.is_live(session_id(&req, d).as_deref())) {
         let blocked = d.note_auth_failure(peer_ip(&req), "getnzb");
         let _ = req.respond(if blocked {
             tiny_http::Response::from_string("too many bad keys").with_status_code(429)
@@ -941,7 +941,7 @@ fn route_jobnzb(
         (None, None) => !nzbfast_daemon::websession::login_on(d),
         (Some(k), _) => given.is_some_and(|g| ct_eq(g, k)),
         (None, Some(_)) => false,
-    } || d.sessions.is_live(session_id(&req, d).as_deref());
+    } || d.auth.sessions.is_live(session_id(&req, d).as_deref());
     if !full_ok {
         let blocked = d.note_auth_failure(peer_ip(&req), "jobnzb");
         let _ = req.respond(if blocked {
@@ -1039,7 +1039,7 @@ fn route_login(req: tiny_http::Request, d: &Arc<Daemon>) {
         // Already signed in, or there is nothing to sign in to: go to
         // the dashboard rather than presenting a form that would either
         // do nothing or be answered by a cookie the browser already has.
-        if !on || d.sessions.is_live(session_id(&req, d).as_deref()) {
+        if !on || d.auth.sessions.is_live(session_id(&req, d).as_deref()) {
             return redirect_to(req, "/");
         }
         return respond_shell(req, d, Shell::Login);
@@ -1110,8 +1110,8 @@ fn route_login(req: tiny_http::Request, d: &Arc<Daemon>) {
         .unwrap_or_default();
     let user = fields.get("username").map(String::as_str).unwrap_or("");
     let pass = fields.get("password").map(String::as_str).unwrap_or("");
-    let want_user = d.web_username.lock_ok().clone().unwrap_or_default();
-    let want_hash = d.web_password.lock_ok().clone().unwrap_or_default();
+    let want_user = d.auth.web_username.lock_ok().clone().unwrap_or_default();
+    let want_hash = d.auth.web_password.lock_ok().clone().unwrap_or_default();
     // BOTH halves are checked, and the password verification runs even
     // when the name is already wrong. Short-circuiting would make a
     // wrong username answer in microseconds and a wrong password answer
@@ -1165,7 +1165,7 @@ fn route_login(req: tiny_http::Request, d: &Arc<Daemon>) {
         );
         return;
     }
-    let Some((id, csrf)) = d.sessions.create() else {
+    let Some((id, csrf)) = d.auth.sessions.create() else {
         let _ = req.respond(
             json_resp(json!({"status": false, "error": "login.nornd"})).with_status_code(500),
         );
@@ -1207,7 +1207,7 @@ fn route_logout(req: tiny_http::Request, d: &Arc<Daemon>) {
         );
         return;
     }
-    d.sessions.drop_one(session_id(&req, d).as_deref());
+    d.auth.sessions.drop_one(session_id(&req, d).as_deref());
     let mut resp = json_resp(json!({"status": true}));
     for c in nzbfast_daemon::websession::logout_cookies(d.port) {
         if let Ok(h) = tiny_http::Header::from_bytes(&b"Set-Cookie"[..], c.into_bytes()) {
@@ -1288,8 +1288,8 @@ fn credentialed_before_body(
     d: &Daemon,
     params: &std::collections::HashMap<String, String>,
 ) -> bool {
-    let apikey = d.apikey.lock_ok().clone();
-    let nzbkey = d.nzbkey.lock_ok().clone();
+    let apikey = d.auth.apikey.lock_ok().clone();
+    let nzbkey = d.auth.nzbkey.lock_ok().clone();
     // AIU-01: a keyless install is open only while no login form is
     // configured; with one, a signed-in session is the credential.
     if apikey.is_none() && nzbkey.is_none() && !nzbfast_daemon::websession::login_on(d) {
@@ -1304,7 +1304,7 @@ fn credentialed_before_body(
         return true;
     }
     matches!(
-        d.sessions.check(
+        d.auth.sessions.check(
             session_id(req, d).as_deref(),
             nzbfast_daemon::websession::csrf_header(req).as_deref(),
         ),
@@ -1319,7 +1319,7 @@ fn credentialed_before_body(
 /// See [`cors_allow_for`].
 fn api_cors(d: &Daemon, req: &tiny_http::Request, preflight: bool) -> Vec<tiny_http::Header> {
     let keyless_open = api_keyless_open(d);
-    let allow = d.cors_origin.lock_ok().clone();
+    let allow = d.auth.cors_origin.lock_ok().clone();
     cors_headers(
         cors_allow_for(&allow, keyless_open),
         origin_hdr(req).as_deref(),
@@ -1334,8 +1334,8 @@ fn api_cors(d: &Daemon, req: &tiny_http::Request, preflight: bool) -> Vec<tiny_h
 fn api_keyless_open(d: &Daemon) -> bool {
     // One lock at a time: a `&&` chain would keep each guard alive to
     // the end of the statement and nest them.
-    let no_apikey = d.apikey.lock_ok().is_none();
-    let no_nzbkey = d.nzbkey.lock_ok().is_none();
+    let no_apikey = d.auth.apikey.lock_ok().is_none();
+    let no_nzbkey = d.auth.nzbkey.lock_ok().is_none();
     no_apikey && no_nzbkey && !nzbfast_daemon::websession::login_on(d)
 }
 
@@ -1469,8 +1469,8 @@ fn handle_api(
     // as of the DECISION. Shadowed rather than mutated so the
     // earlier `nz_authed` / `handle_jsonrpc` uses, which both
     // returned before this point, are untouched.
-    let cur_apikey = d.apikey.lock_ok().clone();
-    let cur_nzbkey = d.nzbkey.lock_ok().clone();
+    let cur_apikey = d.auth.apikey.lock_ok().clone();
+    let cur_nzbkey = d.auth.nzbkey.lock_ok().clone();
     // Same staleness argument for the CORS answer (api-http-2): whether
     // the install is keyless-open is decided as of the decision too.
     let cors = api_cors(d, &req, false);
@@ -1533,7 +1533,7 @@ fn handle_api(
     // means a signed-in browser disarms the first-run handoff token, on
     // the same reasoning the key does: whoever sent this is demonstrably
     // already in.
-    let session = match d.sessions.check(
+    let session = match d.auth.sessions.check(
         session_id(&req, d).as_deref(),
         nzbfast_daemon::websession::csrf_header(&req).as_deref(),
     ) {
@@ -1640,7 +1640,7 @@ fn handle_api(
         // otherwise opened its "paste the API key" prompt for an
         // install that has none, straight after the owner set the
         // password.
-        let keyless = cur_apikey.is_none() && d.nzbkey.lock_ok().is_none();
+        let keyless = cur_apikey.is_none() && d.auth.nzbkey.lock_ok().is_none();
         let msg = if given.is_none() && keyless && nzbfast_daemon::websession::login_on(d) {
             "Login Required"
         } else if given.is_none() {
@@ -1668,7 +1668,8 @@ fn handle_api(
             "error": msg,
             "nzbfast": env!("CARGO_PKG_VERSION"),
         });
-        if let Some(proof) = launcher_proof(&d.launcher_token, params.get("hs").map(String::as_str))
+        if let Some(proof) =
+            launcher_proof(&d.auth.launcher_token, params.get("hs").map(String::as_str))
         {
             refusal["hs_proof"] = json!(proof);
         }
@@ -1889,7 +1890,7 @@ pub(super) fn spawn_http_workers(server: tiny_http::Server, daemon: Arc<Daemon>,
                     // visitor the whole UI to read. The WALL takes the
                     // same treatment below.
                     if nzbfast_daemon::websession::login_on(&d)
-                        && !d.sessions.is_live(session_id(&req, &d).as_deref())
+                        && !d.auth.sessions.is_live(session_id(&req, &d).as_deref())
                     {
                         redirect_to(req, "/login");
                         continue;
@@ -2104,7 +2105,7 @@ pub(super) fn spawn_http_workers(server: tiny_http::Server, daemon: Arc<Daemon>,
                     // M13: the poster wall, stamped and cached exactly as
                     // the dashboard above - login gate included (TODO 19).
                     if nzbfast_daemon::websession::login_on(&d)
-                        && !d.sessions.is_live(session_id(&req, &d).as_deref())
+                        && !d.auth.sessions.is_live(session_id(&req, &d).as_deref())
                     {
                         redirect_to(req, "/login");
                         continue;
@@ -2128,7 +2129,7 @@ pub(super) fn spawn_http_workers(server: tiny_http::Server, daemon: Arc<Daemon>,
                     // has nowhere to follow one to, and a 404 leaks
                     // less than a 403.
                     if nzbfast_daemon::websession::login_on(&d)
-                        && !d.sessions.is_live(session_id(&req, &d).as_deref())
+                        && !d.auth.sessions.is_live(session_id(&req, &d).as_deref())
                     {
                         let _ = req.respond(
                             tiny_http::Response::from_string("not found").with_status_code(404),
@@ -2181,8 +2182,8 @@ pub(super) fn spawn_http_workers(server: tiny_http::Server, daemon: Arc<Daemon>,
                     path == "/newznab/api" || (path == "/api" && params.contains_key("t"));
                 // Keys are live settings (rotatable from the dashboard) -
                 // read the current pair once per request.
-                let cur_apikey = d.apikey.lock_ok().clone();
-                let cur_nzbkey = d.nzbkey.lock_ok().clone();
+                let cur_apikey = d.auth.apikey.lock_ok().clone();
+                let cur_nzbkey = d.auth.nzbkey.lock_ok().clone();
                 #[cfg(feature = "indexer")]
                 let nz_authed = || {
                     let given = params.get("apikey").map(String::as_str);
@@ -2614,21 +2615,21 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("temp dir");
         let d = nzbfast_daemon::testutil::test_daemon(&dir);
         let reset = |d: &Daemon| {
-            *d.apikey.lock_ok() = None;
-            *d.nzbkey.lock_ok() = None;
-            *d.web_username.lock_ok() = None;
-            *d.web_password.lock_ok() = None;
+            *d.auth.apikey.lock_ok() = None;
+            *d.auth.nzbkey.lock_ok() = None;
+            *d.auth.web_username.lock_ok() = None;
+            *d.auth.web_password.lock_ok() = None;
         };
         reset(&d);
         assert!(api_keyless_open(&d), "nothing set is open");
-        *d.apikey.lock_ok() = Some("k".into());
+        *d.auth.apikey.lock_ok() = Some("k".into());
         assert!(!api_keyless_open(&d), "an API key closes it");
         reset(&d);
-        *d.nzbkey.lock_ok() = Some("n".into());
+        *d.auth.nzbkey.lock_ok() = Some("n".into());
         assert!(!api_keyless_open(&d), "an NZB key closes it");
         reset(&d);
-        *d.web_username.lock_ok() = Some("u".into());
-        *d.web_password.lock_ok() = Some("p".into());
+        *d.auth.web_username.lock_ok() = Some("u".into());
+        *d.auth.web_password.lock_ok() = Some("p".into());
         assert!(!api_keyless_open(&d), "a dashboard login closes it");
         drop(d);
         let _ = std::fs::remove_dir_all(&dir);
@@ -3057,8 +3058,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
         let d = nzbfast_daemon::testutil::test_daemon(&dir);
-        *d.apikey.lock_ok() = None;
-        *d.nzbkey.lock_ok() = None;
+        *d.auth.apikey.lock_ok() = None;
+        *d.auth.nzbkey.lock_ok() = None;
         let server = tiny_http::Server::http("127.0.0.1:0").expect("bind");
         let port = server.server_addr().to_ip().expect("ip").port();
         // The workers loop until the process-wide stop epoch moves, which a
@@ -3130,8 +3131,8 @@ mod tests {
         assert_eq!(status("GET /m3u/", None), 200);
         assert_eq!(status("GET /m3u", None), 200);
         // Configure the login, as the settings setter stores it.
-        *d.web_username.lock_ok() = Some("owner".into());
-        *d.web_password.lock_ok() =
+        *d.auth.web_username.lock_ok() = Some("owner".into());
+        *d.auth.web_password.lock_ok() =
             Some(nzbfast_daemon::websession::hash_password("correct horse").expect("hash"));
         assert!(nzbfast_daemon::websession::login_on(&d));
         assert_eq!(status("GET /api?mode=queue&output=json", None), 401);

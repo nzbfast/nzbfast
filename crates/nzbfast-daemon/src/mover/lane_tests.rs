@@ -271,8 +271,9 @@ fn lane_key_for_reads_the_root_the_move_will_use() {
     let tv = dir.join("nas").join("series");
     std::fs::create_dir_all(&global).unwrap();
     std::fs::create_dir_all(&tv).unwrap();
-    *d.move_completed.write_ok() = Some(global.clone());
-    d.move_completed_cats
+    *d.mover.completed.write_ok() = Some(global.clone());
+    d.mover
+        .completed_cats
         .write_ok()
         .push(("tv".to_string(), tv.clone()));
 
@@ -298,8 +299,9 @@ async fn two_lanes_run_side_by_side_and_both_jobs_land() {
     let d = test_daemon(&dir);
     let global = dir.join("nas-a");
     let tv = dir.join("nas-b");
-    *d.move_completed.write_ok() = Some(global.clone());
-    d.move_completed_cats
+    *d.mover.completed.write_ok() = Some(global.clone());
+    d.mover
+        .completed_cats
         .write_ok()
         .push(("tv".to_string(), tv.clone()));
     let a = pending_job(&d, "Film.Release", "");
@@ -329,7 +331,7 @@ async fn one_lane_moves_in_enqueue_order() {
     let dir = scratch("fifo");
     let d = test_daemon(&dir);
     let nas = dir.join("nas");
-    *d.move_completed.write_ok() = Some(nas.clone());
+    *d.mover.completed.write_ok() = Some(nas.clone());
     let jobs: Vec<_> = (0..3)
         .map(|i| pending_job(&d, &format!("Release.{i}"), ""))
         .collect();
@@ -345,7 +347,7 @@ async fn one_lane_moves_in_enqueue_order() {
     // alone cannot see: two moves running at once would settle in one
     // poll tick and still read as ordered.
     let order = settle_all_watching(&jobs, NO_PROGRESS, || {
-        peak = peak.max(d.moving.lock_ok().len())
+        peak = peak.max(d.mover.moving.lock_ok().len())
     })
     .await;
     // Reported as the STALL it is. Falling through to the order
@@ -378,13 +380,13 @@ async fn a_busy_job_blocks_neither_its_lane_nor_the_other() {
     let dir = scratch("busy");
     let d = test_daemon(&dir);
     let nas = dir.join("nas");
-    *d.move_completed.write_ok() = Some(nas.clone());
+    *d.mover.completed.write_ok() = Some(nas.clone());
     let held = pending_job(&d, "Held.Release", "");
     let behind = pending_job(&d, "Behind.Release", "");
     let other = pending_job(&d, "Other.Release", "");
     let held_id = held.lock_ok().nzo_id.clone();
     // Another actor owns the payload right now.
-    assert!(d.moving.lock_ok().insert(held_id.clone()));
+    assert!(d.mover.moving.lock_ok().insert(held_id.clone()));
 
     let mut lanes = Lanes::new();
     lanes.dispatch(&d, "dev:a".to_string(), held.clone());
@@ -400,7 +402,7 @@ async fn a_busy_job_blocks_neither_its_lane_nor_the_other() {
         "the held job still owes its move"
     );
 
-    d.moving.lock_ok().remove(&held_id);
+    d.mover.moving.lock_ok().remove(&held_id);
     assert!(
         settled(&held).await,
         "a busy job must move once the fence comes down"
@@ -420,7 +422,7 @@ async fn the_cap_bounds_moves_in_flight_across_lanes() {
     let _delay = DelayGuard::set(400);
     let dir = scratch("cap");
     let d = test_daemon(&dir);
-    *d.move_completed.write_ok() = Some(dir.join("nas"));
+    *d.mover.completed.write_ok() = Some(dir.join("nas"));
     let jobs: Vec<_> = (0..5)
         .map(|i| pending_job(&d, &format!("Capped.{i}"), ""))
         .collect();
@@ -433,7 +435,7 @@ async fn the_cap_bounds_moves_in_flight_across_lanes() {
 
     let mut peak = 0;
     let landed = settle_all_watching(&jobs, NO_PROGRESS, || {
-        peak = peak.max(d.moving.lock_ok().len())
+        peak = peak.max(d.mover.moving.lock_ok().len())
     })
     .await;
     assert!(
@@ -457,8 +459,9 @@ async fn the_dispatcher_drains_the_queue_into_lanes() {
     let d = test_daemon(&dir);
     let global = dir.join("nas-a");
     let tv = dir.join("nas-b");
-    *d.move_completed.write_ok() = Some(global.clone());
-    d.move_completed_cats
+    *d.mover.completed.write_ok() = Some(global.clone());
+    d.mover
+        .completed_cats
         .write_ok()
         .push(("tv".to_string(), tv.clone()));
     let a = pending_job(&d, "Film.Replay", "");
@@ -483,7 +486,7 @@ fn concurrent_pacers_share_one_bucket() {
     let d = test_daemon(&dir);
     // A fixed 1 MB/s cap: three modes, and this is the one that does
     // not depend on a live download rate.
-    *d.move_pace.lock_ok() = "1".to_string();
+    *d.mover.pace.lock_ok() = "1".to_string();
     assert_eq!(d.mover_budget_bps(0), Some(1_000_000));
 
     // The bucket's WINDOW is reset immediately before each call, and
@@ -498,14 +501,14 @@ fn concurrent_pacers_share_one_bucket() {
     // Resetting the window touches nothing the test is about: `sent` is
     // left alone, so the accumulation being asserted is unchanged.
     let chunk = 64 * 1024;
-    d.mover_bucket.lock_ok().window = Instant::now();
+    d.mover.bucket.lock_ok().window = Instant::now();
     mover_pacer(&d)(chunk);
-    assert_eq!(d.mover_bucket.lock_ok().sent, chunk);
+    assert_eq!(d.mover.bucket.lock_ok().sent, chunk);
     // A SECOND pacer, handed out separately, adds to the same bucket.
-    d.mover_bucket.lock_ok().window = Instant::now();
+    d.mover.bucket.lock_ok().window = Instant::now();
     mover_pacer(&d)(chunk);
     assert_eq!(
-        d.mover_bucket.lock_ok().sent,
+        d.mover.bucket.lock_ok().sent,
         2 * chunk,
         "two pacers must charge one bucket"
     );
@@ -515,7 +518,7 @@ fn concurrent_pacers_share_one_bucket() {
     // a bucket each would have cost ~0.65 s. Asserted as a FLOOR with
     // room to spare - a slow machine only ever makes this longer.
     {
-        let mut g = d.mover_bucket.lock_ok();
+        let mut g = d.mover.bucket.lock_ok();
         g.sent = 0;
         g.window = Instant::now();
     }
@@ -580,11 +583,12 @@ async fn mover_lane_bench() {
         let small_root = PathBuf::from(&root_b).join("bench-small");
         let _ = std::fs::remove_dir_all(&big_root);
         let _ = std::fs::remove_dir_all(&small_root);
-        *d.move_completed.write_ok() = Some(big_root.clone());
-        d.move_completed_cats
+        *d.mover.completed.write_ok() = Some(big_root.clone());
+        d.mover
+            .completed_cats
             .write_ok()
             .push(("small".to_string(), small_root.clone()));
-        *d.move_pace.lock_ok() = CAP_MB_S.to_string();
+        *d.mover.pace.lock_ok() = CAP_MB_S.to_string();
         let big = pending_job_of(&d, "Big.Release", "", BIG_MB << 20);
         let small = pending_job_of(&d, "Small.Release", "small", SMALL_MB << 20);
 
@@ -643,11 +647,12 @@ async fn mover_lane_bench() {
     let root_two = PathBuf::from(&root_b).join("bench-two");
     let _ = std::fs::remove_dir_all(&root_one);
     let _ = std::fs::remove_dir_all(&root_two);
-    *d.move_completed.write_ok() = Some(root_one.clone());
-    d.move_completed_cats
+    *d.mover.completed.write_ok() = Some(root_one.clone());
+    d.mover
+        .completed_cats
         .write_ok()
         .push(("two".to_string(), root_two.clone()));
-    *d.move_pace.lock_ok() = CAP_MB_S.to_string();
+    *d.mover.pace.lock_ok() = CAP_MB_S.to_string();
     let one = pending_job_of(&d, "Even.One", "", EACH_MB << 20);
     let two = pending_job_of(&d, "Even.Two", "two", EACH_MB << 20);
     let mut lanes = Lanes::new();
@@ -687,7 +692,7 @@ fn a_retry_in_the_gap_before_the_fence_is_not_moved_out_from_under() {
     let dir = scratch("fence-gap");
     let d = test_daemon(&dir);
     let nas = dir.join("nas");
-    *d.move_completed.write_ok() = Some(nas.clone());
+    *d.mover.completed.write_ok() = Some(nas.clone());
     let job = pending_job(&d, "Fence.Gap", "");
     let id = job.lock_ok().nzo_id.clone();
     let src = job.lock_ok().out_dir.clone();
@@ -739,7 +744,7 @@ fn a_filed_episode_carried_by_its_siblings_move_is_recorded_as_moved() {
     let d = test_daemon(&dir);
     let nas = dir.join("library");
     std::fs::create_dir_all(&nas).unwrap();
-    *d.move_completed.write_ok() = Some(nas.clone());
+    *d.mover.completed.write_ok() = Some(nas.clone());
     let season = crate::naming::out_dir(&d)
         .join("tv")
         .join("Show")
@@ -812,7 +817,7 @@ fn the_mover_never_relocates_a_write_through_job() {
     let season = nas.join("tv").join("Show").join("Season 01");
     std::fs::create_dir_all(&season).unwrap();
     std::fs::write(season.join("Show - S01E01.mkv"), b"e1").unwrap();
-    *d.move_completed.write_ok() = Some(nas.clone());
+    *d.mover.completed.write_ok() = Some(nas.clone());
     let job = Arc::new(Mutex::new(
         job_from_json(&json!({
             "nzo_id": "SABnzbd_nzo_wt",

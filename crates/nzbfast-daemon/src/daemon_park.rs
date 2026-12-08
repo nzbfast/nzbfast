@@ -204,7 +204,7 @@ impl Daemon {
     /// indexer has nothing else, which is the ordinary outcome and not an
     /// error. Blocking: call from the blocking pool.
     pub(crate) fn report_failure(&self, job: &Arc<Mutex<Job>>) {
-        let mode = self.failure_link.lock_ok().clone();
+        let mode = self.automation.failure_link.lock_ok().clone();
         if mode == "off" {
             return;
         }
@@ -2580,7 +2580,7 @@ mod park_custody_tests {
         std::fs::create_dir_all(&dir).expect("temp dir");
         let d = test_daemon(&dir);
         let dest = dir.join("completed");
-        *d.move_completed.write_ok() = Some(dest.clone());
+        *d.mover.completed.write_ok() = Some(dest.clone());
 
         let job = early_job(&dir, JobState::Downloading);
         let mut batch = CustodyBatch::default();
@@ -2628,7 +2628,7 @@ mod park_custody_tests {
         std::fs::create_dir_all(&dir).expect("temp dir");
         let d = test_daemon(&dir);
         let dest = dir.join("completed");
-        *d.move_completed.write_ok() = Some(dest.clone());
+        *d.mover.completed.write_ok() = Some(dest.clone());
 
         let job = early_job(&dir, JobState::Queued);
         let mut batch = CustodyBatch::default();

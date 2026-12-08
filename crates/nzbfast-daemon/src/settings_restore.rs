@@ -341,7 +341,7 @@ pub fn restore_job_settings(
     if let Some(v) = saved.get("failure_link").and_then(Value::as_str)
         && matches!(v, "off" | "report" | "regrab")
     {
-        *daemon.failure_link.lock_ok() = v.to_string();
+        *daemon.automation.failure_link.lock_ok() = v.to_string();
     }
     if let Some(v) = saved.get("notify_targets") {
         match saved_entries::<crate::notify::Target>(v) {
@@ -349,7 +349,7 @@ pub fn restore_job_settings(
                 for e in bad {
                     warn!(target: "notify", "ignoring one saved notify_targets {e}");
                 }
-                *daemon.notify_targets.lock_ok() = list;
+                *daemon.automation.notify_targets.lock_ok() = list;
             }
             Err(e) => warn!(target: "notify", "ignoring saved notify_targets: {e}"),
         }
@@ -489,11 +489,11 @@ pub fn restore_ui_and_index_settings(daemon: &Arc<Daemon>, saved: &serde_json::M
     if let Some(v) = saved.get("web_username").and_then(Value::as_str)
         && !v.trim().is_empty()
     {
-        *daemon.web_username.lock_ok() = Some(v.trim().to_string());
+        *daemon.auth.web_username.lock_ok() = Some(v.trim().to_string());
     }
     if let Some(v) = saved.get("web_password").and_then(Value::as_str) {
         if v.starts_with("$argon2") {
-            *daemon.web_password.lock_ok() = Some(v.to_string());
+            *daemon.auth.web_password.lock_ok() = Some(v.to_string());
         } else if !v.is_empty() {
             warn!(
                 target: "settings",
@@ -695,7 +695,7 @@ pub fn restore_ui_and_index_settings(daemon: &Arc<Daemon>, saved: &serde_json::M
     if let Some(v) = saved.get("move_pace").and_then(Value::as_str)
         && !v.is_empty()
     {
-        *daemon.move_pace.lock_ok() = v.to_string();
+        *daemon.mover.pace.lock_ok() = v.to_string();
     }
     // ABSOLUTE, the same rule `set_move_completed` applies - and the
     // paragraph above is why it has to be spelled out again here rather
@@ -713,7 +713,7 @@ pub fn restore_ui_and_index_settings(daemon: &Arc<Daemon>, saved: &serde_json::M
     {
         let path = PathBuf::from(v);
         match require_absolute_dest(&path) {
-            Ok(()) => *daemon.move_completed.write_ok() = Some(path),
+            Ok(()) => *daemon.mover.completed.write_ok() = Some(path),
             Err(e) => warn!(target: "settings", "⚠ stored move_completed ignored: {e}"),
         }
     }
@@ -732,7 +732,7 @@ pub fn restore_ui_and_index_settings(daemon: &Arc<Daemon>, saved: &serde_json::M
                 require_absolute_dest(&p).unwrap_err()
             );
         }
-        *daemon.move_completed_cats.write_ok() = good;
+        *daemon.mover.completed_cats.write_ok() = good;
     }
     // TODO 317: names only, and NOT held to the category list - a
     // category is registered the first time a job uses it, so a
@@ -1847,10 +1847,10 @@ mod move_dest_restore_tests {
             "move_completed_cats": format!("tv=nas/TV, movies={good}"),
         }));
         assert!(
-            d.move_completed.read_ok().is_none(),
+            d.mover.completed.read_ok().is_none(),
             "a relative global destination must not be adopted at startup"
         );
-        let cats = d.move_completed_cats.read_ok().clone();
+        let cats = d.mover.completed_cats.read_ok().clone();
         assert_eq!(
             cats,
             vec![("movies".to_string(), PathBuf::from(&good))],
@@ -1865,7 +1865,7 @@ mod move_dest_restore_tests {
         let nas = abs("nowhere/that/exists/NAS");
         let d = restored(serde_json::json!({ "move_completed": nas.clone() }));
         assert_eq!(
-            d.move_completed.read_ok().clone(),
+            d.mover.completed.read_ok().clone(),
             Some(PathBuf::from(&nas))
         );
     }

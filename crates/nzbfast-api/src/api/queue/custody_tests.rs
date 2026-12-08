@@ -503,7 +503,7 @@ fn a_recategorize_places_the_job_where_a_fresh_add_would() {
     let root = crate::naming::out_dir(&d);
     let nas = dir.join("nas");
     std::fs::create_dir_all(&nas).expect("destination");
-    *d.move_completed_cats.write_ok() = vec![("movies".to_string(), nas.clone())];
+    *d.mover.completed_cats.write_ok() = vec![("movies".to_string(), nas.clone())];
     *d.write_through_cats.lock_ok() = vec!["movies".to_string()];
     d.cat_meta.lock_ok().insert(
         "tv".into(),

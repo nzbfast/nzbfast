@@ -98,14 +98,14 @@ pub(super) fn apply_setting_tail(
         // blocks on this one, so it is NOT the post-processing hour).
         "pre_queue_script" => {
             let p = v.trim();
-            *d.pre_queue_script.lock_ok() = (!p.is_empty()).then(|| PathBuf::from(p));
+            *d.automation.pre_queue_script.lock_ok() = (!p.is_empty()).then(|| PathBuf::from(p));
             (true, json!(p))
         }
         "pre_queue_timeout_secs" => {
             let n: u64 = v.trim().parse().map_err(|_| {
                 "pre_queue_timeout_secs: a number of seconds, 0 = no limit".to_string()
             })?;
-            d.pre_queue_timeout.store(n, Ordering::Relaxed);
+            d.automation.pre_queue_timeout.store(n, Ordering::Relaxed);
             (true, json!(n))
         }
         "delete_to_trash" => set_delete_to_trash(d, name, v)?,
@@ -264,7 +264,7 @@ pub(super) fn apply_setting_tail(
             if !super::settings::key_charset_ok(&k) {
                 return Err(format!("nzbkey: {}", super::settings::KEY_CHARSET_ERR));
             }
-            *d.nzbkey.lock_ok() = (!k.is_empty()).then(|| k.clone());
+            *d.auth.nzbkey.lock_ok() = (!k.is_empty()).then(|| k.clone());
             (true, if k.is_empty() { Value::Null } else { json!(k) })
         }
         // Same shape as apikey/nzbkey above: clearing it persists NULL, so
@@ -460,7 +460,7 @@ pub(super) fn apply_setting_tail(
             if !ok {
                 return Err("move_pace must be yield, full, or a speed in MB/s".into());
             }
-            *d.move_pace.lock_ok() = m.clone();
+            *d.mover.pace.lock_ok() = m.clone();
             (true, json!(m))
         }
         "move_completed_cats" => set_move_completed_cats(d, name, v)?,

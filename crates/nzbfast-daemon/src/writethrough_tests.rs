@@ -36,7 +36,7 @@ fn scratch(name: &str) -> crate::testscratch::ScratchDir {
 /// armed the way the caller asks for it.
 fn armed(dir: &Path, cat: &str, nas: &Path, global: bool) -> Arc<Daemon> {
     let d = test_daemon(dir);
-    *d.move_completed_cats.write_ok() = vec![(cat.to_string(), nas.to_path_buf())];
+    *d.mover.completed_cats.write_ok() = vec![(cat.to_string(), nas.to_path_buf())];
     if global {
         d.write_through.store(true, Ordering::Relaxed);
     } else {
@@ -108,7 +108,7 @@ fn a_write_through_job_lands_exactly_where_the_mover_would_have_put_it() {
 
     // (b) the GLOBAL destination, which keeps the category component.
     let d = test_daemon(&s.join("b"));
-    *d.move_completed.write_ok() = Some(nas.clone());
+    *d.mover.completed.write_ok() = Some(nas.clone());
     d.write_through.store(true, Ordering::Relaxed);
     let normal = d.base_out_dir("tv", "Some.Release");
     assert_eq!(
@@ -171,7 +171,7 @@ fn nothing_writes_through_until_somebody_asks_for_it() {
     let s = scratch("default");
     let nas = s.join("nas");
     let d = test_daemon(&s.join("d"));
-    *d.move_completed_cats.write_ok() = vec![("tv".into(), nas.clone())];
+    *d.mover.completed_cats.write_ok() = vec![("tv".into(), nas.clone())];
     assert!(!d.writes_through("tv"));
     assert_eq!(None, d.write_through_root("tv"));
     assert_eq!(
@@ -252,7 +252,7 @@ fn a_destination_side_path_is_not_a_stale_download_folder() {
     // Dropping the DESTINATION, not the opt-in, is what strands the
     // path - and it should, because there is then nothing saying the
     // folder is one of ours.
-    *d.move_completed_cats.write_ok() = Vec::new();
+    *d.mover.completed_cats.write_ok() = Vec::new();
     assert!(stale(&mine));
 }
 
@@ -335,7 +335,8 @@ fn enqueue_creates_a_write_through_job_in_the_destination() {
     // A second destination with NO rule, so the same daemon carries one
     // category of each and the un-opted one is a live control rather
     // than a separate fixture.
-    d.move_completed_cats
+    d.mover
+        .completed_cats
         .write_ok()
         .push(("movies".into(), s.join("nas2")));
 

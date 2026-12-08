@@ -284,7 +284,7 @@ fn an_append_rejected_by_the_pre_queue_script_keeps_its_parameters() {
     let hook = dir.join("reject.sh");
     std::fs::write(&hook, "#!/bin/sh\nprintf '0\\n'\n").unwrap();
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    *d.pre_queue_script.lock_ok() = Some(hook);
+    *d.automation.pre_queue_script.lock_ok() = Some(hook);
 
     let id = b64_append(&d, "Rejected.Release.nzb", "rj", "guid-rejected");
     assert_ne!(id, 0, "a rejected add is still an accepted add");

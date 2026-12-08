@@ -41,7 +41,7 @@ fn job_with(d: &Arc<Daemon>, dir: &Path, files: &[(&str, &[u8])]) -> Arc<Mutex<J
 fn every_tail_pass_that_could_move_a_file_refuses_the_early_publish() {
     let dir = scratch("gate");
     let d = test_daemon(&dir);
-    *d.move_completed.write_ok() = Some(dir.join("nas"));
+    *d.mover.completed.write_ok() = Some(dir.join("nas"));
     d.early_file_publish.store(true, Ordering::Relaxed);
     // Every naming/sweep pass off is the *arr-recommended shape, and the
     // one configuration this feature engages for.
@@ -97,7 +97,7 @@ fn the_early_destination_is_the_movers_own() {
     let dir = scratch("dest");
     let d = test_daemon(&dir);
     let nas = dir.join("nas");
-    *d.move_completed.write_ok() = Some(nas.clone());
+    *d.mover.completed.write_ok() = Some(nas.clone());
     d.early_file_publish.store(true, Ordering::Relaxed);
     for f in [
         &d.auto_rename,
@@ -138,7 +138,7 @@ fn cand(out: &Path, name: &str) -> Candidate {
 fn a_published_file_appears_whole_or_not_at_all() {
     let dir = scratch("atomic");
     let d = test_daemon(&dir);
-    *d.move_completed.write_ok() = Some(dir.join("nas"));
+    *d.mover.completed.write_ok() = Some(dir.join("nas"));
     let out = crate::naming::out_dir(&d).join("Some.Release");
     let body = vec![7u8; 9 << 20];
     let job = job_with(&d, &out, &[("ep1.mkv", &body)]);
@@ -177,7 +177,7 @@ fn a_published_file_appears_whole_or_not_at_all() {
     assert_eq!(rec[0].name, "ep1.mkv");
     assert_eq!(rec[0].len, body.len() as u64);
     // The commit released the custody fence behind itself.
-    assert!(!d.moving.lock_ok().contains("SABnzbd_nzo_early1"));
+    assert!(!d.mover.moving.lock_ok().contains("SABnzbd_nzo_early1"));
     // Nothing left behind under the staging name.
     let strays: Vec<_> = std::fs::read_dir(&dest)
         .unwrap()
@@ -210,7 +210,7 @@ fn a_destination_name_an_entry_already_holds_is_never_copied_for() {
     // the guard and the change stays specific to what a symlink does.
     let dir = scratch("entry-file");
     let d = test_daemon(&dir);
-    *d.move_completed.write_ok() = Some(dir.join("nas"));
+    *d.mover.completed.write_ok() = Some(dir.join("nas"));
     let out = crate::naming::out_dir(&d).join("Some.Release");
     let job = job_with(&d, &out, &[("ep1.mkv", &body)]);
     job.lock_ok().state = JobState::Downloading;
@@ -240,7 +240,7 @@ fn a_destination_name_an_entry_already_holds_is_never_copied_for() {
     {
         let dir = scratch("entry-link");
         let d = test_daemon(&dir);
-        *d.move_completed.write_ok() = Some(dir.join("nas"));
+        *d.mover.completed.write_ok() = Some(dir.join("nas"));
         let out = crate::naming::out_dir(&d).join("Some.Release");
         let job = job_with(&d, &out, &[("ep1.mkv", &body)]);
         job.lock_ok().state = JobState::Downloading;
@@ -285,7 +285,7 @@ fn a_destination_name_an_entry_already_holds_is_never_copied_for() {
 fn an_entry_that_appears_during_the_copy_is_never_published_over() {
     let dir = scratch("entry-midcopy");
     let d = test_daemon(&dir);
-    *d.move_completed.write_ok() = Some(dir.join("nas"));
+    *d.mover.completed.write_ok() = Some(dir.join("nas"));
     let out = crate::naming::out_dir(&d).join("Some.Release");
     let job = job_with(&d, &out, &[("ep1.mkv", &vec![7u8; 9 << 20])]);
     job.lock_ok().state = JobState::Downloading;
@@ -335,7 +335,7 @@ fn an_entry_that_appears_during_the_copy_is_never_published_over() {
 fn a_source_that_vanishes_mid_copy_publishes_nothing() {
     let dir = scratch("failcopy");
     let d = test_daemon(&dir);
-    *d.move_completed.write_ok() = Some(dir.join("nas"));
+    *d.mover.completed.write_ok() = Some(dir.join("nas"));
     let out = crate::naming::out_dir(&d).join("Some.Release");
     let body = vec![7u8; 9 << 20];
     let job = job_with(&d, &out, &[("ep1.mkv", &body)]);
@@ -374,7 +374,7 @@ fn a_source_that_vanishes_mid_copy_publishes_nothing() {
 fn a_job_that_fails_mid_copy_never_lands_a_file() {
     let dir = scratch("s1fail");
     let d = test_daemon(&dir);
-    *d.move_completed.write_ok() = Some(dir.join("nas"));
+    *d.mover.completed.write_ok() = Some(dir.join("nas"));
     let out = crate::naming::out_dir(&d).join("Some.Release");
     let body = vec![7u8; 2 << 20];
     let job = job_with(&d, &out, &[("ep1.mkv", &body)]);
@@ -428,7 +428,7 @@ fn a_refused_queue_save_takes_the_published_copy_back() {
     use crate::storecut::{Store, arm_store_cut, disarm};
     let dir = scratch("storecut");
     let d = test_daemon(&dir);
-    *d.move_completed.write_ok() = Some(dir.join("nas"));
+    *d.mover.completed.write_ok() = Some(dir.join("nas"));
     let out = crate::naming::out_dir(&d).join("Some.Release");
     let body = vec![7u8; 2 << 20];
     let job = job_with(&d, &out, &[("ep1.mkv", &body)]);
@@ -458,7 +458,7 @@ fn a_refused_queue_save_takes_the_published_copy_back() {
         "the source is untouched: the whole-job move still carries it"
     );
     // The commit released the custody fence behind itself.
-    assert!(!d.moving.lock_ok().contains("SABnzbd_nzo_early1"));
+    assert!(!d.mover.moving.lock_ok().contains("SABnzbd_nzo_early1"));
 }
 
 /// A job that has already settled by commit time is refused BEFORE the
@@ -467,7 +467,7 @@ fn a_refused_queue_save_takes_the_published_copy_back() {
 fn a_job_already_settled_at_commit_time_publishes_nothing() {
     let dir = scratch("settled");
     let d = test_daemon(&dir);
-    *d.move_completed.write_ok() = Some(dir.join("nas"));
+    *d.mover.completed.write_ok() = Some(dir.join("nas"));
     let out = crate::naming::out_dir(&d).join("Some.Release");
     let body = vec![7u8; 2 << 20];
     let job = job_with(&d, &out, &[("ep1.mkv", &body)]);
@@ -501,13 +501,18 @@ fn a_job_already_settled_at_commit_time_publishes_nothing() {
 fn anothers_custody_of_the_files_stops_the_publish() {
     let dir = scratch("fence");
     let d = test_daemon(&dir);
-    *d.move_completed.write_ok() = Some(dir.join("nas"));
+    *d.mover.completed.write_ok() = Some(dir.join("nas"));
     let out = crate::naming::out_dir(&d).join("Some.Release");
     let body = vec![7u8; 2 << 20];
     let job = job_with(&d, &out, &[("ep1.mkv", &body)]);
     job.lock_ok().state = JobState::Downloading;
     let dest = d.move_dest_for(&out, "").unwrap();
-    assert!(d.moving.lock_ok().insert("SABnzbd_nzo_early1".to_string()));
+    assert!(
+        d.mover
+            .moving
+            .lock_ok()
+            .insert("SABnzbd_nzo_early1".to_string())
+    );
     let pace = |_: u64| {};
     let got = d.early_publish_one(
         &job,
@@ -520,7 +525,7 @@ fn anothers_custody_of_the_files_stops_the_publish() {
     assert!(!dest.join("ep1.mkv").exists());
     assert!(job.lock_ok().early_published.is_empty());
     assert!(
-        d.moving.lock_ok().contains("SABnzbd_nzo_early1"),
+        d.mover.moving.lock_ok().contains("SABnzbd_nzo_early1"),
         "a failed insert must leave the holder's fence alone"
     );
     let strays: Vec<_> = std::fs::read_dir(&dest)
@@ -540,7 +545,7 @@ fn anothers_custody_of_the_files_stops_the_publish() {
 fn an_occupied_destination_is_never_overwritten() {
     let dir = scratch("occupied");
     let d = test_daemon(&dir);
-    *d.move_completed.write_ok() = Some(dir.join("nas"));
+    *d.mover.completed.write_ok() = Some(dir.join("nas"));
     let out = crate::naming::out_dir(&d).join("Some.Release");
     let body = vec![7u8; 2 << 20];
     let job = job_with(&d, &out, &[("ep1.mkv", &body)]);
@@ -590,7 +595,7 @@ fn reconcile_keeps_only_a_copy_the_tail_has_not_moved() {
     let dir = scratch("reconcile");
     let d = test_daemon(&dir);
     let nas = dir.join("nas");
-    *d.move_completed.write_ok() = Some(nas.clone());
+    *d.mover.completed.write_ok() = Some(nas.clone());
     let out = crate::naming::out_dir(&d).join("Some.Release");
     let job = job_with(
         &d,
@@ -659,7 +664,7 @@ fn reconcile_keeps_only_a_copy_the_tail_has_not_moved() {
 fn reconcile_never_leaves_a_file_in_both_places() {
     let dir = scratch("both");
     let d = test_daemon(&dir);
-    *d.move_completed.write_ok() = Some(dir.join("nas"));
+    *d.mover.completed.write_ok() = Some(dir.join("nas"));
     let out = crate::naming::out_dir(&d).join("Some.Release");
     let job = job_with(&d, &out, &[("ep1.mkv", b"payload")]);
     let dest = d.move_dest_for(&out, "").unwrap();
@@ -693,7 +698,7 @@ fn reconcile_takes_back_copies_at_a_destination_the_job_left() {
     let dir = scratch("repoint");
     let d = test_daemon(&dir);
     let old_nas = dir.join("old-nas");
-    *d.move_completed.write_ok() = Some(old_nas.clone());
+    *d.mover.completed.write_ok() = Some(old_nas.clone());
     let out = crate::naming::out_dir(&d).join("Some.Release");
     let job = job_with(&d, &out, &[("ep1.mkv", b"payload"), ("ep2.mkv", b"more")]);
     let old_dest = d.move_dest_for(&out, "").unwrap();
@@ -713,7 +718,7 @@ fn reconcile_takes_back_copies_at_a_destination_the_job_left() {
     }
     job.lock_ok().early_published = recs;
     // The user repoints the completed folder while the job downloads.
-    *d.move_completed.write_ok() = Some(dir.join("new-nas"));
+    *d.mover.completed.write_ok() = Some(dir.join("new-nas"));
 
     d.early_reconcile(&job);
 
@@ -742,7 +747,7 @@ fn reconcile_takes_back_copies_at_a_destination_the_job_left() {
 fn reconcile_takes_back_copies_when_the_destination_is_unconfigured() {
     let dir = scratch("unconf");
     let d = test_daemon(&dir);
-    *d.move_completed.write_ok() = Some(dir.join("nas"));
+    *d.mover.completed.write_ok() = Some(dir.join("nas"));
     let out = crate::naming::out_dir(&d).join("Some.Release");
     let job = job_with(&d, &out, &[("ep1.mkv", b"payload")]);
     let dest = d.move_dest_for(&out, "").unwrap();
@@ -758,7 +763,7 @@ fn reconcile_takes_back_copies_when_the_destination_is_unconfigured() {
         dest_mtime_ns: None,
     }];
     // Move-completed switched off mid-download.
-    *d.move_completed.write_ok() = None;
+    *d.mover.completed.write_ok() = None;
 
     d.early_reconcile(&job);
 
@@ -781,7 +786,7 @@ fn reconcile_takes_back_copies_when_the_destination_is_unconfigured() {
 fn a_copy_already_gone_from_the_destination_settles_as_resent() {
     let dir = scratch("gonedst");
     let d = test_daemon(&dir);
-    *d.move_completed.write_ok() = Some(dir.join("nas"));
+    *d.mover.completed.write_ok() = Some(dir.join("nas"));
     let out = crate::naming::out_dir(&d).join("Some.Release");
     let job = job_with(&d, &out, &[("ep1.mkv", b"payload")]);
     let dest = d.move_dest_for(&out, "").unwrap();
@@ -827,7 +832,7 @@ fn an_unreachable_destination_leaves_the_record_for_the_next_attempt() {
 
     let dir = scratch("s7defer");
     let d = test_daemon(&dir);
-    *d.move_completed.write_ok() = Some(dir.join("nas"));
+    *d.mover.completed.write_ok() = Some(dir.join("nas"));
     let out = crate::naming::out_dir(&d).join("Some.Release");
     let job = job_with(&d, &out, &[("ep1.mkv", b"payload")]);
     let dest = d.move_dest_for(&out, "").unwrap();
@@ -877,7 +882,7 @@ fn an_unreachable_destination_leaves_the_record_for_the_next_attempt() {
 fn a_delete_takes_back_what_was_published() {
     let dir = scratch("discard");
     let d = test_daemon(&dir);
-    *d.move_completed.write_ok() = Some(dir.join("nas"));
+    *d.mover.completed.write_ok() = Some(dir.join("nas"));
     let out = crate::naming::out_dir(&d).join("Some.Release");
     let job = job_with(&d, &out, &[("ep1.mkv", b"payload")]);
     let dest = d.move_dest_for(&out, "").unwrap();
@@ -924,7 +929,7 @@ fn a_delete_after_a_repoint_takes_back_the_recorded_paths() {
     let dir = scratch("takerepoint");
     let d = test_daemon(&dir);
     let old_nas = dir.join("old-nas");
-    *d.move_completed.write_ok() = Some(old_nas.clone());
+    *d.mover.completed.write_ok() = Some(old_nas.clone());
     let out = crate::naming::out_dir(&d).join("Some.Release");
     let job = job_with(&d, &out, &[("ep1.mkv", b"payload")]);
     let old_dest = d.move_dest_for(&out, "").unwrap();
@@ -938,7 +943,7 @@ fn a_delete_after_a_repoint_takes_back_the_recorded_paths() {
         dest: Some(old_dest.clone()),
         dest_mtime_ns: None,
     }];
-    *d.move_completed.write_ok() = Some(dir.join("new-nas"));
+    *d.mover.completed.write_ok() = Some(dir.join("new-nas"));
     let taken = {
         let mut g = job.lock_ok();
         d.early_take(&mut g)
@@ -1077,7 +1082,7 @@ fn nothing_is_published_early_into_a_folder_inside_the_job() {
     std::fs::create_dir_all(&out).unwrap();
     // `move_completed` under this job's own folder: the mirrored layout
     // then puts the target at <job>/done/Some.Release.
-    *d.move_completed.write_ok() = Some(out.join("done"));
+    *d.mover.completed.write_ok() = Some(out.join("done"));
     assert!(
         d.move_dest_for(&out, "")
             .is_some_and(|p| p.starts_with(&out)),
@@ -1088,7 +1093,7 @@ fn nothing_is_published_early_into_a_folder_inside_the_job() {
         "the early publish must refuse a destination inside the job it is publishing from"
     );
     // ...and an ordinary sibling destination is untouched.
-    *d.move_completed.write_ok() = Some(dir.join("nas"));
+    *d.mover.completed.write_ok() = Some(dir.join("nas"));
     assert!(d.early_publish_dest(&out, "", false).is_some());
 }
 
@@ -1119,7 +1124,7 @@ fn nothing_is_published_early_into_a_folder_inside_the_job() {
 fn an_early_publish_never_lands_on_a_name_created_beside_it() {
     let dir = scratch("claim-race");
     let d = test_daemon(&dir);
-    *d.move_completed.write_ok() = Some(dir.join("nas"));
+    *d.mover.completed.write_ok() = Some(dir.join("nas"));
     let out = crate::naming::out_dir(&d).join("Some.Release");
     let body = vec![7u8; 1 << 20];
     let job = job_with(&d, &out, &[("ep1.mkv", &body)]);
@@ -1202,7 +1207,7 @@ fn a_member_named_at_the_cap_still_gets_a_writable_staging_name() {
 /// Publish `ep1.mkv` through the real door, so the record is exactly
 /// what a run writes, and hand back (job, out, dest, body).
 fn published(d: &Arc<Daemon>, dir: &Path) -> (Arc<Mutex<Job>>, PathBuf, PathBuf, Vec<u8>) {
-    *d.move_completed.write_ok() = Some(dir.join("nas"));
+    *d.mover.completed.write_ok() = Some(dir.join("nas"));
     let out = crate::naming::out_dir(d).join("Some.Release");
     let body = vec![7u8; 2 << 20];
     let job = job_with(d, &out, &[("ep1.mkv", &body)]);

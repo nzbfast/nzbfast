@@ -179,7 +179,7 @@ const COUNTDOWN_TICK: std::time::Duration = std::time::Duration::from_millis(500
 /// same question about the same kind of program, and a second timeout
 /// field would be one more thing to get wrong.
 fn script_budget(d: &Daemon) -> u64 {
-    d.script_timeout.load(Ordering::Relaxed)
+    d.automation.script_timeout.load(Ordering::Relaxed)
 }
 
 impl FinishState {
@@ -394,9 +394,9 @@ pub(crate) fn drain_blocker(d: &Daemon) -> Option<&'static str> {
     // lane (a config read plus an fs metadata walk - seconds on a hung
     // network mount) and for a lane's whole 2 s busy-requeue sleep. The
     // counter covers the hand-off from enqueue to the lane's last word.
-    if d.mover_inflight.load(Ordering::Relaxed) > 0
-        || !d.moving.lock_ok().is_empty()
-        || !d.mover_q.lock_ok().is_empty()
+    if d.mover.inflight.load(Ordering::Relaxed) > 0
+        || !d.mover.moving.lock_ok().is_empty()
+        || !d.mover.queue.lock_ok().is_empty()
     {
         return Some("a finished download is still being moved");
     }

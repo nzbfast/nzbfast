@@ -317,11 +317,13 @@ pub(super) const PATHS: &[Setting] = &[
     // §141 (issue #33): which browser origins may read the SAB API.
     // Lives beside the port and the TLS pair because it is a property of
     // the listening surface, not of a download.
-    rw("cors_origin", |c| json!(c.d.cors_origin.lock_ok().clone())),
+    rw("cors_origin", |c| {
+        json!(c.d.auth.cors_origin.lock_ok().clone())
+    }),
     rw("out_dir", |c| {
         json!(crate::naming::out_dir(c.d).to_string_lossy())
     }),
-    rw("move_pace", |c| json!(c.d.move_pace.lock_ok().clone())),
+    rw("move_pace", |c| json!(c.d.mover.pace.lock_ok().clone())),
     rw("early_file_publish", |c| {
         json!(c.d.early_file_publish.load(Ordering::Relaxed))
     }),
@@ -337,7 +339,8 @@ pub(super) const PATHS: &[Setting] = &[
     }),
     rw("move_completed", |c| {
         json!(
-            c.d.move_completed
+            c.d.mover
+                .completed
                 .read_ok()
                 .as_ref()
                 .map(|p| p.to_string_lossy().to_string())
@@ -345,7 +348,7 @@ pub(super) const PATHS: &[Setting] = &[
         )
     }),
     rw("move_completed_cats", |c| {
-        json!(fmt_cat_dests(&c.d.move_completed_cats.read_ok()))
+        json!(fmt_cat_dests(&c.d.mover.completed_cats.read_ok()))
     }),
     // TODO 317 (GitHub #67).
     rw("write_through", |c| {
@@ -376,24 +379,24 @@ pub(super) const PATHS: &[Setting] = &[
         json!(crate::smart::cleanup_mode().as_str())
     }),
     rw("script", |c| {
-        json!(nzbget_script::chain_str(&c.d.scripts.lock_ok()))
+        json!(nzbget_script::chain_str(&c.d.automation.scripts.lock_ok()))
     }),
     rw("script_timeout_secs", |c| {
-        json!(c.d.script_timeout.load(Ordering::Relaxed))
+        json!(c.d.automation.script_timeout.load(Ordering::Relaxed))
     }),
     // TODO 314 stage 1.
     rw("script_confined", |c| {
-        json!(c.d.script_confined.load(Ordering::Relaxed))
+        json!(c.d.automation.script_confined.load(Ordering::Relaxed))
     }),
     // Which confinement mechanism this box actually has, and one
     // sentence saying what it does. Read-only: nothing here is a
     // choice, it is what the machine offers.
     ro("sandbox", |_| crate::sandbox::health()),
     rw("pre_queue_script", |c| {
-        json!(path_str(&c.d.pre_queue_script.lock_ok()))
+        json!(path_str(&c.d.automation.pre_queue_script.lock_ok()))
     }),
     rw("pre_queue_timeout_secs", |c| {
-        json!(c.d.pre_queue_timeout.load(Ordering::Relaxed))
+        json!(c.d.automation.pre_queue_timeout.load(Ordering::Relaxed))
     }),
     #[cfg(feature = "indexer")]
     rw("index_db", |c| json!(c.d.index_db.to_string_lossy())),
@@ -1093,8 +1096,8 @@ pub(super) const AUTOMATION: &[Setting] = &[
     Setting {
         name: "notify_targets",
         expose: Expose::Config(|c| {
-            let targets = c.d.notify_targets.lock_ok().clone();
-            let health = c.d.notify_health.lock_ok();
+            let targets = c.d.automation.notify_targets.lock_ok().clone();
+            let health = c.d.automation.notify_health.lock_ok();
             Value::Array(
                 targets
                     .iter()
@@ -1122,7 +1125,7 @@ pub(super) const AUTOMATION: &[Setting] = &[
         log: Log::Targets,
     },
     rw("failure_link", |c| {
-        json!(c.d.failure_link.lock_ok().clone())
+        json!(c.d.automation.failure_link.lock_ok().clone())
     }),
     // §96.3 give-up breaker: distinct failed releases per target before
     // it is unmonitored. 0 = off, the default.
@@ -1233,7 +1236,7 @@ pub(super) const KEYS: &[Setting] = &[
     // that name is the Argon2id PHC string the setter produced, never
     // the plaintext.
     rw("web_username", |c| {
-        json!(c.d.web_username.lock_ok().clone().unwrap_or_default())
+        json!(c.d.auth.web_username.lock_ok().clone().unwrap_or_default())
     }),
     Setting {
         name: "web_password",
@@ -1241,15 +1244,15 @@ pub(super) const KEYS: &[Setting] = &[
         write: Write::Setting,
         log: Log::Masked,
     },
-    ro("has_apikey", |c| json!(c.d.apikey.lock_ok().is_some())),
-    ro("has_nzbkey", |c| json!(c.d.nzbkey.lock_ok().is_some())),
+    ro("has_apikey", |c| json!(c.d.auth.apikey.lock_ok().is_some())),
+    ro("has_nzbkey", |c| json!(c.d.auth.nzbkey.lock_ok().is_some())),
     ro("has_omdb", |c| json!(c.d.omdb_key.lock_ok().is_some())),
     ro("has_tmdb", |c| json!(c.d.tmdb_key.lock_ok().is_some())),
     ro("has_scoreboard_key", |c| {
         json!(c.d.scoreboard.key.lock_ok().is_some())
     }),
     ro("has_web_password", |c| {
-        json!(c.d.web_password.lock_ok().is_some())
+        json!(c.d.auth.web_password.lock_ok().is_some())
     }),
     // Whether a login form actually exists - BOTH halves set. The page
     // needs this as one answer rather than two: a half-configured login
@@ -1258,7 +1261,7 @@ pub(super) const KEYS: &[Setting] = &[
     ro("web_login", |c| json!(crate::websession::login_on(c.d))),
     // How many browsers are signed in right now. Display only, and the
     // "sign every browser out" button's feedback.
-    ro("web_sessions", |c| json!(c.d.sessions.live_count())),
+    ro("web_sessions", |c| json!(c.d.auth.sessions.live_count())),
 ];
 
 /// Rows `get_config` fills in itself, plus the SAB-compatible actions
@@ -1656,14 +1659,14 @@ pub fn apply_setting(
             // by the policy can turn it off and re-run the job without
             // restarting the daemon.
             let on = flag();
-            d.script_confined.store(on, Ordering::Relaxed);
+            d.automation.script_confined.store(on, Ordering::Relaxed);
             (true, json!(on))
         }
         "script_timeout_secs" => {
             let n: u64 = v.trim().parse().map_err(|_| {
                 "script_timeout_secs: a number of seconds, 0 = no limit".to_string()
             })?;
-            d.script_timeout.store(n, Ordering::Relaxed);
+            d.automation.script_timeout.store(n, Ordering::Relaxed);
             (true, json!(n))
         }
         "history_rows" => set_history_rows(d, name, v)?,
@@ -1780,7 +1783,7 @@ pub fn apply_setting(
             // run and in what order.
             let chain = nzbget_script::script_chain(v);
             let out = nzbget_script::chain_str(&chain);
-            *d.scripts.lock_ok() = chain;
+            *d.automation.scripts.lock_ok() = chain;
             (true, json!(out))
         }
         "schedule" => set_schedule(d, name, v)?,

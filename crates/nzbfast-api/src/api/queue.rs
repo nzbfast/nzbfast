@@ -710,7 +710,7 @@ fn m_set_password(
                     // of the two committed second sees the other
                     // and refuses - never both proceeding on one
                     // directory.
-                    if locked && d.moving.lock_ok().contains(&id) {
+                    if locked && d.mover.moving.lock_ok().contains(&id) {
                         job.lock_ok().finalizing = false;
                         // KEYED for i18n: this exact sentence is an `err.` key in
                         // web/i18n/extract.js and all 27 catalogues (census 16 Sep 2026,

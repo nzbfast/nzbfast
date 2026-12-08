@@ -1705,7 +1705,7 @@ fn a_completed_recategorize_lands_where_the_mover_would_and_owes_nothing() {
         let root = crate::naming::out_dir(d);
         let nas = root.parent().unwrap().join("nas");
         std::fs::create_dir_all(&nas).unwrap();
-        *d.move_completed.write_ok() = Some(nas.clone());
+        *d.mover.completed.write_ok() = Some(nas.clone());
         d.cat_meta.lock_ok().insert(
             "movies".to_string(),
             CatMeta {
@@ -1804,7 +1804,7 @@ fn a_write_through_finalize_climbs_out_umask_to_the_destination_root() {
     use std::os::unix::fs::PermissionsExt;
     with_daemon("umask-write-through", |d| {
         let lib = crate::naming::out_dir(d).parent().unwrap().join("library");
-        *d.move_completed.write_ok() = Some(lib.clone());
+        *d.mover.completed.write_ok() = Some(lib.clone());
         d.write_through.store(true, Ordering::Relaxed);
         d.out_umask.store(0o002, Ordering::Relaxed);
         let show = lib.join("tv").join("Some Show");

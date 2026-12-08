@@ -424,7 +424,7 @@ pub fn payload_in_flight(d: &Daemon, job: &Arc<Mutex<Job>>) -> bool {
         let j = job.lock_ok();
         (j.move_pending, j.nzo_id.clone())
     };
-    owed || d.moving.lock_ok().contains(&id)
+    owed || d.mover.moving.lock_ok().contains(&id)
 }
 
 /// The finished-download branch: a job whose bytes are on disk, not in
@@ -2572,17 +2572,17 @@ mod stream_move_window_tests {
         // `history_change_cat`, which owes no move and raises no
         // marker but the fence.
         let recat = rec("m3", serde_json::json!({}));
-        d.moving.lock_ok().insert("m3".to_string());
+        d.mover.moving.lock_ok().insert("m3".to_string());
         assert!(
             payload_in_flight(&d, &recat),
             "the fence is the only marker a recategorize's relocation raises"
         );
-        d.moving.lock_ok().remove("m3");
+        d.mover.moving.lock_ok().remove("m3");
         assert!(!payload_in_flight(&d, &recat));
 
         // And the fence is read per id: somebody else's move is not
         // this job's excuse for a missing file.
-        d.moving.lock_ok().insert("someone-else".to_string());
+        d.mover.moving.lock_ok().insert("someone-else".to_string());
         assert!(!payload_in_flight(&d, &settled));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2609,7 +2609,7 @@ mod stream_move_window_tests {
         let _ = std::fs::remove_dir_all(&dir);
         let d = crate::testutil::test_daemon(&dir);
         let dest = dir.join("done");
-        *d.move_completed.write_ok() = Some(dest.clone());
+        *d.mover.completed.write_ok() = Some(dest.clone());
 
         let job_dir = crate::naming::out_dir(&d).join("Some.Show.S01E01");
         std::fs::create_dir_all(&job_dir).unwrap();
@@ -2632,7 +2632,8 @@ mod stream_move_window_tests {
         // During: the state the handler actually meets at the seam,
         // built from the fence the mover holds and a source folder its
         // copy has emptied.
-        d.moving
+        d.mover
+            .moving
             .lock_ok()
             .insert("SABnzbd_nzo_realmove".to_string());
         std::fs::rename(job_dir.join("ep.mkv"), dir.join("ep.mkv")).unwrap();
@@ -2643,7 +2644,7 @@ mod stream_move_window_tests {
             "an emptied source folder under the fence is in flight, not gone"
         );
         std::fs::rename(dir.join("ep.mkv"), job_dir.join("ep.mkv")).unwrap();
-        d.moving.lock_ok().remove("SABnzbd_nzo_realmove");
+        d.mover.moving.lock_ok().remove("SABnzbd_nzo_realmove");
         job.lock_ok().move_pending = true;
 
         // After: the mover's own run, end to end. It publishes the
@@ -2696,7 +2697,7 @@ mod stream_move_window_tests {
         // and the fence is up. Not ready - `/stream` answers 503 in
         // this same window - but not gone either.
         std::fs::rename(job_dir.join("ep.mkv"), dir.join("ep.mkv")).unwrap();
-        d.moving.lock_ok().insert(ID.to_string());
+        d.mover.moving.lock_ok().insert(ID.to_string());
         // The disk answer is memoized for DISK_READINESS_TTL_SECS and
         // these four instants are one second apart, so the memo is
         // dropped between them rather than waited out. What it must NOT
@@ -2715,7 +2716,7 @@ mod stream_move_window_tests {
         // next poll reads it. No TTL to wait out, because the miss
         // above was never cached.
         std::fs::rename(dir.join("ep.mkv"), job_dir.join("ep.mkv")).unwrap();
-        d.moving.lock_ok().remove(ID);
+        d.mover.moving.lock_ok().remove(ID);
         let r = playback_readiness(&d, ID);
         assert_eq!(r["reason"], "disk", "{r}");
 

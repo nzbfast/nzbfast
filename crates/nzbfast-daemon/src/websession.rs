@@ -89,6 +89,41 @@ pub struct Session {
 #[derive(Default)]
 pub struct Sessions(pub Mutex<std::collections::HashMap<String, Session>>);
 
+/// HTTP/API credentials, dashboard sessions, stream secret, and CORS policy,
+/// lifted out of [`Daemon`] behind `Daemon::auth`.
+pub struct AuthState {
+    pub apikey: Mutex<Option<String>>,
+    pub nzbkey: Mutex<Option<String>>,
+    pub web_username: Mutex<Option<String>>,
+    pub web_password: Mutex<Option<String>>,
+    pub sessions: Sessions,
+    pub stream_secret: String,
+    pub auth_fails: Mutex<std::collections::HashMap<std::net::IpAddr, (u32, Instant)>>,
+    pub launcher_token: String,
+    pub cors_origin: Mutex<String>,
+}
+
+impl AuthState {
+    pub fn new(
+        apikey: Option<String>,
+        nzbkey: Option<String>,
+        launcher_token: String,
+        stream_secret: String,
+    ) -> Self {
+        Self {
+            apikey: Mutex::new(apikey),
+            nzbkey: Mutex::new(nzbkey),
+            web_username: Mutex::new(None),
+            web_password: Mutex::new(None),
+            sessions: Sessions::default(),
+            stream_secret,
+            auth_fails: Mutex::new(std::collections::HashMap::new()),
+            launcher_token,
+            cors_origin: Mutex::new(crate::httputil::CORS_DEFAULT.to_string()),
+        }
+    }
+}
+
 /// What a presented cookie proved.
 pub enum SessionCheck {
     /// No session cookie at all, or one naming a session that has
@@ -211,7 +246,7 @@ impl Sessions {
 /// this item existed. One function so the router, `get_config` and the
 /// startup banner cannot each decide it differently.
 pub fn login_on(d: &Daemon) -> bool {
-    d.web_username.lock_ok().is_some() && d.web_password.lock_ok().is_some()
+    d.auth.web_username.lock_ok().is_some() && d.auth.web_password.lock_ok().is_some()
 }
 
 /// Hash a password for storage: Argon2id at the crate's defaults, with a

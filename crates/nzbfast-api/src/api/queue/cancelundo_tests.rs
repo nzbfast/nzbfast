@@ -116,7 +116,7 @@ fn an_undone_cancel_gives_the_download_back_with_its_nzb() {
 fn an_undone_cancel_keeps_its_script_choice_and_client_params() {
     let dir = tmp("extras");
     let d = test_daemon(&dir);
-    *d.scripts.lock_ok() = vec![std::path::PathBuf::from("/scripts/global.py")];
+    *d.automation.scripts.lock_ok() = vec![std::path::PathBuf::from("/scripts/global.py")];
     let e = d
         .enqueue(
             NZB,

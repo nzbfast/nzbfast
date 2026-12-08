@@ -432,11 +432,6 @@ pub struct Daemon {
     /// because the condition it reports is "the queue on disk is stale
     /// RIGHT NOW" and not "a save failed once".
     pub save_failed_at: AtomicU64,
-    /// §129 4a: the lifecycle webhook dispatcher's inbox. None until
-    /// the dispatcher is spawned (boot does it; unit tests that want
-    /// deliveries call `hooks::spawn_dispatcher`). Offers are try-sends:
-    /// the emitter never blocks on delivery.
-    pub hooks_tx: Mutex<Option<std::sync::mpsc::SyncSender<Value>>>,
     /// §129 D5: optional retention, BOTH 0 = unlimited (the shipped
     /// default, by ruling). Count keeps the newest N records; age drops
     /// Completed records that finished more than N seconds ago.
@@ -470,43 +465,8 @@ pub struct Daemon {
     /// Never taken while holding a queue, history or job lock - it sits
     /// ABOVE all three, and `dir_claim` locks every job in both lists.
     pub add_lock: Mutex<()>,
-    /// nzo_ids whose payload is being MOVED on disk right now.
-    ///
-    /// Recategorizing a finished job runs `move_tree` with no locks
-    /// held, deliberately - on a NAS it takes seconds and the queue must
-    /// not stall behind it. But the job it snapshotted stays fully live
-    /// meanwhile: an auto-retry whose cooldown came due pulled the same
-    /// record out of history, reset it to Queued and let the scheduler
-    /// start writers at the old path while the move was emptying it, and
-    /// a history delete removed the record from under the move entirely.
-    /// A job listed here refuses both until the move settles.
-    pub moving: Mutex<std::collections::HashSet<String>>,
-    /// The mover's work queue: finished jobs whose move to the
-    /// completed folder is owed (Job::move_pending). Fed by finalize,
-    /// unlock and the boot rescan; drained by per-TARGET sequential
-    /// lanes (mover.rs) - same destination stays serial, two
-    /// different destinations never queue behind each other.
-    pub mover_q: Mutex<VecDeque<Arc<Mutex<Job>>>>,
-    /// Moves in mover custody: counted up by `mover_enqueue`, down when
-    /// a lane's `mover_process` returns without a requeue. `mover_q`
-    /// and `moving` are BOTH empty while a job is in transit between
-    /// them (the dispatcher's lane-key resolution, a lane's 2 s busy
-    /// requeue sleep); the queue-finished drain check reads this so a
-    /// sleep or shutdown cannot fire inside those windows.
-    pub mover_inflight: std::sync::atomic::AtomicUsize,
-    /// Wakes the mover when `mover_q` gains work.
-    pub mover_wake: tokio::sync::Notify,
-    /// The mover's pacing token bucket - ONE for the whole daemon, so
-    /// concurrent lanes divide one budget instead of each granting
-    /// itself the whole of it. See `mover::mover_pacer`.
-    pub mover_bucket: Mutex<mover::PaceState>,
-    /// How file moves share the machine with downloads ("File moves").
-    /// "yield" (default): pace the copy to the measured headroom and go
-    /// full speed when the queue is idle. "full": never pace. Any
-    /// integer: a fixed cap in MB/s. One setting with three modes on
-    /// purpose - fast networks want "full", shared links want a number,
-    /// everyone else wants downloads to win.
-    pub move_pace: Mutex<String>,
+    /// Completed-job mover queue, pacing, and destination roots.
+    pub mover: crate::mover::MoverState,
     /// §296: publish a job's finished, PAR2-vouched plain files to the
     /// completed folder as they verify, instead of holding every one of
     /// them until the last file of the job does ("Publish files as they
@@ -643,17 +603,6 @@ pub struct Daemon {
     /// queue journal / usage ledger / art cache never move out from under a
     /// running daemon.
     pub out_root: std::sync::RwLock<PathBuf>,
-    /// M33: when set, completed jobs move here after unpack/rename/
-    /// filing - e.g. a NAS share - preserving the category subfolder
-    /// layout. None = leave downloads under out_root. Live setting
-    /// (`move_completed`); for what a failed move leaves behind see
-    /// `relocate_completed`.
-    pub move_completed: std::sync::RwLock<Option<PathBuf>>,
-    /// M33 v2: per-category destination overrides ("tv=/NAS/TV, …").
-    /// An override IS that category's root - the category subfolder is
-    /// not repeated inside it. Overrides apply even when the global
-    /// `move_completed` is unset (only listed categories move then).
-    pub move_completed_cats: std::sync::RwLock<Vec<(String, PathBuf)>>,
     /// TODO 317 (GitHub #67): write the payload STRAIGHT INTO the
     /// category's destination instead of moving it there at completion.
     ///
@@ -694,12 +643,6 @@ pub struct Daemon {
     /// `bind_ip`, which picks the local address OUTGOING NNTP
     /// connections leave from; this one is the dashboard's own listener.
     pub bind: String,
-    /// Per-start secret shared with the desktop wrapper through
-    /// `runtime.json` - see [`write_runtime_file`]. Never logged, never
-    /// sent: it is only ever hashed with a caller-supplied nonce, which is
-    /// what lets a wrapper tell this daemon from anything else holding the
-    /// port before it hands over the API key.
-    pub launcher_token: String,
     /// The launcher owns the port, not the dashboard (see
     /// [`port_locked`]). Set for a container, a compose service and the
     /// Synology package, where the listening port is baked into a
@@ -869,8 +812,6 @@ pub struct Daemon {
     /// (which have no saved browser preference) come up in the right
     /// language. Live setting ui_locale; the API itself stays English.
     pub ui_locale: Mutex<String>,
-    /// §141 live setting `cors_origin` - values and why on [`CORS_DEFAULT`].
-    pub cors_origin: Mutex<String>,
     /// Auto-deepen (live setting index_deepen): articles of group
     /// HISTORY each scan pass adds below the low-water mark, so the
     /// index grows backward in the background. 0 = off.
@@ -1605,29 +1546,8 @@ pub struct Daemon {
     pub cat_meta: Mutex<std::collections::HashMap<String, CatMeta>>,
     /// Watch-folder settings, refeed flag, and rejected-file tracking.
     pub watch: crate::watchfail::WatchFolderState,
-    /// TODO 314 stage 1: run post-processing, pre-queue and
-    /// queue-finished scripts through the confinement wrapper
-    /// (`crate::sandbox`). ON by default, and what it buys is WRITE
-    /// confinement: a confined script keeps its network and its reads -
-    /// a notifier needs one and a library filer needs the other - but
-    /// may only write under the directories the daemon already knows
-    /// about (the job, the download root, the move-completed
-    /// destinations, the watch folder and the system temp directory).
-    /// That still removes traversal writes and every persistence trick.
-    /// Turn it off for a script that genuinely needs to write somewhere
-    /// else. Live - read per spawn, so a change applies to the next
-    /// script without a restart. No-op where no confinement mechanism
-    /// is available; the settings page's `sandbox` row says which.
-    pub script_confined: AtomicBool,
     /// Recent-deletion notes and cancel/history undo grace-window buffers.
     pub undo: crate::cancelundo::UndoState,
-    /// Failed API-key attempts per source address: (count, window start).
-    ///
-    /// The key comparison is constant-time, but nothing recorded a wrong one
-    /// and nothing slowed one down - so an unauthenticated peer on the LAN
-    /// could grind the key at full request rate, leaving no trace anywhere in
-    /// the logs. See `note_auth_failure`.
-    pub auth_fails: Mutex<std::collections::HashMap<std::net::IpAddr, (u32, Instant)>>,
     /// M30: viewport-priority enrichment - title keys the wall is
     /// showing unenriched RIGHT NOW. The enricher lanes drain these
     /// ahead of the newest-first backlog, so what's on screen gets its
@@ -1636,61 +1556,13 @@ pub struct Daemon {
     pub enrich_hot: Mutex<std::collections::VecDeque<String>>,
     /// Newsgroup discovery catalogue and per-group sampling state.
     pub group_cat: crate::groupscan::GroupCatalogState,
-    /// The post-processing script CHAIN (empty = off). §192: NZBGet
-    /// runs an ordered list, not one script, and the `script` setting
-    /// holds that list comma-separated; this is it, parsed. Order is
-    /// the list's, and a failing link does not stop the ones after it -
-    /// see `Daemon::run_script_chain` for both contracts.
-    pub scripts: Mutex<Vec<PathBuf>>,
-    /// Seconds before a post-processing script is killed. 0 = wait
-    /// forever, which is what a multi-hour transcode wants; the default
-    /// is generous but finite, because a script that hangs otherwise
-    /// holds its blocking thread for the life of the daemon and does so
-    /// again for every job that completes after it.
-    pub script_timeout: AtomicU64,
-    /// §129 4a: the pre-queue hook script (None = off) and its own
-    /// deadline. Its own knob because 3600 is a post-processing budget
-    /// and this one blocks an add: default 30 s, 0 = wait forever.
-    pub pre_queue_script: Mutex<Option<PathBuf>>,
-    pub pre_queue_timeout: AtomicU64,
-    /// Media servers / webhooks told about every finished job. Empty =
-    /// off, which is the default. See [`crate::notify`].
-    pub notify_targets: Mutex<Vec<crate::notify::Target>>,
-    /// §G: how each target's last delivery went, keyed by
-    /// [`crate::notify::target_key`]. A failed notification was log-only,
-    /// so a webhook with a revoked token stopped working and the only
-    /// place that said so was a log line nobody reads. The key embeds the
-    /// target url, which is itself a bearer credential for Discord/ntfy:
-    /// it is a map key and NOTHING else - never logged, never shipped.
-    pub notify_health: Mutex<std::collections::HashMap<String, crate::notify::Outcome>>,
-    /// What to do with an indexer's `X-DNZB-Failure` link when a job
-    /// fails: "off" (default), "report", or "regrab". See
-    /// `Daemon::report_failure`.
-    pub failure_link: Mutex<String>,
+    /// Post-processing scripts, pre-queue hook, notification targets, failure link, and webhooks.
+    pub automation: crate::script::AutomationState,
     /// Which encode the user would rather have when a title has several.
     /// Biases the order releases are listed in; never hides any of them.
     pub quality_prefs: Mutex<nzbfast_meta::watchlist::QualityPrefs>,
-    /// API keys, rotatable live. None = open (no auth).
-    pub apikey: Mutex<Option<String>>,
-    pub nzbkey: Mutex<Option<String>>,
-    /// TODO 19 (public request #4): the OPTIONAL dashboard login name.
-    /// `None` (and an empty string, which the setter normalises to
-    /// `None`) means no login form exists and the browser authenticates
-    /// with the API key exactly as it always has. Never a credential on
-    /// its own - it is echoed back by `get_config` like any other
-    /// non-secret setting.
-    pub web_username: Mutex<Option<String>>,
-    /// The Argon2id PHC string for [`Self::web_username`]'s password.
-    /// The plaintext is hashed at the setter and is never stored, never
-    /// logged and never echoed; `has_web_password` is all the UI learns.
-    /// A login form exists only when BOTH this and the username are set.
-    pub web_password: Mutex<Option<String>>,
-    /// Signed-in browsers. Empty unless a login form is configured.
-    pub sessions: crate::websession::Sessions,
-    /// Per-install secret behind stream_token(). Generated once, persisted
-    /// in settings.json - deliberately NOT the apikey, so rotating the key
-    /// doesn't orphan every .strm pointer in a Jellyfin/Emby library.
-    pub stream_secret: String,
+    /// HTTP/API credentials, dashboard sessions, stream secret, and CORS policy.
+    pub auth: crate::websession::AuthState,
     /// Optional OMDb key (free tier, email-only signup) - richer movie
     /// metadata in the enricher + fix-match search. Live setting.
     pub omdb_key: Mutex<Option<String>>,
@@ -2213,7 +2085,7 @@ impl Daemon {
     /// a .strm months after it was written).
     pub fn stream_token(&self, nzo_id: &str) -> String {
         use sha2::Digest as _;
-        let d = sha2::Sha256::digest(format!("{}:{nzo_id}", self.stream_secret).as_bytes());
+        let d = sha2::Sha256::digest(format!("{}:{nzo_id}", self.auth.stream_secret).as_bytes());
         hex::encode(d)[..32].to_string()
     }
 }

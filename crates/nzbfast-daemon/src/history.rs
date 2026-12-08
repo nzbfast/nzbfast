@@ -94,10 +94,10 @@ pub fn history_change_cat(d: &Daemon, id: &str, cat: &str) -> Value {
     struct MoveClaim<'a>(&'a Daemon, String);
     impl Drop for MoveClaim<'_> {
         fn drop(&mut self) {
-            self.0.moving.lock_ok().remove(&self.1);
+            self.0.mover.moving.lock_ok().remove(&self.1);
         }
     }
-    if !d.moving.lock_ok().insert(id.to_string()) {
+    if !d.mover.moving.lock_ok().insert(id.to_string()) {
         // KEYED for i18n: this exact sentence is an `err.` key in
         // web/i18n/extract.js and all 27 catalogues (census 16 Sep 2026,
         // research/API-ERROR-KEY-CENSUS-2026-09-16.md). tErr() matches the
@@ -1488,7 +1488,7 @@ fn history_row(d: &Daemon, j: &Job, held: &[crate::altcand::HeldSpare]) -> Value
                     .get(&j.category)
                     .map(|m| m.script.clone())
                     .unwrap_or_default(),
-                &d.scripts.lock_ok(),
+                &d.automation.scripts.lock_ok(),
             ),
             // SAB reuses `report` to flag a URL-fetch job ("future")
             // and leaves it empty otherwise; nothing here fetches by

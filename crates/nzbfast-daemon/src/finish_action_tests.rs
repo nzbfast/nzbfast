@@ -98,22 +98,25 @@ fn an_owed_relocation_blocks_the_drain_though_it_left_the_queue() {
         assert_eq!(drain_blocker(d), None, "empty queue, nothing moving");
 
         // Queued for the mover but not yet picked up.
-        d.mover_q.lock_ok().push_back(queued("owes-move", false, 0));
+        d.mover
+            .queue
+            .lock_ok()
+            .push_back(queued("owes-move", false, 0));
         assert_eq!(
             drain_blocker(d),
             Some("a finished download is still being moved"),
             "a job waiting on the mover must hold the drain"
         );
-        d.mover_q.lock_ok().clear();
+        d.mover.queue.lock_ok().clear();
 
         // ...and the copy actually in flight.
-        d.moving.lock_ok().insert("owes-move".to_string());
+        d.mover.moving.lock_ok().insert("owes-move".to_string());
         assert_eq!(
             drain_blocker(d),
             Some("a finished download is still being moved"),
             "a copy in flight must hold the drain"
         );
-        d.moving.lock_ok().clear();
+        d.mover.moving.lock_ok().clear();
         assert_eq!(
             drain_blocker(d),
             None,
@@ -212,7 +215,7 @@ fn a_cancelled_countdown_gives_the_edge_back() {
         );
         // A mover blocker appears mid-countdown (the M32 auto-retry
         // redriving a failed NAS move).
-        d.moving.lock_ok().insert("retry".to_string());
+        d.mover.moving.lock_ok().insert("retry".to_string());
         assert_eq!(tick(d), IDLE_TICK);
         assert!(d.finish.pending().is_none(), "the countdown is cancelled");
         assert!(
@@ -221,7 +224,7 @@ fn a_cancelled_countdown_gives_the_edge_back() {
         );
         // The retried move completes to a still-idle queue: the held
         // edge is the only thing that can still fire this, and it must.
-        d.moving.lock_ok().clear();
+        d.mover.moving.lock_ok().clear();
         tick(d);
         assert!(
             d.finish.pending().is_some(),
@@ -239,13 +242,13 @@ fn a_move_in_lane_custody_blocks_the_drain_between_the_structures() {
     with_daemon("inflight", |d| {
         d.queue_idle_latch.store(true, Ordering::Relaxed);
         assert_eq!(drain_blocker(d), None);
-        d.mover_inflight.fetch_add(1, Ordering::Relaxed);
+        d.mover.inflight.fetch_add(1, Ordering::Relaxed);
         assert_eq!(
             drain_blocker(d),
             Some("a finished download is still being moved"),
             "custody without either structure must still hold the drain"
         );
-        d.mover_inflight.fetch_sub(1, Ordering::Relaxed);
+        d.mover.inflight.fetch_sub(1, Ordering::Relaxed);
         assert_eq!(drain_blocker(d), None);
     });
 }
