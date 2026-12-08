@@ -135,12 +135,6 @@ BASELINE_FILES = {
     # a listed target that falls under its ceiling REDS until the entry is
     # deleted, so the split and the delete land together or not at all.
     #
-    # par2repair.rs crossed by one line on 20 Nov 2026: the sweep's par2-3
-    # corrected a false "swept by its infix" comment about repair temps
-    # into one that says what a safe sweep needs. The seam is the one the
-    # repair_dir_set_inner entry below names; splitting that fn into
-    # sibling stage fns in a module of their own pays both entries.
-    "crates/nzbkit-base/src/par2repair.rs": 4001,
 }
 
 BASELINE_FNS = {
@@ -180,18 +174,6 @@ BASELINE_FNS = {
     # size the day the scan could see them, so fixing the gate's blindness
     # did not redden main; the splits are their own lanes.
     #
-    # repair_dir_set_inner is the whole of one PAR2 repair attempt: verify
-    # pass and its resume snapshot, the forecast, adoption and the in-set
-    # and donor-parity harvests, the shortfall verdict, solve pricing, and
-    # the write path between the first and last pause points. Each stretch
-    # is already fenced by its own block comment, and the verify half left
-    # this file whole on 10 Sep for the file ceiling. The seam is those
-    # stages as sibling fns over one attempt-state struct, harvests first
-    # (they read the catalog and return slices, and write nothing).
-    # Re-measured 20 Nov 2026 at 1,491 (from 1,428 + slack): the sweep's
-    # par2-2 made a vanished donor volume a shortfall instead of an I/O
-    # abort, and both arms carry their reasoning at the site.
-    "crates/nzbkit-base/src/par2repair.rs::repair_dir_set_inner": 1491,
     # compress is the Windows x86_64 MD5 block function, and nearly every
     # one of its lines is one string operand of a single `asm!` - the 64
     # steps, four rounds, written out. It cannot be cut into sibling fns
