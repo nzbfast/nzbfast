@@ -141,15 +141,6 @@ BASELINE_FILES = {
     # repair_dir_set_inner entry below names; splitting that fn into
     # sibling stage fns in a module of their own pays both entries.
     "crates/nzbkit-base/src/par2repair.rs": 4001,
-    # workers.rs crossed by 17 lines on 30 Nov 2026 when public PR 139
-    # (PendingR partitioned by slot, a BTreeMap late index and FlushPass)
-    # was ported: the contributor's bytes are kept exact so the public
-    # snapshot does not revert them, and private main had already grown
-    # the file 132 lines past the public copy. The seam is the PendingR
-    # block itself: `PendingR`, `flush_pending_r` and `FlushPass` (about
-    # 400 lines) move to workers/pending_r.rs beside pending_r_tests.rs,
-    # which pays this entry with room to spare.
-    "crates/nzbfast-engine/src/get/workers.rs": 4017,
 }
 
 BASELINE_FNS = {
