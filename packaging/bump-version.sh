@@ -68,6 +68,7 @@ bump_toml() {
 
 bump_toml "$ROOT/crates/nzbfast/Cargo.toml"
 bump_toml "$ROOT/crates/nzbfast-core/Cargo.toml"
+bump_toml "$ROOT/crates/nzbfast-http/Cargo.toml"
 bump_toml "$ROOT/crates/nzbfast-unpack/Cargo.toml"
 bump_toml "$ROOT/crates/nzbfast-meta/Cargo.toml"
 bump_toml "$ROOT/crates/nzbfast-engine/Cargo.toml"
@@ -134,7 +135,7 @@ lock_update() {
 }
 
 if command -v cargo >/dev/null 2>&1; then
-    lock_update Cargo.lock -p nzbfast -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbtray -p parfast
+    lock_update Cargo.lock -p nzbfast -p nzbfast-http -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbtray -p parfast
     # And the DETACHED workspace's own lock, which the line above cannot
     # reach: `[patch]` and package resolution both apply from a workspace
     # ROOT, and apps/parfast has one of its own. Every cargo line for that
@@ -155,7 +156,7 @@ fi
 # release publish or the live site 404s - all locales, one pass. There is
 # no partial failure mode: the whole page breaks at once, in all sixteen
 # locales, the instant the new release becomes `latest`.
-TOUCHED="crates/nzbfast/Cargo.toml crates/nzbfast-core/Cargo.toml crates/nzbfast-unpack/Cargo.toml crates/nzbfast-meta/Cargo.toml crates/nzbfast-engine/Cargo.toml crates/nzbfast-daemon/Cargo.toml crates/nzbfast-tasks/Cargo.toml crates/nzbfast-api/Cargo.toml crates/nzbtray/Cargo.toml crates/parfast/Cargo.toml"
+TOUCHED="crates/nzbfast/Cargo.toml crates/nzbfast-http/Cargo.toml crates/nzbfast-core/Cargo.toml crates/nzbfast-unpack/Cargo.toml crates/nzbfast-meta/Cargo.toml crates/nzbfast-engine/Cargo.toml crates/nzbfast-daemon/Cargo.toml crates/nzbfast-tasks/Cargo.toml crates/nzbfast-api/Cargo.toml crates/nzbtray/Cargo.toml crates/parfast/Cargo.toml"
 TOUCHED="$TOUCHED apps/parfast/crates/parfast-session/Cargo.toml apps/parfast/crates/parfast-ffi/Cargo.toml"
 [ -f "$ROOT/Cargo.lock" ] && TOUCHED="$TOUCHED Cargo.lock"
 # The detached workspace COMMITS its lock, unlike crates/nzbkit/fuzz, so it
@@ -197,7 +198,7 @@ fi
 
 echo ""
 echo "bumped to $NEW ($STAGED):"
-grep -Hn '^version' "$ROOT/crates/nzbfast/Cargo.toml" "$ROOT/crates/nzbfast-core/Cargo.toml" "$ROOT/crates/nzbfast-unpack/Cargo.toml" "$ROOT/crates/nzbfast-meta/Cargo.toml" "$ROOT/crates/nzbfast-engine/Cargo.toml" "$ROOT/crates/nzbfast-daemon/Cargo.toml" "$ROOT/crates/nzbfast-tasks/Cargo.toml" "$ROOT/crates/nzbfast-api/Cargo.toml" "$ROOT/crates/nzbtray/Cargo.toml" "$ROOT/crates/parfast/Cargo.toml" $GUI_CRATES
+grep -Hn '^version' "$ROOT/crates/nzbfast/Cargo.toml" "$ROOT/crates/nzbfast-http/Cargo.toml" "$ROOT/crates/nzbfast-core/Cargo.toml" "$ROOT/crates/nzbfast-unpack/Cargo.toml" "$ROOT/crates/nzbfast-meta/Cargo.toml" "$ROOT/crates/nzbfast-engine/Cargo.toml" "$ROOT/crates/nzbfast-daemon/Cargo.toml" "$ROOT/crates/nzbfast-tasks/Cargo.toml" "$ROOT/crates/nzbfast-api/Cargo.toml" "$ROOT/crates/nzbtray/Cargo.toml" "$ROOT/crates/parfast/Cargo.toml" $GUI_CRATES
 echo "  website/download*.html      $pages locale page(s) -> nzbfast-$NEW-*"
 echo ""
 echo "These are ONE commit. The website pages are version-pinned download"

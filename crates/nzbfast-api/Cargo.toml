@@ -42,9 +42,9 @@ serde_json = "1.0.150"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal"] }
 tracing = { version = "0.1", default-features = false, features = ["std", "attributes"] }
 # `Request`/`Response`/`Header` are this layer's whole vocabulary: every
-# handler takes one and answers the other. Same vendored + hardened fork
-# the bin and the daemon layer link.
-tiny_http = { path = "../../vendor/tiny_http", features = ["ssl-rustls"] }
+# handler takes one and answers the other. The same server crate the bin
+# and the daemon layer link.
+nzbfast-http = { path = "../nzbfast-http" }
 # webasset.rs gzips the embedded pages at respond time, and the
 # precompressed OUT_DIR members build.rs writes are read back through
 # the same crate.

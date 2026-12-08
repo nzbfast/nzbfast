@@ -877,7 +877,7 @@ fn the_pool_test_refuses_mid_download_and_beside_a_ladder() {
         bootstrap_apikey: false,
         via_add_only: false,
     };
-    let mut req: tiny_http::Request = tiny_http::TestRequest::new().into();
+    let mut req: nzbfast_http::Request = nzbfast_http::TestRequest::new().into();
 
     d.index_jobs_active.store(1, Ordering::Release);
     let r = m_pooltest(&d, &mut req, &Default::default(), &ctx, &mut None).expect("an answer");

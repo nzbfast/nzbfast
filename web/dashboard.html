@@ -5495,6 +5495,7 @@ function ensureKey(failedKey){
 function keyFinish(ok){
   modalClose(document.getElementById('keymodal'));
   document.getElementById('keyov').classList.remove('on');
+  if (ok) liveRetryAt = 0;
   const r = keyResolve; keyResolve = null; keyPrompt = null;
   if (r) r(ok);
 }
@@ -7269,9 +7270,63 @@ addEventListener('resize',()=>{
 addEventListener('visibilitychange',()=>{
   if(!document.hidden && busyFoldPending) foldBusyChips();
 });
-async function tick(){
+// The poll's payload, pushed once a second. `fetch`, not EventSource, to
+// keep credentials in headers. Never runs beside a poll: both move the
+// same cursors.
+let live=null, liveRetryAt=0, liveOk=false;
+function liveStop(){
+  if(!live) return;
+  // Heard nothing at all: a buffering proxy.
+  if(!live.got && Date.now()-live.opened>3000) liveRetryAt=Date.now()+60000;
+  live.ctl.abort();
+  live=null;
+}
+function liveWindow(){ return queueWindowExtra()+histWindowExtra(); }
+function liveFresh(){
+  return !!live && live.win===liveWindow() && Date.now()-live.seen<3000;
+}
+async function liveStart(){
+  if(live || !liveOk || document.hidden || keyPrompt || keyHandoff
+     || Date.now()<liveRetryAt || !window.AbortController) return;
+  const win=histWindowExtra(), qwin=queueWindowExtra();
+  const me={ctl:new AbortController(), win:qwin+win, got:0,
+            opened:Date.now(), seen:Date.now()};
+  live=me;
+  const extra=`&stream=1&queue_rev=${qwin===qAppliedWin?dashQRev:0}`
+    +`&history_rev=${win===histAppliedWin?dashHRev:0}`
+    +(dashEHave?`&events=${dashESeq}`:'')+qwin+win;
+  try{
+    const res=await fetch(`/api?mode=dashboard${extra}`,
+      {headers:authHeaders(key,false), signal:me.ctl.signal});
+    if(!res.ok || !(res.headers.get('Content-Type')||'').startsWith('text/event-stream')){
+      if(res.status!==401 && res.status!==403) liveRetryAt=Date.now()+60000;
+    }else{
+      const reader=res.body.pipeThrough(new TextDecoderStream()).getReader();
+      let buf='';
+      while(live===me){
+        const {value,done}=await reader.read();
+        if(done) break;
+        buf=(buf+value).replace(/\r\n/g,'\n');
+        if(buf.length>4*1024*1024) break;
+        let end;
+        while(live===me && (end=buf.indexOf('\n\n'))>=0){
+          const frame=buf.slice(0,end);
+          buf=buf.slice(end+2);
+          if(!frame.startsWith('data: ')) continue;
+          me.got++;
+          me.seen=Date.now();
+          if(me.win!==liveWindow()) liveStop();
+          else tick(JSON.parse(frame.slice(6)), qwin, win);
+        }
+      }
+    }
+  }catch(_){}
+  if(live===me) liveStop();
+}
+async function tick(pushed, pushedQWin, pushedWin){
   if(ticking) return;                 // never stack overlapping polls
   ticking=true;
+  if(!pushed) liveStop();
   // Cheap: a handful of localStorage reads and a string compare, and it
   // repaints only on a change. See `watchPresetState`.
   try{ watchPresetState(); }catch(_){}
@@ -7280,15 +7335,16 @@ async function tick(){
     // unchanged queue/history comes back null (stats always ride), and
     // discrete lifecycle events replace the old snapshot diffing - so
     // an idle refresh costs the same however large history grows.
-    const win=histWindowExtra();
-    const qwin=queueWindowExtra();
+    const win=pushed?pushedWin:histWindowExtra();
+    const qwin=pushed?pushedQWin:queueWindowExtra();
     const hrevSent=(win===histAppliedWin)?dashHRev:0;
     const qrevSent=(qwin===qAppliedWin)?dashQRev:0;
     // The events param is OMITTED on the very first poll: that primes
     // the cursor server-side (no replay of old toasts). From then on
     // the adopted cursor - zero included - is always sent, so a
     // daemon's first-ever event still reaches a page already watching.
-    const r=await api('dashboard',
+    // No await when pushed, so the guard above never drops a push.
+    const r=pushed || await api('dashboard',
       `&queue_rev=${qrevSent}&history_rev=${hrevSent}`
       +(dashEHave?`&events=${dashESeq}`:'')+qwin+win);
     // A declined key is not an outage. While key entry is turned down
@@ -7738,7 +7794,10 @@ async function tick(){
     renderHistory(h.slots);
 
     pipeline(st,mbps,qCount(q),done,failed);
+    liveOk=true;
   }catch(e){
+    liveOk=false;
+    liveStop();
     // An unreachable daemon's last-known chips would be a claim about
     // work nobody can verify - clear them with the pill.
     renderBusyChips([]);
@@ -7757,7 +7816,10 @@ async function tick(){
       +`<span class="dim">${esc(t('status.daemonDown.retry','still trying, every {s} s',{s:PERIOD}))}</span> `
       +`<button class="ghost mini" onclick="tick()">${esc(t('status.daemonDown.now','try now'))}</button>`);
     if(!wasOffline){ wasOffline=true; snd('conn', false); say('conn',t('say.connLost','Connection to nzbfast lost.')); }
-  }finally{ ticking=false; }
+  }finally{
+    ticking=false;
+    if(!pushed) liveStart();
+  }
 }
 
 // §12b: filter the History list by status. The daemon's terminal states
@@ -22155,11 +22217,12 @@ let slowTick=0;
 // the temporal dead zone, and its catch paints "daemon unreachable"
 // over a healthy daemon on every load. The microtask runs after the
 // whole script has initialized.
-queueMicrotask(tick); setInterval(()=>{
-  if(!document.hidden) tick();
+queueMicrotask(()=>tick()); setInterval(()=>{
+  if(!document.hidden){ if(!liveFresh()) tick(); }
   else if(++slowTick>=5){ slowTick=0; tick(); }
 }, PERIOD*1000);
-addEventListener('visibilitychange', ()=>{ if(!document.hidden) tick(); });
+// Hidden tabs drop the stream: HTTP/1.1 allows six connections per host.
+addEventListener('visibilitychange', ()=>{ if(document.hidden) liveStop(); else tick(); });
 // Same fan-out as a grip drag, so a resize cannot leave one chart
 // fitted and another stretched. Includes the usage chart, which was
 // missing here and stayed stretched after every window resize.

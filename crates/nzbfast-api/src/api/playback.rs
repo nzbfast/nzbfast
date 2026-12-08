@@ -85,7 +85,7 @@ fn clamped_params(
 
 fn m_playback(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -201,7 +201,7 @@ fn stream_telemetry(d: &Arc<Daemon>) -> Value {
 
 fn m_stream_token(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -239,7 +239,7 @@ fn m_stream_token(
 
 pub(crate) fn dispatch(
     d: &Arc<Daemon>,
-    req: &mut tiny_http::Request,
+    req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     mode: &str,
     ctx: &ApiCtx<'_>,

@@ -49,8 +49,8 @@ fn locked_zip_over_tar() -> Vec<u8> {
 }
 
 fn api(d: &Arc<Daemon>, mode: &str, body: Option<Value>) -> Value {
-    let mut req: tiny_http::Request = tiny_http::TestRequest::new()
-        .with_method(tiny_http::Method::Post)
+    let mut req: nzbfast_http::Request = nzbfast_http::TestRequest::new()
+        .with_method(nzbfast_http::Method::Post)
         .into();
     let ctx = ApiCtx {
         cfg_path: &d.cfg_path,

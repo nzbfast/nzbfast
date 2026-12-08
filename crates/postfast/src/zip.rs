@@ -41,7 +41,7 @@
 //! It is a crates.io dependency and NOT a `vendor/` entry, which is the
 //! shape the chip that built this arm priced first. `vendor/` in this
 //! workspace is for crates this repo FORKS - `rars`, `sevenz-rust2`,
-//! `lzma-rust2`, `rapidyenc`, `tiny_http` all carry local changes and a
+//! `lzma-rust2`, `rapidyenc` both carry local changes and a
 //! `README-nzbfast.md` saying what they are. Nothing here needs to
 //! change a line of the zip crate, so vendoring it would buy a second
 //! copy to keep in sync and no capability at all.

@@ -144,7 +144,7 @@ pub(super) fn set_ui_locale(
 /// for anyone who wants it tighter; empty sends no header at all.
 ///
 /// The charset is gated HERE rather than at the emit site, because the
-/// value goes into a response header verbatim. tiny_http header values
+/// value goes into a response header verbatim. the HTTP server header values
 /// are `AsciiString`, and CR and LF are ASCII: an ungated setting is
 /// response splitting on the daemon's own origin, which is the same
 /// shape the `/watch` redirect learned the hard way.

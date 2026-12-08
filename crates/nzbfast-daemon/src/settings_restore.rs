@@ -469,7 +469,7 @@ pub fn restore_ui_and_index_settings(daemon: &Arc<Daemon>, saved: &serde_json::M
     //
     // Through the setter, so a hand-edited value meets the same shape
     // rule a saved one did (Gemini 14 Oct 2026 sweep, M13). The emit
-    // site drops a header `tiny_http` refuses, so this is not what
+    // site drops a header the HTTP server refuses, so this is not what
     // stops response splitting - it is what stops an origin with a path
     // in it from being restored as a setting that can never match.
     if let Some(v) = saved.get("cors_origin").and_then(Value::as_str)

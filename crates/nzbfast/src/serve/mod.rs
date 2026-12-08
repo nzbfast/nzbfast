@@ -351,6 +351,7 @@ async fn park_for_embedded_stop() {
     }
 }
 
+mod events;
 mod http;
 pub(crate) use nzbfast_daemon::stream;
 use stream::*;

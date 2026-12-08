@@ -3,7 +3,7 @@ use super::ApiCtx;
 
 fn m_wall_search(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -173,7 +173,7 @@ fn republish_title_art(art: &std::path::Path, key: &str, img: Option<Vec<u8>>, b
 
 fn m_wall_fix(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     api_body: &mut Option<Vec<u8>>,
@@ -393,7 +393,7 @@ fn m_wall_fix(
 
 fn m_wall_art(
     d: &Arc<Daemon>,
-    req: &mut tiny_http::Request,
+    req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     api_body: &mut Option<Vec<u8>>,
@@ -604,7 +604,7 @@ fn m_wall_art(
 
 fn m_omdb_signup(
     _d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     api_body: &mut Option<Vec<u8>>,
@@ -633,7 +633,7 @@ fn m_omdb_signup(
 
 fn m_wall_refresh(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -776,7 +776,7 @@ fn m_wall_refresh(
 
 fn m_wall_merge(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -808,7 +808,7 @@ fn m_wall_merge(
 fn m_wall_hide(
     mode: &str,
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -838,7 +838,7 @@ fn m_wall_hide(
 
 fn m_wall_tip(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -867,7 +867,7 @@ fn m_wall_tip(
 
 fn m_title_credits(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -888,7 +888,7 @@ fn m_title_credits(
 
 fn m_wall_session(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -917,7 +917,7 @@ fn m_wall_session(
 
 fn m_person(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -968,7 +968,7 @@ fn m_person(
 
 fn m_person_more(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -1021,7 +1021,7 @@ fn m_person_more(
 
 fn m_people_search(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -1051,7 +1051,7 @@ fn m_people_search(
 
 fn m_wall_hidden(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -1079,7 +1079,7 @@ fn m_wall_hidden(
 
 fn m_wall_rules(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -1100,7 +1100,7 @@ fn m_wall_rules(
 
 fn m_wall_rule_add(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -1120,7 +1120,7 @@ fn m_wall_rule_add(
 
 fn m_wall_rule_del(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -1139,7 +1139,7 @@ fn m_wall_rule_del(
 
 fn m_wall_suggest(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -1162,7 +1162,7 @@ fn m_wall_suggest(
 
 fn m_wall_suggest_no(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -1182,7 +1182,7 @@ fn m_wall_suggest_no(
 
 fn m_taste(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -1204,7 +1204,7 @@ fn m_taste(
 
 pub(crate) fn dispatch(
     d: &Arc<Daemon>,
-    req: &mut tiny_http::Request,
+    req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     mode: &str,
     ctx: &ApiCtx<'_>,

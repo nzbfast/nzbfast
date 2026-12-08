@@ -1441,35 +1441,6 @@ jobs:
             timeout: 90
             # ran 956 (5 ignored) on 90e647539; see the floor note above
             min_tests: 650
-          # The daemon's HTTP server, and the second vendored leg. Also a
-          # fork this repo edits: the task pool and the request/response
-          # deadlines are ours, and patch 13 added the rustls acceptor.
-          #
-          # THE CHEAPEST LEG IN THE MATRIX and the one with the clearest
-          # (c) case, which is why it is a leg rather than an excuse. 27
-          # tests, 1.00 s SERIAL on the dev box - an order of magnitude
-          # under `postfast:lib`'s 0.91 s / 136 - so 600 s buys hundreds
-          # of iterations even on a loaded runner. And nearly every one of
-          # those tests carries a wall-clock budget it never sets:
-          # `task_pool` spawns real threads and waits on
-          # `recv_timeout(10 s)` (task_pool.rs:342, 376, 406),
-          # `messages_queue` sleeps 200 ms and then asserts on an elapsed
-          # `Instant` (messages_queue.rs:138, 182), and `deadline`'s
-          # writer tests pace themselves with `sleep`. That is precisely
-          # the class that fails SOLO once the box is slow enough and that
-          # no other job in this repo can see.
-          #
-          # No features on the `select`: `ssl-rustls` is resolved ON in
-          # the archive (the daemon's native HTTPS turns it on), but it
-          # gates the acceptor rather than any test, so a bare `--lib`
-          # runs the same 27. Name it here if that stops being true.
-          - id: tiny_http:lib
-            package: tiny_http
-            select: --lib
-            budget: 600
-            timeout: 45
-            # ran 27 on 90e647539; see the floor note above the matrix
-            min_tests: 18
           # ===============================================================
           # THE INTEGRATION LEGS, 17 Sep 2026. Everything above this line
           # is a `--lib` leg, and for a day that was a hole with a
@@ -1524,7 +1495,7 @@ jobs:
           # that same pinned reference here for its catalog guard, after
           # meeting 0.8.1 and going red 49 runs out of 49. Copying that
           # recipe rather than finding out the same way. The third leg
-          # needs none of it - tiny_http has no par2 in it.
+          # needs none of it - nzbfast-http has no par2 in it.
           # ===============================================================
           # THE BINARY THE SIGNPOST WAS WRITTEN FOR. 29 modules folded
           # into one target on 20 Aug 2026, and the one with the known
@@ -1673,52 +1644,15 @@ jobs:
             iteration_timeout: 3600
             # ran 348 on 4f9e7c974; see the floor note above the matrix
             min_tests: 240
-          # THE THIRD INTEGRATION LEG, and the clearest (c) case among
-          # the seven binaries that were not the two obvious ones. The `tiny_http:lib` leg
-          # above is in this matrix because "nearly every one of those
-          # tests carries a wall-clock budget it never sets"; this is the
-          # same fork's OTHER binary, driving the same connection parser
-          # over a REAL TCP socket, and it carries the sharpest one in
-          # the tree. `assert_body_drip_does_not_hold_the_workers` -
-          # reached by three tests, including
-          # `four_body_drip_connections_do_not_hold_the_workers` - times
-          # an unrelated client's `/dashboard` request while four peers
-          # dribble a byte at a time, and asserts
-          # `elapsed < Duration::from_secs(5)`. That is a duration the
-          # test depends on and never sets, MEASURED on the box it runs
-          # on, which is (c) verbatim. Its own comment says the bound has
-          # to stay well under the 30 s the dribbling peer keeps going
-          # for, so the answer to a red here is not simply a bigger
-          # number.
-          #
-          # No features on the `select`, for the reason the `tiny_http:lib`
-          # leg gives: `ssl-rustls` is resolved ON in the archive but
-          # gates the acceptor rather than any test, so a bare line runs
-          # the same 23. Name it here if that stops being true.
-          #
-          # BUDGET 600, the matrix floor and the same figure its lib
-          # sibling carries: 23 tests, 11.70 s SERIAL on the dev Mac
-          # against that leg's 27 tests and 1.00 s. Twelve times the wall
-          # for an order of magnitude more clock, and 600 s still buys
-          # tens of iterations on a loaded runner. If it stops completing
-          # three, cut the leg with a `one-process-uncovered:` line rather
-          # than leaving it red.
-          #
-          # CALIBRATED 17 Sep 2026, the first nightly to carry this leg
-          # (workflow_dispatch run 35256109460, c7010347e): 93 loaded
-          # iterations against the 600 s budget - ~6.5 s/iteration,
-          # nowhere near the 1800 s default iteration_timeout (0.4% of
-          # it). 0 red in 93 (0.0%), 23 tests/run, dilation 6.43x. Job
-          # wall 12m37s against the 45 min cap - 28% of it, not a
-          # cap-kill. "Tens of iterations" undersold it; leaving the
-          # budget as landed.
-          - id: tiny_http:test/nzbfast_framing
-            package: tiny_http
-            select: --test nzbfast_framing
+          # The HTTP server's socket-level hardening tests. Nearly all of
+          # them assert on a wall-clock bound against a real listener, so
+          # they are the shape that fails only on a loaded box.
+          - id: nzbfast-http:test/framing
+            package: nzbfast-http
+            select: --test framing
             budget: 600
             timeout: 45
-            # ran 23 on 4f9e7c974; see the floor note above the matrix
-            min_tests: 16
+            min_tests: 28
     # nzbfast's BIN root is a SHIM since the crate-split step 4.5
     # (2 Sep 2026) - `main.rs` sets the allocator and calls
     # `nzbfast::cli_main()`, and every test in the package belongs to the
@@ -2303,7 +2237,7 @@ jobs:
           key: nightly-v2-${{ runner.os }}-${{ steps.depkey.outputs.hash }}
       - name: build
         id: build
-        run: cargo test --locked --workspace --exclude rars --exclude tiny_http --exclude nzbfast-ffi --lib --bins --no-run
+        run: cargo test --locked --workspace --exclude rars --exclude nzbfast-ffi --lib --bins --no-run
       # NZBFAST_LAN_TESTS is deliberately NOT set: it opens an
       # all-interfaces listener, which on Windows raises the Defender
       # Firewall dialog and a hosted runner has nobody to click it. Same
@@ -2338,7 +2272,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          out=$(cargo test --locked --workspace --exclude rars --exclude tiny_http \
+          out=$(cargo test --locked --workspace --exclude rars \
             --exclude nzbfast-ffi --lib --bins \
             -- --exact --nocapture gf16::tests::gf16_kernel_arm_roster 2>&1)
           echo "$out"
@@ -2351,7 +2285,7 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:
           NZBFAST_NO_ENRICH: "1"
-        run: cargo test --locked --workspace --exclude rars --exclude tiny_http --exclude nzbfast-ffi --lib --bins --no-fail-fast
+        run: cargo test --locked --workspace --exclude rars --exclude nzbfast-ffi --lib --bins --no-fail-fast
       # Gated on the BUILD having succeeded, or a compile error would
       # print an annotation about cross-test pollution, which is a
       # confident answer to a question nobody asked.
@@ -3448,7 +3382,7 @@ jobs:
       - name: clippy on x86_64-musl (the only musl lint in the repo)
         run: |
           set -euo pipefail
-          cargo-zigbuild clippy -p nzbkit-base -p nzbkit -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine \
+          cargo-zigbuild clippy -p nzbkit-base -p nzbkit -p nzbfast-http -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine \
             -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbfast -p postfast -p parfast -p nzbtray -p nzbfast-ffi --locked \
             --all-targets --no-deps \
             --features nzbkit/heavy-tests,nzbfast/heavy-tests \

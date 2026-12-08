@@ -133,8 +133,11 @@ Sonarr/Radarr/Prowlarr work unmodified. One download runs at a time at full spee
 sidecar pipeline may prefetch the next job on idle servers, or on a capped one or two
 connection slice borrowed from busy hosts when no healthy idle server exists.
 
-- `mod.rs`: startup, settings merge, and the HTTP loop: a `tiny_http` server with a
-  small worker pool over the shared listener, plus the watch-folder poller.
+- `mod.rs`: startup, settings merge, and the HTTP loop: a small worker pool over the
+  `nzbfast-http` server (hyper on its own Tokio runtime, HTTP/2 over native TLS), plus
+  the watch-folder poller.
+- `events.rs`: the dashboard's live stream (server-sent events); polling is its
+  fallback.
 - `daemon.rs`: the shared `Daemon` state (queue, history, index, wall).
 - `job.rs`: job lifecycle: run, post-process, finalize names, file into history.
 - `api/`: the `/api` `mode=` dispatch, split by domain (queue, config, servers,

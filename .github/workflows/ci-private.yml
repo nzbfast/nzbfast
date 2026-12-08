@@ -514,7 +514,7 @@ jobs:
       - name: toolchain
         run: rustup toolchain install stable --profile minimal --component rustfmt && rustup default stable
       - name: fmt
-        run: cargo fmt -p nzbkit-base -p nzbkit -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbfast -p postfast -p parfast -p nzbtray -p nzbfast-ffi --check
+        run: cargo fmt -p nzbkit-base -p nzbkit -p nzbfast-http -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbfast -p postfast -p parfast -p nzbtray -p nzbfast-ffi --check
   site-version-gate:
     if: github.repository != 'nzbfast/nzbfast'
     runs-on: ubuntu-latest
@@ -2015,7 +2015,7 @@ jobs:
         # Consequence to expect: re-running an OLD commit whose lock
         # predates a manifest edit now fails where it used to pass. That
         # is the flag doing its job, not a regression.
-        run: cargo clippy -p nzbkit-base -p nzbkit -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbfast -p postfast -p parfast -p nzbtray -p nzbfast-ffi --locked --all-targets --no-deps --features nzbkit/heavy-tests,nzbfast/heavy-tests -- -D warnings
+        run: cargo clippy -p nzbkit-base -p nzbkit -p nzbfast-http -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbfast -p postfast -p parfast -p nzbtray -p nzbfast-ffi --locked --all-targets --no-deps --features nzbkit/heavy-tests,nzbfast/heavy-tests -- -D warnings
       # Prebuilt binary pinned by version and checked by SHA256 rather
       # than trusted, same pattern (and rationale) as the cargo-deny
       # step below.
@@ -2218,7 +2218,7 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: >-
-          cargo doc -p nzbkit-base -p nzbkit -p nzbfast-core -p nzbfast-unpack
+          cargo doc -p nzbkit-base -p nzbkit -p nzbfast-http -p nzbfast-core -p nzbfast-unpack
           -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks
           -p nzbfast-api -p nzbfast -p postfast -p parfast --no-deps --locked
       # `always()`, and immediately after the build - see the restore
@@ -3131,7 +3131,7 @@ jobs:
           # matching them reads as covered and is not.
           if not vendored:
               sys.exit("::error::no VENDORED unit binary was selected. vendor/rars, "
-                       "vendor/tiny_http and vendor/lzma-rust2 are forks this repo "
+                       "vendor/lzma-rust2 are forks this repo "
                        "edits, and this job is the only one that runs their tests "
                        "in ONE process. If a vendored crate was genuinely dropped "
                        "from the workspace, drop this arm in the same commit and "
@@ -3296,7 +3296,7 @@ jobs:
               # annotation's properties at the first `::` it finds, so
               # an id in the title truncates it and swallows the
               # message. In the message body a `::` is just text.
-              echo "::error title=A test binary failed with its tests sharing one process::$id failed when every one of its tests ran in a single process. If linux-tests is green on this same commit then no individual test is broken IN ISOLATION - but there are THREE shapes here and only ONE of them has a polluter, so do not reach for the bisect first. (a) POLLUTION: an earlier test left process-global state that this one read; visible even serially. (b) A CONCURRENT RACE on a process-global: two tests on different THREADS raced a counter - this job invokes the binary bare, so libtest is PARALLEL and can see it, and '-- --test-threads=1' structurally CANNOT reproduce it. (c) NO POLLUTER AT ALL: the test depends on a wall-clock duration it never sets - a window that rolls, a token that expires - and slow setup on a loaded box overran it. THE TELL, and it costs one run: re-run the failing test ALONE with the box busy. If it STILL fails there is no neighbour to find - that is (c), so read the test for a duration it depends on but never sets, and fix the TEST, never the production constant. If it passes alone and fails only in company it is (a) or (b). Reproduce with 'cargo test' - never nextest - on that target: 'cargo test -p <crate> --lib' for a lib/bin id, 'cargo test -p <crate> --test <name>' for an integration one (the id's second half names it). libtest names the VICTIM and never the polluter: 'tools/pollution-bisect.py -p <crate> <the failing test>' names the polluter for (a) in minutes, but do NOT hand it a FLAKY victim - it refuses one that fails alone, and otherwise converges on an innocent neighbour and prints it with the confidence of a real answer. Never add '--test-threads=1' to make a red go away; that deletes the (b) coverage. nightly.yml's 'one-process-loaded' runs this same binary tens of times under load and reports a RATE, which is where (c) shows up on its own - true for every lib/bin root and, since 17 Sep 2026, for the nzbkit, nzbfast and tiny_http integration binaries; the other six integration targets are excused BY NAME in that job's matrix with a reason each, so read the excuse before concluding a rate exists."
+              echo "::error title=A test binary failed with its tests sharing one process::$id failed when every one of its tests ran in a single process. If linux-tests is green on this same commit then no individual test is broken IN ISOLATION - but there are THREE shapes here and only ONE of them has a polluter, so do not reach for the bisect first. (a) POLLUTION: an earlier test left process-global state that this one read; visible even serially. (b) A CONCURRENT RACE on a process-global: two tests on different THREADS raced a counter - this job invokes the binary bare, so libtest is PARALLEL and can see it, and '-- --test-threads=1' structurally CANNOT reproduce it. (c) NO POLLUTER AT ALL: the test depends on a wall-clock duration it never sets - a window that rolls, a token that expires - and slow setup on a loaded box overran it. THE TELL, and it costs one run: re-run the failing test ALONE with the box busy. If it STILL fails there is no neighbour to find - that is (c), so read the test for a duration it depends on but never sets, and fix the TEST, never the production constant. If it passes alone and fails only in company it is (a) or (b). Reproduce with 'cargo test' - never nextest - on that target: 'cargo test -p <crate> --lib' for a lib/bin id, 'cargo test -p <crate> --test <name>' for an integration one (the id's second half names it). libtest names the VICTIM and never the polluter: 'tools/pollution-bisect.py -p <crate> <the failing test>' names the polluter for (a) in minutes, but do NOT hand it a FLAKY victim - it refuses one that fails alone, and otherwise converges on an innocent neighbour and prints it with the confidence of a real answer. Never add '--test-threads=1' to make a red go away; that deletes the (b) coverage. nightly.yml's 'one-process-loaded' runs this same binary tens of times under load and reports a RATE, which is where (c) shows up on its own - true for every lib/bin root and, since 17 Sep 2026, for the nzbkit, nzbfast and nzbfast-http integration binaries; the other six integration targets are excused BY NAME in that job's matrix with a reason each, so read the excuse before concluding a rate exists."
             fi
             echo "::endgroup::"
           done < unit-binaries.tsv
@@ -4632,7 +4632,7 @@ jobs:
       # mingw-w64 required, per the recipe in 012549847): 35.8 s ->
       # 44.5 s wall, 127 s -> 149 s CPU, zero new findings.
       - name: clippy (windows-gated code)
-        run: cargo clippy -p nzbkit-base -p nzbkit -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbfast -p postfast -p parfast -p nzbtray -p nzbfast-ffi --locked --all-targets --no-deps --keep-going --features nzbkit/heavy-tests,nzbfast/heavy-tests -- -D warnings
+        run: cargo clippy -p nzbkit-base -p nzbkit -p nzbfast-http -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbfast -p postfast -p parfast -p nzbtray -p nzbfast-ffi --locked --all-targets --no-deps --keep-going --features nzbkit/heavy-tests,nzbfast/heavy-tests -- -D warnings
 
   # The ARM64 gate. `cargo clippy --target` runs in check mode - it
   # never links - so an x64 runner covers aarch64-pc-windows-msvc with
@@ -5208,11 +5208,11 @@ jobs:
       - name: toolchain
         run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
       - name: clippy the slim set (Android engine, iOS store engine)
-        run: cargo clippy -p nzbkit-base -p nzbkit -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbfast --no-default-features --locked --no-deps -- -D warnings
+        run: cargo clippy -p nzbkit-base -p nzbkit -p nzbfast-http -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbfast --no-default-features --locked --no-deps -- -D warnings
       - name: clippy the slim + dashboard set (iOS harness)
-        run: cargo clippy -p nzbkit-base -p nzbkit -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbfast --no-default-features --locked --no-deps --features nzbfast/dashboard -- -D warnings
+        run: cargo clippy -p nzbkit-base -p nzbkit -p nzbfast-http -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbfast --no-default-features --locked --no-deps --features nzbfast/dashboard -- -D warnings
       - name: clippy the ffi set (iOS store staticlib)
-        run: cargo clippy -p nzbkit-base -p nzbkit -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbfast -p nzbfast-ffi --no-default-features --locked --no-deps --features nzbfast/ffi -- -D warnings
+        run: cargo clippy -p nzbkit-base -p nzbkit -p nzbfast-http -p nzbfast-core -p nzbfast-unpack -p nzbfast-meta -p nzbfast-engine -p nzbfast-daemon -p nzbfast-tasks -p nzbfast-api -p nzbfast -p nzbfast-ffi --no-default-features --locked --no-deps --features nzbfast/ffi -- -D warnings
 
   # ===================================================================
   # THE OTHER CONFIGURATION NOBODY BUILDS, added 29 Aug 2026, and it is

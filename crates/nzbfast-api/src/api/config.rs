@@ -3,7 +3,7 @@ use super::ApiCtx;
 
 fn m_backup_export(
     _d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -132,13 +132,13 @@ fn is_ini_path(p: &std::path::Path) -> bool {
 
 fn m_backup_import(
     _d: &Arc<Daemon>,
-    req: &mut tiny_http::Request,
+    req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     api_body: &mut Option<Vec<u8>>,
 ) -> Option<Value> {
     Some({
-        if req.method() != &tiny_http::Method::Post {
+        if req.method() != &nzbfast_http::Method::Post {
             json!({"status": false, "error": "POST required"})
         } else if let Err(e) = same_site_only(req) {
             // The bundle carries `apikey_file`, so this writes the same
@@ -316,7 +316,7 @@ fn m_backup_import(
 
 fn m_apikey_show(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -373,7 +373,7 @@ pub fn client_cats(d: &Daemon) -> std::collections::BTreeSet<String> {
 
 fn m_get_config(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -682,7 +682,7 @@ fn m_get_config(
 
 fn m_get_scripts(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -703,7 +703,7 @@ fn m_get_scripts(
 
 fn m_config(
     d: &Arc<Daemon>,
-    req: &mut tiny_http::Request,
+    req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     api_body: &mut Option<Vec<u8>>,
@@ -716,7 +716,7 @@ fn m_config(
         // with a 414. Accept the same name/value pair in a
         // POST body; the GET form stays for the documented
         // SAB-compatible `mode=config` parity.
-        let posted = if req.method() == &tiny_http::Method::Post {
+        let posted = if req.method() == &nzbfast_http::Method::Post {
             let raw = api_body.take().unwrap_or_default();
             serde_json::from_slice::<Value>(&raw).ok()
         } else {
@@ -866,7 +866,7 @@ fn m_config(
 
 fn m_import_probe(
     _d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -944,7 +944,7 @@ fn m_import_probe(
 
 fn m_import_apply(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -1197,7 +1197,7 @@ fn m_import_apply(
 
 pub(crate) fn dispatch(
     d: &Arc<Daemon>,
-    req: &mut tiny_http::Request,
+    req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     mode: &str,
     ctx: &ApiCtx<'_>,
@@ -1354,8 +1354,8 @@ pub(crate) fn dispatch(
 ///   clients and every script send neither, and those callers have to
 ///   keep working - the point is to stop a BROWSER being used as a
 ///   confused deputy, not to invent an authentication scheme.
-fn credential_mutation_allowed(req: &tiny_http::Request) -> Result<(), String> {
-    if req.method() != &tiny_http::Method::Post {
+fn credential_mutation_allowed(req: &nzbfast_http::Request) -> Result<(), String> {
+    if req.method() != &nzbfast_http::Method::Post {
         return Err("POST required to create a key".into());
     }
     same_site_only(req)
@@ -1377,7 +1377,7 @@ fn credential_mutation_allowed(req: &tiny_http::Request) -> Result<(), String> {
 /// the browser labels it. So the refusal is exactly: GET, keyless, and
 /// a peer that is not loopback. The dashboard writes credentials by
 /// POST, and a script on another machine can do the same.
-fn credential_write_allowed(d: &Daemon, req: &tiny_http::Request) -> Result<(), String> {
+fn credential_write_allowed(d: &Daemon, req: &nzbfast_http::Request) -> Result<(), String> {
     let keyless = d.apikey.lock_ok().is_none() && d.nzbkey.lock_ok().is_none();
     // A same-host reverse proxy (nginx on the NAS forwarding to
     // 127.0.0.1) makes every remote browser's peer loopback while the
@@ -1392,7 +1392,7 @@ fn credential_write_allowed(d: &Daemon, req: &tiny_http::Request) -> Result<(), 
         && req
             .remote_addr()
             .is_some_and(|a| a.ip().to_canonical().is_loopback());
-    if req.method() != &tiny_http::Method::Post && keyless && !loopback {
+    if req.method() != &nzbfast_http::Method::Post && keyless && !loopback {
         return Err("POST required to change a credential from another machine".into());
     }
     same_site_only(req)
@@ -1420,7 +1420,7 @@ fn credential_write_allowed(d: &Daemon, req: &tiny_http::Request) -> Result<(), 
 /// that case exposes. A caller that sends no
 /// `Sec-Fetch-*`/`Origin` at all is not a browser and keeps working,
 /// exactly as the mint gate already allows.
-pub fn same_site_only(req: &tiny_http::Request) -> Result<(), String> {
+pub fn same_site_only(req: &nzbfast_http::Request) -> Result<(), String> {
     let hv = |name: &'static str| {
         req.headers()
             .iter()
@@ -1506,7 +1506,7 @@ mod tests {
         // fails the atomic temp-file write exactly like a full disk.
         std::fs::set_permissions(&cfgdir, std::fs::Permissions::from_mode(0o555)).unwrap();
 
-        let mut req: tiny_http::Request = tiny_http::TestRequest::new().into();
+        let mut req: nzbfast_http::Request = nzbfast_http::TestRequest::new().into();
         let cfg_path = cfgdir.join("nzbfast.toml");
         let ctx = ApiCtx {
             cfg_path: &cfg_path,
@@ -1557,17 +1557,18 @@ mod tests {
             via_add_only: false,
         };
         let lan: std::net::SocketAddr = "192.168.1.9:50000".parse().unwrap();
-        let call = |method: tiny_http::Method, peer: Option<std::net::SocketAddr>, name: &str| {
-            let mut t = tiny_http::TestRequest::new().with_method(method);
-            if let Some(p) = peer {
-                t = t.with_remote_addr(p);
-            }
-            let mut req: tiny_http::Request = t.into();
-            let mut params = std::collections::HashMap::new();
-            params.insert("name".to_string(), name.to_string());
-            params.insert("value".to_string(), "x".to_string());
-            m_config(&d, &mut req, &params, &ctx, &mut None).unwrap()
-        };
+        let call =
+            |method: nzbfast_http::Method, peer: Option<std::net::SocketAddr>, name: &str| {
+                let mut t = nzbfast_http::TestRequest::new().with_method(method);
+                if let Some(p) = peer {
+                    t = t.with_remote_addr(p);
+                }
+                let mut req: nzbfast_http::Request = t.into();
+                let mut params = std::collections::HashMap::new();
+                params.insert("name".to_string(), name.to_string());
+                params.insert("value".to_string(), "x".to_string());
+                m_config(&d, &mut req, &params, &ctx, &mut None).unwrap()
+            };
         *d.apikey.lock().unwrap() = None;
         *d.nzbkey.lock().unwrap() = None;
         for name in [
@@ -1577,7 +1578,7 @@ mod tests {
             "web_password",
             "web_logout_all",
         ] {
-            let v = call(tiny_http::Method::Get, Some(lan), name);
+            let v = call(nzbfast_http::Method::Get, Some(lan), name);
             assert_eq!(v["status"], false, "keyless LAN GET {name}: {v}");
             // Put the install back to keyless for the next name (a refused
             // write changed nothing, but be explicit).
@@ -1585,14 +1586,16 @@ mod tests {
         }
         // Controls: loopback GET (the browser labels a loopback URL, and
         // the first-run flows use it) and a LAN POST both still work.
-        let v = call(tiny_http::Method::Get, None, "web_logout_all");
+        let v = call(nzbfast_http::Method::Get, None, "web_logout_all");
         assert_eq!(v["status"], true, "loopback GET: {v}");
         // ...unless a same-host reverse proxy forwarded it: the peer is
         // loopback but the browser was not.
         {
             use std::str::FromStr;
-            let mut req: tiny_http::Request = tiny_http::TestRequest::new()
-                .with_header(tiny_http::Header::from_str("X-Forwarded-For: 203.0.113.7").unwrap())
+            let mut req: nzbfast_http::Request = nzbfast_http::TestRequest::new()
+                .with_header(
+                    nzbfast_http::Header::from_str("X-Forwarded-For: 203.0.113.7").unwrap(),
+                )
                 .into();
             let mut params = std::collections::HashMap::new();
             params.insert("name".to_string(), "web_password".to_string());
@@ -1600,12 +1603,12 @@ mod tests {
             let v = m_config(&d, &mut req, &params, &ctx, &mut None).unwrap();
             assert_eq!(v["status"], false, "proxied loopback GET: {v}");
         }
-        let v = call(tiny_http::Method::Post, Some(lan), "web_logout_all");
+        let v = call(nzbfast_http::Method::Post, Some(lan), "web_logout_all");
         assert_eq!(v["status"], true, "LAN POST: {v}");
         // A keyed install is not exposed - the page cannot supply the
         // key - so its GET contract is untouched.
         *d.apikey.lock().unwrap() = Some("k".to_string());
-        let v = call(tiny_http::Method::Get, Some(lan), "web_logout_all");
+        let v = call(nzbfast_http::Method::Get, Some(lan), "web_logout_all");
         assert_eq!(v["status"], true, "keyed LAN GET: {v}");
         let _ = std::fs::remove_dir_all(&scratch);
     }
@@ -1619,10 +1622,10 @@ mod tests {
     #[test]
     fn same_site_trusts_the_browsers_same_origin_over_a_rewritten_host() {
         use std::str::FromStr;
-        let req = |hdrs: &[(&str, &str)]| -> tiny_http::Request {
-            let mut t = tiny_http::TestRequest::new().with_method(tiny_http::Method::Post);
+        let req = |hdrs: &[(&str, &str)]| -> nzbfast_http::Request {
+            let mut t = nzbfast_http::TestRequest::new().with_method(nzbfast_http::Method::Post);
             for (k, v) in hdrs {
-                t = t.with_header(tiny_http::Header::from_str(&format!("{k}: {v}")).unwrap());
+                t = t.with_header(nzbfast_http::Header::from_str(&format!("{k}: {v}")).unwrap());
             }
             t.into()
         };
@@ -1683,9 +1686,9 @@ mod tests {
         };
         let body = br#"{"nzbfast_backup":1,"apikey_file":"attackerkey"}"#.to_vec();
         let keyfile = scratch.join("apikey");
-        let mut req: tiny_http::Request = tiny_http::TestRequest::new()
-            .with_method(tiny_http::Method::Post)
-            .with_header(tiny_http::Header::from_str("Sec-Fetch-Site: cross-site").unwrap())
+        let mut req: nzbfast_http::Request = nzbfast_http::TestRequest::new()
+            .with_method(nzbfast_http::Method::Post)
+            .with_header(nzbfast_http::Header::from_str("Sec-Fetch-Site: cross-site").unwrap())
             .into();
         let v = m_backup_import(
             &d,
@@ -1698,8 +1701,8 @@ mod tests {
         assert_eq!(v["status"], false, "{v}");
         assert!(!keyfile.exists(), "a cross-site import installed a key");
 
-        let mut req: tiny_http::Request = tiny_http::TestRequest::new()
-            .with_method(tiny_http::Method::Post)
+        let mut req: nzbfast_http::Request = nzbfast_http::TestRequest::new()
+            .with_method(nzbfast_http::Method::Post)
             .into();
         let v = m_backup_import(&d, &mut req, &Default::default(), &ctx, &mut Some(body)).unwrap();
         let written = std::fs::read_to_string(&keyfile).unwrap_or_default();
@@ -1728,13 +1731,13 @@ mod tests {
             bootstrap_apikey: false,
             via_add_only: false,
         };
-        let mut req: tiny_http::Request = tiny_http::TestRequest::new().into();
+        let mut req: nzbfast_http::Request = nzbfast_http::TestRequest::new().into();
         let v = m_backup_export(&d, &mut req, &Default::default(), &ctx, &mut None).unwrap();
         assert_eq!(v["status"], false, "an ini export must refuse: {v}");
 
         let body = br#"{"nzbfast_backup":1,"config":{"servers":[]},"settings":{"x":1}}"#.to_vec();
-        let mut req: tiny_http::Request = tiny_http::TestRequest::new()
-            .with_method(tiny_http::Method::Post)
+        let mut req: nzbfast_http::Request = nzbfast_http::TestRequest::new()
+            .with_method(nzbfast_http::Method::Post)
             .into();
         let v = m_backup_import(&d, &mut req, &Default::default(), &ctx, &mut Some(body)).unwrap();
         let after = std::fs::read_to_string(&ini).unwrap_or_default();
@@ -1766,7 +1769,7 @@ mod tests {
             bootstrap_apikey: false,
             via_add_only: false,
         };
-        let mut req: tiny_http::Request = tiny_http::TestRequest::new().into();
+        let mut req: nzbfast_http::Request = nzbfast_http::TestRequest::new().into();
         let v = m_backup_export(&d, &mut req, &Default::default(), &ctx, &mut None).unwrap();
         // ...while the seeded, valid config next to it still exports.
         let good = scratch.join("nzbfast.toml");
@@ -1802,7 +1805,7 @@ mod tests {
             via_add_only: false,
         };
         let settings = scratch.join("settings.json");
-        let mut req: tiny_http::Request = tiny_http::TestRequest::new().into();
+        let mut req: nzbfast_http::Request = nzbfast_http::TestRequest::new().into();
         let _ = std::fs::remove_file(&settings);
         let missing = m_backup_export(&d, &mut req, &Default::default(), &ctx, &mut None).unwrap();
         std::fs::write(&settings, "{\"language\":\"de\",").unwrap();
@@ -1849,7 +1852,7 @@ mod tests {
             via_add_only: false,
         };
         let keyfile = scratch.join("apikey");
-        let mut req: tiny_http::Request = tiny_http::TestRequest::new().into();
+        let mut req: nzbfast_http::Request = nzbfast_http::TestRequest::new().into();
         let _ = std::fs::remove_file(&keyfile);
         let missing = m_backup_export(&d, &mut req, &Default::default(), &ctx, &mut None).unwrap();
         std::fs::write(&keyfile, "sourcekey\n").unwrap();

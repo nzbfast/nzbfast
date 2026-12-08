@@ -9,7 +9,7 @@
 //! under test is not "the store holds bytes", it is "the thing the page
 //! presses gives the user their download back". `hist_delete_arm` came
 //! out of `m_history` so that this file could exist - the handler takes
-//! a `&mut tiny_http::Request` and nothing in a unit test can hand it
+//! a `&mut nzbfast_http::Request` and nothing in a unit test can hand it
 //! one.
 //!
 //! EVERY assertion here was negative-controlled by mutating the code

@@ -266,7 +266,7 @@ pub(super) fn newznab_category(kind: &str, stem: &str) -> u32 {
 /// request has no proxy to correct the scheme for it, so the old default
 /// handed Prowlarr, Sonarr and every player an `http://` link to a socket
 /// that only speaks TLS.
-pub fn public_base(req: &tiny_http::Request, d: &Daemon) -> String {
+pub fn public_base(req: &nzbfast_http::Request, d: &Daemon) -> String {
     let hdr = |name: &'static str| {
         req.headers()
             .iter()
@@ -2917,7 +2917,7 @@ fn jr_config(d: &Arc<Daemon>, _rpc_error: &mut Option<String>) -> Value {
 
 pub fn handle_jsonrpc(
     d: &Arc<Daemon>,
-    mut req: tiny_http::Request,
+    mut req: nzbfast_http::Request,
     apikey: Option<&str>,
     nzbkey: Option<&str>,
     // NZBGet's `/<user>:<pass>/jsonrpc` URL credential, already
@@ -2972,15 +2972,15 @@ pub fn handle_jsonrpc(
         if !matched {
             if d.note_auth_failure(peer_ip(&req), "basic auth") {
                 let _ = req.respond(
-                    tiny_http::Response::from_string("too many bad keys").with_status_code(429),
+                    nzbfast_http::Response::from_string("too many bad keys").with_status_code(429),
                 );
                 return;
             }
             let _ = req.respond(
-                tiny_http::Response::from_string("Unauthorized")
+                nzbfast_http::Response::from_string("Unauthorized")
                     .with_status_code(401)
                     .with_header(
-                        tiny_http::Header::from_bytes(
+                        nzbfast_http::Header::from_bytes(
                             &b"WWW-Authenticate"[..],
                             &b"Basic realm=\"nzbfast\""[..],
                         )
@@ -3037,10 +3037,10 @@ pub fn handle_jsonrpc(
                 .is_some_and(|p| now_keys.iter().any(|k| ct_eq(p, k)));
             if !still_ok {
                 let _ = req.respond(
-                    tiny_http::Response::from_string("Unauthorized")
+                    nzbfast_http::Response::from_string("Unauthorized")
                         .with_status_code(401)
                         .with_header(
-                            tiny_http::Header::from_bytes(
+                            nzbfast_http::Header::from_bytes(
                                 &b"WWW-Authenticate"[..],
                                 &b"Basic realm=\"nzbfast\""[..],
                             )
@@ -3085,7 +3085,7 @@ pub fn handle_jsonrpc(
     const ADD_ONLY_JSONRPC: &[&str] = &["append", "version", "status"];
     if !full_auth && !ADD_ONLY_JSONRPC.contains(&method.as_str()) {
         let _ = req.respond(
-            tiny_http::Response::from_string(
+            nzbfast_http::Response::from_string(
                 "Forbidden: this method requires the full API key, not the add-only key",
             )
             .with_status_code(403),

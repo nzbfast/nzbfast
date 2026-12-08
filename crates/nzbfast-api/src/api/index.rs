@@ -68,7 +68,7 @@ fn row_art(
 
 fn m_index_stats(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -196,7 +196,7 @@ fn m_index_stats(
 
 fn m_predb_stats(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -244,7 +244,7 @@ fn m_predb_stats(
 /// encryption appearing must be visible the day it happens.
 fn m_probe7z_stats(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -268,7 +268,7 @@ fn m_probe7z_stats(
 /// one. Same polled-settings-card contract as probe7z_stats.
 fn m_corr_confirm_stats(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -355,7 +355,7 @@ fn m_corr_confirm_stats(
 /// zeroes and the answer looks like "nothing was dropped".
 fn m_index_drops(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -404,7 +404,7 @@ fn m_index_drops(
 /// stopped or the MID grammar moved and the lane needs re-derivation.
 fn m_pesto_stats(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -434,7 +434,7 @@ fn m_pesto_stats(
 /// behind a scan batch for a counter is the 28 Jul wedge.
 fn m_search_misses(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -516,7 +516,7 @@ fn m_search_misses(
 /// it but keep recording" half.
 fn m_search_log_clear(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -532,7 +532,7 @@ fn m_search_log_clear(
 
 fn m_scoreboard(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -626,7 +626,7 @@ fn m_scoreboard(
 
 fn m_pre_candidates(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -652,7 +652,7 @@ fn m_pre_candidates(
 
 fn m_pre_assign(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -676,7 +676,7 @@ fn m_pre_assign(
 
 fn m_pre_reject(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -696,7 +696,7 @@ fn m_pre_reject(
 
 fn m_predb_seed_start(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -717,7 +717,7 @@ fn m_predb_seed_start(
 
 fn m_index_scan_now(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -761,7 +761,7 @@ fn m_index_scan_now(
 /// in that directory, which are the only readers the archive has.
 fn m_index_holds(
     _d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -802,7 +802,7 @@ fn m_index_holds(
 
 fn m_debug_hold_index(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -829,7 +829,7 @@ fn m_debug_hold_index(
 
 fn m_debug_hold_index_read(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -862,7 +862,7 @@ fn m_debug_hold_index_read(
 /// had lost the mechanism entirely.
 fn m_debug_slow_index_read(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -898,7 +898,7 @@ fn m_debug_slow_index_read(
 /// can only ever make the first one busy.
 fn m_debug_index_read_busy(
     _d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -915,7 +915,7 @@ fn m_debug_index_read_busy(
 
 fn m_index_wipe(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -1005,7 +1005,7 @@ fn m_index_wipe(
 
 fn m_index_compact(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -1049,7 +1049,7 @@ fn m_index_compact(
 
 fn m_index_shrink_to(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -1129,7 +1129,7 @@ fn m_index_shrink_to(
 /// the same candidate order and stops where the real pass would.
 fn m_index_evict_preview(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -1174,7 +1174,7 @@ fn m_index_evict_preview(
 
 fn m_index_evict_now(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -1237,7 +1237,7 @@ fn m_index_evict_now(
 
 fn m_groups(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -1327,7 +1327,7 @@ fn m_groups(
 
 fn m_interests(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -1365,7 +1365,7 @@ fn m_interests(
 
 fn m_groups_add_matching(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -1450,7 +1450,7 @@ fn m_groups_add_matching(
 
 fn m_group_sample(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -1513,7 +1513,7 @@ fn m_group_sample(
 
 fn m_index_search(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -1603,7 +1603,7 @@ fn m_index_search(
 
 fn m_wall2(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -1883,7 +1883,7 @@ fn m_wall2(
 
 fn m_oracle_takedowns(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -1931,7 +1931,7 @@ fn group_param(params: &std::collections::HashMap<String, String>) -> Option<Str
 
 fn m_index_browse(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -2204,7 +2204,7 @@ fn m_index_browse(
 
 fn m_index_dupe(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -2241,7 +2241,7 @@ fn m_index_dupe(
 
 fn m_index_get(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     _ctx: &ApiCtx<'_>,
     _api_body: &mut Option<Vec<u8>>,
@@ -2327,7 +2327,7 @@ fn m_index_get(
 
 pub(crate) fn dispatch(
     d: &Arc<Daemon>,
-    _req: &mut tiny_http::Request,
+    _req: &mut nzbfast_http::Request,
     params: &std::collections::HashMap<String, String>,
     mode: &str,
     ctx: &ApiCtx<'_>,
@@ -2565,7 +2565,7 @@ mod add_matching_tests {
         }));
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
 
-        let mut req: tiny_http::Request = tiny_http::TestRequest::new().into();
+        let mut req: nzbfast_http::Request = nzbfast_http::TestRequest::new().into();
         let cfg_path = dir.join("nzbfast.toml");
         let ctx = ApiCtx {
             cfg_path: &cfg_path,

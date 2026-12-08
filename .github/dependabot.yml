@@ -5,7 +5,7 @@
 # week to one PR per ecosystem.
 #
 # vendor/ is excluded by its nature: those are forks pinned on purpose
-# (rars, rapidyenc, tiny_http) - updates go through the fork campaigns,
+# (rars, rapidyenc, lzma-rust2) - updates go through the fork campaigns,
 # not a bot bump.
 version: 2
 updates:

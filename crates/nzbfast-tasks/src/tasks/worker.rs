@@ -247,7 +247,7 @@ pub fn spawn_download_worker(
 /// log instead of on a sleep. No effect unless the suite sets it.
 ///
 /// A tokio sleep rather than the blocking one the two hooks in
-/// `requeue_category` use: those fire on tiny_http's own thread, this
+/// `requeue_category` use: those fire on the HTTP server's own thread, this
 /// one is on the runner task and must not pin a runtime worker for the
 /// length of the stall.
 /// The bool is retention insurance: `true` means no ordinary job was

@@ -55,13 +55,13 @@ impl Drop for BusyGuard<'_> {
 
 pub(super) fn m_nzb_preview(
     d: &Arc<Daemon>,
-    req: &mut tiny_http::Request,
+    req: &mut nzbfast_http::Request,
     _params: &std::collections::HashMap<String, String>,
     ctx: &ApiCtx<'_>,
     api_body: &mut Option<Vec<u8>>,
 ) -> Option<Value> {
     Some({
-        if req.method() != &tiny_http::Method::Post {
+        if req.method() != &nzbfast_http::Method::Post {
             json!({"status": false, "error": "POST required"})
         } else {
             // The dialog sends the same multipart form as addfile so

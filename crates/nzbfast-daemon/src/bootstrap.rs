@@ -1151,10 +1151,10 @@ pub fn dashboard_argv_in(
 /// owner's, so it is rotated on the spot (the same three-store
 /// transaction `config name=apikey` runs) and the log says where the
 /// new one is.
-pub fn route_handoff(mut req: tiny_http::Request, d: &Arc<Daemon>) {
+pub fn route_handoff(mut req: nzbfast_http::Request, d: &Arc<Daemon>) {
     use std::io::Read as _;
-    if req.method() != &tiny_http::Method::Post {
-        let _ = req.respond(tiny_http::Response::from_string("").with_status_code(405));
+    if req.method() != &nzbfast_http::Method::Post {
+        let _ = req.respond(nzbfast_http::Response::from_string("").with_status_code(405));
         return;
     }
     // DT-28: refused BEFORE the body is read when no token could be
