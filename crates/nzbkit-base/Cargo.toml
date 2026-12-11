@@ -201,7 +201,7 @@ ktls = { version = "6.0", default-features = false, features = ["aws_lc_rs"], op
 # sparse turns that zero-fill into a hole. Same crate and version
 # nzbfast already links.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     # Wide verification checks the seek penalty of the already-open local file.
     "Wdk_Storage_FileSystem",
     "Wdk_System_SystemServices",
