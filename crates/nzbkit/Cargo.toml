@@ -167,7 +167,7 @@ md-5 = { version = "0.10", features = ["asm"] }
 # sparse turns that zero-fill into a hole. Same crate and version
 # nzbfast already links.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_System_IO",
     "Win32_System_Ioctl",
