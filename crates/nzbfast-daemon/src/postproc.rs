@@ -231,32 +231,19 @@ impl PostprocLane {
             if !same_gen {
                 return;
             }
-            if is_suspended_requeue {
-                release_requeued_tail(&lane.d, &tail_id);
-                let requeued = {
-                    let mut j = t.job.lock_ok();
-                    if Daemon::same_generation(&j, Some(gen0)) && j.suspended && !j.tombstone {
-                        j.state = JobState::Queued;
-                        j.suspended = false;
-                        j.clear_attempt_verdicts();
-                        j.downloaded_bytes = t.on_disk_bytes;
-                        info!(
-                            target: "pause",
-                            "{} parked back in the queue ({:.2} GB already on disk)",
-                            j.nzo_id,
-                            t.on_disk_bytes as f64 / 1e9
-                        );
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if requeued {
-                    lane.d.save_queue();
-                    drop(t);
-                    lane.d.note_queue_idle();
-                    return;
+            if is_suspended_requeue
+                && requeue_suspended(&lane.d, &t.job, &tail_id, t.on_disk_bytes, gen0)
+            {
+                // Fold AFTER the requeue so the pause stays fast but this
+                // stint's provider-quality samples are not lost.
+                #[cfg(feature = "indexer")]
+                {
+                    let samples = std::mem::take(&mut t.oracle_samples);
+                    fold_oracle_samples(&lane.d, &t.job, samples).await;
                 }
+                drop(t);
+                lane.d.note_queue_idle();
+                return;
             }
             t.fetch = tokio::spawn(async move { res });
             lane.enqueue_to_lane(t, Some(gen0)).await;
@@ -566,6 +553,44 @@ pub fn cancel_tail_fetches(d: &Daemon, hit: impl Fn(&str) -> bool) {
 /// Nov 2026 sweep B125). See `Job::run_began_unix`.
 pub(crate) fn produced_since(j: &Job) -> Option<i64> {
     j.run_began_unix.or(j.queued_unix)
+}
+
+/// Put a pause-suspended job back in the queue (not history) so resume
+/// continues it from the journal. Shared by the lane-bypass fast path and
+/// `run_tail`'s suspended arm so the two cannot drift apart. Re-checks the
+/// generation and suspension under the lock; returns whether it requeued.
+fn requeue_suspended(
+    d: &Daemon,
+    job: &Arc<Mutex<Job>>,
+    tail_id: &str,
+    on_disk_bytes: u64,
+    gen0: (u32, u64),
+) -> bool {
+    release_requeued_tail(d, tail_id);
+    {
+        let mut j = job.lock_ok();
+        if !(Daemon::same_generation(&j, Some(gen0)) && j.suspended && !j.tombstone) {
+            return false;
+        }
+        j.state = JobState::Queued;
+        j.suspended = false;
+        // The abort still ran whyslow::stamp at network-drain; that
+        // verdict describes the stint that was cut short, not the
+        // job, and the resumed run captures its own.
+        j.clear_attempt_verdicts();
+        // What is on disk, not what this run fetched: the queue row
+        // reports its percentage from this while paused, and a job
+        // paused twice would otherwise report only the second stint.
+        j.downloaded_bytes = on_disk_bytes;
+        info!(
+            target: "pause",
+            "{} parked back in the queue ({:.2} GB already on disk)",
+            j.nzo_id,
+            on_disk_bytes as f64 / 1e9
+        );
+    }
+    d.save_queue();
+    true
 }
 
 /// A tail that hands its record back to the QUEUE gives back the
@@ -1057,33 +1082,8 @@ pub(super) async fn run_tail(d2: Arc<Daemon>, t: PostprocTicket, gen0: (u32, u64
         let g = job2.lock_ok();
         g.suspended && !g.tombstone
     };
-    if was_suspended && res.is_err() {
-        release_requeued_tail(&d2, &tail_id);
-        {
-            let mut j = job2.lock_ok();
-            j.state = JobState::Queued;
-            j.suspended = false;
-            // The abort still ran whyslow::stamp at network-drain; that
-            // verdict describes the stint that was cut short, not the
-            // job, and the resumed run captures its own.
-            j.clear_attempt_verdicts();
-            // What is on disk, not what this run fetched:
-            // the queue row reports its percentage from this
-            // while paused, and a job paused twice would
-            // otherwise report only the second stint. It was
-            // not recorded here at all - a paused row read
-            // 0% with the full size still to go, which is
-            // the exact reading that has users deleting a
-            // job whose journal is intact.
-            j.downloaded_bytes = on_disk_bytes;
-            info!(
-                target: "pause",
-                "{} parked back in the queue ({:.2} GB already on disk)",
-                j.nzo_id,
-                on_disk_bytes as f64 / 1e9
-            );
-        }
-        d2.save_queue();
+    if was_suspended && res.is_err() && requeue_suspended(&d2, &job2, &tail_id, on_disk_bytes, gen0)
+    {
         return;
     }
     job2.lock_ok().suspended = false;
@@ -2388,8 +2388,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_suspended_job_that_actually_completed_falls_back_to_the_lane() {
-        let dir = std::env::temp_dir()
-            .join(format!("nzbfast-lane-suspend-ok-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("nzbfast-lane-suspend-ok-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let d = crate::testutil::test_daemon(&dir);
@@ -2419,11 +2419,7 @@ mod tests {
         lane.submit(ticket).await;
 
         let deadline = Instant::now() + std::time::Duration::from_secs(2);
-        while !d
-            .history
-            .lock_ok()
-            .iter()
-            .any(|h| h.lock_ok().nzo_id == id)
+        while !d.history.lock_ok().iter().any(|h| h.lock_ok().nzo_id == id)
             && Instant::now() < deadline
         {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
