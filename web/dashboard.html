@@ -1380,7 +1380,7 @@ button.hlp{background:transparent;padding:0;font-weight:600;transition:filter .1
   font-family:ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-all}
 /* A path is an LTR token even in an RTL UI, like the fs bar's. */
 [dir=rtl] .addest b{direction:ltr;display:inline-block}
-.adfoot{display:flex;align-items:center;gap:10px;padding:12px 16px;
+#admodal>.nzb-import-actions{display:flex;align-items:center;gap:10px;padding:12px 16px;
   border-top:1px solid var(--line);flex-wrap:wrap}
 .adskip{display:flex;align-items:center;gap:6px;font-size:12.5px;color:var(--dim);cursor:pointer}
 /* Container update recipe (fs modal skeleton, scrolling prose body).
@@ -4135,7 +4135,7 @@ html.macapp .setrail{top:calc(14px + var(--tbh,32px))}
         onkeydown="if(event.key==='Enter'){event.preventDefault();adOk()}">
     </div>
   </div>
-  <div class="adfoot">
+  <div class="nzb-import-actions">
     <label class="adskip"><input type="checkbox" id="adskip"><span data-i18n="add.skip">Stop asking</span></label>
     <span class="grow"></span>
     <button class="ghost" onclick="adCancel()" data-i18n="btn.cancel">Cancel</button>
