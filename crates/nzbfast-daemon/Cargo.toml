@@ -72,7 +72,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 # connection (GetExtendedTcpTable -> pid -> token user SID), the second
 # factor on the first-run handoff token.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_SystemInformation",
@@ -115,7 +115,7 @@ nzbfast-unpack = { path = "../nzbfast-unpack", features = ["test-support"] }
 # Seed-harvest migration tests open the daemon's closed index directly to
 # model a pre-manifest database. Same version/features nzbkit's index
 # tests already compile, so it adds no production dependency.
-rusqlite = { version = "0.43.0", features = ["hooks"] }
+rusqlite = { version = "0.44.0", features = ["hooks"] }
 # The 7z ENCODER, for the ONE thing a daemon test cannot fake: a
 # genuinely password-protected archive. `job_finalize`'s A6 rollback
 # (N1) turns on what the unlock ladder answers about the payload it just
