@@ -1432,3 +1432,47 @@ fn a_dead_rss_item_does_not_strand_the_items_below_it() {
         (vec![0, 1], vec![])
     );
 }
+
+#[cfg(feature = "indexer")]
+#[test]
+fn standdown_restates_hourly_instead_of_every_poll_after_first_hour() {
+    let t0 = std::time::Instant::now();
+    let d = std::time::Duration::from_secs;
+    let mut state = None;
+
+    // Initial transition logs without a "so far" duration.
+    assert_eq!(standdown_step(&mut state, "off", t0, 3600), Some(None));
+    // Quiet on subsequent 5 s polls until the full restate interval elapses.
+    assert_eq!(standdown_step(&mut state, "off", t0 + d(5), 3600), None);
+    assert_eq!(standdown_step(&mut state, "off", t0 + d(3599), 3600), None);
+
+    // First hourly restatement reports 60 min so far.
+    assert_eq!(
+        standdown_step(&mut state, "off", t0 + d(3600), 3600),
+        Some(Some(60))
+    );
+    // The 5 s poll right after the first restatement stays quiet instead of
+    // firing on every tick while `since` remains > 3600 s old.
+    assert_eq!(standdown_step(&mut state, "off", t0 + d(3605), 3600), None);
+    assert_eq!(standdown_step(&mut state, "off", t0 + d(7199), 3600), None);
+
+    // Second hourly restatement keeps the original `since` (120 min, not 60).
+    assert_eq!(
+        standdown_step(&mut state, "off", t0 + d(7200), 3600),
+        Some(Some(120))
+    );
+
+    // Changing the stand-down reason logs immediately and resets both clocks.
+    assert_eq!(
+        standdown_step(&mut state, "offline", t0 + d(7205), 3600),
+        Some(None)
+    );
+    assert_eq!(
+        standdown_step(&mut state, "offline", t0 + d(7210), 3600),
+        None
+    );
+    assert_eq!(
+        standdown_step(&mut state, "offline", t0 + d(10805), 3600),
+        Some(Some(60))
+    );
+}
