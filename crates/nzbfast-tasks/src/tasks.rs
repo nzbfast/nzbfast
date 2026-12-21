@@ -634,6 +634,48 @@ pub fn spawn_group_catalog(daemon: &Arc<Daemon>, config: &std::path::Path) {
     });
 }
 
+/// Tracks an active stand-down reason, when it started (`since`), and when it
+/// was last logged (`last_said`). Keeping `since` and `last_said` separate
+/// preserves the cumulative elapsed duration across hourly restatements without
+/// letting `since.elapsed() >= restate_secs` stay permanently true after the
+/// first hour.
+#[cfg(feature = "indexer")]
+struct StanddownLog {
+    reason: &'static str,
+    since: std::time::Instant,
+    last_said: std::time::Instant,
+}
+
+/// Decide whether the index-scan stand-down loop should emit a log line on
+/// this tick. Returns `None` when quiet, `Some(None)` on initial entry or a
+/// reason change, and `Some(Some(elapsed_mins))` on each hourly restatement.
+#[cfg(feature = "indexer")]
+fn standdown_step(
+    state: &mut Option<StanddownLog>,
+    reason: &'static str,
+    now: std::time::Instant,
+    restate_secs: u64,
+) -> Option<Option<u64>> {
+    match state {
+        Some(s) if s.reason == reason => {
+            if now.saturating_duration_since(s.last_said).as_secs() >= restate_secs {
+                s.last_said = now;
+                Some(Some(now.saturating_duration_since(s.since).as_secs() / 60))
+            } else {
+                None
+            }
+        }
+        _ => {
+            *state = Some(StanddownLog {
+                reason,
+                since: now,
+                last_said: now,
+            });
+            Some(None)
+        }
+    }
+}
+
 /// M12: continuous OVER scanning - incremental per group (high-water
 /// marks in the index db make re-scans cheap). Always spawned: the
 /// group list / interval / backfill are live settings read each cycle,
@@ -662,7 +704,7 @@ pub fn spawn_index_scan(
         // again. `[predb]` writes every minute, so the file looked
         // alive; the only honest check was the index's own newest row.
         // A stand-down that lasts hours has to keep saying so.
-        let mut standdown: Option<(&'static str, std::time::Instant)> = None;
+        let mut standdown: Option<StanddownLog> = None;
         const STANDDOWN_RESTATE_SECS: u64 = 3600;
         loop {
             // A pass takes min(connections/par, 5) NNTP connections
@@ -685,42 +727,30 @@ pub fn spawn_index_scan(
                 // fourteen hours in which the only truthful signal was a
                 // SQL query against `releases.first_seen` that nobody
                 // thinks to run, because the log looks fine.
-                let say = match standdown {
-                    Some((was, since)) => {
-                        was != reason || since.elapsed().as_secs() >= STANDDOWN_RESTATE_SECS
-                    }
-                    None => true,
-                };
-                if say {
-                    let held = standdown
-                        .filter(|(was, _)| *was == reason)
-                        .map(|(_, since)| {
-                            format!(", {} min so far", since.elapsed().as_secs() / 60)
-                        })
+                if let Some(held_mins) = standdown_step(
+                    &mut standdown,
+                    reason,
+                    std::time::Instant::now(),
+                    STANDDOWN_RESTATE_SECS,
+                ) {
+                    let held = held_mins
+                        .map(|m| format!(", {m} min so far"))
                         .unwrap_or_default();
                     info!(
                         target: "index",
                         "indexing and spots both standing down: {}{held}",
                         Daemon::pause_phrase(reason)
                     );
-                    // Keep the ORIGINAL instant across a restatement of
-                    // the same reason - the elapsed time is the whole
-                    // point of the restatement, and resetting it here
-                    // would print "60 min so far" forever.
-                    let since = standdown
-                        .filter(|(was, _)| *was == reason)
-                        .map_or_else(std::time::Instant::now, |(_, since)| since);
-                    standdown = Some((reason, since));
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                 continue;
             }
-            if let Some((was, since)) = standdown.take() {
+            if let Some(s) = standdown.take() {
                 info!(
                     target: "index",
                     "indexing resumed after {} min ({})",
-                    since.elapsed().as_secs() / 60,
-                    Daemon::pause_phrase(was)
+                    s.since.elapsed().as_secs() / 60,
+                    Daemon::pause_phrase(s.reason)
                 );
             }
             let groups = if scan_groups {
