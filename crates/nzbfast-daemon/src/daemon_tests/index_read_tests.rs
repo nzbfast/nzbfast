@@ -182,3 +182,39 @@ fn a_read_before_the_first_migration_is_bounded_not_parked() {
         assert!(d.index_migrated.load(Ordering::Acquire));
     });
 }
+
+/// A disabled index must answer `Ok(None)` immediately, never
+/// `Err(IndexBusy::Saturated)` - otherwise callers like `fold_oracle_samples`
+/// log a false "index busy for 15s" message on every finished job when
+/// indexing and spots are switched off.
+#[cfg(feature = "indexer")]
+#[test]
+fn a_tail_call_with_index_disabled_is_ok_none_not_busy() {
+    with_daemon("taildisabled", |d| {
+        d.index_enabled.store(false, Ordering::Relaxed);
+        d.spot_enabled.store(false, Ordering::Relaxed);
+        assert!(!d.index_db_wanted());
+
+        let short = std::time::Duration::from_millis(200);
+        // Even with the write mutex held, a disabled index declines
+        // immediately as Ok(None) rather than waiting or returning Saturated.
+        let _guard = d.index.lock_ok();
+        let t = std::time::Instant::now();
+        let res = d.with_index_for_tail_within_checked("nzo-off", short, |_| Some(()));
+        assert_eq!(res, Ok(None));
+        assert!(
+            t.elapsed() < short,
+            "disabled index should return immediately without waiting"
+        );
+        assert_eq!(d.hub.activity.lock_ok().get("nzo-off").copied(), None);
+
+        // With the indexer enabled and the same mutex held, the budget
+        // elapses and Saturated is returned.
+        d.index_enabled.store(true, Ordering::Relaxed);
+        let res_busy = d.with_index_for_tail_within_checked("nzo-on", short, |_| Some(()));
+        assert_eq!(
+            res_busy,
+            Err(super::super::daemon_index::IndexBusy::Saturated)
+        );
+    });
+}
