@@ -1350,7 +1350,7 @@ async fn fold_oracle_samples(
     job2: &Arc<Mutex<Job>>,
     oracle_samples: Vec<nzbkit::oracle::Sample>,
 ) {
-    if !oracle_samples.is_empty() {
+    if !oracle_samples.is_empty() && d2.index_db_wanted() {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|t| t.as_secs() as i64)
@@ -1358,7 +1358,7 @@ async fn fold_oracle_samples(
         let d3 = d2.clone();
         let n = oracle_samples.len();
         // Read into a local so the job lock is not held across the
-        // activity lock inside `with_index_for_tail` (see `tail_id`
+        // activity lock inside `with_index_for_tail_checked` (see `tail_id`
         // below for the ordering rule).
         let fold_id = job2.lock_ok().nzo_id.clone();
         // A blocking SQLite fold does not belong on an async worker,
@@ -1377,13 +1377,15 @@ async fn fold_oracle_samples(
         // Giving up loses availability samples for one job, which is
         // sampled telemetry and the cheapest thing in this function.
         // The job's own completion is not negotiable against it.
-        let folded = tokio::task::spawn_blocking(move || {
-            d3.with_index_for_tail(&fold_id, |ix| ix.oracle_ingest(&oracle_samples, now).ok())
-                .is_some()
+        let busy = tokio::task::spawn_blocking(move || {
+            d3.with_index_for_tail_checked(&fold_id, |ix| {
+                ix.oracle_ingest(&oracle_samples, now).ok()
+            })
+            .is_err()
         })
         .await
         .unwrap_or(false);
-        if !folded {
+        if busy {
             info!(
                 target: "oracle",
                 "index busy for {}s - dropping {n} availability sample(s) rather than \

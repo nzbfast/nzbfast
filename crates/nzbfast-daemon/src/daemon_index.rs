@@ -1086,6 +1086,18 @@ impl Daemon {
         self.with_index_for_tail_within(nzo_id, Self::TAIL_INDEX_WAIT, f)
     }
 
+    /// [`Self::with_index_for_tail`] with timeout reporting preserved so
+    /// callers can distinguish "the index is disabled" (`Ok(None)`) from
+    /// "the wait budget elapsed under lock contention" (`Err(IndexBusy)`).
+    #[cfg(feature = "indexer")]
+    pub(crate) fn with_index_for_tail_checked<T>(
+        &self,
+        nzo_id: &str,
+        f: impl FnOnce(&mut nzbkit::index::Index) -> Option<T>,
+    ) -> Result<Option<T>, IndexBusy> {
+        self.with_index_for_tail_within_checked(nzo_id, Self::TAIL_INDEX_WAIT, f)
+    }
+
     /// [`Self::with_index_for_tail`] with the budget as a parameter, so
     /// a test can hold the mutex and watch the label without sitting
     /// through the production wait.
@@ -1096,9 +1108,21 @@ impl Daemon {
         wait: std::time::Duration,
         f: impl FnOnce(&mut nzbkit::index::Index) -> Option<T>,
     ) -> Option<T> {
+        self.with_index_for_tail_within_checked(nzo_id, wait, f)
+            .unwrap_or(None)
+    }
+
+    /// [`Self::with_index_for_tail_checked`] with an explicit wait budget.
+    #[cfg(feature = "indexer")]
+    pub(crate) fn with_index_for_tail_within_checked<T>(
+        &self,
+        nzo_id: &str,
+        wait: std::time::Duration,
+        f: impl FnOnce(&mut nzbkit::index::Index) -> Option<T>,
+    ) -> Result<Option<T>, IndexBusy> {
         let flipped = std::cell::Cell::new(false);
         let prior = self.hub.activity.lock_ok().get(nzo_id).copied();
-        let out = self.with_index_bounded_on(
+        let out = self.with_index_bounded_checked(
             wait,
             || {
                 flipped.set(true);
@@ -1122,22 +1146,6 @@ impl Daemon {
             }
         }
         out
-    }
-
-    /// The loop behind the bounded wait, with the timeout folded into
-    /// `None` - for the callers that have nothing to do differently
-    /// when the budget runs out. `on_block` runs once, the first time
-    /// the mutex is found held - never when the first `try_lock`
-    /// succeeds.
-    #[cfg(feature = "indexer")]
-    fn with_index_bounded_on<T>(
-        &self,
-        wait: std::time::Duration,
-        on_block: impl FnOnce(),
-        f: impl FnOnce(&mut nzbkit::index::Index) -> Option<T>,
-    ) -> Option<T> {
-        self.with_index_bounded_checked(wait, on_block, f)
-            .unwrap_or(None)
     }
 
     /// The loop itself, with the timeout REPORTED. `Err(Saturated)` is
