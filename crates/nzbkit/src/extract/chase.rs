@@ -1069,8 +1069,8 @@ impl Extractor {
     /// blocking readers so a cancelled extractor can drop; the thread's
     /// next upgrade fails and it exits.
     pub(super) fn wake_pager(self: &Arc<Self>) {
-        self.pager_armed.store(true, Ordering::Release);
-        if self.pager_active.swap(true, Ordering::AcqRel) {
+        self.pager_armed.store(true, Ordering::SeqCst);
+        if self.pager_active.swap(true, Ordering::SeqCst) {
             return;
         }
         let me = Arc::downgrade(self);
@@ -1080,11 +1080,11 @@ impl Extractor {
                 loop {
                     let Some(ex) = me.upgrade() else { return };
                     if !ex.pager_armed.swap(false, Ordering::AcqRel) {
-                        ex.pager_active.store(false, Ordering::Release);
+                        ex.pager_active.store(false, Ordering::SeqCst);
                         // A wake racing this shutdown saw `active` still
                         // set and returned; re-take the slot ourselves.
-                        if ex.pager_armed.load(Ordering::Acquire)
-                            && !ex.pager_active.swap(true, Ordering::AcqRel)
+                        if ex.pager_armed.load(Ordering::SeqCst)
+                            && !ex.pager_active.swap(true, Ordering::SeqCst)
                         {
                             continue;
                         }
